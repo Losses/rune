@@ -5,7 +5,6 @@ import 'package:intl/intl.dart' show NumberFormat;
 
 import '../../bindings/bindings.dart';
 import '../../utils/l10n.dart';
-import 'collection/history_artwork.dart';
 import 'details/history_detail_state.dart';
 import 'details/history_detail_widgets.dart';
 import 'details/history_skip_positions.dart';
@@ -563,9 +562,48 @@ class _FinishAlbum extends StatelessWidget {
       s.historyCompletedRatio(album.completedPlays, album.plays),
       rate,
     ].join(', ');
-    return HistoryAction(
+    final trailingValue = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            rate,
+            style: m.type(
+              23,
+              height: 1,
+              weight: FontWeight.w300,
+              color: lead ? m.accent : m.secondary,
+              tabular: true,
+            ),
+          ),
+        ),
+        Text(
+          s.historyEntityFinished.toUpperCase(),
+          style: m.type(10, color: m.muted, tracking: .06),
+        ),
+      ],
+    );
+    return DetailEntry(
+      entityKey: album.albumKey,
+      kind: HistoryEntityKindSignal.album,
+      title: album.title,
+      artist: '${album.artist}, ${s.historyPlaysCount(album.plays)}',
       label: description,
       tooltip: description,
+      showArtwork: true,
+      artworkSize: 38,
+      progress: (album.completionRate / 100).clamp(0, 1),
+      progressHeight: 3,
+      progressColor: lead ? m.accent : m.bar,
+      progressTrackColor: m.hairline,
+      trailingWidget: trailingValue,
+      trailingWidth: MediaQuery.textScalerOf(context).scale(64),
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      titleStyle: m.type(14),
+      artistStyle: m.type(11, color: m.muted),
+      compactBreakpoint: 255,
       onPressed: () => showHistoryEntity(
         HistoryEntityParameter(
           kind: HistoryEntityKindSignal.album,
@@ -573,92 +611,6 @@ class _FinishAlbum extends StatelessWidget {
           displayName: album.title,
           contextNote: album.artist,
         ),
-      ),
-      child: LayoutBuilder(
-        builder: (context, bounds) {
-          final compact =
-              bounds.maxWidth < MediaQuery.textScalerOf(context).scale(255);
-          final caption = m.type(11, color: m.muted);
-          final info = Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            spacing: 4,
-            children: [
-              Text(
-                album.title,
-                style: m.type(14),
-                maxLines: compact ? 2 : 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              Text(
-                '${album.artist}, ${s.historyPlaysCount(album.plays)}',
-                style: caption,
-                maxLines: compact ? 2 : 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              Container(
-                height: 3,
-                color: m.hairline,
-                child: FractionallySizedBox(
-                  alignment: AlignmentDirectional.centerStart,
-                  widthFactor: (album.completionRate / 100).clamp(0, 1),
-                  child: ColoredBox(color: lead ? m.accent : m.bar),
-                ),
-              ),
-            ],
-          );
-          final value = Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: compact
-                ? CrossAxisAlignment.start
-                : CrossAxisAlignment.end,
-            children: [
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  rate,
-                  style: m.type(
-                    23,
-                    height: 1,
-                    weight: FontWeight.w300,
-                    color: lead ? m.accent : m.secondary,
-                    tabular: true,
-                  ),
-                ),
-              ),
-              Text(
-                s.historyEntityFinished.toUpperCase(),
-                style: m.type(10, color: m.muted, tracking: .06),
-              ),
-            ],
-          );
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            child: compact
-                ? Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 8,
-                    children: [info, value],
-                  )
-                : Row(
-                    spacing: 10,
-                    children: [
-                      HistoryArtwork(
-                        title: album.title,
-                        artist: album.artist,
-                        entityKey: album.albumKey,
-                        kind: HistoryEntityKindSignal.album,
-                        size: 38,
-                      ),
-                      Expanded(child: info),
-                      SizedBox(
-                        width: MediaQuery.textScalerOf(context).scale(64),
-                        child: value,
-                      ),
-                    ],
-                  ),
-          );
-        },
       ),
     );
   }

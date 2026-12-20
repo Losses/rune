@@ -20,6 +20,7 @@ import '../../utils/query_list.dart';
 import '../../utils/router/navigation.dart';
 import 'collection/history_artwork.dart';
 import 'collection/history_entity_statistics.dart';
+import 'details/history_detail_widgets.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_charts.dart';
 import 'widgets/history_metro.dart';

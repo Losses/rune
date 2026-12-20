@@ -527,12 +527,34 @@ class DetailEntry extends StatelessWidget {
     required this.entityKey,
     required this.title,
     required this.artist,
-    required this.detail,
-    required this.value,
+    this.detail = '',
+    this.value = '',
     this.kind = HistoryEntityKindSignal.track,
     this.coverArtUuid,
     this.showArtwork = false,
+    this.artwork,
+    this.artworkSize = 44,
+    this.artworkRadius,
     this.progress,
+    this.progressHeight = 4,
+    this.progressColor,
+    this.progressTrackColor,
+    this.trailingWidget,
+    this.trailingWidth,
+    this.chevron = false,
+    this.showHoverDecoration = true,
+    this.pressure = true,
+    this.enabled = true,
+    this.onPressed,
+    this.focusNode,
+    this.label,
+    this.tooltip,
+    this.padding = const EdgeInsets.symmetric(vertical: 7),
+    this.titleStyle,
+    this.artistStyle,
+    this.detailStyle,
+    this.compactBreakpoint = 220,
+    this.inlineDetail = false,
   });
 
   final String entityKey;
@@ -543,119 +565,218 @@ class DetailEntry extends StatelessWidget {
   final String value;
   final String? coverArtUuid;
   final bool showArtwork;
+  final Widget? artwork;
+  final double artworkSize;
+  final BorderRadius? artworkRadius;
   final double? progress;
+  final double progressHeight;
+  final Color? progressColor;
+  final Color? progressTrackColor;
+  final Widget? trailingWidget;
+  final double? trailingWidth;
+  final bool chevron;
+  final bool showHoverDecoration;
+  final bool pressure;
+  final bool enabled;
+  final VoidCallback? onPressed;
+  final FocusNode? focusNode;
+  final String? label;
+  final String? tooltip;
+  final EdgeInsetsGeometry padding;
+  final TextStyle? titleStyle;
+  final TextStyle? artistStyle;
+  final TextStyle? detailStyle;
+  final double compactBreakpoint;
+  final bool inlineDetail;
 
   @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
-    final label = [
-      title,
-      artist,
-      detail,
-      value,
-    ].where((e) => e.isNotEmpty).join(', ');
+    final effectiveLabel =
+        label ??
+        [title, artist, detail, value].where((e) => e.isNotEmpty).join(', ');
+    final effectiveTooltip = tooltip ?? effectiveLabel;
     final caption = m.type(13, color: m.muted, height: 1.35);
-    return HistoryAction(
-      label: label,
-      tooltip: label,
-      onPressed: () => showHistoryEntity(
-        HistoryEntityParameter(
-          kind: kind,
-          key: entityKey,
-          displayName: title,
-          contextNote: artist,
-          coverArtUuid: coverArtUuid,
-        ),
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-          final stacked = constraints.maxWidth < 220 * scale;
-          final art = showArtwork && constraints.maxWidth >= 180 * scale;
-          final trailing = Text(
-            value,
-            style: m.type(16, color: m.secondary, tabular: true),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          );
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 7),
-            child: Row(
-              children: [
-                if (art) ...[
-                  ExcludeSemantics(
-                    child: HistoryArtwork(
-                      title: title,
-                      artist: artist,
-                      size: 44,
-                      entityKey: entityKey,
-                      kind: kind,
-                      coverArtUuid: coverArtUuid,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                ],
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
+    final resolvedTitleStyle = titleStyle ?? m.type(18, height: 1.25);
+    final resolvedArtistStyle = artistStyle ?? caption;
+    final resolvedDetailStyle = detailStyle ?? caption;
+    final content = LayoutBuilder(
+      builder: (context, constraints) {
+        final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+        final stacked = constraints.maxWidth < compactBreakpoint * scale;
+        final showArt =
+            (artwork != null || showArtwork) &&
+            constraints.maxWidth >= 180 * scale &&
+            (!stacked || artwork != null);
+        final artWidget = showArt
+            ? ExcludeSemantics(
+                child: artworkRadius != null
+                    ? ClipRRect(
+                        borderRadius: artworkRadius!,
+                        child:
+                            artwork ??
+                            HistoryArtwork(
+                              title: title,
+                              artist: artist,
+                              size: artworkSize,
+                              entityKey: entityKey,
+                              kind: kind,
+                              coverArtUuid: coverArtUuid,
+                            ),
+                      )
+                    : artwork ??
+                          HistoryArtwork(
+                            title: title,
+                            artist: artist,
+                            size: artworkSize,
+                            entityKey: entityKey,
+                            kind: kind,
+                            coverArtUuid: coverArtUuid,
+                          ),
+              )
+            : null;
+        final hasTrailing = trailingWidget != null || value.isNotEmpty;
+        final trailing =
+            trailingWidget ??
+            Text(
+              value,
+              style: m.type(16, color: m.secondary, tabular: true),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            );
+        final bar = progress != null
+            ? Padding(
+                padding: const EdgeInsets.only(top: 5),
+                child: DetailBar(
+                  fraction: progress!,
+                  height: progressHeight,
+                  color: progressColor,
+                  trackColor: progressTrackColor,
+                ),
+              )
+            : null;
+        final titleText = Text(
+          title,
+          style: resolvedTitleStyle,
+          maxLines: stacked ? 3 : 1,
+          overflow: TextOverflow.ellipsis,
+        );
+        return Padding(
+          padding: padding,
+          child: Row(
+            children: [
+              if (artWidget != null) ...[
+                artWidget,
+                const SizedBox(width: 10),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (inlineDetail && detail.isNotEmpty && !stacked)
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
+                        children: [
+                          Flexible(child: titleText),
+                          const SizedBox(width: 8),
+                          Text(detail, style: resolvedDetailStyle),
+                        ],
+                      )
+                    else
+                      titleText,
+                    if (artist.isNotEmpty)
                       Text(
-                        title,
-                        style: m.type(18, height: 1.25),
-                        maxLines: stacked ? 3 : 1,
+                        artist,
+                        style: resolvedArtistStyle,
+                        maxLines: stacked ? 2 : 1,
                         overflow: TextOverflow.ellipsis,
                       ),
-                      if (artist.isNotEmpty)
-                        Text(
-                          artist,
-                          style: caption,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      Text(detail, style: caption),
-                      if (stacked) trailing,
-                      if (progress != null) ...[
-                        const SizedBox(height: 5),
-                        DetailBar(fraction: progress!),
-                      ],
-                    ],
-                  ),
+                    if (detail.isNotEmpty && (!inlineDetail || stacked))
+                      Text(detail, style: resolvedDetailStyle),
+                    if (stacked && hasTrailing) trailing,
+                    ?bar,
+                  ],
                 ),
-                if (!stacked) ...[
-                  const SizedBox(width: 8),
+              ),
+              if (!stacked && hasTrailing) ...[
+                const SizedBox(width: 8),
+                if (trailingWidth != null)
+                  SizedBox(width: trailingWidth, child: trailing)
+                else
                   ConstrainedBox(
                     constraints: BoxConstraints(
                       maxWidth: constraints.maxWidth * .34,
                     ),
                     child: trailing,
                   ),
-                ],
               ],
+              if (chevron) ...[
+                const SizedBox(width: 8),
+                Icon(
+                  Symbols.chevron_right,
+                  size: 16,
+                  color: FluentTheme.of(
+                    context,
+                  ).resources.textFillColorSecondary,
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+    if (!enabled) {
+      return Opacity(opacity: 0.65, child: content);
+    }
+    return HistoryAction(
+      label: effectiveLabel,
+      tooltip: effectiveTooltip,
+      focusNode: focusNode,
+      showHoverDecoration: showHoverDecoration,
+      pressure: pressure,
+      onPressed:
+          onPressed ??
+          () => showHistoryEntity(
+            HistoryEntityParameter(
+              kind: kind,
+              key: entityKey,
+              displayName: title,
+              contextNote: artist,
+              coverArtUuid: coverArtUuid,
             ),
-          );
-        },
-      ),
+          ),
+      child: content,
     );
   }
 }
 
 /// A thin ratio bar. The row that owns it supplies the accessible value.
 class DetailBar extends StatelessWidget {
-  const DetailBar({super.key, required this.fraction});
+  const DetailBar({
+    super.key,
+    required this.fraction,
+    this.height = 4,
+    this.color,
+    this.trackColor,
+  });
 
   final double fraction;
+  final double height;
+  final Color? color;
+  final Color? trackColor;
 
   @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
     return Container(
-      height: 4,
-      color: m.bar,
+      height: height,
+      color: trackColor ?? m.bar,
       child: FractionallySizedBox(
         alignment: AlignmentDirectional.centerStart,
         widthFactor: fraction.isFinite ? fraction.clamp(0, 1) : 0,
-        child: ColoredBox(color: m.accent),
+        child: ColoredBox(color: color ?? m.accent),
       ),
     );
   }

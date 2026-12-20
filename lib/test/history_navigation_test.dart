@@ -16,6 +16,7 @@ import '../providers/linux_custom_window_controls.dart';
 import '../providers/responsive_providers.dart';
 import '../providers/router_path.dart';
 import '../screens/history/collection/history_picker.dart';
+import '../screens/history/collection/history_rankings.dart';
 import '../screens/history/history_route_parameters.dart';
 import '../screens/history/widgets/cosmos_sidebar.dart';
 import '../screens/history/widgets/history_raw_widgets.dart';
@@ -1031,11 +1032,11 @@ void main() {
                           value: '42h 15m',
                           detail: 'Prev: 38h 10m (+10.7%)',
                         ),
-                        HistoryRawInteractiveRow(
-                          title: '#1 Boards of Canada',
+                        const HistoryTrackRow(
+                          rank: 1,
+                          title: 'Boards of Canada',
                           subtitle: '128 plays · 8h 40m',
-                          trailing: '+3',
-                          onTap: () {},
+                          trailing: Text('+3'),
                         ),
                         const HistoryRawStateBanner(isLoading: true),
                       ],

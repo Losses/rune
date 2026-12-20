@@ -206,18 +206,22 @@ class _CosmosPanelState extends State<CosmosPanel> {
           _caption(s.historyCosmosNoMatch)
         else
           for (final (number, index) in _c.nearby.indexed)
-            HistoryEntrance(
-              index: number,
+            Builder(
               key: ValueKey(_c.map.id(index)),
-              child: _PanelRow(
-                number: number + 1,
-                title: _title(_c.map.id(index)),
-                subtitle: _c.artist(_c.map.id(index)),
-                onPressed: () {
-                  _c.select(index);
-                  if (widget.overlay) _c.sidebar.collapseAll();
-                },
-              ),
+              builder: (context) {
+                final row = _PanelTrackRow(
+                  number: number + 1,
+                  title: _title(_c.map.id(index)),
+                  subtitle: _c.artist(_c.map.id(index)),
+                  onPressed: () {
+                    _c.select(index);
+                    if (widget.overlay) _c.sidebar.collapseAll();
+                  },
+                );
+                return number < 8
+                    ? HistoryEntrance(index: number, child: row)
+                    : row;
+              },
             ),
       ],
     ];
@@ -542,13 +546,12 @@ class _CosmosPanelState extends State<CosmosPanel> {
                       if (group.sessions.isNotEmpty) ...[
                         const SizedBox(height: 4),
                         for (final session in group.sessions)
-                          _PanelRow(
+                          _PanelLinkRow(
                             key: ValueKey(('session', session.sessionId)),
                             title: _sessionDayTime(
                               session.localDate,
                               session.startedAt,
                             ),
-                            amber: true,
                             selected: _c.pathId == session.sessionId,
                             onPressed: () {
                               if (_scroll.hasClients) _scroll.jumpTo(0);
@@ -671,12 +674,11 @@ class _CosmosPanelState extends State<CosmosPanel> {
             itemBuilder: (context, i) {
               final id = trackIds[i];
               final isSelected = id == _c.map.id(_c.selected);
-              return _PanelRow(
+              final row = _PanelTrackRow(
                 number: i + 1,
                 title: _title(id),
                 subtitle: _c.artist(id),
                 selected: isSelected,
-                amber: true,
                 onPressed: () {
                   final mapIndex = _c.map.indexOf(id);
                   if (mapIndex != null) {
@@ -685,6 +687,10 @@ class _CosmosPanelState extends State<CosmosPanel> {
                   }
                 },
               );
+              final key = ValueKey(('month_track', id));
+              return i < 8
+                  ? HistoryEntrance(index: i, key: key, child: row)
+                  : KeyedSubtree(key: key, child: row);
             },
           ),
         ),
@@ -746,9 +752,8 @@ class _CosmosPanelState extends State<CosmosPanel> {
       final label =
           playlist?.name ??
           '${_date(session!.localDate)}, ${historyRecordedTime(session.startedAt)}';
-      return _PanelRow(
+      return _PanelLinkRow(
         title: label,
-        amber: sessions,
         inline: inline,
         selected: _c.pathId == id,
         onPressed: () {
@@ -910,7 +915,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
               final date = month == null
                   ? null
                   : parseCalendarDateUtc('${month.yearMonth}-01');
-              final row = _PanelRow(
+              final row = _PanelTrackRow(
                 number: index + 1,
                 title: date == null
                     ? _title(stop.fileId)
@@ -919,7 +924,6 @@ class _CosmosPanelState extends State<CosmosPanel> {
                     ? _c.artist(stop.fileId)
                     : s.historyPlaysCount(month.plays),
                 selected: index == _c.stop,
-                amber: _c.sidebar.mode == CosmosSidebarMode.journeys,
                 onPressed: () {
                   _c.selectStop(index);
                   if (widget.overlay) _c.sidebar.collapseAll();
@@ -958,7 +962,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
                           ),
                   )
                 : _c.hasMore && path != null
-                ? _PanelRow(
+                ? _PanelLinkRow(
                     title: s.historyCosmosLoadMore,
                     onPressed: () => _c.openPath(
                       path,
@@ -1060,85 +1064,111 @@ class _TraitRow extends StatelessWidget {
   }
 }
 
-class _PanelRow extends StatefulWidget {
-  const _PanelRow({
-    super.key,
+class _PanelTrackRow extends StatelessWidget {
+  const _PanelTrackRow({
+    required this.number,
     required this.title,
     required this.onPressed,
     this.subtitle,
-    this.number,
     this.selected,
-    this.amber = false,
-    this.inline = false,
   });
+
+  final int number;
   final String title;
   final String? subtitle;
-  final int? number;
   final bool? selected;
-  final bool amber, inline;
   final VoidCallback onPressed;
 
   @override
-  State<_PanelRow> createState() => _PanelRowState();
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final isSelected = selected == true;
+    final label = [
+      '$number',
+      title,
+      if (subtitle?.isNotEmpty ?? false) subtitle!,
+    ].join(', ');
+    final decoration = m.highContrast && isSelected
+        ? TextDecoration.underline
+        : null;
+    return HistoryAction(
+      label: label,
+      tooltip: label,
+      selected: selected,
+      onPressed: onPressed,
+      showHoverDecoration: false,
+      child: Padding(
+        padding: const EdgeInsets.only(top: 2, bottom: 4),
+        child: HistoryTrackRow(
+          rank: number,
+          title: title,
+          subtitle: subtitle,
+          highlighted: isSelected,
+          highlightColor: m.accent,
+          highlightTitle: isSelected,
+          decoration: decoration,
+        ),
+      ),
+    );
+  }
 }
 
-class _PanelRowState extends State<_PanelRow> {
+class _PanelLinkRow extends StatefulWidget {
+  const _PanelLinkRow({
+    super.key,
+    required this.title,
+    required this.onPressed,
+    this.selected,
+    this.inline = false,
+  });
+
+  final String title;
+  final bool? selected;
+  final bool inline;
+  final VoidCallback onPressed;
+
+  @override
+  State<_PanelLinkRow> createState() => _PanelLinkRowState();
+}
+
+class _PanelLinkRowState extends State<_PanelLinkRow> {
   bool _hover = false;
 
   @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
     final selected = widget.selected == true;
-    final accent = widget.amber ? m.down : m.accent;
     final color = selected
-        ? accent
+        ? m.accent
         : _hover
         ? m.ink
         : m.secondary;
-    final label = [
-      if (widget.number != null) '${widget.number}',
-      widget.title,
-      if (widget.subtitle?.isNotEmpty ?? false) widget.subtitle!,
-    ].join(', ');
     final decoration = m.highContrast && selected
         ? TextDecoration.underline
         : null;
     return HistoryAction(
-      label: label,
-      tooltip: label,
+      label: widget.title,
+      tooltip: widget.title,
       selected: widget.selected,
       onPressed: widget.onPressed,
       showHoverDecoration: false,
       onHover: (v) => setState(() => _hover = v),
-      child: widget.number == null
-          ? Align(
-              alignment: AlignmentDirectional.centerStart,
-              widthFactor: widget.inline ? 1 : null,
-              heightFactor: 1,
-              child: Padding(
-                padding: EdgeInsets.symmetric(vertical: widget.inline ? 4 : 6),
-                child: Text(
-                  widget.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: m
-                      .type(14, color: color, height: 4 / 3)
-                      .copyWith(decoration: decoration),
-                ),
-              ),
-            )
-          : Padding(
-              padding: const EdgeInsets.only(top: 2, bottom: 4),
-              child: HistoryTrackRow(
-                rank: widget.number!,
-                title: widget.title,
-                subtitle: widget.subtitle,
-                highlighted: selected,
-                highlightColor: accent,
-                highlightTitle: selected,
-                decoration: decoration,
-              ),
-            ),
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        widthFactor: widget.inline ? 1 : null,
+        heightFactor: 1,
+        child: Padding(
+          padding: EdgeInsets.symmetric(vertical: widget.inline ? 4 : 6),
+          child: Text(
+            widget.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: m
+                .type(14, color: color, height: 4 / 3)
+                .copyWith(decoration: decoration),
+          ),
+        ),
+      ),
     );
   }
 }

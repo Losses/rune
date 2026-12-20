@@ -700,75 +700,36 @@ class _Tracks extends StatelessWidget {
     final fraction = first.plays == 0
         ? 0.0
         : (track.plays / first.plays).clamp(0.0, 1.0);
-    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
-    return links.link(
-      item: track,
+    final source = links.source;
+    return DetailEntry(
+      entityKey: track.key,
       kind: HistoryEntityKindSignal.track,
+      title: track.name,
+      artist: '',
+      detail: note ?? '',
+      inlineDetail: true,
+      value: format.format(track.plays),
       label: [
         s.historyTrack,
         track.name,
         s.historyPlaysCount(track.plays),
         ?note,
       ].join(', '),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          LayoutBuilder(
-            builder: (context, bounds) {
-              final title = Text(
-                track.name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: m.type(16),
-              );
-              final plays = Text(
-                format.format(track.plays),
-                style: m.type(14, tabular: true, color: m.secondary),
-              );
-              final hint = note == null
-                  ? null
-                  : Text(note, style: m.type(12, color: m.muted));
-              if (bounds.maxWidth < 240 * scale) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    title,
-                    Wrap(spacing: 8, children: [?hint, plays]),
-                  ],
-                );
-              }
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.baseline,
-                textBaseline: TextBaseline.alphabetic,
-                children: [
-                  Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.baseline,
-                      textBaseline: TextBaseline.alphabetic,
-                      children: [
-                        Flexible(child: title),
-                        if (hint != null) ...[const SizedBox(width: 8), hint],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  plays,
-                ],
-              );
-            },
-          ),
-          const SizedBox(height: 5),
-          FractionallySizedBox(
-            alignment: AlignmentDirectional.centerStart,
-            widthFactor: fraction,
-            child: SizedBox(
-              height: 6,
-              child: ColoredBox(color: identical(track, first) ? color : m.bar),
-            ),
-          ),
-        ],
-      ),
+      tooltip: track.name,
+      focusNode:
+          source?.kind == HistoryEntityKindSignal.track &&
+              source?.key == track.key
+          ? links.sourceFocus
+          : null,
+      progress: fraction,
+      progressHeight: 6,
+      progressColor: identical(track, first) ? color : m.bar,
+      progressTrackColor: Colors.transparent,
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      titleStyle: m.type(16),
+      detailStyle: m.type(12, color: m.muted),
+      compactBreakpoint: 240,
+      onPressed: () => links.open(HistoryEntityKindSignal.track, track),
     );
   }
 }

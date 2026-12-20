@@ -848,55 +848,24 @@ class _DayDialogRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
     final typography = theme.typography;
-    final row = Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-      child: Row(
-        spacing: 12,
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(Tile.defaultRadius),
-            child: artwork,
-          ),
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: typography.bodyStrong ?? typography.body,
-                ),
-                Text(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: (typography.caption ?? const TextStyle()).copyWith(
-                    color: theme.resources.textFillColorSecondary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (onPressed != null)
-            Icon(
-              Symbols.chevron_right,
-              size: 16,
-              color: theme.resources.textFillColorSecondary,
-            ),
-        ],
-      ),
-    );
-    if (onPressed == null) {
-      return Opacity(opacity: 0.65, child: row);
-    }
-    return HistoryAction(
-      label: '$title, $subtitle',
+    return DetailEntry(
+      entityKey: '',
+      title: title,
+      artist: subtitle,
+      artwork: artwork,
+      artworkRadius: BorderRadius.circular(Tile.defaultRadius),
+      chevron: onPressed != null,
+      enabled: onPressed != null,
       showHoverDecoration: true,
       pressure: false,
-      onPressed: onPressed!,
-      child: row,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      titleStyle: typography.bodyStrong ?? typography.body,
+      artistStyle: (typography.caption ?? const TextStyle()).copyWith(
+        color: theme.resources.textFillColorSecondary,
+      ),
+      label: '$title, $subtitle',
+      tooltip: '$title, $subtitle',
+      onPressed: onPressed,
     );
   }
 }
