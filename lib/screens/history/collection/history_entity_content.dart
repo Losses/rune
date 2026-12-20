@@ -589,59 +589,46 @@ class _Albums extends StatelessWidget {
     final format = NumberFormat.decimalPattern(
       verifiedHistoryDateLocale(context),
     );
-    final minSide = MediaQuery.textScalerOf(context).scale(76.0);
     return HistoryEntitySection(
       title: s.historyAlbums,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final width = constraints.maxWidth;
-          final cols = ((width + 8) / (minSide + 8)).floor().clamp(1, 4);
-          final side = (width - (cols - 1) * 8) / cols;
-          return Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final album in items.take(8))
-                links.link(
-                  item: album,
-                  kind: HistoryEntityKindSignal.album,
-                  reveal: true,
-                  label:
-                      '${s.historyAlbum}, ${album.name}, ${s.historyPlaysCount(album.plays)}',
-                  child: SizedBox.square(
-                    dimension: side,
-                    child: Stack(
-                      alignment: AlignmentDirectional.bottomStart,
-                      children: [
-                        HistoryArtwork(
-                          title: album.name,
-                          kind: HistoryEntityKindSignal.album,
-                          entityKey: album.key,
-                          size: side,
-                        ),
-                        ColoredBox(
-                          color: m.artworkCaption,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 3,
-                            ),
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(
-                                format.format(album.plays),
-                                style: m.type(12, color: m.ink, tabular: true),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
+      child: DetailGrid(
+        minWidth: 76,
+        maxColumns: 4,
+        spacing: 8,
+        children: [
+          for (final album in items.take(8))
+            HistoryMediaTile(
+              title: album.name,
+              kind: HistoryEntityKindSignal.album,
+              entityKey: album.key,
+              label:
+                  '${s.historyAlbum}, ${album.name}, ${s.historyPlaysCount(album.plays)}',
+              tooltip: album.name,
+              focusNode:
+                  links.source?.kind == HistoryEntityKindSignal.album &&
+                      links.source?.key == album.key
+                  ? links.sourceFocus
+                  : null,
+              onPressed: () =>
+                  links.open(HistoryEntityKindSignal.album, album),
+              caption: ColoredBox(
+                color: m.artworkCaption,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      format.format(album.plays),
+                      style: m.type(12, color: m.ink, tabular: true),
                     ),
                   ),
                 ),
-            ],
-          );
-        },
+              ),
+            ),
+        ],
       ),
     );
   }

@@ -3,14 +3,13 @@ import 'package:provider/provider.dart';
 
 import '../../../bindings/bindings.dart';
 import '../../../providers/history_scope.dart';
-import '../../../utils/gradient.dart';
 import '../../../utils/l10n.dart';
 import '../details/history_detail_widgets.dart';
 import '../history_entity_flyout.dart';
 import '../history_route_parameters.dart';
 import '../widgets/history_metro.dart';
 import '../widgets/history_raw_widgets.dart';
-import 'history_artwork.dart';
+import '../widgets/history_tiles.dart';
 
 /// A ranked entry shared by global charts and the related items on a detail
 /// page. Local positions on a detail page are not global chart rankings.
@@ -103,100 +102,73 @@ class HistoryAlbumWall extends StatelessWidget {
       minWidth: 116,
       children: [
         for (final entry in entries)
-          HistoryAction(
+          HistoryMediaTile(
             label: entry.label(context),
             tooltip: entry.label(context),
-            reveal: true,
             onPressed: () => entry.open(context),
-            child: AspectRatio(
-              aspectRatio: 1,
-              child: Stack(
-                fit: StackFit.expand,
+            title: entry.name,
+            artist: entry.artist,
+            entityKey: entry.key,
+            kind: entry.kind,
+            coverArtUuid: entry.coverArtUuid,
+            showScrim: true,
+            badge: ColoredBox(
+              color: entry.rank == 1 ? m.accentFill : m.artworkCaption,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 6,
+                  vertical: 3,
+                ),
+                child: Text(
+                  entry.rank.toString().padLeft(2, '0'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: m.type(
+                    12,
+                    weight: FontWeight.w600,
+                    tabular: true,
+                    color: entry.rank == 1
+                        ? historyOnColor(m.accentFill)
+                        : m.ink,
+                  ),
+                ),
+              ),
+            ),
+            captionExpanded: true,
+            caption: Padding(
+              padding: const EdgeInsets.all(6),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  HistoryArtwork(
-                    title: entry.name,
-                    artist: entry.artist,
-                    entityKey: entry.key,
-                    kind: entry.kind,
-                    coverArtUuid: entry.coverArtUuid,
-                  ),
-                  Align(
-                    alignment: Alignment.bottomCenter,
-                    child: Container(
-                      height: 80,
-                      decoration: BoxDecoration(
-                        gradient: fadeGradient(Colors.black.withAlpha(160)),
-                      ),
+                  Text(
+                    entry.name,
+                    style: theme.typography.body?.apply(
+                      color: Colors.white,
                     ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                   ),
-                  PositionedDirectional(
-                    top: 0,
-                    start: 0,
-                    child: ColoredBox(
-                      color: entry.rank == 1 ? m.accentFill : m.artworkCaption,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 3,
-                        ),
+                  const SizedBox(height: 1),
+                  Row(
+                    children: [
+                      Expanded(
                         child: Text(
-                          entry.rank.toString().padLeft(2, '0'),
+                          s.historyPlaysCount(entry.plays),
+                          style: m.type(
+                            11,
+                            color: Colors.white.withValues(alpha: 0.78),
+                            tabular: true,
+                          ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: m.type(
-                            12,
-                            weight: FontWeight.w600,
-                            tabular: true,
-                            color: entry.rank == 1
-                                ? historyOnColor(m.accentFill)
-                                : m.ink,
-                          ),
                         ),
                       ),
-                    ),
-                  ),
-                  PositionedDirectional(
-                    start: 0,
-                    end: 0,
-                    bottom: 0,
-                    child: Padding(
-                      padding: const EdgeInsets.all(6),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            entry.name,
-                            style: theme.typography.body?.apply(
-                              color: Colors.white,
-                            ),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          const SizedBox(height: 1),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  s.historyPlaysCount(entry.plays),
-                                  style: m.type(
-                                    11,
-                                    color: Colors.white.withValues(alpha: 0.78),
-                                    tabular: true,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                              if (entry.movement(context).isNotEmpty) ...[
-                                const SizedBox(width: 4),
-                                _Movement(entry, onDark: true),
-                              ],
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
+                      if (entry.movement(context).isNotEmpty) ...[
+                        const SizedBox(width: 4),
+                        _Movement(entry, onDark: true),
+                      ],
+                    ],
                   ),
                 ],
               ),

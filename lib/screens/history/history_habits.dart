@@ -12,6 +12,7 @@ import 'history_entity_flyout.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_metro.dart';
 import 'widgets/history_raw_widgets.dart';
+import 'widgets/history_tiles.dart';
 
 /// Completion by source, skip positions and album listening habits.
 class HistoryHabitsPage extends StatefulWidget {
@@ -488,59 +489,54 @@ class _Outcome extends StatelessWidget {
       '$percent%',
       ?previous,
     ].join(', ');
-    return Semantics(
+    return HistoryStatTile(
       label: description,
-      excludeSemantics: true,
-      child: Tooltip(
-        message: description,
-        child: Container(
-          color: lead ? m.accentFill : m.tile,
-          padding: const EdgeInsets.fromLTRB(8, 8, 8, 7),
-          constraints: const BoxConstraints(minHeight: 84),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: 4,
-            children: [
-              Text(
-                name,
-                style: m.type(12, color: ink, height: 16 / 12),
-              ),
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text.rich(
-                  TextSpan(
-                    text: '$percent',
-                    children: [
-                      TextSpan(
-                        text: '%',
-                        style: m.type(
-                          14,
-                          color: ink,
-                          weight: FontWeight.w300,
-                          height: 1,
-                        ),
-                      ),
-                    ],
-                  ),
-                  style: m.type(
-                    30,
-                    weight: FontWeight.w200,
-                    height: 1,
-                    tabular: true,
-                    color: ink,
-                  ),
-                ),
-              ),
-              if (previous != null)
-                Text(
-                  previous!,
-                  style: m.type(11, color: caption, height: 1.25),
-                ),
-            ],
+      tooltip: description,
+      fillColor: lead ? m.accentFill : m.tile,
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, 7),
+      minHeight: 84,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 4,
+        children: [
+          Text(
+            name,
+            style: m.type(12, color: ink, height: 16 / 12),
           ),
-        ),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text.rich(
+              TextSpan(
+                text: '$percent',
+                children: [
+                  TextSpan(
+                    text: '%',
+                    style: m.type(
+                      14,
+                      color: ink,
+                      weight: FontWeight.w300,
+                      height: 1,
+                    ),
+                  ),
+                ],
+              ),
+              style: m.type(
+                30,
+                weight: FontWeight.w200,
+                height: 1,
+                tabular: true,
+                color: ink,
+              ),
+            ),
+          ),
+          if (previous != null)
+            Text(
+              previous!,
+              style: m.type(11, color: caption, height: 1.25),
+            ),
+        ],
       ),
     );
   }

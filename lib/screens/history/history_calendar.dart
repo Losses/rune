@@ -18,6 +18,7 @@ import 'history_route_parameters.dart';
 import 'widgets/history_charts.dart';
 import 'widgets/history_metro.dart';
 import 'widgets/history_raw_widgets.dart';
+import 'widgets/history_tiles.dart';
 
 /// Interactive calendar, selected-day log and ranked listening days.
 class HistoryCalendarPage extends StatefulWidget {
@@ -696,49 +697,39 @@ class _DateLeaf extends StatelessWidget {
       height: 1.3,
       tabular: true,
     );
-    return HistoryAction(
+    return HistoryStatTile(
       label:
           '${historyDetailDate(context, day.localDate)}, $count, ${historySpokenHours(context, day.listenedMs)}',
       selected: selected,
-      reveal: true,
       onPressed: onPressed,
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 120),
-        padding: const EdgeInsets.all(8),
-        decoration: BoxDecoration(
-          color: background,
-          borderRadius: BorderRadius.circular(3),
-          border: Border.all(
-            color: selected ? ink : Colors.transparent,
-            width: 2,
-          ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(label, style: caption),
-            const SizedBox(height: 4),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                '${date?.day ?? '—'}',
-                style: m.type(
-                  46,
-                  color: ink,
-                  weight: FontWeight.w200,
-                  height: 1,
-                  tabular: true,
-                ),
+      fillColor: background,
+      minHeight: 120,
+      padding: const EdgeInsets.all(8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: caption),
+          const SizedBox(height: 4),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              '${date?.day ?? '—'}',
+              style: m.type(
+                46,
+                color: ink,
+                weight: FontWeight.w200,
+                height: 1,
+                tabular: true,
               ),
             ),
-            Text(
-              count,
-              style: caption.copyWith(color: lead ? ink : m.secondary),
-            ),
-            Text(historyHours(context, day.listenedMs), style: caption),
-          ],
-        ),
+          ),
+          Text(
+            count,
+            style: caption.copyWith(color: lead ? ink : m.secondary),
+          ),
+          Text(historyHours(context, day.listenedMs), style: caption),
+        ],
       ),
     );
   }

@@ -26,6 +26,7 @@ import 'widgets/history_charts.dart';
 import 'widgets/history_metro.dart';
 import 'widgets/history_raw_widgets.dart';
 import 'widgets/history_scoped_loader.dart';
+import 'widgets/history_tiles.dart';
 
 part 'collection/history_entity_content.dart';
 

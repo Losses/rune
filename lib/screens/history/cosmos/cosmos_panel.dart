@@ -10,6 +10,7 @@ import '../collection/history_rankings.dart';
 import '../widgets/cosmos_sidebar.dart';
 import '../widgets/history_metro.dart';
 import '../widgets/history_raw_widgets.dart';
+import '../widgets/history_tiles.dart';
 import 'cosmos_controller.dart';
 import 'cosmos_map.dart';
 
@@ -453,74 +454,64 @@ class _CosmosPanelState extends State<CosmosPanel> {
                       if (stop != null && group.monthIndex != null)
                         Align(
                           alignment: AlignmentDirectional.centerStart,
-                          child: SizedBox.square(
-                            dimension: 70,
-                            child: HistoryEntrance(
-                              index: groupIndex < 8 ? groupIndex : 0,
-                              key: ValueKey((
-                                'month',
-                                month?.yearMonth ?? stop.fileId,
-                              )),
-                              child: HistoryAction(
-                                label: label,
-                                tooltip: label,
-                                selected: monthSelected,
-                                reveal: true,
-                                onPressed: () {
-                                  if (_scroll.hasClients) _scroll.jumpTo(0);
-                                  _c.selectMonth(
-                                    group.monthIndex!,
-                                    openDetail: widget.drillDown,
-                                  );
-                                  if (widget.overlay && !widget.drillDown) {
-                                    _c.sidebar.collapseAll();
-                                  }
-                                },
-                                child: ColoredBox(
-                                  color: tileColor,
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(6),
-                                    child: Align(
-                                      alignment: AlignmentDirectional.bottomEnd,
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.end,
-                                        children: [
-                                          if (yearText.isNotEmpty)
-                                            Text(
-                                              yearText,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: m.type(
-                                                10,
-                                                color: monthSelected
-                                                    ? m.accent
-                                                    : m.muted,
-                                                tabular: true,
-                                                height: 1.1,
-                                              ),
-                                            ),
-                                          Text(
-                                            monthText,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: m.type(
-                                              13,
-                                              weight: monthSelected
-                                                  ? FontWeight.w600
-                                                  : FontWeight.w500,
-                                              color: monthSelected
-                                                  ? m.accent
-                                                  : m.ink,
-                                              height: 1.15,
-                                            ),
-                                          ),
-                                        ],
+                          child: HistoryEntrance(
+                            index: groupIndex < 8 ? groupIndex : 0,
+                            key: ValueKey((
+                              'month',
+                              month?.yearMonth ?? stop.fileId,
+                            )),
+                            child: HistoryStatTile(
+                              size: 70,
+                              fillColor: tileColor,
+                              padding: const EdgeInsets.all(6),
+                              alignment: AlignmentDirectional.bottomEnd,
+                              label: label,
+                              tooltip: label,
+                              selected: monthSelected,
+                              onPressed: () {
+                                if (_scroll.hasClients) _scroll.jumpTo(0);
+                                _c.selectMonth(
+                                  group.monthIndex!,
+                                  openDetail: widget.drillDown,
+                                );
+                                if (widget.overlay && !widget.drillDown) {
+                                  _c.sidebar.collapseAll();
+                                }
+                              },
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  if (yearText.isNotEmpty)
+                                    Text(
+                                      yearText,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: m.type(
+                                        10,
+                                        color: monthSelected
+                                            ? m.accent
+                                            : m.muted,
+                                        tabular: true,
+                                        height: 1.1,
                                       ),
                                     ),
+                                  Text(
+                                    monthText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: m.type(
+                                      13,
+                                      weight: monthSelected
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: monthSelected
+                                          ? m.accent
+                                          : m.ink,
+                                      height: 1.15,
+                                    ),
                                   ),
-                                ),
+                                ],
                               ),
                             ),
                           ),
