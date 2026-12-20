@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:intl/intl.dart' show DateFormat;
+import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../bindings/bindings.dart';
 import '../../../utils/l10n.dart';
@@ -78,42 +79,17 @@ class _CosmosPanelState extends State<CosmosPanel> {
   Widget _steerControls(BuildContext context) {
     final s = S.of(context);
     final m = HistoryMetro.of(context);
-    final summary = _c.weights.isEmpty
-        ? s.historyCosmosAllTraits
-        : _c.weights.entries
-              .map(
-                (e) =>
-                    '${e.value > 0 ? s.historyCosmosFavor : s.historyCosmosAvoid} ${_traitName(e.key)}',
-              )
-              .join(', ');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Container(
-          decoration: BoxDecoration(
-            border: Border(bottom: BorderSide(color: m.hairline)),
-          ),
+        Padding(
           padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            spacing: 2,
-            children: [
-              Text(
-                s.historyCosmosSteerLabel.toUpperCase(),
-                style: m.type(11, tracking: .08, color: m.muted),
-              ),
-              Text(
-                summary,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: m.type(14, color: m.secondary),
-              ),
-            ],
+          child: Text(
+            s.historyCosmosSteerLabel.toUpperCase(),
+            style: m.type(11, tracking: .08, color: m.muted),
           ),
         ),
-        const SizedBox(height: 6),
         for (final trait in CosmosTrait.values)
           HistoryEntrance(
             index: trait.index,
@@ -198,7 +174,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
             limits.maxWidth >= 330 &&
             MediaQuery.textScalerOf(context).scale(15) <= 22;
         if (split) {
-          final colWidth = math.min(156.0, limits.maxWidth * .35);
+          final colWidth = math.min(208.0, limits.maxWidth * .42);
           return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -975,17 +951,17 @@ class _TraitRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = S.of(context);
     final m = HistoryMetro.of(context);
-    final scale = MediaQuery.textScalerOf(context);
-    final width = math.max(52.0, scale.scale(32) + 20);
-    Widget option(int v, String label) {
+    Widget option(int v, String label, IconData icon) {
       final active = v == value;
-      final color = active
+      final bg = active
           ? v == 1
                 ? m.accent
                 : m.down
           : m.tile;
+      final actionLabel = '$name, $label';
       return HistoryAction(
-        label: '$name, $label',
+        label: actionLabel,
+        tooltip: actionLabel,
         hint: s.historyCosmosSteerHint,
         selected: active,
         onPressed: () => onChanged(v),
@@ -993,50 +969,51 @@ class _TraitRow extends StatelessWidget {
           heightFactor: 1,
           widthFactor: 1,
           child: Container(
-            width: width,
-            padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 4),
+            width: 28,
+            height: 28,
             alignment: Alignment.center,
-            color: color,
-            child: Text(
-              label,
-              style: m.type(
-                12,
-                color: active ? historyOnColor(color) : m.secondary,
-              ),
+            color: bg,
+            child: Icon(
+              icon,
+              size: 16,
+              color: active ? historyOnColor(bg) : m.muted,
             ),
           ),
         ),
       );
     }
 
-    final more = option(1, s.historyCosmosFavor);
-    final less = option(-1, s.historyCosmosAvoid);
+    final plusButton = option(1, s.historyCosmosFavor, Symbols.add);
+    final minusButton = option(-1, s.historyCosmosAvoid, Symbols.remove);
     // Each option already speaks its trait and direction together.
     final title = ExcludeSemantics(
       child: Text(
         name,
-        maxLines: 2,
+        maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: m.type(15),
       ),
     );
     return LayoutBuilder(
       builder: (context, limits) {
-        if (limits.maxWidth < width * 2 + scale.scale(110)) {
+        if (limits.maxWidth < historyActionExtent * 2 + 40) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
             children: [
               title,
-              Wrap(spacing: 6, children: [more, less]),
+              Wrap(spacing: 4, children: [plusButton, minusButton]),
             ],
           );
         }
         return Row(
-          spacing: 6,
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             Expanded(child: title),
-            more,
-            less,
+            const SizedBox(width: 6),
+            plusButton,
+            const SizedBox(width: 4),
+            minusButton,
           ],
         );
       },

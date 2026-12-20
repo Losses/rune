@@ -9,6 +9,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
 import '../bindings/bindings.dart';
@@ -1617,7 +1618,12 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(find.text('STEER'), findsOneWidget);
-      expect(find.text('All traits'), findsOneWidget);
+      expect(find.text('All traits'), findsNothing);
+      expect(find.byIcon(Symbols.add), findsNWidgets(CosmosTrait.values.length));
+      expect(
+        find.byIcon(Symbols.remove),
+        findsNWidgets(CosmosTrait.values.length),
+      );
       expect(_button('Piano, More'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
       await tester.pumpAndSettle();
@@ -1710,13 +1716,13 @@ void main() {
       await tester.tap(_button('Nearby'));
       await tester.pumpAndSettle();
       expect(
-        FluentTheme.of(tester.element(find.text('All traits'))).brightness,
+        FluentTheme.of(tester.element(find.text('STEER'))).brightness,
         Brightness.dark,
       );
       themes.value = FluentThemeData(brightness: Brightness.dark);
       await tester.pumpAndSettle();
       expect(
-        FluentTheme.of(tester.element(find.text('All traits'))).brightness,
+        FluentTheme.of(tester.element(find.text('STEER'))).brightness,
         Brightness.dark,
       );
       expect(tester.state<CosmosSkyState>(find.byType(CosmosSky)), same(sky));
@@ -1854,10 +1860,26 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(_button('Ambient, Less'));
       await tester.pumpAndSettle();
-      expect(find.text('More Piano, Less Ambient'), findsOneWidget);
+      expect(
+        tester.widget<HistoryAction>(_button('Piano, More')).selected,
+        isTrue,
+      );
+      expect(
+        tester.widget<HistoryAction>(_button('Ambient, Less')).selected,
+        isTrue,
+      );
+      expect(find.text('More Piano, Less Ambient'), findsNothing);
       await tester.tap(_button('Clear all'));
       await tester.pumpAndSettle();
-      expect(find.text('All traits'), findsOneWidget);
+      expect(
+        tester.widget<HistoryAction>(_button('Piano, More')).selected,
+        isFalse,
+      );
+      expect(
+        tester.widget<HistoryAction>(_button('Ambient, Less')).selected,
+        isFalse,
+      );
+      expect(find.text('All traits'), findsNothing);
       await tester.tap(_button('Back to Explore'));
       await tester.pumpAndSettle();
       await tester.tap(_button('Routes'));
