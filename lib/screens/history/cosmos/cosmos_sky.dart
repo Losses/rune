@@ -44,6 +44,7 @@ class CosmosSky extends StatefulWidget {
     required this.focusNode,
     this.autofocus = false,
     this.awaitingNeighbors = false,
+    this.suppressInitialNearbyRefit = false,
     this.inspecting = false,
     this.drawerOpen = false,
     this.drill = false,
@@ -77,6 +78,11 @@ class CosmosSky extends StatefulWidget {
 
   /// Postpone automatic framing until the new selection's ranking settles.
   final bool awaitingNeighbors;
+
+  /// When true, resolving the initial background neighbor lookup updates
+  /// neighbor lines/highlights without refitting the camera away from
+  /// [initialPose]. Cleared on any explicit user selection/steering action.
+  final bool suppressInitialNearbyRefit;
 
   /// Show a picked background star alongside the active route waypoint.
   final bool inspecting;
@@ -169,6 +175,9 @@ class CosmosSkyState extends State<CosmosSky>
     topInset: widget.topInset,
     bottomInset: widget.bottomInset,
   );
+
+  /// Synchronous live pose read so Hero pop shuttles never lag behind gestures.
+  CosmosCameraPose get currentPose => _camera.pose(shift: _shift);
 
   /// Read the live pose without exposing the mutable camera to input tests.
   @visibleForTesting
@@ -328,7 +337,18 @@ class CosmosSkyState extends State<CosmosSky>
       _anchors = _makeAnchors();
     }
     final reentered = oldWidget.categoryRevision != widget.categoryRevision;
-    if (selection ||
+    final neighborsResolved =
+        !selection &&
+        !lens &&
+        !reentered &&
+        ((oldWidget.awaitingNeighbors && !widget.awaitingNeighbors) ||
+            !listEquals(oldWidget.nearby, widget.nearby));
+    if (neighborsResolved && widget.suppressInitialNearbyRefit) {
+      // Initial background nearby ranking arrived after Hero landed: update
+      // neighbor lines/highlights in place without jumping the camera away.
+      _clearHover();
+      _wake(currentFrame: true);
+    } else if (selection ||
         lens ||
         reentered ||
         (oldWidget.awaitingNeighbors && !widget.awaitingNeighbors) ||

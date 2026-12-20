@@ -36,6 +36,7 @@ import '../utils/api/history/cosmos_library.dart';
 import '../utils/router/history.dart';
 import '../utils/router/router_aware_flyout_controller.dart';
 import '../widgets/app_viewport.dart';
+import '../widgets/router/no_effect_page_route.dart';
 import '../widgets/track_list/utils/internal_media_file.dart';
 
 const _scope = HistoryPeriodScopeYear(year: 2026);
@@ -2984,6 +2985,421 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'MEASURE Cosmos Hero push and pop lifecycle frame-by-frame discontinuities',
+    (tester) async {
+      Future<void> runScenario(
+        String label, {
+        required Size viewportSize,
+        required bool dragBeforePop,
+        required bool immediatePopAfterDrag,
+      }) async {
+        final library = _DiscontinuityLibrary();
+        final history = HistoryScopeProvider(initialScope: _scope);
+        final today = history.todayLocalDate;
+        final response = await library.map(_scope, today, 0);
+        final fullMap = await CosmosMap.fromSignal(response);
+        history.cacheCosmosPreview(_scope, today, response);
+        history.cacheCosmosMap(_scope, today, fullMap);
+
+        final brightest = fullMap.brightest;
+        final near = fullMap.nearby(brightest);
+        final starIndices = [
+          brightest,
+          if (near.isNotEmpty) near.first else 1,
+          if (near.length > 1) near[1] else 2,
+        ];
+        final starPositions = [
+          for (final idx in starIndices) fullMap.position(idx),
+        ];
+
+        final navKey = GlobalKey<NavigatorState>();
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = viewportSize;
+        final screen = ScreenSizeProvider.withWriter(
+          null,
+          (_) async {},
+          persistenceEnabled: false,
+        );
+        final responsive = ResponsiveProvider(screen, () async => null);
+        final heroController = HeroController();
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider.value(value: screen),
+              ChangeNotifierProvider.value(value: responsive),
+              ChangeNotifierProvider.value(value: history),
+            ],
+            child: FluentApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: Navigator(
+                key: navKey,
+                observers: [heroController, FlyoutRouteObserver()],
+                onGenerateRoute: (settings) {
+                  if (settings.name == historyCosmosRoute) {
+                    return RuneContentPageRoute<void>(
+                      settings: settings,
+                      builder: (_) => HistoryCosmosPage(library: library),
+                      transitionDuration: const Duration(milliseconds: 420),
+                      reverseTransitionDuration: const Duration(
+                        milliseconds: 320,
+                      ),
+                    );
+                  }
+                  return RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => Align(
+                      alignment: Alignment.topLeft,
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 40, top: 60),
+                        child: SizedBox(
+                          width: 380,
+                          height: 270,
+                          child: HistoryCosmosPreview(
+                            scope: _scope,
+                            todayLocalDate: today,
+                            tracks: const [],
+                            library: library,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        Map<String, Object> snapshot(
+          String tag,
+          double t,
+          Rect rect,
+          CosmosCameraPose pose, {
+          double staticShift = 0,
+        }) {
+          final view = CosmosViewport(rect.size, shift: pose.shift);
+          final cam = CosmosCamera()..applyPose(pose);
+          final proj = cam.project(view);
+          final stars = <Offset>[];
+          for (final p in starPositions) {
+            final projected = proj(p);
+            if (projected == null) {
+              stars.add(const Offset(double.nan, double.nan));
+            } else {
+              final pt = projected.point;
+              stars.add(
+                Offset(
+                  rect.left + pt.dx - staticShift * 0.28,
+                  rect.top + pt.dy,
+                ),
+              );
+            }
+          }
+          return {
+            'tag': tag,
+            't': t,
+            'rect': rect,
+            'pose': pose,
+            'focal': view.focal,
+            'cx': view.centerX,
+            'cy': view.centerY,
+            'stars': stars,
+          };
+        }
+
+        void logSample(Map<String, Object> s) {
+          final r = s['rect'] as Rect;
+          final p = s['pose'] as CosmosCameraPose;
+          final stars = s['stars'] as List<Offset>;
+          final st = stars
+              .map(
+                (o) =>
+                    '(${o.dx.toStringAsFixed(2)},${o.dy.toStringAsFixed(2)})',
+              )
+              .join(' ');
+          // ignore: avoid_print
+          print(
+            '[$label] ${(s['tag'] as String).padRight(20)} '
+            't=${(s['t'] as double).toStringAsFixed(3)} '
+            'rect=(${r.left.toStringAsFixed(1)},${r.top.toStringAsFixed(1)},${r.width.toStringAsFixed(1)},${r.height.toStringAsFixed(1)}) '
+            'yaw=${p.yaw.toStringAsFixed(5)} pitch=${p.pitch.toStringAsFixed(5)} '
+            'dist=${p.distance.toStringAsFixed(5)} '
+            'focus=(${p.focus.x.toStringAsFixed(5)},${p.focus.y.toStringAsFixed(5)},${p.focus.z.toStringAsFixed(5)}) '
+            'shift=${p.shift.toStringAsFixed(2)} '
+            'focal=${(s['focal'] as double).toStringAsFixed(2)} '
+            'c=(${(s['cx'] as double).toStringAsFixed(2)},${(s['cy'] as double).toStringAsFixed(2)}) '
+            'stars=[$st]',
+          );
+        }
+
+        (double poseDelta, double starDelta, double rectDelta) deltaOf(
+          Map<String, Object> a,
+          Map<String, Object> b,
+        ) {
+          final pa = a['pose'] as CosmosCameraPose;
+          final pb = b['pose'] as CosmosCameraPose;
+          final ra = a['rect'] as Rect;
+          final rb = b['rect'] as Rect;
+          final sa = a['stars'] as List<Offset>;
+          final sb = b['stars'] as List<Offset>;
+          final poseD = [
+            (pa.yaw - pb.yaw).abs(),
+            (pa.pitch - pb.pitch).abs(),
+            (pa.distance - pb.distance).abs(),
+            (pa.focus.x - pb.focus.x).abs(),
+            (pa.focus.y - pb.focus.y).abs(),
+            (pa.focus.z - pb.focus.z).abs(),
+            (pa.shift - pb.shift).abs(),
+          ].reduce(math.max);
+          var starD = 0.0;
+          for (var i = 0; i < sa.length; i++) {
+            starD = math.max(starD, (sa[i] - sb[i]).distance);
+          }
+          final rectD = [
+            (ra.left - rb.left).abs(),
+            (ra.top - rb.top).abs(),
+            (ra.width - rb.width).abs(),
+            (ra.height - rb.height).abs(),
+          ].reduce(math.max);
+          return (poseD, starD, rectD);
+        }
+
+        Map<String, Object>? findShuttleSample(String tag, double t) {
+          final clipFinder = find.byWidgetPredicate(
+            (w) =>
+                w is ClipRRect &&
+                w.child is ColoredBox &&
+                (w.child! as ColoredBox).color == kCosmosBackdropColor &&
+                debugCosmosShuttlePose(w) != null,
+          );
+          if (clipFinder.evaluate().isEmpty) return null;
+          final clipWidget = tester.widget(clipFinder.first);
+          final pose = debugCosmosShuttlePose(clipWidget)!;
+          final rect = tester.getRect(clipFinder.first);
+          return snapshot(tag, t, rect, pose);
+        }
+
+        void logSeam(String name, Map<String, Object> a, Map<String, Object> b) {
+          final (pd, sd, rd) = deltaOf(a, b);
+          // ignore: avoid_print
+          print(
+            '[$label] SEAM $name: poseDelta=${pd.toStringAsExponential(3)} '
+            'starDelta=${sd.toStringAsFixed(3)}px rectDelta=${rd.toStringAsFixed(3)}px',
+          );
+        }
+
+        // Tile before
+        final tileHeroFinder = find.byWidgetPredicate(
+          (w) => w is Hero && w.tag == kCosmosHeroTag,
+        );
+        final tileRectBefore = tester.getRect(tileHeroFinder.first);
+        final tileBefore = snapshot(
+          'tile_before',
+          0.0,
+          tileRectBefore,
+          kCosmosPreviewPose,
+        );
+        logSample(tileBefore);
+
+        // Hold async nearby so we can separate Seam 2a (landing) from Seam 2b (nearby settled).
+        final nearbyCompleter = Completer<List<int>>();
+        library.pendingNeighbors[fullMap.id(fullMap.brightest)] =
+            nearbyCompleter;
+
+        // Push
+        unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+        await tester.pump();
+        final pushSamples = <Map<String, Object>>[];
+        for (var ms = 0; ms <= 420; ms += 28) {
+          if (ms > 0) await tester.pump(const Duration(milliseconds: 28));
+          final sample = findShuttleSample('push_shuttle', ms / 420.0);
+          if (sample != null) {
+            pushSamples.add(sample);
+            logSample(sample);
+          }
+        }
+        await tester.pumpAndSettle();
+
+        // Sky live initial (before async nearby resolves)
+        final skyFinder = find.byType(CosmosSky);
+        final skyState = tester.state<CosmosSkyState>(skyFinder);
+        final skyRectInit = tester.getRect(skyFinder);
+        final dpInit = skyState.debugPose;
+        final skyInit = snapshot(
+          'sky_live_initial',
+          1.0,
+          skyRectInit,
+          CosmosCameraPose(
+            yaw: dpInit.yaw,
+            pitch: dpInit.pitch,
+            distance: dpInit.distance,
+            focus: dpInit.focus,
+            shift: dpInit.shift,
+          ),
+        );
+        logSample(skyInit);
+
+        // Resolve async nearby with a DIFFERENT neighbor set!
+        nearbyCompleter.complete([180, 181, 182, 183, 184]);
+        await tester.pumpAndSettle();
+        final skyRectSettled = tester.getRect(skyFinder);
+        final dpSettled = skyState.debugPose;
+        final skySettled = snapshot(
+          'sky_live_settled',
+          1.0,
+          skyRectSettled,
+          CosmosCameraPose(
+            yaw: dpSettled.yaw,
+            pitch: dpSettled.pitch,
+            distance: dpSettled.distance,
+            focus: dpSettled.focus,
+            shift: dpSettled.shift,
+          ),
+        );
+        logSample(skySettled);
+
+        if (dragBeforePop) {
+          final center = tester.getCenter(skyFinder);
+          final g = await tester.createGesture(kind: PointerDeviceKind.mouse);
+          await g.down(center);
+          await g.moveBy(const Offset(110, -55));
+          await g.up();
+          await tester.sendEventToBinding(
+            PointerScrollEvent(
+              position: center,
+              scrollDelta: const Offset(0, -180),
+            ),
+          );
+          if (immediatePopAfterDrag) {
+            await tester.pump(const Duration(milliseconds: 16));
+          } else {
+            await tester.pumpAndSettle();
+          }
+        }
+
+        final dpBeforePop = skyState.debugPose;
+        final skyBeforePop = snapshot(
+          'sky_live_before_pop',
+          1.0,
+          tester.getRect(skyFinder),
+          CosmosCameraPose(
+            yaw: dpBeforePop.yaw,
+            pitch: dpBeforePop.pitch,
+            distance: dpBeforePop.distance,
+            focus: dpBeforePop.focus,
+            shift: dpBeforePop.shift,
+          ),
+        );
+        logSample(skyBeforePop);
+
+        // Pop
+        navKey.currentState!.pop();
+        await tester.pump();
+        final popSamples = <Map<String, Object>>[];
+        for (var ms = 0; ms <= 320; ms += 26) {
+          if (ms > 0) await tester.pump(const Duration(milliseconds: 26));
+          final sample = findShuttleSample('pop_shuttle', 1.0 - ms / 320.0);
+          if (sample != null) {
+            popSamples.add(sample);
+            logSample(sample);
+          }
+        }
+        await tester.pumpAndSettle();
+
+        final tileAfter = snapshot(
+          'tile_after',
+          0.0,
+          tester.getRect(tileHeroFinder.first),
+          kCosmosPreviewPose,
+        );
+        logSample(tileAfter);
+
+        if (pushSamples.isNotEmpty) {
+          logSeam('1 (tile->push[0])', tileBefore, pushSamples.first);
+          logSeam('2a (push[end]->skyInit)', pushSamples.last, skyInit);
+          final (pd2a, sd2a, rd2a) = deltaOf(pushSamples.last, skyInit);
+          expect(pd2a, lessThan(1e-4), reason: '[$label] Seam 2a pose jump');
+          expect(sd2a, lessThan(0.5), reason: '[$label] Seam 2a star jump');
+          expect(rd2a, lessThan(0.5), reason: '[$label] Seam 2a rect jump');
+        }
+        logSeam('2b (skyInit->skySettled)', skyInit, skySettled);
+        final (pd2b, sd2b, rd2b) = deltaOf(skyInit, skySettled);
+        expect(pd2b, lessThan(1e-4), reason: '[$label] Seam 2b pose jump');
+        expect(sd2b, lessThan(0.5), reason: '[$label] Seam 2b star jump');
+        expect(rd2b, lessThan(0.5), reason: '[$label] Seam 2b rect jump');
+        if (popSamples.isNotEmpty) {
+          logSeam('3 (skyBeforePop->pop[0])', skyBeforePop, popSamples.first);
+          logSeam('4 (pop[end]->tileAfter)', popSamples.last, tileAfter);
+          if ((popSamples.first['t'] as double) >= 0.999) {
+            final (pd3, sd3, rd3) = deltaOf(skyBeforePop, popSamples.first);
+            expect(pd3, lessThan(1e-4), reason: '[$label] Seam 3 pose jump');
+            expect(sd3, lessThan(0.5), reason: '[$label] Seam 3 star jump');
+            expect(rd3, lessThan(0.5), reason: '[$label] Seam 3 rect jump');
+          }
+          final (_, sd4, rd4) = deltaOf(popSamples.last, tileAfter);
+          expect(sd4, lessThan(0.5), reason: '[$label] Seam 4 star jump');
+          expect(rd4, lessThan(0.5), reason: '[$label] Seam 4 rect jump');
+        }
+
+        // Teardown
+        await tester.pumpWidget(const SizedBox.shrink());
+        heroController.dispose();
+        history.dispose();
+        responsive.dispose();
+        screen.dispose();
+      }
+
+      await runScenario(
+        'DESKTOP_UNTOUCHED',
+        viewportSize: const Size(1280, 800),
+        dragBeforePop: false,
+        immediatePopAfterDrag: false,
+      );
+      await runScenario(
+        'DESKTOP_DRAGGED_SETTLED',
+        viewportSize: const Size(1280, 800),
+        dragBeforePop: true,
+        immediatePopAfterDrag: false,
+      );
+      await runScenario(
+        'DESKTOP_DRAGGED_IMMEDIATE',
+        viewportSize: const Size(1280, 800),
+        dragBeforePop: true,
+        immediatePopAfterDrag: true,
+      );
+      await runScenario(
+        'SHORT_TITLE_SPACE',
+        viewportSize: const Size(600, 180),
+        dragBeforePop: false,
+        immediatePopAfterDrag: false,
+      );
+      await runScenario(
+        'SHORT_TITLE_SPACE_ACTIVE',
+        viewportSize: const Size(800, 260),
+        dragBeforePop: false,
+        immediatePopAfterDrag: false,
+      );
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+}
+
+class _DiscontinuityLibrary extends _Library {
+  @override
+  Future<List<int>> nearby(
+    int seedFileId,
+    List<CosmosSteerWeight> weights,
+  ) async {
+    seeds.add(seedFileId);
+    if (pendingNeighbors[seedFileId] case final pending?) return pending.future;
+    return [180, 181, 182, 183, 184];
+  }
 }
 
 class _ShiftedMonthsLibrary extends _Library {

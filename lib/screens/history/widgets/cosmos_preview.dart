@@ -151,6 +151,7 @@ class CosmosHeroSurface extends StatelessWidget {
     this.showStars = true,
     this.starOpacity = 1.0,
     this.parallaxShift,
+    this.poseResolver,
   });
 
   final CosmosPreviewData data;
@@ -162,6 +163,13 @@ class CosmosHeroSurface extends StatelessWidget {
   final bool showStars;
   final double starOpacity;
   final ValueListenable<double>? parallaxShift;
+
+  /// Optional synchronous pose getter used by Hero pop flights so they never
+  /// lag one post-frame callback behind live camera gestures or animations.
+  final CosmosCameraPose Function()? poseResolver;
+
+  /// Returns the most up-to-date pose synchronously.
+  CosmosCameraPose resolvePose() => poseResolver?.call() ?? pose;
 
   @override
   Widget build(BuildContext context) {
@@ -255,8 +263,8 @@ Widget cosmosHeroFlightShuttle(
   final surface = (stageSurface != null && stageSurface.data.stars.isNotEmpty)
       ? stageSurface
       : tileSurface;
-  final tilePose = tileSurface?.pose ?? kCosmosPreviewPose;
-  final stagePose = stageSurface?.pose ?? kCosmosStagePose;
+  final tilePose = tileSurface?.resolvePose() ?? kCosmosPreviewPose;
+  final stagePose = stageSurface?.resolvePose() ?? kCosmosStagePose;
   final tileShift = tileSurface?.parallaxShift?.value ?? 0.0;
   final fromHero = fromHeroContext.widget;
   final toHero = toHeroContext.widget;

@@ -67,7 +67,17 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   CosmosMap? _cachedMap;
   CosmosMap? _mapPreviewSource;
   CosmosPreviewData? _mapPreviewData;
+  CosmosMap? _stageMap;
+  GlobalKey<_StageState> _stageKey = GlobalKey<_StageState>();
   final _livePose = ValueNotifier<CosmosCameraPose?>(null);
+
+  GlobalKey<_StageState> _keyForMap(CosmosMap map) {
+    if (!identical(_stageMap, map)) {
+      _stageMap = map;
+      _stageKey = GlobalKey<_StageState>();
+    }
+    return _stageKey;
+  }
 
   @override
   void dispose() {
@@ -202,8 +212,10 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     final hasPreview = heroData.stars.isNotEmpty;
     // On full layouts the pane reaches above the pivot. Rune's smaller
     // layouts keep their shared back button and cover disk clear as usual.
+    // Include hasPreview so the Hero destination rect does not jump down
+    // when the full map finishes loading after frame 0.
     final overPivot =
-        hasMap &&
+        (hasMap || hasPreview) &&
         !context.watch<ResponsiveProvider>().smallerOrEqualTo(
           DeviceType.car,
           false,
@@ -224,6 +236,10 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
             accent: m.accent,
             highContrast: m.highContrast,
             pose: pose,
+            poseResolver: () =>
+                _stageKey.currentState?.currentPose ??
+                _livePose.value ??
+                pose,
             showStars: showStars,
             starOpacity: starOpacity,
           );
@@ -270,11 +286,32 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 bottomInset,
                                 math.max(0.0, stageSize.height - targetTopInset),
                               );
+                        final targetTitleSpace = _cosmosTitleSpace(
+                          context: context,
+                          width: math.max(0.0, stageSize.width - stageLayout.inset),
+                          usableHeight: math.max(
+                            0.0,
+                            stageSize.height -
+                                targetTopInset -
+                                targetBottomInset,
+                          ),
+                          overlay: stageLayout.overlay,
+                        );
+                        final heroTopOffset = targetTitleSpace > 0
+                            ? math.min(
+                                targetTopInset + targetTitleSpace,
+                                stageSize.height,
+                              )
+                            : 0.0;
+                        final skyBoxSize = Size(
+                          stageSize.width,
+                          math.max(0.0, stageSize.height - heroTopOffset),
+                        );
                         final targetPose = CosmosCamera.computeInitialPose(
                           _initialHighlights(effectiveMap),
-                          stageSize,
+                          skyBoxSize,
                           hudInset: stageLayout.inset,
-                          topInset: targetTopInset,
+                          topInset: targetTitleSpace > 0 ? 0.0 : targetTopInset,
                           bottomInset: targetBottomInset,
                         );
                         Widget buildContent({
@@ -313,7 +350,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                       ),
                                     ))
                             : _Stage(
-                                key: ValueKey(map),
+                                key: _keyForMap(map),
                                 header: overPivot ? chrome.header : 0,
                                 bottomInset: bottomInset,
                                 map: map,
@@ -338,6 +375,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                             fit: StackFit.expand,
                             children: [
                               Positioned.fill(
+                                top: heroTopOffset,
                                 child: IgnorePointer(
                                   child: reduced
                                       ? buildBackdrop(
@@ -436,6 +474,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                               fit: StackFit.expand,
                               children: [
                                 Positioned.fill(
+                                  top: heroTopOffset,
                                   child: IgnorePointer(
                                     child: ValueListenableBuilder<
                                       CosmosCameraPose?
@@ -533,6 +572,9 @@ class _Stage extends StatefulWidget {
 class _StageState extends State<_Stage> {
   final _sky = GlobalKey<CosmosSkyState>();
   final _paneOwner = Object();
+
+  /// Synchronous read of the live camera pose for Hero pop transitions.
+  CosmosCameraPose? get currentPose => _sky.currentState?.currentPose;
   late final HistoryScopeProvider _scope;
   ({double right, bool overlay})? _reportedPane;
   ({bool open, bool home, CosmosSidebarMode mode, String? detail})? _lastFocus;
@@ -801,10 +843,14 @@ class _StageState extends State<_Stage> {
         usableHeight >= math.max(144, textHeight * 2.5) &&
         width >= (band ? 170 : 100);
     // With a one-line heading and very little height, the title can cover
-    // the first route marker. Keep the full map below that line instead.
-    final titleSpace = short && showIdentity && !layout.overlay
-        ? math.max(historyActionExtent, textHeight * 1.1) + gutter
-        : 0.0;
+    // the first route marker. Keep the framed region below that line while
+    // keeping the sky canvas itself full-bleed so it matches the Hero rect.
+    final titleSpace = _cosmosTitleSpace(
+      context: context,
+      width: width,
+      usableHeight: usableHeight,
+      overlay: layout.overlay,
+    );
     final open = (_c.track?.track.isNotEmpty ?? false) ? _inspect : null;
     final play = _c.access.playback && (_c.track?.canPlay ?? false) && !_playing
         ? _play
@@ -820,6 +866,7 @@ class _StageState extends State<_Stage> {
         inspecting: _c.inspecting,
         nearby: _c.nearby,
         awaitingNeighbors: _c.awaitingNeighbors,
+        suppressInitialNearbyRefit: _c.suppressInitialNearbyRefit,
         stops: _c.stops,
         stop: _c.stop,
         pathId: _c.pathId,
@@ -829,7 +876,7 @@ class _StageState extends State<_Stage> {
         journey: _sidebar.mode == CosmosSidebarMode.journeys,
         hudInset: inset,
         railWidth: layout.rail,
-        topInset: topInset,
+        topInset: titleSpace > 0 ? 0.0 : topInset,
         bottomInset: bottomInset,
         yaw: _yaw,
         initialPose: widget.initialPose,
@@ -1035,4 +1082,22 @@ class _StageState extends State<_Stage> {
       ),
     ),
   );
+}
+
+double _cosmosTitleSpace({
+  required BuildContext context,
+  required double width,
+  required double usableHeight,
+  required bool overlay,
+}) {
+  final gutter = width >= 200 && usableHeight >= 300 ? 24.0 : 4.0;
+  final textHeight = MediaQuery.textScalerOf(context).scale(18);
+  final short = usableHeight < textHeight * 11 || width < 200;
+  final band = usableHeight < math.max(160, 4 * textHeight);
+  final showIdentity =
+      usableHeight >= math.max(144, textHeight * 2.5) &&
+      width >= (band ? 170 : 100);
+  return short && showIdentity && !overlay
+      ? math.max(historyActionExtent, textHeight * 1.1) + gutter
+      : 0.0;
 }

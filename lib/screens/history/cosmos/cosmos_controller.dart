@@ -85,6 +85,11 @@ class CosmosController extends ChangeNotifier {
       access.steering &&
       map.world(selected) != null;
 
+  /// Prevents the initial background neighbor lookup from refitting the
+  /// camera away from the pose where the Hero transition just landed.
+  bool _suppressInitialNearbyRefit = false;
+  bool get suppressInitialNearbyRefit => _suppressInitialNearbyRefit;
+
   Object? trackError;
   Object? panelError;
   Object? sessionsError;
@@ -251,12 +256,15 @@ class CosmosController extends ChangeNotifier {
     final index = fileId == null ? null : map.indexOf(fileId);
     missing = explicit && index == null;
     selected = index ?? map.brightest;
+    _suppressInitialNearbyRefit =
+        !explicit && selected == map.brightest && stops.isEmpty;
     _panelChanged();
     await refreshTracks();
   }
 
   /// Retry only the failed operation, preserving the visible map until success.
   Future<void> retryMap() async {
+    _suppressInitialNearbyRefit = false;
     if (_failedFocusKey case final key?) {
       await start(key: key, explicit: true);
     } else if (lensError != null && _failedLens != null) {
@@ -274,6 +282,7 @@ class CosmosController extends ChangeNotifier {
   }
 
   Future<void> _loadProjection(CosmosLens next) async {
+    _suppressInitialNearbyRefit = false;
     final day = _requestedDay;
     final generation = ++_projection;
     pendingLens = next == lens && today == day ? null : next;
@@ -353,6 +362,7 @@ class CosmosController extends ChangeNotifier {
   /// markers are picked first and use [selectStop] to advance the itinerary.
   void select(int index) {
     if (index < 0 || index >= map.length) return;
+    _suppressInitialNearbyRefit = false;
     if (pathId != null && stops.isEmpty) {
       _clearPath();
       sidebar.collapseAll();
@@ -377,6 +387,7 @@ class CosmosController extends ChangeNotifier {
   /// removes just that preference. The neutral ranking is cached as well.
   void tune(CosmosTrait? trait, {int direction = 1}) {
     if (!access.steering || map.analyzed == 0) return;
+    _suppressInitialNearbyRefit = false;
     assert(direction == 1 || direction == -1);
     if (trait == null) {
       if (weights.isEmpty) return;
@@ -692,6 +703,7 @@ class CosmosController extends ChangeNotifier {
         (_mode != CosmosSidebarMode.routes || id != pathId || !hasMore)) {
       return;
     }
+    _suppressInitialNearbyRefit = false;
     final generation = ++_route;
     if (!append) {
       if (preserveStep && id == 'months') {
