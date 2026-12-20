@@ -155,7 +155,7 @@ class _HistoryReleaseShelfState extends State<HistoryReleaseShelf> {
                   start: _start,
                   span: _span,
                   peak: _peak,
-                  highlighted: _selected,
+                  median: _median,
                   scale: scale,
                   size: size,
                 );
@@ -172,12 +172,14 @@ class _HistoryReleaseShelfState extends State<HistoryReleaseShelf> {
               start: _start,
               span: _span,
               peak: _peak,
+              median: _median,
               selected: _selected,
               cursor: cursor,
               style: m.type(14),
               scale: scale,
               direction: Directionality.of(context),
-              foreground: m.secondary,
+              foreground: m.ink,
+              muted: m.muted,
               accent: m.accent,
             ),
           ),
@@ -231,7 +233,7 @@ List<({int index, Rect bounds, double fontSize})> _layoutShelfLabels({
   required int start,
   required int span,
   required int peak,
-  required int highlighted,
+  required int median,
   required double scale,
   required Size size,
 }) {
@@ -239,12 +241,13 @@ List<({int index, Rect bounds, double fontSize})> _layoutShelfLabels({
   double y(int year) => (year - start + .5) * step;
   final occupied = <Rect>[];
   final placed = <({int index, Rect bounds, double fontSize})>[];
-  // Place the selected year first, then the most played years that fit.
-  for (final index in [highlighted, ...priority]) {
+  // Static priority: median year first, then descending play count.
+  // Never depends on hovered cursor or selection so labels never jump.
+  for (final index in [median, ...priority]) {
     final item = years[index];
     final center = y(item.releaseYear);
-    final fontSize = (12 + 8 * math.sqrt(item.plays / peak)) * scale;
-    final height = math.min(size.height, fontSize * 1.35);
+    final fontSize = (12.0 + 8.0 * math.sqrt(item.plays / peak)) * scale;
+    final height = math.min(size.height, fontSize * 1.0 + 1.0);
     final top = (center - height / 2).clamp(0.0, size.height - height);
     final bounds = Rect.fromLTWH(0, top, size.width, height);
     if (occupied.any((rect) => rect.overlaps(bounds))) continue;
@@ -261,12 +264,14 @@ class _ShelfPainter extends CustomPainter {
     required this.start,
     required this.span,
     required this.peak,
+    required this.median,
     required this.selected,
     required this.cursor,
     required this.style,
     required this.scale,
     required this.direction,
     required this.foreground,
+    required this.muted,
     required this.accent,
   });
 
@@ -275,54 +280,91 @@ class _ShelfPainter extends CustomPainter {
   final int start;
   final int span;
   final int peak;
+  final int median;
   final int selected;
   final int? cursor;
   final TextStyle style;
   final double scale;
   final TextDirection direction;
   final Color foreground;
+  final Color muted;
   final Color accent;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final step = size.height / span;
+    final cellHeight = math.max(1.0, step - 1.0);
     final highlighted = cursor ?? selected;
     final margin = math.min(40 * scale, size.width * .56);
     final width = math.min(14.0, size.width * .16);
     final left = margin + width + 18;
     final room = math.max(0.0, size.width - left);
-    double y(int year) => (year - start + .5) * step;
-    Rect mark(int year) => Rect.fromCenter(
-      center: Offset(margin + width / 2, y(year)),
-      width: width,
-      height: (step * .84).clamp(1.0, 21.0),
-    );
     final ink = Paint();
-    // Paint only played years. Blank years share a single continuous rail.
-    canvas.drawRect(
-      Rect.fromLTWH(margin, 0, width, size.height),
-      ink..color = foreground.withValues(alpha: .08),
-    );
-    for (final (i, year) in years.indexed) {
-      final lit = i == highlighted;
+    final decadeMaxWidth = math.max(0.0, margin - 2);
+    final decadeFontSize = math.min(12.0 * scale, decadeMaxWidth / 2.7);
+    double lastDecadeBottom = -double.infinity;
+    var yearIdx = 0;
+
+    // Draw every calendar year as a discrete cell with 1px gap and fixed decade ticks.
+    for (var q = 0; q < span; q++) {
+      final year = start + q;
+      HistoryReleaseYearBucket? bucket;
+      int? bucketIndex;
+      if (yearIdx < years.length && years[yearIdx].releaseYear == year) {
+        bucket = years[yearIdx];
+        bucketIndex = yearIdx;
+        yearIdx++;
+      }
+      final lit = bucketIndex != null && bucketIndex == highlighted;
+      final Color cellColor;
+      if (lit) {
+        cellColor = accent;
+      } else if (bucket != null) {
+        cellColor = foreground.withValues(
+          alpha: .14 + .86 * math.pow(bucket.plays / peak, .6),
+        );
+      } else {
+        cellColor = foreground.withValues(alpha: .08);
+      }
       canvas.drawRect(
-        mark(year.releaseYear),
-        ink
-          ..color = lit
-              ? accent
-              : foreground.withValues(
-                  alpha: .14 + .86 * math.pow(year.plays / peak, .6),
-                ),
+        Rect.fromLTWH(margin, q * step, width, cellHeight),
+        ink..color = cellColor,
       );
+
+      if (year % 10 == 0 && decadeMaxWidth >= decadeFontSize) {
+        final painter = TextPainter(
+          text: TextSpan(
+            text: '$year',
+            style: style.copyWith(
+              color: muted,
+              fontSize: decadeFontSize,
+              fontWeight: FontWeight.w400,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              height: 1.0,
+            ),
+          ),
+          textDirection: direction,
+          maxLines: 1,
+        )..layout(maxWidth: decadeMaxWidth);
+        final top = (q * step)
+            .clamp(0.0, math.max(0.0, size.height - painter.height))
+            .toDouble();
+        if (top >= lastDecadeBottom + 1.0) {
+          painter.paint(canvas, Offset(0, top));
+          lastDecadeBottom = top + painter.height;
+        }
+        painter.dispose();
+      }
     }
+
     final labels = _layoutShelfLabels(
       years: years,
       priority: priority,
       start: start,
       span: span,
       peak: peak,
-      highlighted: highlighted,
+      median: median,
       scale: scale,
       size: size,
     );
@@ -331,53 +373,64 @@ class _ShelfPainter extends CustomPainter {
       final item = years[index];
       final lit = index == highlighted;
       final fontSize = entry.fontSize;
+      if (room < fontSize) continue;
       final top = entry.bounds.top;
       final height = entry.bounds.height;
-      void label(String text, double x, double maxWidth, double fontSize) {
-        if (maxWidth < fontSize) return;
-        final painter = TextPainter(
-          text: TextSpan(
-            text: text,
-            style: style.copyWith(
-              color: lit ? accent : foreground,
-              fontSize: fontSize,
-              fontWeight: lit ? FontWeight.w600 : FontWeight.w400,
-              height: 1.1,
+      final primaryStyle = style.copyWith(
+        color: lit ? accent : foreground,
+        fontSize: fontSize,
+        fontWeight: FontWeight.w600,
+        letterSpacing: -0.01 * fontSize,
+        height: 1.0,
+      );
+      final secondaryStyle = style.copyWith(
+        color: lit ? accent.withValues(alpha: .7) : muted,
+        fontSize: fontSize,
+        fontWeight: FontWeight.w500,
+        letterSpacing: -0.01 * fontSize,
+        height: 1.0,
+      );
+      final spacerStyle = primaryStyle.copyWith(
+        fontSize: fontSize * .6,
+        letterSpacing: 0,
+      );
+      final spans = <TextSpan>[];
+      if (item.albums.isEmpty) {
+        spans.add(TextSpan(text: '${item.plays}', style: primaryStyle));
+      } else {
+        for (var k = 0; k < item.albums.length; k++) {
+          if (k > 0) {
+            spans.add(TextSpan(text: '  ', style: spacerStyle));
+          }
+          spans.add(
+            TextSpan(
+              text: item.albums[k].name,
+              style: k == 0 ? primaryStyle : secondaryStyle,
             ),
-          ),
-          textDirection: direction,
-          ellipsis: '…',
-          maxLines: 1,
-        )..layout(maxWidth: maxWidth);
-        painter.paint(canvas, Offset(x, top + (height - painter.height) / 2));
-        painter.dispose();
+          );
+        }
       }
-
-      label(
-        '${item.releaseYear}',
-        0,
-        margin - 2,
-        math.min(13 * scale, margin / 2.7),
-      );
-      label(
-        item.albums.isEmpty
-            ? '${item.plays}'
-            : item.albums.map((a) => a.name).join('  '),
-        left,
-        room,
-        fontSize,
-      );
+      final painter = TextPainter(
+        text: TextSpan(children: spans),
+        textDirection: direction,
+        ellipsis: '…',
+        maxLines: 1,
+      )..layout(maxWidth: room);
+      painter.paint(canvas, Offset(left, top + (height - painter.height) / 2));
+      painter.dispose();
     }
   }
 
   @override
   bool shouldRepaint(_ShelfPainter old) =>
       old.years != years ||
+      old.median != median ||
       old.selected != selected ||
       old.cursor != cursor ||
       old.style != style ||
       old.scale != scale ||
       old.direction != direction ||
       old.foreground != foreground ||
+      old.muted != muted ||
       old.accent != accent;
 }
