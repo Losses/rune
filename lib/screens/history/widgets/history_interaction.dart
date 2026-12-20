@@ -1,4 +1,5 @@
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../widgets/ax_pressure.dart';
 import '../../../widgets/ax_reveal/ax_reveal.dart';
@@ -381,6 +382,157 @@ class HistoryFigure extends StatelessWidget {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// A 44×44 chevron stepper button used for paging, month/year, and hour
+/// navigation across History views.
+class HistoryChevronStepper extends StatelessWidget {
+  const HistoryChevronStepper({
+    super.key,
+    required this.next,
+    required this.label,
+    required this.onPressed,
+    this.tooltip,
+    this.size = 44,
+    this.iconSize = 22,
+  });
+
+  final bool next;
+  final String label;
+  final String? tooltip;
+  final VoidCallback onPressed;
+  final double size;
+  final double iconSize;
+
+  @override
+  Widget build(BuildContext context) {
+    return HistoryAction(
+      label: label,
+      tooltip: tooltip ?? label,
+      onPressed: onPressed,
+      child: SizedBox.square(
+        dimension: size,
+        child: Icon(
+          next ? Symbols.chevron_right : Symbols.chevron_left,
+          size: iconSize,
+        ),
+      ),
+    );
+  }
+}
+
+/// A circular bordered icon button supporting hover/active styling, optional
+/// disabled semantics, and a caller-supplied icon and layout slot.
+class HistoryCircleButton extends StatefulWidget {
+  const HistoryCircleButton({
+    super.key,
+    required this.label,
+    required this.onPressed,
+    required this.iconBuilder,
+    this.tooltip,
+    this.diameter = 36,
+    this.active = false,
+    this.foreground,
+    this.borderColor,
+    this.borderWidth,
+    this.fillColor,
+    this.hoverFillColor,
+    this.focusNode,
+    this.expanded,
+    this.layoutBuilder,
+  });
+
+  final String label;
+  final String? tooltip;
+  final VoidCallback? onPressed;
+  final Widget Function(BuildContext context, bool active, Color color)
+  iconBuilder;
+  final double diameter;
+  final bool active;
+  final Color? foreground;
+  final Color Function(HistoryMetro m, bool active, bool disabled, Color color)?
+  borderColor;
+  final double? borderWidth;
+  final Color? fillColor;
+  final Color Function(HistoryMetro m, Color color)? hoverFillColor;
+  final FocusNode? focusNode;
+  final bool? expanded;
+  final Widget Function(
+    BuildContext context,
+    Widget circle,
+    bool active,
+    Color color,
+  )?
+  layoutBuilder;
+
+  @override
+  State<HistoryCircleButton> createState() => _HistoryCircleButtonState();
+}
+
+class _HistoryCircleButtonState extends State<HistoryCircleButton> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final disabled = widget.onPressed == null;
+    final active =
+        !disabled && (_hover || widget.active || widget.expanded == true);
+    final color = disabled
+        ? m.faint
+        : widget.foreground ?? (active ? m.accent : m.ink);
+    final effectiveFill = active
+        ? (widget.hoverFillColor?.call(m, color) ??
+              m.accent.withValues(alpha: .16))
+        : widget.fillColor;
+    final resolvedFill = effectiveFill == null
+        ? null
+        : (m.highContrast
+              ? Color.alphaBlend(effectiveFill, m.plate.withValues(alpha: 1))
+              : effectiveFill);
+    final circle = Container(
+      width: widget.diameter,
+      height: widget.diameter,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: resolvedFill,
+        border: Border.all(
+          color:
+              widget.borderColor?.call(m, active, disabled, color) ??
+              (active
+                  ? m.accent
+                  : disabled
+                  ? m.faint
+                  : m.secondary),
+          width: widget.borderWidth ?? (m.highContrast ? 2 : 1.5),
+        ),
+      ),
+      child: widget.iconBuilder(context, active, color),
+    );
+    final child =
+        widget.layoutBuilder?.call(context, circle, active, color) ??
+        Center(widthFactor: 1, heightFactor: 1, child: circle);
+    if (disabled) {
+      return Semantics(
+        button: true,
+        enabled: false,
+        label: widget.label,
+        excludeSemantics: true,
+        child: child,
+      );
+    }
+    return HistoryAction(
+      label: widget.label,
+      tooltip: widget.tooltip ?? widget.label,
+      expanded: widget.expanded,
+      focusNode: widget.focusNode,
+      showHoverDecoration: false,
+      onHover: (hover) => setState(() => _hover = hover),
+      onPressed: widget.onPressed!,
+      child: child,
     );
   }
 }

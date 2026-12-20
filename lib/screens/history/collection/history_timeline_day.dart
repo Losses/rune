@@ -11,13 +11,13 @@ import '../../../providers/history_scope.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/router/navigation.dart';
 import '../../../widgets/tile/tile.dart';
-import '../../../widgets/title_bar/title_bar_metrics.dart';
 import '../details/history_detail_widgets.dart';
 import '../history_entity_flyout.dart';
 import '../history_route_parameters.dart';
 import '../widgets/history_metro.dart';
 import '../widgets/history_raw_widgets.dart';
 import 'history_artwork.dart';
+import 'history_picker.dart';
 
 int? _peak(Map<int, HistoryTimelineDayEntry> entries) {
   int? best;
@@ -542,107 +542,63 @@ class _DayAction extends StatelessWidget {
         final trackTitle = day.topTrackTitle ?? s.unknownTrack;
         final hasAlbumRow = _hasAlbum || day.topAlbumTitle?.isNotEmpty == true;
         final hasTrackRow = _hasTrack || day.topTrackTitle?.isNotEmpty == true;
-        return LayoutBuilder(
-          builder: (context, constraints) {
-            final compact =
-                constraints.maxWidth < 260 || constraints.maxHeight < 220;
-            return ContentDialog(
-              constraints: const BoxConstraints(maxWidth: 420),
-              style: compact
-                  ? const ContentDialogThemeData(
-                      padding: EdgeInsets.all(8),
-                      bodyPadding: EdgeInsets.all(8),
-                    )
-                  : null,
-              title: Semantics(
-                header: true,
-                namesRoute: true,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      historyDetailDate(context, day.localDate),
-                      style: theme.typography.subtitle,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      summary,
-                      semanticsLabel: spokenSummary,
-                      style: (theme.typography.caption ?? const TextStyle())
-                          .copyWith(
-                            color: theme.resources.textFillColorSecondary,
-                          ),
-                    ),
-                  ],
-                ),
-              ),
-              content: MetaData(
-                metaData: ModalDragHitRegion.content,
-                child: FocusTraversalGroup(
-                  policy: OrderedTraversalPolicy(),
-                  child: SingleChildScrollView(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      mainAxisSize: MainAxisSize.min,
-                      spacing: 8,
-                      children: [
-                        if (hasAlbumRow)
-                          _DayDialogRow(
-                            title: albumTitle,
-                            subtitle: s.historyAlbumOfDay,
-                            artwork: HistoryArtwork(
-                              size: 40,
-                              title: albumTitle,
-                              artist: day.topTrackArtist,
-                              coverArtUuid: _hasAlbum
-                                  ? null
-                                  : day.topAlbumCoverArtUuid,
-                              kind: HistoryEntityKindSignal.album,
-                              entityKey: _hasAlbum ? day.topAlbumUuid : null,
-                            ),
-                            onPressed: _hasAlbum
-                                ? () => close(_Destination.album)
-                                : null,
-                          ),
-                        if (hasTrackRow)
-                          _DayDialogRow(
-                            title: trackTitle,
-                            subtitle: [
-                              s.historyTopTrack,
-                              ?day.topTrackArtist,
-                            ].join(', '),
-                            artwork: HistoryArtwork(
-                              size: 40,
-                              title: trackTitle,
-                              artist: day.topTrackArtist,
-                              coverArtUuid: _hasAlbum
-                                  ? null
-                                  : day.topAlbumCoverArtUuid,
-                              kind: HistoryEntityKindSignal.track,
-                              entityKey: _hasTrack ? day.topTrackKey : null,
-                            ),
-                            onPressed: _hasTrack
-                                ? () => close(_Destination.track)
-                                : null,
-                          ),
-                      ],
-                    ),
+        return HistoryPicker(
+          title: historyDetailDate(context, day.localDate),
+          subtitle: Text(
+            summary,
+            semanticsLabel: spokenSummary,
+            style: (theme.typography.caption ?? const TextStyle()).copyWith(
+              color: theme.resources.textFillColorSecondary,
+            ),
+          ),
+          onClose: () => close(null),
+          dismissLabel: s.close,
+          primaryAction: FilledButton(
+            onPressed: () => close(_Destination.calendar),
+            child: Text(s.historyOpenInCalendar),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            spacing: 8,
+            children: [
+              if (hasAlbumRow)
+                _DayDialogRow(
+                  title: albumTitle,
+                  subtitle: s.historyAlbumOfDay,
+                  artwork: HistoryArtwork(
+                    size: 40,
+                    title: albumTitle,
+                    artist: day.topTrackArtist,
+                    coverArtUuid: _hasAlbum ? null : day.topAlbumCoverArtUuid,
+                    kind: HistoryEntityKindSignal.album,
+                    entityKey: _hasAlbum ? day.topAlbumUuid : null,
                   ),
+                  onPressed: _hasAlbum
+                      ? () => close(_Destination.album)
+                      : null,
                 ),
-              ),
-              actions: [
-                FilledButton(
-                  onPressed: () => close(_Destination.calendar),
-                  child: Text(s.historyOpenInCalendar),
+              if (hasTrackRow)
+                _DayDialogRow(
+                  title: trackTitle,
+                  subtitle: [
+                    s.historyTopTrack,
+                    ?day.topTrackArtist,
+                  ].join(', '),
+                  artwork: HistoryArtwork(
+                    size: 40,
+                    title: trackTitle,
+                    artist: day.topTrackArtist,
+                    coverArtUuid: _hasAlbum ? null : day.topAlbumCoverArtUuid,
+                    kind: HistoryEntityKindSignal.track,
+                    entityKey: _hasTrack ? day.topTrackKey : null,
+                  ),
+                  onPressed: _hasTrack
+                      ? () => close(_Destination.track)
+                      : null,
                 ),
-                Button(
-                  onPressed: () => close(null),
-                  child: Text(s.close),
-                ),
-              ],
-            );
-          },
+            ],
+          ),
         );
       },
       name: 'history_timeline_day',

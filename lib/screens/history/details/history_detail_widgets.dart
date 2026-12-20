@@ -852,17 +852,10 @@ class _DetailPagerState extends State<DetailPager> {
       final target = (page + (next ? 1 : -1)) % count;
       final label =
           '${next ? s.historyNextPage : s.historyPreviousPage}, ${target + 1} / $count';
-      return HistoryAction(
+      return HistoryChevronStepper(
+        next: next,
         label: label,
-        tooltip: label,
         onPressed: () => setState(() => _page = target),
-        child: SizedBox.square(
-          dimension: 44,
-          child: Icon(
-            next ? Symbols.chevron_right : Symbols.chevron_left,
-            size: 22,
-          ),
-        ),
       );
     }
 

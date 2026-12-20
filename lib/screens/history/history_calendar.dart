@@ -299,9 +299,9 @@ class _HistoryCalendarPageState
       final label = full
           ? '${next ? s.historyNextMonth : s.historyPreviousMonth}, ${DateFormat.yMMMM(locale).format(target)}'
           : '${next ? s.nextYear : s.previousYear}, ${target.year}';
-      return HistoryAction(
+      return HistoryChevronStepper(
+        next: next,
         label: label,
-        tooltip: label,
         onPressed: () {
           setState(() {
             if (full) {
@@ -312,13 +312,6 @@ class _HistoryCalendarPageState
             }
           });
         },
-        child: SizedBox.square(
-          dimension: 44,
-          child: Icon(
-            next ? Symbols.chevron_right : Symbols.chevron_left,
-            size: 22,
-          ),
-        ),
       );
     }
 

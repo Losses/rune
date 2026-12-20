@@ -2,7 +2,6 @@ import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:intl/intl.dart' show NumberFormat;
-import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
@@ -246,17 +245,10 @@ class _HistoryClockPageState
       final target = (hour + (next ? 1 : -1)) % 24;
       final label =
           '${next ? s.historyNextHour : s.historyPreviousHour}, ${formatHourLabel(target)}';
-      return HistoryAction(
+      return HistoryChevronStepper(
+        next: next,
         label: label,
-        tooltip: label,
         onPressed: () => _selectHour(target, reveal: false),
-        child: SizedBox.square(
-          dimension: 44,
-          child: Icon(
-            next ? Symbols.chevron_right : Symbols.chevron_left,
-            size: 22,
-          ),
-        ),
       );
     }
 

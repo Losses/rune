@@ -12,12 +12,18 @@ class HistoryPicker extends StatelessWidget {
     required this.onClose,
     required this.child,
     this.maxWidth = 420,
+    this.subtitle,
+    this.primaryAction,
+    this.dismissLabel,
   });
 
   final String title;
   final VoidCallback onClose;
   final Widget child;
   final double maxWidth;
+  final Widget? subtitle;
+  final Widget? primaryAction;
+  final String? dismissLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -37,7 +43,20 @@ class HistoryPicker extends StatelessWidget {
           title: Semantics(
             header: true,
             namesRoute: true,
-            child: Text(title),
+            child: subtitle == null
+                ? Text(title)
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        style: FluentTheme.of(context).typography.subtitle,
+                      ),
+                      const SizedBox(height: 4),
+                      subtitle!,
+                    ],
+                  ),
           ),
           content: MetaData(
             metaData: ModalDragHitRegion.content,
@@ -47,9 +66,10 @@ class HistoryPicker extends StatelessWidget {
             ),
           ),
           actions: [
+            ?primaryAction,
             Button(
               onPressed: onClose,
-              child: Text(s.cancel),
+              child: Text(dismissLabel ?? s.cancel),
             ),
           ],
         );

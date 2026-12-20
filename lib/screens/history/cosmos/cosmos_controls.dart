@@ -355,7 +355,7 @@ class CosmosControls extends StatelessWidget {
   }
 }
 
-class _MapButton extends StatefulWidget {
+class _MapButton extends StatelessWidget {
   const _MapButton({
     required this.label,
     required this.icon,
@@ -375,94 +375,57 @@ class _MapButton extends StatefulWidget {
   final ValueNotifier<double>? yaw;
 
   @override
-  State<_MapButton> createState() => _MapButtonState();
-}
-
-class _MapButtonState extends State<_MapButton> {
-  bool _hover = false;
-  @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
-    final active = _hover || widget.expanded == true;
-    final play = widget.glyph == CosmosGlyph.play;
-    final disabled = widget.onPressed == null;
-    final color = disabled ? m.faint : m.ink;
-    final fill = active
-        ? m.accent.withValues(alpha: .16)
-        : m.plate.withValues(alpha: .60);
-    final circle = Container(
-      width: play ? 30 : 36,
-      height: play ? 30 : 36,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        // A passing star or route must not look like part of the glyph.
-        color: m.highContrast
-            ? Color.alphaBlend(fill, m.plate.withValues(alpha: 1))
-            : fill,
-        border: Border.all(
-          color: active
-              ? m.accent
-              : disabled
-              ? m.faint
-              : m.secondary,
-          width: 1.5,
-        ),
-      ),
-      child: widget.glyph == null
-          ? Icon(widget.icon, size: 18, color: color)
-          : CosmosIcon(widget.glyph!, color: color, yaw: widget.yaw),
-    );
-    final caption = Text(
-      widget.caption ?? '',
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: m.type(
-        play ? 13 : 11,
-        color: play || active
-            ? color
-            : disabled
-            ? m.faint
-            : m.muted,
-      ),
-    );
-    final child = play
-        ? Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              circle,
-              const SizedBox(width: 10),
-              Flexible(child: caption),
-            ],
-          )
-        : Column(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              circle,
-              if (widget.caption != null) ...[
-                const SizedBox(height: 5),
-                caption,
-              ],
-            ],
-          );
-    if (disabled) {
-      return Semantics(
-        button: true,
-        enabled: false,
-        label: widget.label,
-        excludeSemantics: true,
-        child: child,
-      );
-    }
-    return HistoryAction(
-      label: widget.label,
-      tooltip: widget.label,
-      expanded: widget.expanded,
-      showHoverDecoration: false,
-      onHover: (v) => setState(() => _hover = v),
-      onPressed: widget.onPressed!,
-      child: child,
+    final play = glyph == CosmosGlyph.play;
+    final disabled = onPressed == null;
+    return HistoryCircleButton(
+      label: label,
+      expanded: expanded,
+      onPressed: onPressed,
+      diameter: play ? 30 : 36,
+      foreground: disabled ? m.faint : m.ink,
+      // A passing star or route must not look like part of the glyph.
+      fillColor: m.plate.withValues(alpha: .60),
+      borderWidth: 1.5,
+      iconBuilder: (_, _, color) => glyph == null
+          ? Icon(icon, size: 18, color: color)
+          : CosmosIcon(glyph!, color: color, yaw: yaw),
+      layoutBuilder: (_, circle, active, color) {
+        final labelText = Text(
+          caption ?? '',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: m.type(
+            play ? 13 : 11,
+            color: play || active
+                ? color
+                : disabled
+                ? m.faint
+                : m.muted,
+          ),
+        );
+        return play
+            ? Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  circle,
+                  const SizedBox(width: 10),
+                  Flexible(child: labelText),
+                ],
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  circle,
+                  if (caption != null) ...[
+                    const SizedBox(height: 5),
+                    labelText,
+                  ],
+                ],
+              );
+      },
     );
   }
 }

@@ -447,7 +447,7 @@ class _Actions extends StatelessWidget {
 
 enum _Symbol { back, play, locate }
 
-class _CircleButton extends StatefulWidget {
+class _CircleButton extends StatelessWidget {
   const _CircleButton({
     required this.icon,
     required this.label,
@@ -467,56 +467,39 @@ class _CircleButton extends StatefulWidget {
   final bool busy;
 
   @override
-  State<_CircleButton> createState() => _CircleButtonState();
-}
-
-class _CircleButtonState extends State<_CircleButton> {
-  bool _hover = false;
-
-  @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
-    final back = widget.icon == _Symbol.back;
-    final color = widget.foreground ?? (_hover ? m.accent : m.ink);
-    final circle = Container(
-      width: back ? 36 : 30,
-      height: back ? 36 : 30,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        border: Border.all(
-          color: back || _hover || !m.dark || m.highContrast
-              ? color
-              : m.ink.withValues(alpha: .82),
-          width: m.highContrast ? 2 : 1,
-        ),
-        color: _hover ? color.withValues(alpha: .18) : null,
-      ),
-      child: widget.busy
+    final back = icon == _Symbol.back;
+    return HistoryCircleButton(
+      label: label,
+      focusNode: focusNode,
+      onPressed: onPressed,
+      foreground: foreground,
+      diameter: back ? 36 : 30,
+      borderWidth: m.highContrast ? 2 : 1,
+      borderColor: (m, active, disabled, color) =>
+          back || active || !m.dark || m.highContrast
+          ? color
+          : m.ink.withValues(alpha: .82),
+      hoverFillColor: (_, color) => color.withValues(alpha: .18),
+      iconBuilder: (context, _, color) => busy
           ? const SizedBox.square(
               dimension: 14,
               child: ProgressRing(strokeWidth: 2),
             )
           : CustomPaint(
               size: const Size.square(16),
-              painter: _Glyph(widget.icon, color, Directionality.of(context)),
+              painter: _Glyph(icon, color, Directionality.of(context)),
             ),
-    );
-    return HistoryAction(
-      label: widget.label,
-      tooltip: widget.label,
-      focusNode: widget.focusNode,
-      onHover: (hover) => setState(() => _hover = hover),
-      onPressed: widget.onPressed,
-      child: back
-          ? Center(widthFactor: 1, heightFactor: 1, child: circle)
-          : Row(
+      layoutBuilder: back
+          ? null
+          : (_, circle, _, color) => Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 circle,
                 const SizedBox(width: 10),
                 Flexible(
-                  child: Text(widget.text!, style: m.type(13.5, color: color)),
+                  child: Text(text!, style: m.type(13.5, color: color)),
                 ),
               ],
             ),
