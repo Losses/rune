@@ -60,8 +60,8 @@ class HistoryEntrance extends StatefulWidget {
 
 class _HistoryEntranceState extends State<HistoryEntrance>
     with SingleTickerProviderStateMixin {
-  static const _fadeDurationMs = 280;
-  static const _staggerStepMs = 24;
+  static const _fadeDurationMs = 300;
+  static const _staggerStepMs = 28;
 
   final GlobalKey _childKey = GlobalKey();
   AnimationController? _controller;
@@ -87,7 +87,7 @@ class _HistoryEntranceState extends State<HistoryEntrance>
         return;
       }
       _started = true;
-      final delayMs = widget.index.clamp(0, 6) * _staggerStepMs;
+      final delayMs = widget.index.clamp(0, 7) * _staggerStepMs;
       final totalMs = delayMs + _fadeDurationMs;
       final controller = AnimationController(
         vsync: this,

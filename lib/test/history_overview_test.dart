@@ -1267,8 +1267,12 @@ void main() {
     Size(540, 280),
     Size(720, 300),
     Size(720, 301),
+    Size(900, 220),
     Size(900, 340),
     Size(900, 341),
+    Size(1200, 180),
+    Size(1200, 220),
+    Size(1200, 260),
     Size(650, 700),
     Size(651, 700),
     Size(800, 600),
@@ -1285,10 +1289,10 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(overviewHarness(overview()));
       await tester.pumpAndSettle();
-      // At 340px height the car breakpoint uses compact chrome leaving >=180px
-      // usable height; at 341px full desktop chrome leaves <180px until 364px.
-      final panorama =
-          size.width >= 651 && (size.height == 340 || size.height >= 364);
+      // Wide windows stay horizontal regardless of height as long as usable
+      // width is at least 650px (after navigation/chrome insets).
+      // At 720px width, fish/car chrome reduces usable width below 650px.
+      final panorama = size.width >= 651 && size.width != 720;
       expect(
         find.byType(SmoothHorizontalScroll),
         panorama ? findsOneWidget : findsNothing,

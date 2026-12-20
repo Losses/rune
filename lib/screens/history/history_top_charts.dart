@@ -196,47 +196,55 @@ class _ArtistCloudState extends State<_ArtistCloud> {
     final reduced =
         MediaQuery.disableAnimationsOf(context) ||
         MediaQuery.accessibleNavigationOf(context);
-    return HistoryAction(
-      key: ValueKey(entry.key),
-      showHoverDecoration: false,
-      label: label,
-      tooltip: label,
-      onPressed: () => entry.open(context),
-      onFocusChange: (focus) {
-        if (focus) _selected.value = entry.key;
-      },
-      onHover: (hover) {
-        if (hover) _selected.value = entry.key;
-      },
-      child: ValueListenableBuilder<String?>(
-        valueListenable: _selected,
-        builder: (context, current, _) {
-          final activeKey =
-              current != null && widget.entries.any((e) => e.key == current)
-              ? current
-              : widget.entries.firstOrNull?.key;
-          return AnimatedDefaultTextStyle(
-            duration: Duration(milliseconds: reduced ? 0 : 120),
-            style: m.type(
-              size,
-              weight: FontWeight.w700,
-              tracking: -.025,
-              height: 1.04,
-              color: entry.key == activeKey
-                  ? m.accent
-                  : i.isOdd
-                  ? m.muted
-                  : m.ink,
-            ),
-          child: justified
-              ? FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: AlignmentDirectional.centerStart,
-                  child: Text(entry.name, maxLines: 1),
-                )
-              : Text(entry.name, maxLines: 2, overflow: TextOverflow.ellipsis),
-          );
+    return HistoryEntrance(
+      index: i.clamp(0, 7),
+      horizontal: justified,
+      child: HistoryAction(
+        key: ValueKey(entry.key),
+        showHoverDecoration: false,
+        label: label,
+        tooltip: label,
+        onPressed: () => entry.open(context),
+        onFocusChange: (focus) {
+          if (focus) _selected.value = entry.key;
         },
+        onHover: (hover) {
+          if (hover) _selected.value = entry.key;
+        },
+        child: ValueListenableBuilder<String?>(
+          valueListenable: _selected,
+          builder: (context, current, _) {
+            final activeKey =
+                current != null && widget.entries.any((e) => e.key == current)
+                ? current
+                : widget.entries.firstOrNull?.key;
+            return AnimatedDefaultTextStyle(
+              duration: Duration(milliseconds: reduced ? 0 : 120),
+              style: m.type(
+                size,
+                weight: FontWeight.w700,
+                tracking: -.025,
+                height: 1.04,
+                color: entry.key == activeKey
+                    ? m.accent
+                    : i.isOdd
+                    ? m.muted
+                    : m.ink,
+              ),
+              child: justified
+                  ? FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.centerStart,
+                      child: Text(entry.name, maxLines: 1),
+                    )
+                  : Text(
+                      entry.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+            );
+          },
+        ),
       ),
     );
   }

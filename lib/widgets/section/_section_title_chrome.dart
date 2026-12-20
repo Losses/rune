@@ -75,7 +75,7 @@ class _SectionTitleChromeState extends State<SectionTitleChrome> {
             behavior: HitTestBehavior.translucent,
             onTap: widget.onTap,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 48),
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
               child: Align(
                 alignment: AlignmentDirectional.topStart,
                 widthFactor: 1.0,

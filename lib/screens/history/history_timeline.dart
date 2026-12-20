@@ -32,11 +32,20 @@ class _HistoryTimelinePageState extends State<HistoryTimelinePage>
     with
         HistoryScopedLoaderMixin<HistoryTimelinePage, HistoryTimelineResponse> {
   bool _hasInitializedRoute = false;
+  bool _hasEntered = false;
   int? _lastLibraryGeneration;
   int? _selectedYear;
   int? _initialYear;
   String? _focusDate;
   DateTime? _initialMonth;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _hasEntered = true;
+    });
+  }
 
   @override
   bool get reloadsOnScopeChange => false;
@@ -186,17 +195,20 @@ class _HistoryTimelinePageState extends State<HistoryTimelinePage>
                             onRetry: () => retryHistoryLoad(retainData: true),
                           ),
                         Expanded(
-                          child: HistoryTimelineView(
-                            key: ValueKey(activeLibraryGeneration),
-                            response: response,
-                            horizontal: horizontal,
-                            initial: initial?.year == response.year
-                                ? initial
-                                : null,
-                            startOfYear: _initialYear == response.year,
-                            focusDate: _focusDate,
-                            today: today,
-                            query: _query,
+                          child: HistoryEntranceGuard(
+                            skipAnimation: _hasEntered,
+                            child: HistoryTimelineView(
+                              key: ValueKey(activeLibraryGeneration),
+                              response: response,
+                              horizontal: horizontal,
+                              initial: initial?.year == response.year
+                                  ? initial
+                                  : null,
+                              startOfYear: _initialYear == response.year,
+                              focusDate: _focusDate,
+                              today: today,
+                              query: _query,
+                            ),
                           ),
                         ),
                       ],

@@ -162,9 +162,12 @@ class _HistoryHabitsPageState
             alignment: AlignmentDirectional.centerStart,
             child: SizedBox(
               width: 540,
-              child: HistorySkipPositions(
-                skipBand: report.skipBand,
-                skipped: report.skipped,
+              child: HistoryEntrance(
+                index: 1,
+                child: HistorySkipPositions(
+                  skipBand: report.skipBand,
+                  skipped: report.skipped,
+                ),
               ),
             ),
           ),

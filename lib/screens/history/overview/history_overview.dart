@@ -93,14 +93,16 @@ class HistoryOverview extends StatelessWidget {
             (layout.paneWidth < 158 ||
                 MediaQuery.sizeOf(context).height <= 240);
         if (small) return _compactPanes(context, this);
-        final contentHeight =
-            height - HistoryStageSection.headingMetrics(context).slot;
+        final contentHeight = math.max(
+          0.0,
+          height - HistoryStageSection.headingMetrics(context).slot,
+        );
         final tile = ((layout.viewportHeight - 100) / 3).floor().clamp(
           110,
           180,
         );
         final artSide = horizontal
-            ? math.min(tile * 3.0 + 20, contentHeight)
+            ? math.max(180.0, math.min(tile * 3.0 + 20, contentHeight))
             : layout.paneWidth;
         final data = breakdown;
         final coverHeight = horizontal
@@ -139,23 +141,26 @@ class HistoryOverview extends StatelessWidget {
             s.historyCosmos,
             () => $push(historyCosmosRoute),
             560,
-            SizedBox(
-              width: double.infinity,
-              height: coverHeight,
-              child: MergeSemantics(
-                child: HistoryAction(
-                  label: s.historyOpenCosmos,
-                  showHoverDecoration: false,
-                  reveal: true,
-                  pressure: false,
-                  includeChildSemantics: true,
-                  onPressed: () => $push(historyCosmosRoute),
-                  child: HistoryCosmosPreview(
-                    key: ValueKey(revision),
-                    scope: scope,
-                    todayLocalDate: todayLocalDate,
-                    tracks: core.topTracks,
-                    litTracks: core.uniqueTracks,
+            HistoryEntrance(
+              horizontal: horizontal,
+              child: SizedBox(
+                width: double.infinity,
+                height: coverHeight,
+                child: MergeSemantics(
+                  child: HistoryAction(
+                    label: s.historyOpenCosmos,
+                    showHoverDecoration: false,
+                    reveal: true,
+                    pressure: false,
+                    includeChildSemantics: true,
+                    onPressed: () => $push(historyCosmosRoute),
+                    child: HistoryCosmosPreview(
+                      key: ValueKey(revision),
+                      scope: scope,
+                      todayLocalDate: todayLocalDate,
+                      tracks: core.topTracks,
+                      litTracks: core.uniqueTracks,
+                    ),
                   ),
                 ),
               ),
@@ -739,28 +744,31 @@ class HistoryOverview extends StatelessWidget {
           ),
         if (foot >= 260 || !multi) ...[
           DetailLabel(s.historyWeekdayTitle),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 380),
-            child: HistoryColumns(
-              label: s.historyThroughWeek,
-              height: 76,
-              selected: busiest,
-              previous: prior == null ? null : previous,
-              items: [
-                for (var i = 0; i < 7; i++)
-                  (
-                    label: locale.startsWith('en')
-                        ? weekday.format(mondayBased(i)).characters.first
-                        : weekday.format(mondayBased(i)),
-                    description: [
-                      dayLabel.format(mondayBased(i)),
-                      s.historyPlaysCount(counts[i]),
-                      if (prior != null)
-                        '${s.historyPreviousPeriod}, ${s.historyPlaysCount(previous[i].toInt())}',
-                    ].join(', '),
-                    value: counts[i].toDouble(),
-                  ),
-              ],
+          HistoryEntrance(
+            index: 1,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 380),
+              child: HistoryColumns(
+                label: s.historyThroughWeek,
+                height: 76,
+                selected: busiest,
+                previous: prior == null ? null : previous,
+                items: [
+                  for (var i = 0; i < 7; i++)
+                    (
+                      label: locale.startsWith('en')
+                          ? weekday.format(mondayBased(i)).characters.first
+                          : weekday.format(mondayBased(i)),
+                      description: [
+                        dayLabel.format(mondayBased(i)),
+                        s.historyPlaysCount(counts[i]),
+                        if (prior != null)
+                          '${s.historyPreviousPeriod}, ${s.historyPlaysCount(previous[i].toInt())}',
+                      ].join(', '),
+                      value: counts[i].toDouble(),
+                    ),
+                ],
+              ),
             ),
           ),
         ],
@@ -799,17 +807,20 @@ class HistoryOverview extends StatelessWidget {
         DetailClaim(
           artist == null ? plays : s.historyHourLeading(artist, plays),
         ),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
-          child: HistoryHourDial(
-            hourlyPlays: data.hourlyPlays,
-            height: layout.isHorizontal
-                ? (layout.detailHeight - 200).clamp(160.0, 440.0)
-                : layout.chartHeight.clamp(240.0, 440.0),
-            onSelected: (h) {
-              context.read<HistoryScopeProvider>().setSelectedClockHour(h);
-              $push(historyClockRoute);
-            },
+        HistoryEntrance(
+          index: 1,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: HistoryHourDial(
+              hourlyPlays: data.hourlyPlays,
+              height: layout.isHorizontal
+                  ? (layout.detailHeight - 200).clamp(160.0, 440.0)
+                  : layout.chartHeight.clamp(240.0, 440.0),
+              onSelected: (h) {
+                context.read<HistoryScopeProvider>().setSelectedClockHour(h);
+                $push(historyClockRoute);
+              },
+            ),
           ),
         ),
       ],
@@ -859,13 +870,16 @@ class HistoryOverview extends StatelessWidget {
                 )
               : s.historyWorldSteady,
         ),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: HistoryShareMatrix(
-            series: series,
-            height: layout.isHorizontal
-                ? (layout.detailHeight - 170).clamp(160.0, 480.0)
-                : layout.chartHeight.clamp(220.0, 480.0),
+        HistoryEntrance(
+          index: 1,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: HistoryShareMatrix(
+              series: series,
+              height: layout.isHorizontal
+                  ? (layout.detailHeight - 170).clamp(160.0, 480.0)
+                  : layout.chartHeight.clamp(220.0, 480.0),
+            ),
           ),
         ),
       ],
@@ -920,11 +934,14 @@ class HistoryOverview extends StatelessWidget {
                       ),
                     ),
                   ),
-                  HistorySkipPositions(
-                    skipBand: data.skipBand,
-                    skipped: core.skippedPlays,
-                    height: 36,
-                    onOpen: openHabits,
+                  HistoryEntrance(
+                    index: 1,
+                    child: HistorySkipPositions(
+                      skipBand: data.skipBand,
+                      skipped: core.skippedPlays,
+                      height: 36,
+                      onOpen: openHabits,
+                    ),
                   ),
                 ],
               ),

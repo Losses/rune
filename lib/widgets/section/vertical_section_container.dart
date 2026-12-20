@@ -76,7 +76,7 @@ class VerticalSectionContainer extends StatelessWidget {
             style: effectiveStyle,
             maxLines: 2,
             softWrap: true,
-            overflow: TextOverflow.ellipsis,
+            overflow: TextOverflow.visible,
           ),
         ),
       );

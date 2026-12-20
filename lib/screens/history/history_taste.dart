@@ -131,7 +131,10 @@ class _HistoryTastePageState
         if (_years.isEmpty)
           Text(S.of(context).historyNoReleaseYears)
         else
-          HistoryReleaseShelf(years: _years),
+          HistoryEntrance(
+            index: 1,
+            child: HistoryReleaseShelf(years: _years),
+          ),
       ],
     ),
   ];

@@ -28,10 +28,10 @@ bool historyUsesPanorama(
   DeviceType.station ||
   DeviceType.car ||
   DeviceType.fish ||
-  DeviceType.belt => usable >= 650 && height >= 180,
+  DeviceType.belt ||
+  DeviceType.band => usable >= 650,
   DeviceType.zune ||
   DeviceType.phone ||
   DeviceType.mobile ||
-  DeviceType.band ||
   DeviceType.dock => false,
 };
