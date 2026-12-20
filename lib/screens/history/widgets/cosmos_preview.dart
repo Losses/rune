@@ -32,11 +32,21 @@ const Object kCosmosHeroTag = 'history_cosmos_hero';
 const double kCosmosPreviewYaw = .22;
 const double kCosmosPreviewPitch = .40;
 const double kCosmosPreviewDistance = 2.35;
+const CosmosCameraPose kCosmosPreviewPose = CosmosCameraPose(
+  yaw: kCosmosPreviewYaw,
+  pitch: kCosmosPreviewPitch,
+  distance: kCosmosPreviewDistance,
+);
 
 /// Default orbital pose matching [CosmosCamera]'s initial stage view.
 const double kCosmosStageYaw = .48;
 const double kCosmosStagePitch = .54;
 const double kCosmosStageDistance = 2.35;
+const CosmosCameraPose kCosmosStagePose = CosmosCameraPose(
+  yaw: kCosmosStageYaw,
+  pitch: kCosmosStagePitch,
+  distance: kCosmosStageDistance,
+);
 
 /// Star record projected through [CosmosCamera] in both preview and Hero shuttle.
 typedef CosmosPreviewStar = ({
@@ -50,10 +60,18 @@ typedef CosmosPreviewStar = ({
 /// Lightweight projected starfield shared between [HistoryCosmosPreview],
 /// [cosmosHeroFlightShuttle], and [HistoryCosmosPage]'s frame-0 Hero surface.
 class CosmosPreviewData {
-  const CosmosPreviewData(this.length, this.stars);
+  const CosmosPreviewData(
+    this.length,
+    this.stars, {
+    this.initialHighlights = const [],
+  });
 
   final int length;
   final List<CosmosPreviewStar> stars;
+
+  /// The brightest star and its nearest neighbor used to compute the exact
+  /// initial destination [CosmosCameraPose] before the full [CosmosMap] loads.
+  final List<CosmosPosition> initialHighlights;
 
   static CosmosPreviewData decode(CosmosInitResponse response) {
     final map = CosmosMap.decode(response, interactive: false);
@@ -65,7 +83,20 @@ class CosmosPreviewData {
       final ratio = (plays / max).clamp(0.0, 1.0);
       stars.add((x: p.x, y: p.y, z: p.z, ratio: ratio, plays: plays));
     }
-    return CosmosPreviewData(response.totalTracks, stars);
+    final highlights = <CosmosPosition>[];
+    if (map.length > 0) {
+      final brightest = map.brightest;
+      highlights.add(map.position(brightest));
+      final nearby = map.nearby(brightest);
+      if (nearby.isNotEmpty) {
+        highlights.add(map.position(nearby.first));
+      }
+    }
+    return CosmosPreviewData(
+      response.totalTracks,
+      stars,
+      initialHighlights: highlights,
+    );
   }
 
   /// Only known ranked tracks are lit until the projection arrives.
@@ -84,8 +115,8 @@ class CosmosPreviewData {
   }
 }
 
-/// Shared Hero child that carries starfield data for seamless 3D rotation
-/// inside [cosmosHeroFlightShuttle] without a hard cut or loading flash.
+/// Shared Hero child that carries starfield data and camera pose for seamless
+/// 3D transitions inside [cosmosHeroFlightShuttle] without a hard cut or jump.
 class CosmosHeroSurface extends StatelessWidget {
   const CosmosHeroSurface({
     super.key,
@@ -93,9 +124,7 @@ class CosmosHeroSurface extends StatelessWidget {
     required this.ink,
     required this.accent,
     this.highContrast = false,
-    this.yaw = kCosmosStageYaw,
-    this.pitch = kCosmosStagePitch,
-    this.distance = kCosmosStageDistance,
+    this.pose = kCosmosStagePose,
     this.hover = false,
     this.showStars = true,
     this.starOpacity = 1.0,
@@ -106,9 +135,7 @@ class CosmosHeroSurface extends StatelessWidget {
   final Color ink;
   final Color accent;
   final bool highContrast;
-  final double yaw;
-  final double pitch;
-  final double distance;
+  final CosmosCameraPose pose;
   final bool hover;
   final bool showStars;
   final double starOpacity;
@@ -131,9 +158,7 @@ class CosmosHeroSurface extends StatelessWidget {
           accent,
           hover,
           highContrast: highContrast,
-          yaw: yaw,
-          pitch: pitch,
-          distance: distance,
+          pose: pose,
           parallaxShift: parallaxShift,
         ),
         size: Size.infinite,
@@ -161,8 +186,8 @@ CosmosHeroSurface? _extractHeroSurface(BuildContext context) {
 }
 
 /// GPU-accelerated Hero shuttle that smoothly interpolates the rounded tile
-/// into the full-bleed dark backdrop while rotating the shared 3D starfield
-/// between the preview and stage [CosmosCamera] poses at 60fps.
+/// into the full-bleed dark backdrop while cutting the shared 3D starfield
+/// between the preview and destination [CosmosCameraPose] at 60fps.
 Widget cosmosHeroFlightShuttle(
   BuildContext flightContext,
   Animation<double> animation,
@@ -173,13 +198,15 @@ Widget cosmosHeroFlightShuttle(
   final curved = CurvedAnimation(
     parent: animation,
     curve: Curves.easeOutCubic,
-    reverseCurve: Curves.easeInCubic,
+    reverseCurve: Curves.easeOutCubic,
   );
   final fromSurface = _extractHeroSurface(fromHeroContext);
   final toSurface = _extractHeroSurface(toHeroContext);
   final surface = (fromSurface != null && fromSurface.data.stars.isNotEmpty)
       ? fromSurface
       : toSurface;
+  final fromPose = fromSurface?.pose ?? kCosmosPreviewPose;
+  final toPose = toSurface?.pose ?? kCosmosStagePose;
   final tileShift =
       fromSurface?.parallaxShift?.value ??
       toSurface?.parallaxShift?.value ??
@@ -199,13 +226,7 @@ Widget cosmosHeroFlightShuttle(
         t,
       )!;
       if (surface != null) {
-        final yaw =
-            kCosmosPreviewYaw + (kCosmosStageYaw - kCosmosPreviewYaw) * t;
-        final pitch =
-            kCosmosPreviewPitch + (kCosmosStagePitch - kCosmosPreviewPitch) * t;
-        final distance =
-            kCosmosPreviewDistance +
-            (kCosmosStageDistance - kCosmosPreviewDistance) * t;
+        final pose = CosmosCameraPose.lerp(fromPose, toPose, t);
         final currentShift = lerpDouble(tileShift, 0.0, t)!;
         return ClipRRect(
           borderRadius: radius,
@@ -220,9 +241,7 @@ Widget cosmosHeroFlightShuttle(
                   surface.accent,
                   false,
                   highContrast: surface.highContrast,
-                  yaw: yaw,
-                  pitch: pitch,
-                  distance: distance,
+                  pose: pose,
                   staticShift: currentShift,
                 ),
                 size: Size.infinite,
@@ -508,9 +527,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
                                 ink: m.ink,
                                 accent: m.accent,
                                 highContrast: m.highContrast,
-                                yaw: kCosmosPreviewYaw,
-                                pitch: kCosmosPreviewPitch,
-                                distance: kCosmosPreviewDistance,
+                                pose: kCosmosPreviewPose,
                                 hover: _hovered,
                                 parallaxShift: _shift,
                               ),
@@ -653,9 +670,7 @@ class _PreviewPainter extends CustomPainter {
     this.accent,
     this.hover, {
     this.highContrast = false,
-    this.yaw = kCosmosPreviewYaw,
-    this.pitch = kCosmosPreviewPitch,
-    this.distance = kCosmosPreviewDistance,
+    this.pose = kCosmosPreviewPose,
     this.parallaxShift,
     this.staticShift = 0,
   }) : super(repaint: parallaxShift);
@@ -665,7 +680,7 @@ class _PreviewPainter extends CustomPainter {
   final Color ink, accent;
   final bool hover;
   final bool highContrast;
-  final double yaw, pitch, distance;
+  final CosmosCameraPose pose;
   final ValueListenable<double>? parallaxShift;
   final double staticShift;
 
@@ -676,11 +691,8 @@ class _PreviewPainter extends CustomPainter {
     final baseAlpha = highContrast ? .52 : .28;
     final shift = layer == null ? (parallaxShift?.value ?? staticShift) : 0.0;
 
-    final camera = CosmosCamera()
-      ..yaw = yaw
-      ..pitch = pitch
-      ..distance = distance;
-    final projection = camera.project(CosmosViewport(size));
+    final camera = CosmosCamera()..applyPose(pose);
+    final projection = camera.project(CosmosViewport(size, shift: pose.shift));
 
     if (layer == null || layer == _Layer.dust) {
       if (shift != 0) {
@@ -748,9 +760,7 @@ class _PreviewPainter extends CustomPainter {
       old.ink != ink ||
       old.accent != accent ||
       old.highContrast != highContrast ||
-      old.yaw != yaw ||
-      old.pitch != pitch ||
-      old.distance != distance ||
+      old.pose != pose ||
       old.parallaxShift != parallaxShift ||
       old.staticShift != staticShift ||
       (layer != _Layer.dust && old.hover != hover);

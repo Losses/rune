@@ -2665,6 +2665,120 @@ void main() {
       expect(library.mapDates, ['2026-12-14', '2026-12-15']);
     },
   );
+
+  test('CosmosCameraPose.lerp interpolates all camera fields smoothly', () {
+    const a = CosmosCameraPose(
+      yaw: 0.2,
+      pitch: 0.4,
+      distance: 2.35,
+      focus: (x: 0.0, y: 0.0, z: 0.0),
+      shift: 0.0,
+    );
+    const b = CosmosCameraPose(
+      yaw: 0.6,
+      pitch: 0.8,
+      distance: 1.35,
+      focus: (x: 0.4, y: -0.2, z: 0.6),
+      shift: 84.0,
+    );
+    expect(CosmosCameraPose.lerp(a, b, 0.0), a);
+    expect(CosmosCameraPose.lerp(a, b, 1.0), b);
+    final mid = CosmosCameraPose.lerp(a, b, 0.5);
+    expect(mid.yaw, closeTo(0.4, 1e-9));
+    expect(mid.pitch, closeTo(0.6, 1e-9));
+    expect(mid.distance, closeTo(1.85, 1e-9));
+    expect(mid.focus.x, closeTo(0.2, 1e-9));
+    expect(mid.focus.y, closeTo(-0.1, 1e-9));
+    expect(mid.focus.z, closeTo(0.3, 1e-9));
+    expect(mid.shift, closeTo(42.0, 1e-9));
+  });
+
+  testWidgets(
+    'CosmosCamera.computeInitialPose matches CosmosPreviewData and CosmosSky initial pose',
+    (tester) async {
+      final response = _signal(count: 24);
+      final map = await CosmosMap.fromSignal(response);
+      final preview = CosmosPreviewData.decode(response);
+      const size = Size(1280, 720);
+      const hudInset = 84.0;
+      const topInset = 48.0;
+      const bottomInset = 72.0;
+
+      final mapBrightest = map.brightest;
+      final mapNearby = map.nearby(mapBrightest);
+      final mapHighlights = [
+        map.position(mapBrightest),
+        if (mapNearby.isNotEmpty) map.position(mapNearby.first),
+      ];
+      final fromPreview = CosmosCamera.computeInitialPose(
+        preview.initialHighlights,
+        size,
+        hudInset: hudInset,
+        topInset: topInset,
+        bottomInset: bottomInset,
+      );
+      final fromMap = CosmosCamera.computeInitialPose(
+        mapHighlights,
+        size,
+        hudInset: hudInset,
+        topInset: topInset,
+        bottomInset: bottomInset,
+      );
+      expect(fromPreview, fromMap);
+
+      final focusNode = FocusNode();
+      final poseNotifier = ValueNotifier<CosmosCameraPose?>(null);
+      addTearDown(focusNode.dispose);
+      addTearDown(poseNotifier.dispose);
+
+      await _page(
+        tester,
+        library: _Library(),
+        child: SizedBox(
+          width: size.width,
+          height: size.height,
+          child: CosmosSky(
+            map: map,
+            lens: CosmosLens.semantic,
+            selected: mapBrightest,
+            nearby: mapNearby,
+            stops: const [],
+            stop: 0,
+            hudInset: hudInset,
+            railWidth: hudInset,
+            topInset: topInset,
+            bottomInset: bottomInset,
+            poseNotifier: poseNotifier,
+            label: 'Map',
+            title: 'Track',
+            hoverTitle: (_) async => null,
+            onSelect: (_) {},
+            onSelectStop: (_) {},
+            onMove: (_) {},
+            onActivate: null,
+            focusNode: focusNode,
+          ),
+        ),
+      );
+      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final skyPose = state.debugPose;
+      expect(skyPose.yaw, closeTo(fromPreview.yaw, 1e-9));
+      expect(skyPose.pitch, closeTo(fromPreview.pitch, 1e-9));
+      expect(skyPose.distance, closeTo(fromPreview.distance, 1e-9));
+      expect(skyPose.focus.x, closeTo(fromPreview.focus.x, 1e-9));
+      expect(skyPose.focus.y, closeTo(fromPreview.focus.y, 1e-9));
+      expect(skyPose.focus.z, closeTo(fromPreview.focus.z, 1e-9));
+      expect(skyPose.shift, closeTo(fromPreview.shift, 1e-9));
+      final notified = poseNotifier.value!;
+      expect(notified.yaw, closeTo(fromPreview.yaw, 1e-9));
+      expect(notified.pitch, closeTo(fromPreview.pitch, 1e-9));
+      expect(notified.distance, closeTo(fromPreview.distance, 1e-9));
+      expect(notified.focus.x, closeTo(fromPreview.focus.x, 1e-9));
+      expect(notified.focus.y, closeTo(fromPreview.focus.y, 1e-9));
+      expect(notified.focus.z, closeTo(fromPreview.focus.z, 1e-9));
+      expect(notified.shift, closeTo(fromPreview.shift, 1e-9));
+    },
+  );
 }
 
 class _ShiftedMonthsLibrary extends _Library {

@@ -55,6 +55,7 @@ class CosmosSky extends StatefulWidget {
     this.topInset = 0,
     this.bottomInset = 0,
     this.yaw,
+    this.poseNotifier,
   });
 
   final CosmosMap map;
@@ -101,6 +102,10 @@ class CosmosSky extends StatefulWidget {
   final double topInset;
   final double bottomInset;
   final ValueNotifier<double>? yaw;
+
+  /// Receives the live camera pose whenever it changes so a popping Hero
+  /// transition can reverse smoothly from the user's current view.
+  final ValueNotifier<CosmosCameraPose?>? poseNotifier;
 
   int get _index => stops.isEmpty ? selected : stop;
   int get _total => stops.isEmpty ? map.length : stops.length;
@@ -234,7 +239,7 @@ class CosmosSkyState extends State<CosmosSky>
         _fit(preserve: true);
       }
       _camera.advance(0, immediate: true);
-      _publishYaw();
+      _publishPose();
     }
   }
 
@@ -471,21 +476,22 @@ class CosmosSkyState extends State<CosmosSky>
     if (target != _shiftTo) {
       _shiftFrom = _shift;
       _shiftTo = target;
-      _shiftTime = 0;
-      if (_reduced || _shift >= size.width) {
+      if (initial || _reduced || _shift >= size.width) {
         _shift = target;
         _shiftTime = 1;
       } else {
-        _wake(currentFrame: !initial);
+        _shiftTime = 0;
+        _wake(currentFrame: true);
       }
     }
     if (resized) {
       _fit(preserve: !initial);
       if (initial) {
-        _wake();
+        _camera.advance(0, immediate: true);
       } else {
         _camera.advanceFocus(0, immediate: true);
       }
+      _publishPose();
     }
   }
 
@@ -500,7 +506,7 @@ class CosmosSkyState extends State<CosmosSky>
   void _wake({bool currentFrame = false}) {
     if (_reduced) {
       _camera.advance(0, immediate: true);
-      _publishYaw();
+      _publishPose();
       _frame.value++;
     } else {
       if (currentFrame) _pendingSeconds ??= _frameInterval;
@@ -508,6 +514,22 @@ class CosmosSkyState extends State<CosmosSky>
         _last = Duration.zero;
         _ticker.start();
       }
+    }
+  }
+
+  void _publishPose() {
+    _publishYaw();
+    final notifier = widget.poseNotifier;
+    if (notifier == null) return;
+    final next = _camera.pose(shift: _shift);
+    if (notifier.value == next) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) notifier.value = _camera.pose(shift: _shift);
+      });
+    } else {
+      notifier.value = next;
     }
   }
 
@@ -558,7 +580,7 @@ class CosmosSkyState extends State<CosmosSky>
     final traveling = _cursor.advance(seconds, widget.stop);
     _followCursor();
     final moving = _camera.advance(dt);
-    _publishYaw();
+    _publishPose();
     if (!traveling && !moving && _morphTime >= 1 && _shiftTime >= 1) {
       _ticker.stop();
     }

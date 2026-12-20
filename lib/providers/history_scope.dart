@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 
 import '../bindings/bindings.dart';
+import '../screens/history/cosmos/cosmos_map.dart';
 import '../utils/api/history/history_api.dart';
 import '../utils/history/history_formatters.dart';
 
@@ -62,6 +63,9 @@ class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
   CosmosInitResponse? _cosmosPreviewCache;
   HistoryPeriodScope? _cosmosPreviewScope;
   String? _cosmosPreviewDay;
+  CosmosMap? _cosmosMapCache;
+  HistoryPeriodScope? _cosmosMapScope;
+  String? _cosmosMapDay;
 
   /// Returns the cached Cosmos preview response when it matches the active
   /// library generation, [scope], and [todayLocalDate].
@@ -86,6 +90,31 @@ class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
     _cosmosPreviewScope = scope;
     _cosmosPreviewDay = todayLocalDate;
     _cosmosPreviewCache = response;
+  }
+
+  /// Returns the cached full [CosmosMap] when it matches the active library
+  /// generation, [scope], and [todayLocalDate].
+  CosmosMap? cachedCosmosMap(
+    HistoryPeriodScope scope,
+    String todayLocalDate,
+  ) {
+    if (_disposed) return null;
+    if (_cosmosMapScope == scope && _cosmosMapDay == todayLocalDate) {
+      return _cosmosMapCache;
+    }
+    return null;
+  }
+
+  /// Stores the decoded full [CosmosMap] for instant frame-0 camera framing.
+  void cacheCosmosMap(
+    HistoryPeriodScope scope,
+    String todayLocalDate,
+    CosmosMap map,
+  ) {
+    if (_disposed) return;
+    _cosmosMapScope = scope;
+    _cosmosMapDay = todayLocalDate;
+    _cosmosMapCache = map;
   }
 
   /// Right clearance for the Cosmos pivot, or null off the map.
@@ -302,6 +331,9 @@ class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
     _cosmosPreviewCache = null;
     _cosmosPreviewScope = null;
     _cosmosPreviewDay = null;
+    _cosmosMapCache = null;
+    _cosmosMapScope = null;
+    _cosmosMapDay = null;
   }
 
   void resetForLibraryChange() {

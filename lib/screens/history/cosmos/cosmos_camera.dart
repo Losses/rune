@@ -5,6 +5,57 @@ import 'cosmos_map.dart';
 
 const _origin = (x: 0.0, y: 0.0, z: 0.0);
 
+/// Shared world-space origin for default [CosmosCameraPose] values.
+const CosmosPosition kCosmosOrigin = _origin;
+
+/// Immutable snapshot of a Cosmos camera's orbital orientation, focus target,
+/// distance, and horizontal optical-center shift.
+class CosmosCameraPose {
+  const CosmosCameraPose({
+    this.yaw = .48,
+    this.pitch = .54,
+    this.distance = 2.35,
+    this.focus = kCosmosOrigin,
+    this.shift = 0.0,
+  });
+
+  final double yaw;
+  final double pitch;
+  final double distance;
+  final CosmosPosition focus;
+  final double shift;
+
+  /// Linearly interpolates between poses [a] and [b] at fraction [t].
+  static CosmosCameraPose lerp(
+    CosmosCameraPose a,
+    CosmosCameraPose b,
+    double t,
+  ) => CosmosCameraPose(
+    yaw: a.yaw + (b.yaw - a.yaw) * t,
+    pitch: a.pitch + (b.pitch - a.pitch) * t,
+    distance: a.distance + (b.distance - a.distance) * t,
+    focus: a.focus.toward(b.focus, t),
+    shift: a.shift + (b.shift - a.shift) * t,
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      other is CosmosCameraPose &&
+      other.yaw == yaw &&
+      other.pitch == pitch &&
+      other.distance == distance &&
+      other.focus == focus &&
+      other.shift == shift;
+
+  @override
+  int get hashCode => Object.hash(yaw, pitch, distance, focus, shift);
+
+  @override
+  String toString() =>
+      'CosmosCameraPose(yaw: $yaw, pitch: $pitch, distance: $distance, '
+      'focus: $focus, shift: $shift)';
+}
+
 /// Operations in the common coordinate system of stars, guides and paths.
 extension CosmosVector on CosmosPosition {
   CosmosPosition operator +(CosmosPosition b) =>
@@ -127,6 +178,55 @@ class CosmosCamera {
   double _zoomRatio = 1;
 
   double get _targetDistance => (_baseDistance * _zoomRatio).clamp(.3, 4.8);
+
+  /// Returns an immutable snapshot of the camera's current pose.
+  CosmosCameraPose pose({double shift = 0}) => CosmosCameraPose(
+    yaw: yaw,
+    pitch: pitch,
+    distance: distance,
+    focus: focus,
+    shift: shift,
+  );
+
+  /// Snaps both current and target camera state directly to [pose].
+  void applyPose(CosmosCameraPose pose) {
+    yaw = _targetYaw = pose.yaw;
+    pitch = _targetPitch = pose.pitch;
+    distance = _baseDistance = pose.distance;
+    focus = _baseFocus = pose.focus;
+    _pan = _origin;
+    _zoomRatio = 1;
+  }
+
+  /// Computes the exact initial fitted [CosmosCameraPose] that [CosmosSky]
+  /// starts at for the given [highlights] and viewport geometry.
+  static CosmosCameraPose computeInitialPose(
+    List<CosmosPosition> highlights,
+    Size size, {
+    double hudInset = 0,
+    double topInset = 0,
+    double bottomInset = 0,
+    bool route = false,
+  }) {
+    if (highlights.isEmpty || size.isEmpty) {
+      return CosmosCameraPose(shift: hudInset);
+    }
+    final framingView = CosmosViewport(
+      size,
+      shift: hudInset,
+      topInset: topInset,
+      bottomInset: bottomInset,
+    );
+    final camera = CosmosCamera();
+    camera.fit(
+      framingView,
+      highlights,
+      route: route,
+      preserveOffsets: false,
+    );
+    camera.advance(0, immediate: true);
+    return camera.pose(shift: hudInset);
+  }
 
   /// Freeze the current pose for all projection and hit tests in this frame.
   CosmosProjection project(CosmosViewport view) =>
