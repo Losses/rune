@@ -326,7 +326,7 @@ class CosmosSidebar extends StatelessWidget {
             MediaQuery.disableAnimationsOf(context) ||
             MediaQuery.accessibleNavigationOf(context);
         return TweenAnimationBuilder<double>(
-          tween: Tween(begin: 0, end: layout.width),
+          tween: Tween<double>(end: layout.width),
           curve: HistoryMetro.ease,
           duration: reduced ? Duration.zero : const Duration(milliseconds: 300),
           builder: (context, extent, child) {
@@ -423,18 +423,26 @@ class CosmosSidebar extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             for (final item in CosmosSidebarMode.values)
-              HistoryEntrance(
-                index: item.index,
-                child: _Category(
+              if (strip)
+                _Category(
                   item: item,
                   strip: strip,
                   active: !controller.showingHome && controller.mode == item,
-                  focusNode: !strip && item == CosmosSidebarMode.nearby
-                      ? backFocus
-                      : null,
                   onPressed: () => controller.selectMode(item),
+                )
+              else
+                HistoryEntrance(
+                  index: item.index,
+                  child: _Category(
+                    item: item,
+                    strip: strip,
+                    active: !controller.showingHome && controller.mode == item,
+                    focusNode: item == CosmosSidebarMode.nearby
+                        ? backFocus
+                        : null,
+                    onPressed: () => controller.selectMode(item),
+                  ),
                 ),
-              ),
           ],
         ),
       ),
@@ -550,11 +558,14 @@ class CosmosSidebar extends StatelessWidget {
                           : controller.showHome,
                       child: SizedBox(
                         width: actionWidth,
-                        child: Center(
-                          child: Icon(
-                            Symbols.chevron_left,
-                            size: 24,
-                            color: m.secondary,
+                        child: Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: Center(
+                            child: Icon(
+                              Symbols.chevron_left,
+                              size: 24,
+                              color: m.secondary,
+                            ),
                           ),
                         ),
                       ),
@@ -568,7 +579,10 @@ class CosmosSidebar extends StatelessWidget {
                     onPressed: controller.collapseAll,
                     child: SizedBox(
                       width: actionWidth,
-                      child: const Center(child: Icon(Symbols.close, size: 18)),
+                      child: const Padding(
+                        padding: EdgeInsets.all(6),
+                        child: Center(child: Icon(Symbols.close, size: 18)),
+                      ),
                     ),
                   ),
               ],
@@ -655,20 +669,26 @@ class _CategoryState extends State<_Category> {
       onHover: (value) => setState(() => _hover = value),
       onPressed: widget.onPressed,
       child: strip
-          ? Center(child: icon)
-          : Row(
-              children: [
-                icon,
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Text(
-                    label,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: m.type(20, weight: FontWeight.w300, height: 1.3),
+          ? Padding(
+              padding: const EdgeInsets.all(6),
+              child: Center(child: icon),
+            )
+          : Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                children: [
+                  icon,
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: m.type(20, weight: FontWeight.w300, height: 1.3),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
     );
   }

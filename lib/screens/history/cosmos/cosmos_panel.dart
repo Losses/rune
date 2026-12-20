@@ -117,7 +117,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
         decoration: BoxDecoration(
           border: Border(bottom: BorderSide(color: m.hairline)),
         ),
-        padding: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
         alignment: AlignmentDirectional.centerStart,
         child: LayoutBuilder(
           builder: (context, limits) {

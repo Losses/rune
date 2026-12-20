@@ -437,6 +437,7 @@ class _StageState extends State<_Stage> {
   final _sidebar = CosmosSidebarController();
   late final CosmosController _c;
   bool _playing = false;
+  bool _openedByKeyboard = false;
 
   @override
   void initState() {
@@ -488,6 +489,8 @@ class _StageState extends State<_Stage> {
     if (target == _lastFocus) return;
     _lastFocus = target;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      final fromKeyboard = _openedByKeyboard;
+      _openedByKeyboard = false;
       if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
       if (!_sidebar.isPanelOpen) {
         if (_mapFocus.canRequestFocus && _mapFocus.context != null) {
@@ -495,14 +498,15 @@ class _StageState extends State<_Stage> {
         }
         return;
       }
-      final isKeyboard =
-          FocusManager.instance.highlightMode ==
-          FocusHighlightMode.traditional;
-      if (isKeyboard &&
+      if (fromKeyboard &&
           _panelFocus.canRequestFocus &&
           _panelFocus.context != null) {
         _panelFocus.requestFocus();
       } else if (_panelScope.canRequestFocus && _panelScope.context != null) {
+        final child = _panelScope.focusedChild;
+        if (child != null && child != _panelScope) {
+          child.unfocus(disposition: UnfocusDisposition.scope);
+        }
         _panelScope.requestFocus();
       }
     });
@@ -563,6 +567,7 @@ class _StageState extends State<_Stage> {
     }
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.keyI) {
+      if (!_sidebar.isPanelOpen) _openedByKeyboard = true;
       _sidebar.togglePanel();
     } else if (key == LogicalKeyboardKey.keyR) {
       _sky.currentState?.center();
