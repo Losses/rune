@@ -110,10 +110,10 @@ class RuneWithNavigationBarAndPlaybackControllorState
       },
       settings: settings,
       transitionDuration: isCosmos && !disableAnimations
-          ? const Duration(milliseconds: 420)
+          ? const Duration(milliseconds: 680)
           : Duration.zero,
       reverseTransitionDuration: isCosmos && !disableAnimations
-          ? const Duration(milliseconds: 320)
+          ? const Duration(milliseconds: 520)
           : Duration.zero,
     );
     return route;

@@ -418,12 +418,12 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                             final skyOpacity = hasMap
                                 ? (reversing
                                           ? const Interval(
-                                              0.70,
+                                              0.68,
                                               1.0,
                                               curve: Curves.easeIn,
                                             ).transform(t)
                                           : const Interval(
-                                              0.70,
+                                              0.68,
                                               1.0,
                                               curve: Curves.easeOut,
                                             ).transform(t))
@@ -431,36 +431,36 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 : 0.0;
                             final sidebarProgress = (reversing
                                     ? const Interval(
-                                        0.45,
+                                        0.42,
                                         1.0,
                                         curve: Curves.easeInCubic,
                                       ).transform(t)
                                     : const Interval(
-                                        0.25,
+                                        0.28,
                                         1.0,
                                         curve: Curves.easeOutCubic,
                                       ).transform(t))
                                 .clamp(0.0, 1.0);
                             final sidebarOpacity = (reversing
                                     ? const Interval(
-                                        0.45,
+                                        0.42,
                                         1.0,
                                         curve: Curves.easeInCubic,
                                       ).transform(t)
                                     : const Interval(
-                                        0.25,
+                                        0.28,
                                         0.85,
                                         curve: Curves.easeOut,
                                       ).transform(t))
                                 .clamp(0.0, 1.0);
                             final hudProgress = (reversing
                                     ? const Interval(
-                                        0.45,
+                                        0.42,
                                         1.0,
                                         curve: Curves.easeInCubic,
                                       ).transform(t)
                                     : const Interval(
-                                        0.30,
+                                        0.32,
                                         1.0,
                                         curve: Curves.easeOutCubic,
                                       ).transform(t))
@@ -916,12 +916,10 @@ class _StageState extends State<_Stage> {
           Positioned(
             left: identityLeft + (band ? 52 : 0),
             top: topInset + gutter,
-            child: SlideTransition(
-              position: AlwaysStoppedAnimation(
-                Offset(0, -0.15 * (1.0 - widget.identityProgress)),
-              ),
-              child: FadeTransition(
-                opacity: AlwaysStoppedAnimation(widget.identityOpacity),
+            child: FractionalTranslation(
+              translation: Offset(0, -0.15 * (1.0 - widget.identityProgress)),
+              child: Opacity(
+                opacity: widget.identityOpacity,
                 child: ConstrainedBox(
                   constraints: BoxConstraints(
                     maxWidth: math.min(
@@ -970,12 +968,10 @@ class _StageState extends State<_Stage> {
           Positioned(
             left: gutter,
             bottom: bottomInset + (gutter == 24 ? 18 : gutter),
-            child: SlideTransition(
-              position: AlwaysStoppedAnimation(
-                Offset(0, 0.15 * (1.0 - widget.controlsProgress)),
-              ),
-              child: FadeTransition(
-                opacity: AlwaysStoppedAnimation(widget.controlsOpacity),
+            child: FractionalTranslation(
+              translation: Offset(0, 0.15 * (1.0 - widget.controlsProgress)),
+              child: Opacity(
+                opacity: widget.controlsOpacity,
                 child: ConstrainedBox(
                   constraints: BoxConstraints(
                     maxHeight: math.max(0, usableHeight - 2 * gutter),
@@ -1053,12 +1049,10 @@ class _StageState extends State<_Stage> {
                 right: 0,
                 top: 0,
                 bottom: 0,
-                child: SlideTransition(
-                  position: AlwaysStoppedAnimation(
-                    Offset(1.0 - widget.sidebarProgress, 0.0),
-                  ),
-                  child: FadeTransition(
-                    opacity: AlwaysStoppedAnimation(widget.sidebarOpacity),
+                child: FractionalTranslation(
+                  translation: Offset(1.0 - widget.sidebarProgress, 0.0),
+                  child: Opacity(
+                    opacity: widget.sidebarOpacity,
                     child: CosmosSidebar(
                       controller: _sidebar,
                       maxAvailableWidth: width,

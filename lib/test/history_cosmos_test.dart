@@ -3043,9 +3043,9 @@ void main() {
                     return RuneContentPageRoute<void>(
                       settings: settings,
                       builder: (_) => HistoryCosmosPage(library: library),
-                      transitionDuration: const Duration(milliseconds: 420),
+                      transitionDuration: const Duration(milliseconds: 680),
                       reverseTransitionDuration: const Duration(
-                        milliseconds: 320,
+                        milliseconds: 520,
                       ),
                     );
                   }
@@ -3215,9 +3215,9 @@ void main() {
         unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
         await tester.pump();
         final pushSamples = <Map<String, Object>>[];
-        for (var ms = 0; ms <= 420; ms += 28) {
-          if (ms > 0) await tester.pump(const Duration(milliseconds: 28));
-          final sample = findShuttleSample('push_shuttle', ms / 420.0);
+        for (var ms = 0; ms <= 680; ms += 34) {
+          if (ms > 0) await tester.pump(const Duration(milliseconds: 34));
+          final sample = findShuttleSample('push_shuttle', ms / 680.0);
           if (sample != null) {
             pushSamples.add(sample);
             logSample(sample);
@@ -3301,9 +3301,9 @@ void main() {
         navKey.currentState!.pop();
         await tester.pump();
         final popSamples = <Map<String, Object>>[];
-        for (var ms = 0; ms <= 320; ms += 26) {
+        for (var ms = 0; ms <= 520; ms += 26) {
           if (ms > 0) await tester.pump(const Duration(milliseconds: 26));
-          final sample = findShuttleSample('pop_shuttle', 1.0 - ms / 320.0);
+          final sample = findShuttleSample('pop_shuttle', 1.0 - ms / 520.0);
           if (sample != null) {
             popSamples.add(sample);
             logSample(sample);
@@ -3388,6 +3388,182 @@ void main() {
       tester.view.resetDevicePixelRatio();
     },
   );
+
+  testWidgets(
+    'CosmosSidebar entrance slides monotonically inward without twitching',
+    (tester) async {
+      Future<void> verifyMonotonicEntrance(
+        String label, {
+        required bool cachedMap,
+        int mapDelayMs = 0,
+        HistoryCosmosParameter? parameter,
+      }) async {
+        final library = _DelayedMapLibrary(delayMs: mapDelayMs);
+        final history = HistoryScopeProvider(initialScope: _scope);
+        final today = history.todayLocalDate;
+        final response = await _Library().map(_scope, today, 0);
+        final fullMap = await CosmosMap.fromSignal(response);
+        if (cachedMap) {
+          history.cacheCosmosPreview(_scope, today, response);
+          history.cacheCosmosMap(_scope, today, fullMap);
+        }
+
+        final navKey = GlobalKey<NavigatorState>();
+        const viewportSize = Size(1280, 800);
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = viewportSize;
+        final screen = ScreenSizeProvider.withWriter(
+          null,
+          (_) async {},
+          persistenceEnabled: false,
+        );
+        final responsive = ResponsiveProvider(screen, () async => null);
+        final heroController = HeroController();
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider.value(value: screen),
+              ChangeNotifierProvider.value(value: responsive),
+              ChangeNotifierProvider.value(value: history),
+            ],
+            child: FluentApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: Navigator(
+                key: navKey,
+                observers: [heroController, FlyoutRouteObserver()],
+                onGenerateRoute: (settings) {
+                  if (settings.name == historyCosmosRoute) {
+                    return RuneContentPageRoute<void>(
+                      settings: settings,
+                      builder: (_) => HistoryCosmosPage(
+                        library: library,
+                        parameter: parameter,
+                      ),
+                      transitionDuration: const Duration(milliseconds: 680),
+                      reverseTransitionDuration: const Duration(
+                        milliseconds: 520,
+                      ),
+                    );
+                  }
+                  return RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => Align(
+                      alignment: Alignment.topLeft,
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 40, top: 60),
+                        child: SizedBox(
+                          width: 380,
+                          height: 270,
+                          child: HistoryCosmosPreview(
+                            scope: _scope,
+                            todayLocalDate: today,
+                            tracks: const [],
+                            library: library,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+        await tester.pump();
+
+        final leftSamples = <({int ms, double left})>[];
+        for (var ms = 0; ms <= 720; ms += 16) {
+          if (ms > 0) await tester.pump(const Duration(milliseconds: 16));
+          final sidebarFinder = find.byType(CosmosSidebar);
+          if (sidebarFinder.evaluate().isEmpty) continue;
+          final rect = tester.getRect(sidebarFinder.first);
+          leftSamples.add((ms: ms, left: rect.left));
+        }
+
+        await tester.pumpAndSettle();
+        final finalLeft = tester.getRect(find.byType(CosmosSidebar).first).left;
+
+        expect(
+          leftSamples,
+          isNotEmpty,
+          reason: '[$label] Expected CosmosSidebar to appear during entrance',
+        );
+        var maxReversal = 0.0;
+        var prev = leftSamples.first;
+        for (var i = 1; i < leftSamples.length; i++) {
+          final curr = leftSamples[i];
+          final delta = curr.left - prev.left;
+          if (delta > maxReversal) maxReversal = delta;
+          expect(
+            curr.left,
+            lessThanOrEqualTo(prev.left + 0.01),
+            reason:
+                '[$label] Sidebar twitched right between '
+                '${prev.ms}ms (${prev.left.toStringAsFixed(2)}) and '
+                '${curr.ms}ms (${curr.left.toStringAsFixed(2)}), '
+                'dx=+${delta.toStringAsFixed(2)}',
+          );
+          prev = curr;
+        }
+        expect(
+          leftSamples.last.left,
+          closeTo(finalLeft, 0.5),
+          reason: '[$label] Sidebar did not settle at final resting left',
+        );
+        // ignore: avoid_print
+        print(
+          '[$label] sidebar entrance samples=${leftSamples.length} '
+          'start=${leftSamples.first.left.toStringAsFixed(1)}@${leftSamples.first.ms}ms '
+          'end=${leftSamples.last.left.toStringAsFixed(1)}@${leftSamples.last.ms}ms '
+          'final=${finalLeft.toStringAsFixed(1)} '
+          'maxRightwardDelta=${maxReversal.toStringAsFixed(4)}px',
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        heroController.dispose();
+        history.dispose();
+        responsive.dispose();
+        screen.dispose();
+      }
+
+      await verifyMonotonicEntrance('CACHED_MAP', cachedMap: true);
+      await verifyMonotonicEntrance(
+        'DELAYED_MAP_150MS',
+        cachedMap: false,
+        mapDelayMs: 150,
+      );
+      await verifyMonotonicEntrance(
+        'CACHED_MAP_INITIAL_NEARBY',
+        cachedMap: true,
+        parameter: const HistoryCosmosParameter(initialMode: 'nearby'),
+      );
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+}
+
+class _DelayedMapLibrary extends _Library {
+  _DelayedMapLibrary({this.delayMs = 0});
+  final int delayMs;
+
+  @override
+  Future<CosmosInitResponse> map(
+    HistoryPeriodScope scope,
+    String today,
+    int lens, {
+    bool previewOnly = false,
+  }) async {
+    if (delayMs > 0 && !previewOnly) {
+      await Future<void>.delayed(Duration(milliseconds: delayMs));
+    }
+    return super.map(scope, today, lens, previewOnly: previewOnly);
+  }
 }
 
 class _DiscontinuityLibrary extends _Library {

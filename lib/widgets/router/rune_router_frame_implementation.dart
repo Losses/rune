@@ -101,7 +101,7 @@ class _RuneRouterFrameImplementationState
         return;
       }
       _cosmosHeroPopPending = true;
-      _cosmosHeroPopTimer = Timer(const Duration(milliseconds: 340), () {
+      _cosmosHeroPopTimer = Timer(const Duration(milliseconds: 540), () {
         if (!mounted) return;
         setState(() => _cosmosHeroPopPending = false);
       });
