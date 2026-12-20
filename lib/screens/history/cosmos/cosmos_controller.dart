@@ -123,11 +123,15 @@ class CosmosController extends ChangeNotifier {
   /// True when viewing monthly journeys (or when months are unavailable).
   bool get bySession => pathId != 'date' && (showingSession || !access.months);
 
-  /// Playlists and unified Journeys (months + nested sessions) each have a
-  /// secondary left column.
+  /// True when steering traits can adjust the nearby tracks list.
+  bool get canSteer => access.steering && map.world(selected) != null;
+
+  /// Nearby (when steerable), playlists, and unified Journeys (months +
+  /// nested sessions) each have a secondary left column.
   bool get twoColumns =>
       !sidebar.showingHome &&
-      (_mode == CosmosSidebarMode.routes ||
+      ((_mode == CosmosSidebarMode.nearby && canSteer) ||
+          _mode == CosmosSidebarMode.routes ||
           (_mode == CosmosSidebarMode.journeys && pathId != 'date'));
 
   bool get _canListSessions => access.resolve && access.history;
@@ -158,7 +162,6 @@ class CosmosController extends ChangeNotifier {
     if (!next.steering) {
       weights.clear();
       _matches.clear();
-      if (sidebar.editingTraits) sidebar.dismissDetail();
     }
     if (!next.playlists) {
       playlists = null;

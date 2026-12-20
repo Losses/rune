@@ -1616,12 +1616,12 @@ void main() {
       expect(find.text('Explore'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
-      expect(_button('Tune nearby tracks'), findsOneWidget);
+      expect(find.text('STEER'), findsOneWidget);
       expect(find.text('All traits'), findsOneWidget);
-      expect(find.text('Change'), findsOneWidget);
+      expect(_button('Piano, More'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
       await tester.pumpAndSettle();
-      expect(_button('Tune nearby tracks'), findsNothing);
+      expect(find.text('STEER'), findsNothing);
       expect(_sky(tester).focusNode.hasPrimaryFocus, isTrue);
       final calls = library.metadata.length;
       await tester.drag(find.byType(CosmosSky), const Offset(75, -20));
@@ -1835,9 +1835,8 @@ void main() {
       await _page(tester, library: library);
       await tester.tap(_button('Nearby'));
       await tester.pumpAndSettle();
-      await tester.tap(_button('Tune nearby tracks'));
-      await tester.pumpAndSettle();
-      expect(find.text('Done'), findsOneWidget);
+      expect(find.text('STEER'), findsOneWidget);
+      expect(_sky(tester).hudInset, 580);
       for (final value in [1, -1, 0]) {
         final key = _button(value == 1 ? 'Piano, More' : 'Piano, Less');
         await tester.tap(key);
@@ -1859,8 +1858,6 @@ void main() {
       await tester.tap(_button('Clear all'));
       await tester.pumpAndSettle();
       expect(find.text('All traits'), findsOneWidget);
-      await tester.tap(find.text('Done'));
-      await tester.pumpAndSettle();
       await tester.tap(_button('Back to Explore'));
       await tester.pumpAndSettle();
       await tester.tap(_button('Routes'));
@@ -1907,7 +1904,7 @@ void main() {
     });
   }
 
-  testWidgets('back from the last trait returns focus to the editor control', (
+  testWidgets('Nearby traits stay inline and back leaves the panel directly', (
     tester,
   ) async {
     await _page(tester, library: _Library(), size: const Size(320, 370));
@@ -1922,20 +1919,9 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();
     expect(backNode.hasPrimaryFocus, isTrue);
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.ensureVisible(_button('Epic, Less'));
     await tester.pumpAndSettle();
-    final control = tester
-        .widget<HistoryAction>(_button('Tune nearby tracks'))
-        .focusNode!;
-    expect(control.hasPrimaryFocus, isTrue);
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    await tester.pumpAndSettle();
-    for (var i = 0; i < 16; i++) {
-      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-      await tester.pumpAndSettle();
-    }
-    expect(_button('Epic, Less').hitTestable(), findsOneWidget);
-    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.tap(_button('Epic, Less'));
     await tester.pumpAndSettle();
     expect(
       tester.widget<HistoryAction>(_button('Epic, Less')).selected,
@@ -1944,11 +1930,11 @@ void main() {
     final sidebar = tester
         .widget<CosmosSidebar>(find.byType(CosmosSidebar))
         .controller;
+    expect(sidebar.level, 1);
     sidebar.stepBack();
     await tester.pumpAndSettle();
-    expect(control.hasPrimaryFocus, isTrue);
-    expect(_button('Epic, Less'), findsNothing);
-    expect(sidebar.level, 1);
+    expect(sidebar.level, 0);
+    expect(sidebar.isPanelOpen, isFalse);
     expect(tester.takeException(), isNull);
   });
 

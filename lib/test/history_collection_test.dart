@@ -539,8 +539,8 @@ void main() {
       expect(find.byType(HistoryAlbumWall), findsOneWidget);
       expect(find.byType(HistoryTrackRanking), findsOneWidget);
       expect(
-        tester.widgetList<DetailPane>(find.byType(DetailPane)).first.title,
-        'Tracks',
+        tester.widgetList<DetailPane>(find.byType(DetailPane)).map((p) => p.title),
+        ['Artists', 'Albums', 'Tracks'],
       );
       expect(tester.takeException(), isNull);
       await harness.show(const HistoryEntityPage(), arguments: _artist);

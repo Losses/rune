@@ -6,7 +6,6 @@ import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, listEquals;
 
 import '../../bindings/bindings.dart';
-import '../../providers/router_path.dart';
 import '../../utils/l10n.dart';
 import 'collection/history_rankings.dart';
 import 'details/history_detail_state.dart';
@@ -24,18 +23,6 @@ class HistoryTopChartsPage extends StatefulWidget {
 
 class _HistoryTopChartsPageState
     extends HistoryDetailState<HistoryTopChartsPage, HistoryTopChartsPayload> {
-  HistoryEntityKindSignal? _first;
-
-  @override
-  void didChangeDependencies() {
-    _first ??=
-        extractHistoryRouteParameter<HistoryEntityKindSignal>(
-          ModalRoute.of(context)?.settings.arguments ?? $router.parameter,
-        ) ??
-        HistoryEntityKindSignal.artist;
-    super.didChangeDependencies();
-  }
-
   @override
   String get reportTitle => S.of(context).historyTopCharts;
 
@@ -63,101 +50,107 @@ class _HistoryTopChartsPageState
       s.historyChartComparison,
       style: m.type(12, color: m.muted),
     );
-    final sections = <HistoryEntityKindSignal, Widget>{};
+    final sections = <Widget>[];
     if (report.artists.isNotEmpty) {
-      sections[HistoryEntityKindSignal.artist] = DetailPane(
-        key: const ValueKey('history-artists'),
-        title: s.historyArtists,
-        width: 600,
-        children: [
-          DetailLabel(s.historyTopArtists),
-          const SizedBox(height: 6),
-          _ArtistCloud(
-            entries: [
-              for (final artist in report.artists.take(80))
-                RankedHistoryEntity(
-                  kind: HistoryEntityKindSignal.artist,
-                  key: artist.artistKey,
-                  name: artist.name,
-                  plays: artist.plays,
-                  listenedMs: artist.listenedMs,
-                  rank: artist.rank,
-                  delta: compare ? artist.rankDelta : null,
-                  isNew: compare && artist.isNewEver,
-                ),
-            ],
-          ),
-        ],
+      sections.add(
+        DetailPane(
+          key: const ValueKey('history-artists'),
+          title: s.historyArtists,
+          width: 600,
+          children: [
+            DetailLabel(s.historyTopArtists),
+            const SizedBox(height: 6),
+            _ArtistCloud(
+              entries: [
+                for (final artist in report.artists.take(80))
+                  RankedHistoryEntity(
+                    kind: HistoryEntityKindSignal.artist,
+                    key: artist.artistKey,
+                    name: artist.name,
+                    plays: artist.plays,
+                    listenedMs: artist.listenedMs,
+                    rank: artist.rank,
+                    delta: compare ? artist.rankDelta : null,
+                    isNew: compare && artist.isNewEver,
+                  ),
+              ],
+            ),
+          ],
+        ),
       );
     }
     if (report.albums.isNotEmpty) {
       final lead = report.albums.first;
-      sections[HistoryEntityKindSignal.album] = DetailPane(
-        key: const ValueKey('history-albums'),
-        title: s.historyAlbums,
-        width: (albumSize * 3.0 + 60).clamp(420.0, 480.0),
-        children: [
-          DetailClaim(
-            lead.artist.isEmpty
-                ? '${s.historyTopAlbum}, ${lead.title}'
-                : s.historyAlbumLeader(lead.title, lead.artist),
-          ),
-          HistoryAlbumWall(
-            entries: [
-              for (final album in report.albums)
-                RankedHistoryEntity(
-                  kind: HistoryEntityKindSignal.album,
-                  key: album.albumKey,
-                  name: album.title,
-                  artist: album.artist,
-                  coverArtUuid: album.coverArtUuid,
-                  plays: album.plays,
-                  listenedMs: album.listenedMs,
-                  rank: album.rank,
-                  delta: compare ? album.rankDelta : null,
-                  isNew: compare && album.isNewEver,
-                ),
-            ],
-          ),
-          if (compare) reference,
-        ],
+      sections.add(
+        DetailPane(
+          key: const ValueKey('history-albums'),
+          title: s.historyAlbums,
+          width: (albumSize * 3.0 + 60).clamp(420.0, 480.0),
+          children: [
+            DetailClaim(
+              lead.artist.isEmpty
+                  ? '${s.historyTopAlbum}, ${lead.title}'
+                  : s.historyAlbumLeader(lead.title, lead.artist),
+            ),
+            HistoryAlbumWall(
+              entries: [
+                for (final album in report.albums)
+                  RankedHistoryEntity(
+                    kind: HistoryEntityKindSignal.album,
+                    key: album.albumKey,
+                    name: album.title,
+                    artist: album.artist,
+                    coverArtUuid: album.coverArtUuid,
+                    plays: album.plays,
+                    listenedMs: album.listenedMs,
+                    rank: album.rank,
+                    delta: compare ? album.rankDelta : null,
+                    isNew: compare && album.isNewEver,
+                  ),
+              ],
+            ),
+            if (compare) reference,
+          ],
+        ),
       );
     }
     if (report.tracks.isNotEmpty) {
       final lead = report.tracks.first;
-      sections[HistoryEntityKindSignal.track] = DetailPane(
-        key: const ValueKey('history-tracks'),
-        title: s.historyTracks,
-        width: 500,
-        children: [
-          DetailClaim(
-            lead.artist.isEmpty
-                ? '${s.historyTopTrack}, ${lead.title}'
-                : s.historyTrackLeader(lead.title, lead.artist),
-          ),
-          HistoryTrackRanking(
-            entries: [
-              for (final track in report.tracks)
-                RankedHistoryEntity(
-                  kind: HistoryEntityKindSignal.track,
-                  key: track.trackKey,
-                  name: track.title,
-                  artist: track.artist,
-                  album: track.album,
-                  coverArtUuid: track.coverArtUuid,
-                  plays: track.plays,
-                  listenedMs: track.listenedMs,
-                  rank: track.rank,
-                  delta: compare ? track.rankDelta : null,
-                  isNew: compare && track.isNewEver,
-                ),
-            ],
-          ),
-          if (compare) reference,
-        ],
+      sections.add(
+        DetailPane(
+          key: const ValueKey('history-tracks'),
+          title: s.historyTracks,
+          width: 500,
+          children: [
+            DetailClaim(
+              lead.artist.isEmpty
+                  ? '${s.historyTopTrack}, ${lead.title}'
+                  : s.historyTrackLeader(lead.title, lead.artist),
+            ),
+            HistoryTrackRanking(
+              entries: [
+                for (final track in report.tracks)
+                  RankedHistoryEntity(
+                    kind: HistoryEntityKindSignal.track,
+                    key: track.trackKey,
+                    name: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    coverArtUuid: track.coverArtUuid,
+                    plays: track.plays,
+                    listenedMs: track.listenedMs,
+                    rank: track.rank,
+                    delta: compare ? track.rankDelta : null,
+                    isNew: compare && track.isNewEver,
+                  ),
+              ],
+            ),
+            if (compare) reference,
+          ],
+        ),
       );
     }
-    return [?sections.remove(_first), ...sections.values];
+    return sections;
   }
 }
 

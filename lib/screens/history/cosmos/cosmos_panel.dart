@@ -37,32 +37,12 @@ class _CosmosPanelState extends State<CosmosPanel> {
   CosmosController get _c => widget.controller;
   final _scroll = ScrollController();
   final _headerKey = GlobalKey();
-  final _steerFocus = FocusNode(debugLabel: 'Cosmos steering');
   (String?, int, double, bool)? _visibleStep;
   double _headerHeight = 0;
-  late bool _wasEditing;
-
-  @override
-  void initState() {
-    super.initState();
-    _wasEditing = _c.sidebar.editingTraits;
-  }
-
-  @override
-  void didUpdateWidget(CosmosPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    // A back action from inside the preference rows removes the focused row.
-    final editing = _c.sidebar.editingTraits;
-    if (_wasEditing && !editing && _steerFocus.context != null) {
-      _steerFocus.requestFocus();
-    }
-    _wasEditing = editing;
-  }
 
   @override
   void dispose() {
     _scroll.dispose();
-    _steerFocus.dispose();
     super.dispose();
   }
 
@@ -95,10 +75,9 @@ class _CosmosPanelState extends State<CosmosPanel> {
     };
   }
 
-  Widget _steer(BuildContext context) {
+  Widget _steerControls(BuildContext context) {
     final s = S.of(context);
     final m = HistoryMetro.of(context);
-    final editing = _c.sidebar.editingTraits;
     final summary = _c.weights.isEmpty
         ? s.historyCosmosAllTraits
         : _c.weights.entries
@@ -107,67 +86,34 @@ class _CosmosPanelState extends State<CosmosPanel> {
                     '${e.value > 0 ? s.historyCosmosFavor : s.historyCosmosAvoid} ${_traitName(e.key)}',
               )
               .join(', ');
-    final action = editing ? s.historyCosmosDone : s.historyCosmosChange;
-    return HistoryAction(
-      label: '${s.historyCosmosSteer}, $summary, $action',
-      tooltip: summary,
-      hint: s.historyCosmosSteerHint,
-      focusNode: _steerFocus,
-      expanded: editing,
-      onPressed: _c.sidebar.toggleTraits,
-      child: Container(
-        decoration: BoxDecoration(
-          border: Border(bottom: BorderSide(color: m.hairline)),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: m.hairline)),
+          ),
+          padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            spacing: 2,
+            children: [
+              Text(
+                s.historyCosmosSteerLabel.toUpperCase(),
+                style: m.type(11, tracking: .08, color: m.muted),
+              ),
+              Text(
+                summary,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: m.type(14, color: m.secondary),
+              ),
+            ],
+          ),
         ),
-        padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
-        alignment: AlignmentDirectional.centerStart,
-        child: LayoutBuilder(
-          builder: (context, limits) {
-            final label = Text(
-              s.historyCosmosSteerLabel.toUpperCase(),
-              style: m.type(11, tracking: .08, color: m.muted),
-            );
-            final text = Text(
-              summary,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: m.type(15),
-            );
-            final button = Text(
-              action,
-              style: m.type(12, color: m.accent),
-            );
-            if (limits.maxWidth < MediaQuery.textScalerOf(context).scale(210)) {
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Wrap(spacing: 12, children: [label, button]),
-                  text,
-                ],
-              );
-            }
-            return Row(
-              spacing: 12,
-              children: [
-                label,
-                Expanded(child: text),
-                button,
-              ],
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  Widget _nearby(BuildContext context) {
-    final s = S.of(context);
-    final m = HistoryMetro.of(context);
-    final canSteer = _c.access.steering && _c.map.world(_c.selected) != null;
-    final editing = canSteer && _c.sidebar.editingTraits;
-    final children = <Widget>[
-      if (editing) ...[
+        const SizedBox(height: 6),
         for (final trait in CosmosTrait.values)
           HistoryEntrance(
             index: trait.index,
@@ -182,10 +128,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
             alignment: AlignmentDirectional.centerStart,
             child: HistoryAction(
               label: s.historyCosmosReset,
-              onPressed: () {
-                _steerFocus.requestFocus();
-                _c.tune(null);
-              },
+              onPressed: () => _c.tune(null),
               child: Center(
                 widthFactor: 1,
                 heightFactor: 1,
@@ -196,7 +139,16 @@ class _CosmosPanelState extends State<CosmosPanel> {
               ),
             ),
           ),
-      ] else ...[
+      ],
+    );
+  }
+
+  Widget _nearbyTracks(BuildContext context, {required bool canSteer}) {
+    final s = S.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
         if (!canSteer && _c.map.world(_c.selected) == null)
           _caption(s.historyCosmosAnalyze),
         if (_c.trackError != null)
@@ -232,32 +184,56 @@ class _CosmosPanelState extends State<CosmosPanel> {
             ],
           ),
       ],
-    ];
+    );
+  }
+
+  Widget _nearby(BuildContext context) {
+    final canSteer = _c.canSteer;
+    final bottomPad = 28 + widget.bottomInset;
     return LayoutBuilder(
       builder: (context, limits) {
-        final pinned =
+        final split =
+            !widget.overlay &&
             canSteer &&
-            limits.maxHeight >= MediaQuery.textScalerOf(context).scale(126);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (pinned) _steer(context),
-            Expanded(
-              // Keep the eight preferences and their return target mounted
-              // even when a short viewport scrolls past the editor's first row.
-              child: SingleChildScrollView(
-                primary: false,
-                padding: EdgeInsets.fromLTRB(4, 8, 4, 28 + widget.bottomInset),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (!pinned && canSteer) _steer(context),
-                    ...children,
-                  ],
+            limits.maxWidth >= 330 &&
+            MediaQuery.textScalerOf(context).scale(15) <= 22;
+        if (split) {
+          final colWidth = math.min(156.0, limits.maxWidth * .35);
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(
+                width: colWidth,
+                child: SingleChildScrollView(
+                  primary: false,
+                  padding: EdgeInsets.fromLTRB(4, 4, 4, bottomPad),
+                  child: _steerControls(context),
                 ),
               ),
-            ),
-          ],
+              const SizedBox(width: 24),
+              Expanded(
+                child: SingleChildScrollView(
+                  primary: false,
+                  padding: EdgeInsets.fromLTRB(4, 4, 4, bottomPad),
+                  child: _nearbyTracks(context, canSteer: canSteer),
+                ),
+              ),
+            ],
+          );
+        }
+        return SingleChildScrollView(
+          primary: false,
+          padding: EdgeInsets.fromLTRB(4, 4, 4, bottomPad),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _nearbyTracks(context, canSteer: canSteer),
+              if (canSteer) ...[
+                const SizedBox(height: 16),
+                _steerControls(context),
+              ],
+            ],
+          ),
         );
       },
     );

@@ -32,7 +32,6 @@ class CosmosSidebarController extends ChangeNotifier {
   CosmosSidebarMode _mode;
   bool _home = true;
   bool _isPanelOpen = false;
-  bool _editing = false;
   int _categoryRevision = 0;
 
   /// A category press starts at its first stop. Folding or restoring the
@@ -47,7 +46,6 @@ class CosmosSidebarController extends ChangeNotifier {
   CosmosSidebarMode get mode => _mode;
   bool get isPanelOpen => _isPanelOpen;
   bool get showingHome => _home;
-  bool get editingTraits => _editing;
   String? get selectedItemId => _selectedItemId;
 
   /// Zero for the strip, one for a browser and two for its nested view.
@@ -58,7 +56,7 @@ class CosmosSidebarController extends ChangeNotifier {
   void openPanel([CosmosSidebarMode? mode]) {
     if (_disposed) return;
     if (mode != null) {
-      if (_isPanelOpen && !_home && _mode == mode && !_editing) return;
+      if (_isPanelOpen && !_home && _mode == mode) return;
       _clearDetail();
       _mode = mode;
       _home = false;
@@ -67,7 +65,6 @@ class CosmosSidebarController extends ChangeNotifier {
     }
     _isPanelOpen = true;
     _pushPanelEntry();
-    if (_editing) _pushDetailEntry();
     notifyListeners();
   }
 
@@ -83,7 +80,7 @@ class CosmosSidebarController extends ChangeNotifier {
   void selectMode(CosmosSidebarMode mode) {
     if (_disposed) return;
     _categoryRevision++;
-    if (_isPanelOpen && !_home && _mode == mode && !_editing) {
+    if (_isPanelOpen && !_home && _mode == mode) {
       notifyListeners();
     } else {
       openPanel(mode);
@@ -96,23 +93,6 @@ class CosmosSidebarController extends ChangeNotifier {
     } else {
       openPanel();
     }
-  }
-
-  /// Makes Escape close the editor before it folds the entire panel.
-  void toggleTraits() {
-    if (_disposed ||
-        !_isPanelOpen ||
-        _home ||
-        _mode != CosmosSidebarMode.nearby) {
-      return;
-    }
-    if (_editing) {
-      _clearDetail();
-    } else {
-      _editing = true;
-      _pushDetailEntry();
-    }
-    notifyListeners();
   }
 
   /// Opens the detail page on compact displays that can show only one list.
@@ -153,7 +133,7 @@ class CosmosSidebarController extends ChangeNotifier {
   /// Remove an unavailable detail without popping a different route or
   /// opening a folded drawer.
   void dismissDetail() {
-    if (_disposed || (!_editing && _selectedItemId == null)) return;
+    if (_disposed || _selectedItemId == null) return;
     _clearDetail();
     notifyListeners();
   }
@@ -161,7 +141,7 @@ class CosmosSidebarController extends ChangeNotifier {
   /// The grip folds the whole pane in one step, keeping the current category.
   void collapseAll() {
     if (_disposed || !_isPanelOpen) return;
-    _clearDetail(keepEditor: true);
+    _clearDetail();
     _removePanelEntry();
     _isPanelOpen = false;
     notifyListeners();
@@ -193,7 +173,6 @@ class CosmosSidebarController extends ChangeNotifier {
         _detailEntry = null;
         if (_disposed) return;
         _selectedItemId = null;
-        _editing = false;
         notifyListeners();
       },
     );
@@ -201,11 +180,10 @@ class CosmosSidebarController extends ChangeNotifier {
     _history.pushLocalState(entry);
   }
 
-  void _clearDetail({bool keepEditor = false}) {
+  void _clearDetail() {
     final entry = _detailEntry;
     _detailEntry = null;
     _selectedItemId = null;
-    if (!keepEditor) _editing = false;
     if (entry != null) _history.remove(entry);
   }
 
