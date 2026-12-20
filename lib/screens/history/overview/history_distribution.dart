@@ -62,7 +62,7 @@ class _Distribution extends StatelessWidget {
           spokenValue: '${s.historyArtistCredits}, ${detailPercent(topShare)}',
         ),
         if (previous != null && prior != null)
-          _ChangeLine.points(context, topShare, previous, prior),
+          DetailDelta.points(context, topShare, previous, prior),
         DetailClaim(
           topShare < 30
               ? s.historySpreadWide

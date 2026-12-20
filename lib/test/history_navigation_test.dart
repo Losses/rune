@@ -1027,11 +1027,6 @@ void main() {
                         : SectionTitleOrientation.horizontal,
                     child: HistoryRawPane(
                       children: [
-                        const HistoryRawMetricRow(
-                          label: 'Listened time',
-                          value: '42h 15m',
-                          detail: 'Prev: 38h 10m (+10.7%)',
-                        ),
                         const HistoryTrackRow(
                           rank: 1,
                           title: 'Boards of Canada',

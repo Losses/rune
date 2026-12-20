@@ -720,18 +720,11 @@ class _DayAction extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
           ),
           const SizedBox(height: 3),
-          ColoredBox(
-            color: m.bar,
-            child: Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: FractionallySizedBox(
-                widthFactor: fraction,
-                child: ColoredBox(
-                  color: accent,
-                  child: const SizedBox(height: 2),
-                ),
-              ),
-            ),
+          DetailBar(
+            fraction: fraction ?? 0,
+            height: 2,
+            color: accent,
+            trackColor: m.bar,
           ),
         ],
       );

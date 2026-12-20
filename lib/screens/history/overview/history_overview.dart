@@ -345,10 +345,14 @@ class HistoryOverview extends StatelessWidget {
           constraints: const BoxConstraints(minHeight: 20),
           child: comparison == null || elapsed == null
               ? null
-              : _ChangeLine(
+              : DetailDelta(
                   _change(elapsed),
-                  direction: elapsed.abs() < 1 ? 0 : elapsed.round(),
                   reference: _comparison(context, comparison),
+                  negative: elapsed.round() < 0,
+                  neutral: elapsed.abs() < 1 || elapsed.round() == 0,
+                  spacing: 16,
+                  height: 1.333,
+                  mutedReference: true,
                 ),
         ),
         SizedBox(height: compact ? 10 : 20),
@@ -792,7 +796,7 @@ class HistoryOverview extends StatelessWidget {
       children: [
         DetailHeadline(value: formatHourLabel(hour), label: s.historyPeakHour),
         if (previous != null)
-          _ChangeLine(
+          DetailDelta(
             '${detailChange(shift)} ${s.historyHoursShort}',
             reference: prior == null
                 ? s.historyComparedWith(formatHourLabel(previous))
@@ -802,6 +806,10 @@ class HistoryOverview extends StatelessWidget {
                 : shift < 0
                 ? s.historyPeakEarlier(-shift, formatHourLabel(previous))
                 : s.historyPeakLater(shift, formatHourLabel(previous)),
+            neutral: true,
+            spacing: 16,
+            height: 1.333,
+            mutedReference: true,
           ),
         DetailClaim(
           artist == null ? plays : s.historyHourLeading(artist, plays),
@@ -854,9 +862,13 @@ class HistoryOverview extends StatelessWidget {
             DetailName(historyWorldName(context, first.sectorId)),
           ],
         ),
-        _ChangeLine(
+        DetailDelta(
           detailPercent(first.sharePct),
           reference: s.historyOfMappedPlays,
+          neutral: true,
+          spacing: 16,
+          height: 1.333,
+          mutedReference: true,
         ),
         DetailClaim(
           prior == null || series.previousShares.isEmpty
@@ -902,7 +914,7 @@ class HistoryOverview extends StatelessWidget {
           spokenValue: s.historyCompletedRatio(core.completedPlays, core.plays),
         ),
         if (core.prevPlays > 0 && prior != null)
-          _ChangeLine.points(
+          DetailDelta.points(
             context,
             completionRate,
             core.prevCompletedPlays * 100 / core.prevPlays,
@@ -968,66 +980,6 @@ class _Legend extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
     return Text(text, style: m.type(12, color: m.muted));
-  }
-}
-
-/// Keep short deltas and their period references on the same baseline.
-class _ChangeLine extends StatelessWidget {
-  const _ChangeLine(
-    this.value, {
-    required this.reference,
-    this.spoken,
-    this.direction = 0,
-  });
-
-  factory _ChangeLine.points(
-    BuildContext context,
-    double now,
-    double prior,
-    String period,
-  ) {
-    final s = S.of(context);
-    final change = now - prior;
-    return _ChangeLine(
-      s.historyPointsDelta(detailChange(change), change.round().abs()),
-      reference: s.historyPreviousShare(detailPercent(prior), period),
-      direction: change.round(),
-    );
-  }
-
-  final String value;
-  final String reference;
-  final String? spoken;
-  final int direction;
-
-  @override
-  Widget build(BuildContext context) {
-    final m = HistoryMetro.of(context);
-    return Semantics(
-      label: spoken ?? '$value, $reference',
-      excludeSemantics: true,
-      child: Wrap(
-        spacing: 16,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          Text(
-            value,
-            style: m.type(
-              15,
-              color: direction == 0
-                  ? m.secondary
-                  : direction < 0
-                  ? m.down
-                  : m.accent,
-              weight: FontWeight.w600,
-              height: 1.333,
-              tabular: true,
-            ),
-          ),
-          _Legend(reference),
-        ],
-      ),
-    );
   }
 }
 

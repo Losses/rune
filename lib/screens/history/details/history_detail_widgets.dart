@@ -359,37 +359,82 @@ class DetailDelta extends StatelessWidget {
     this.value, {
     super.key,
     this.reference,
+    this.spoken,
     this.negative = false,
+    this.neutral = false,
+    this.spacing = 10,
+    this.height = 1.4,
+    this.mutedReference = false,
   });
+
+  factory DetailDelta.points(
+    BuildContext context,
+    double now,
+    double prior,
+    String period, {
+    double spacing = 16,
+    double height = 1.333,
+    bool mutedReference = true,
+  }) {
+    final s = S.of(context);
+    final change = now - prior;
+    final rounded = change.round();
+    return DetailDelta(
+      s.historyPointsDelta(detailChange(change), rounded.abs()),
+      reference: s.historyPreviousShare(detailPercent(prior), period),
+      negative: rounded < 0,
+      neutral: rounded == 0,
+      spacing: spacing,
+      height: height,
+      mutedReference: mutedReference,
+    );
+  }
 
   final String value;
   final String? reference;
+  final String? spoken;
   final bool negative;
+  final bool neutral;
+  final double spacing;
+  final double height;
+  final bool mutedReference;
 
   @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
-    return Wrap(
-      spacing: 10,
+    final content = Wrap(
+      spacing: spacing,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         Text(
           value,
           style: m.type(
             15,
-            color: value.startsWith('±')
+            color: neutral || value.startsWith('±')
                 ? m.secondary
                 : negative
                 ? m.down
                 : m.accent,
             weight: FontWeight.w600,
+            height: height,
             tabular: true,
           ),
         ),
         if (reference != null)
-          Text(reference!, style: m.type(12, color: m.secondary)),
+          Text(
+            reference!,
+            style: m.type(12, color: mutedReference ? m.muted : m.secondary),
+          ),
       ],
     );
+    if (spoken != null || (reference != null && mutedReference)) {
+      return Semantics(
+        label: spoken ?? '$value, $reference',
+        excludeSemantics: true,
+        child: content,
+      );
+    }
+    return content;
   }
 }
 
