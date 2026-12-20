@@ -538,92 +538,89 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
                 PositionedDirectional(
                   start: pad,
                   bottom: pad,
-                  child: _drifting(
-                    -.06,
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: maxWidth,
-                        maxHeight: math.max(0, bounds.maxHeight - pad * 2),
-                      ),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: AlignmentDirectional.bottomStart,
-                        child: SizedBox(
-                          width: maxWidth,
-                          child: ColoredBox(
-                            color: m.highContrast
-                                ? kCosmosBackdropColor
-                                : Colors.transparent,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (count != null) ...[
-                                  Text(
-                                    s.historyCosmosLit.toUpperCase(),
-                                    style: m.type(
-                                      12,
-                                      color: m.muted,
-                                      weight: FontWeight.w600,
-                                      tracking: .1,
-                                      height: 20 / 12,
-                                    ),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: maxWidth,
+                      maxHeight: math.max(0, bounds.maxHeight - pad * 2),
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.bottomStart,
+                      child: SizedBox(
+                        width: maxWidth,
+                        child: ColoredBox(
+                          color: m.highContrast
+                              ? kCosmosBackdropColor
+                              : Colors.transparent,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (count != null) ...[
+                                Text(
+                                  s.historyCosmosLit.toUpperCase(),
+                                  style: m.type(
+                                    12,
+                                    color: m.muted,
+                                    weight: FontWeight.w600,
+                                    tracking: .1,
+                                    height: 20 / 12,
                                   ),
-                                  const SizedBox(height: 5),
-                                  FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: Text.rich(
-                                      TextSpan(
-                                        children: [
+                                ),
+                                const SizedBox(height: 5),
+                                FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text.rich(
+                                    TextSpan(
+                                      children: [
+                                        TextSpan(
+                                          text: format.format(count),
+                                          style: m.type(
+                                            small
+                                                ? 36
+                                                : compact
+                                                ? 56
+                                                : 72,
+                                            height: 1,
+                                            weight: FontWeight.w200,
+                                            tracking: -.03,
+                                            tabular: true,
+                                          ),
+                                        ),
+                                        if (lit)
                                           TextSpan(
-                                            text: format.format(count),
+                                            text:
+                                                '/${format.format(map.length)}',
                                             style: m.type(
-                                              small
-                                                  ? 36
-                                                  : compact
-                                                  ? 56
-                                                  : 72,
+                                              small ? 18 : 28,
+                                              color: m.muted,
                                               height: 1,
                                               weight: FontWeight.w200,
-                                              tracking: -.03,
                                               tabular: true,
                                             ),
                                           ),
-                                          if (lit)
-                                            TextSpan(
-                                              text:
-                                                  '/${format.format(map.length)}',
-                                              style: m.type(
-                                                small ? 18 : 28,
-                                                color: m.muted,
-                                                height: 1,
-                                                weight: FontWeight.w200,
-                                                tabular: true,
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                      maxLines: 1,
+                                      ],
                                     ),
+                                    maxLines: 1,
                                   ),
-                                  SizedBox(height: compact ? 10 : 20),
-                                ],
-                                if (!small || count == null)
-                                  Text(
-                                    top == null
-                                        ? s.historyTrackMap
-                                        : s.historyStarsNote(top.title),
-                                    maxLines: 4,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: m.type(
-                                      compact ? 17 : 20,
-                                      weight: FontWeight.w300,
-                                      color: m.secondary,
-                                      height: 1.35,
-                                    ),
-                                  ),
+                                ),
+                                SizedBox(height: compact ? 10 : 20),
                               ],
-                            ),
+                              if (!small || count == null)
+                                Text(
+                                  top == null
+                                      ? s.historyTrackMap
+                                      : s.historyStarsNote(top.title),
+                                  maxLines: 4,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: m.type(
+                                    compact ? 17 : 20,
+                                    weight: FontWeight.w300,
+                                    color: m.secondary,
+                                    height: 1.35,
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                       ),

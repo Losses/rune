@@ -498,6 +498,8 @@ class NavigationBarState extends State<NavigationBar> {
     final HistoryScopeProvider? historyScopeProvider = showPeriodScopeTrigger
         ? context.watch<HistoryScopeProvider?>()
         : null;
+    final bool hasPeriodScopeTrigger =
+        showPeriodScopeTrigger && historyScopeProvider != null;
 
     final childrenWidget = SmallerOrEqualTo(
       deviceType: DeviceType.fish,
@@ -517,7 +519,7 @@ class NavigationBarState extends State<NavigationBar> {
                       ? const EdgeInsets.symmetric(horizontal: 20, vertical: 0)
                       : EdgeInsets.only(
                           left: 20,
-                          right: showPeriodScopeTrigger ? 12 : 20,
+                          right: hasPeriodScopeTrigger ? 12 : 20,
                         ),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.start,
@@ -555,14 +557,9 @@ class NavigationBarState extends State<NavigationBar> {
               ),
         );
 
-        if (!showPeriodScopeTrigger || historyScopeProvider == null) {
-          return siblingsScroller;
-        }
-
-        final String periodLabel = formatHistoryPeriodScope(
-          context,
-          historyScopeProvider.scope,
-        );
+        final String? periodLabel = hasPeriodScopeTrigger
+            ? formatHistoryPeriodScope(context, historyScopeProvider.scope)
+            : null;
         final typography = FluentTheme.of(context).typography;
         final double trailingRightPadding = showTopRightSearchButton
             ? 60
@@ -572,52 +569,54 @@ class NavigationBarState extends State<NavigationBar> {
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             Expanded(child: siblingsScroller),
-            Padding(
-              padding: EdgeInsets.only(left: 8, right: trailingRightPadding),
-              child: Tooltip(
-                message: S.of(context).historyPeriodScope,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    minHeight: 48,
-                    maxWidth: isFish ? 140 : 200,
-                  ),
-                  child: Semantics(
-                    button: true,
-                    label: '${S.of(context).historyPeriodScope}: $periodLabel',
-                    onTap: () => showHistoryPeriodDialog(context),
-                    excludeSemantics: true,
-                    child: Button(
-                      onPressed: () => showHistoryPeriodDialog(context),
-                      style: ButtonStyle(
-                        padding: WidgetStateProperty.all(
-                          const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 5,
-                          ),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(Symbols.calendar_month, size: 15),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(
-                              periodLabel,
-                              style: typography.caption,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+            if (periodLabel != null)
+              Padding(
+                padding: EdgeInsets.only(left: 8, right: trailingRightPadding),
+                child: Tooltip(
+                  message: S.of(context).historyPeriodScope,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: 48,
+                      maxWidth: isFish ? 140 : 200,
+                    ),
+                    child: Semantics(
+                      button: true,
+                      label:
+                          '${S.of(context).historyPeriodScope}: $periodLabel',
+                      onTap: () => showHistoryPeriodDialog(context),
+                      excludeSemantics: true,
+                      child: Button(
+                        onPressed: () => showHistoryPeriodDialog(context),
+                        style: ButtonStyle(
+                          padding: WidgetStateProperty.all(
+                            const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
                             ),
                           ),
-                          const SizedBox(width: 2),
-                          const Icon(Symbols.keyboard_arrow_down, size: 16),
-                        ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Symbols.calendar_month, size: 15),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                periodLabel,
+                                style: typography.caption,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            const Icon(Symbols.keyboard_arrow_down, size: 16),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
           ],
         );
       },
