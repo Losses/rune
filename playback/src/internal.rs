@@ -3605,9 +3605,10 @@ impl PlayerInternal {
     }
 
     fn send_progress(&mut self) -> Result<()> {
-        let id = self.current_item.clone();
-        let index = id.as_ref().and_then(|_| self.current_playlist_index());
-        let path = self.current_track_path.clone();
+        let index = self
+            .current_item
+            .as_ref()
+            .and_then(|_| self.current_playlist_index());
         let playback_mode = self.playback_mode;
         // A track reports where a seek put it even while its output does not run, so the
         // reports do not take the slider back.
@@ -3621,15 +3622,7 @@ impl PlayerInternal {
         if let Some(hosted) = &self.hosted {
             // The host reports the end of the track, so its position stands for the sink's.
             let buffering = hosted.playing && hosted.buffering;
-            return self.report_progress(ProgressReport {
-                item: id,
-                index,
-                path,
-                position,
-                playback_mode,
-                ready: true,
-                buffering,
-            });
+            return self.report_current_progress(index, position, playback_mode, true, buffering);
         }
 
         if let Some(sink) = &self.sink {
@@ -3637,6 +3630,8 @@ impl PlayerInternal {
             // either started this load or was skipped by the listener, so it must not move the
             // queue again.
             if sink.empty() && self.state != InternalPlaybackState::Loading {
+                let id = self.current_item.clone();
+                let path = self.current_track_path.clone();
                 if self
                     .active_stream_failure
                     .as_ref()
@@ -3713,34 +3708,48 @@ impl PlayerInternal {
                     self.next()?;
                 }
             } else {
-                self.report_progress(ProgressReport {
-                    item: id,
-                    index,
-                    path,
-                    position,
-                    playback_mode,
-                    ready: true,
-                    buffering: false,
-                })?;
+                self.report_current_progress(index, position, playback_mode, true, false)?;
             }
         } else {
             // A track without an output that plays is still ready, where it starts.
             let ready = self.output_stale && self.current_track_index.is_some();
-            self.report_progress(ProgressReport {
-                item: id,
-                index,
-                path,
-                position,
-                playback_mode,
-                ready,
-                buffering: false,
-            })?;
+            self.report_current_progress(index, position, playback_mode, ready, false)?;
         }
 
         Ok(())
     }
 
-    fn report_progress(&mut self, report: ProgressReport) -> Result<()> {
+    fn report_current_progress(
+        &mut self,
+        index: Option<usize>,
+        position: Duration,
+        playback_mode: PlaybackMode,
+        ready: bool,
+        buffering: bool,
+    ) -> Result<()> {
+        if matches!(
+            self.state,
+            InternalPlaybackState::Paused | InternalPlaybackState::Loading
+        ) && self.last_progress.as_ref().is_some_and(|prev| {
+            prev.item == self.current_item
+                && prev.index == index
+                && prev.path == self.current_track_path
+                && prev.position == position
+                && prev.playback_mode == playback_mode
+                && prev.ready == ready
+                && prev.buffering == buffering
+        }) {
+            return Ok(());
+        }
+        let report = ProgressReport {
+            item: self.current_item.clone(),
+            index,
+            path: self.current_track_path.clone(),
+            position,
+            playback_mode,
+            ready,
+            buffering,
+        };
         if self.state == InternalPlaybackState::Playing {
             self.last_progress = None;
             self.event_sender
@@ -3754,13 +3763,6 @@ impl PlayerInternal {
                     buffering: report.buffering,
                 })
                 .with_context(|| "Failed to send Progress event")?;
-            return Ok(());
-        }
-        if matches!(
-            self.state,
-            InternalPlaybackState::Paused | InternalPlaybackState::Loading
-        ) && self.last_progress.as_ref() == Some(&report)
-        {
             return Ok(());
         }
         self.event_sender

@@ -1791,37 +1791,6 @@ fn playback_status_eq(a: &PlaybackStatus, b: &PlaybackStatus) -> bool {
         && a.lib_path == b.lib_path
 }
 
-fn status_matches_cache(
-    prev: &PlaybackStatus,
-    status: &PlayerStatus,
-    cached: &CachedStatusFields,
-    session_id: &str,
-) -> bool {
-    let progress_seconds = status.position.as_secs_f32();
-    let progress_percentage = if cached.duration > 0.0 {
-        progress_seconds / cached.duration as f32
-    } else {
-        0.0
-    };
-    let next_state: crate::messages::PlaybackState = status.state.into();
-    let next_mode: crate::messages::PlaybackMode = status.playback_mode.into();
-    prev.session_id == session_id
-        && prev.state == next_state
-        && prev.progress_seconds == progress_seconds
-        && prev.progress_percentage == progress_percentage
-        && prev.artist == cached.artist
-        && prev.album == cached.album
-        && prev.title == cached.title
-        && prev.duration == cached.duration
-        && prev.index == status.index.map(|i| i as i32)
-        && prev.item == cached.item
-        && prev.item_request == cached.item_request
-        && prev.playback_mode == next_mode
-        && prev.ready == status.ready
-        && prev.cover_art_path == cached.cover_art_path
-        && prev.lib_path == cached.root
-}
-
 fn emit_status_from_cache_if_changed(
     last_emitted: &mut Option<PlaybackStatus>,
     broadcaster: &dyn Broadcaster,
@@ -1831,9 +1800,6 @@ fn emit_status_from_cache_if_changed(
     suppress_progress_broadcast: bool,
 ) -> bool {
     if let Some(prev) = last_emitted.as_mut() {
-        if status_matches_cache(prev, status, cached, session_id) {
-            return false;
-        }
         let metadata_same = prev.session_id == session_id
             && prev.artist == cached.artist
             && prev.album == cached.album
@@ -1844,21 +1810,27 @@ fn emit_status_from_cache_if_changed(
             && prev.cover_art_path == cached.cover_art_path
             && prev.lib_path == cached.root;
         if metadata_same {
-            let next_state: crate::messages::PlaybackState = status.state.into();
-            let next_index = status.index.map(|i| i as i32);
-            let next_mode = status.playback_mode.into();
-            let non_progress_changed = prev.state != next_state
-                || prev.index != next_index
-                || prev.playback_mode != next_mode
-                || prev.ready != status.ready;
             let progress_seconds = status.position.as_secs_f32();
-            prev.state = next_state;
-            prev.progress_seconds = progress_seconds;
-            prev.progress_percentage = if cached.duration > 0.0 {
+            let progress_percentage = if cached.duration > 0.0 {
                 progress_seconds / cached.duration as f32
             } else {
                 0.0
             };
+            let next_state: crate::messages::PlaybackState = status.state.into();
+            let next_index = status.index.map(|i| i as i32);
+            let next_mode: crate::messages::PlaybackMode = status.playback_mode.into();
+            let non_progress_changed = prev.state != next_state
+                || prev.index != next_index
+                || prev.playback_mode != next_mode
+                || prev.ready != status.ready;
+            let progress_changed = prev.progress_seconds != progress_seconds
+                || prev.progress_percentage != progress_percentage;
+            if !non_progress_changed && !progress_changed {
+                return false;
+            }
+            prev.state = next_state;
+            prev.progress_seconds = progress_seconds;
+            prev.progress_percentage = progress_percentage;
             prev.index = next_index;
             prev.playback_mode = next_mode;
             prev.ready = status.ready;

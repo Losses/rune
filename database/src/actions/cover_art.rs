@@ -129,7 +129,7 @@ fn bake_cover_arts_to_temp_dir(
         {
             continue;
         }
-        let path: PathBuf = COVER_TEMP_DIR.clone().join(&digest);
+        let path: PathBuf = COVER_TEMP_DIR.join(&digest);
         let expected_len = cover_art.binary.len() as u64;
 
         let already_baked = fs::metadata(&path)
@@ -281,9 +281,9 @@ pub async fn bake_cover_art_by_media_files(
         .iter()
         .filter_map(|file| file.cover_art_uuid.as_deref())
         .collect();
-    let mut paths = HashMap::new();
-    for ids in ids.into_iter().collect::<Vec<_>>().chunks(64) {
-        let rows: Vec<CoverArtBakeMeta> = media_cover_art::Entity::find()
+    let mut rows: Vec<CoverArtBakeMeta> = Vec::new();
+    for ids in ids.into_iter().collect::<Vec<_>>().chunks(500) {
+        let mut chunk_rows: Vec<CoverArtBakeMeta> = media_cover_art::Entity::find()
             .select_only()
             .columns([
                 media_cover_art::Column::Id,
@@ -297,15 +297,17 @@ pub async fn bake_cover_art_by_media_files(
             .into_model::<CoverArtBakeMeta>()
             .all(main_db)
             .await?;
-        let identity: Vec<_> = rows
-            .iter()
-            .map(|row| (row.id, row.source_uuid.clone()))
-            .collect();
-        let baked = bake_cover_art_by_metadata(fsio, main_db, rows).await?;
-        for (id, uuid) in identity {
-            if let Some(path) = baked.get(&id) {
-                paths.insert(uuid, path.clone());
-            }
+        rows.append(&mut chunk_rows);
+    }
+    let identity: Vec<_> = rows
+        .iter()
+        .map(|row| (row.id, row.source_uuid.clone()))
+        .collect();
+    let baked = bake_cover_art_by_metadata(fsio, main_db, rows).await?;
+    let mut paths = HashMap::new();
+    for (id, uuid) in identity {
+        if let Some(path) = baked.get(&id) {
+            paths.insert(uuid, path.clone());
         }
     }
     Ok(files
@@ -811,23 +813,19 @@ pub async fn get_cover_art_id_by_track_id(
     main_db: &DatabaseConnection,
     file_id: i32,
 ) -> Result<Option<i32>> {
-    let file: Option<media_files::Model> = media_files::Entity::find_by_id(file_id)
+    use sea_orm::{JoinType, RelationTrait};
+
+    Ok(media_cover_art::Entity::find()
+        .select_only()
+        .column(media_cover_art::Column::Id)
+        .join(
+            JoinType::InnerJoin,
+            media_files::Relation::MediaCoverArt.def().rev(),
+        )
+        .filter(media_files::Column::Id.eq(file_id))
+        .into_tuple::<i32>()
         .one(main_db)
-        .await?;
-
-    if let Some(file) = file
-        && let Some(artwork) = file.cover_art_uuid
-    {
-        return Ok(media_cover_art::Entity::find()
-            .select_only()
-            .column(media_cover_art::Column::Id)
-            .filter(media_cover_art::Column::SourceUuid.eq(artwork))
-            .into_tuple::<i32>()
-            .one(main_db)
-            .await?);
-    }
-
-    Ok(None)
+        .await?)
 }
 
 pub async fn get_cover_art_by_id(main_db: &DatabaseConnection, id: i32) -> Result<Option<Vec<u8>>> {

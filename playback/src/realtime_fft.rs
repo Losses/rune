@@ -322,9 +322,6 @@ impl<S: Source> Iterator for FftTapSource<S> {
             self.flush();
             return None;
         };
-        if self.remaining_in_span.is_some() {
-            self.refresh_span();
-        }
         let channels = self.channels;
         if !self.tap.is_enabled() || usize::from(channels) > CHUNK_SAMPLES {
             if self.active {
@@ -334,6 +331,10 @@ impl<S: Source> Iterator for FftTapSource<S> {
             self.advance_position(channels);
             return Some(sample);
         }
+        if self.remaining_in_span.is_some() {
+            self.refresh_span();
+        }
+        let channels = self.channels;
 
         let sample_rate = self.sample_rate;
         if self.active

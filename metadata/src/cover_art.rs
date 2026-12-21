@@ -147,7 +147,7 @@ fn is_flutter_safe_encoded(bytes: &[u8]) -> bool {
 fn normalize_decoded_cover(img: &DynamicImage, original: Vec<u8>) -> Result<Vec<u8>> {
     let (width, height) = img.dimensions();
     let needs_resize = width > MAX_COVER_ART_DIMENSION || height > MAX_COVER_ART_DIMENSION;
-    let must_reencode = !is_flutter_safe_encoded(&original);
+    let must_reencode = needs_resize || !is_flutter_safe_encoded(&original);
     if !needs_resize && !must_reencode && original.len() <= COVER_ART_REENCODE_BYTES {
         return Ok(original);
     }
@@ -409,7 +409,8 @@ pub fn find_external_cover_in_directory(fsio: &FsIo, directory: &Path) -> Result
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let mut files = Vec::new();
+        let mut files: HashMap<String, PathBuf> = HashMap::new();
+        let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));
         for entry in read_dir {
             let entry = entry?;
             let is_dir = match entry.file_type() {
@@ -424,18 +425,21 @@ pub fn find_external_cover_in_directory(fsio: &FsIo, directory: &Path) -> Result
                 continue;
             }
             if let Some(name) = entry.file_name().to_str() {
-                files.push((name.to_owned(), entry.path()));
+                let key = if case_insensitive {
+                    name.to_ascii_lowercase()
+                } else {
+                    name.to_owned()
+                };
+                files.entry(key).or_insert_with(|| entry.path());
             }
         }
-        let matches = |name: &str, expected: &str| {
-            if cfg!(any(target_os = "windows", target_os = "macos")) {
-                name.eq_ignore_ascii_case(expected)
-            } else {
-                name == expected
-            }
-        };
         for expected in EXTERNAL_COVER_NAMES {
-            if let Some((_, path)) = files.iter().find(|(name, _)| matches(name, expected)) {
+            if case_insensitive {
+                let key = expected.to_ascii_lowercase();
+                if let Some(path) = files.get(&key) {
+                    return Ok(Some(path.clone()));
+                }
+            } else if let Some(path) = files.get(*expected) {
                 return Ok(Some(path.clone()));
             }
         }

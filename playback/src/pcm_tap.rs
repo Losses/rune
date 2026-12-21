@@ -336,14 +336,22 @@ impl PcmTap {
             }
             let (first, second) = chunk.as_mut_slices();
             let (head, tail) = samples.split_at(first.len());
-            for (slot, &sample) in first.iter_mut().zip(head) {
-                slot.write(sample);
+            // SAFETY: `head` and `tail` have the same lengths as `first` and `second`, do not
+            // overlap the ring buffer, and every slot of both slices is initialized before
+            // `commit_all()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    head.as_ptr(),
+                    first.as_mut_ptr().cast::<f32>(),
+                    head.len(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    tail.as_ptr(),
+                    second.as_mut_ptr().cast::<f32>(),
+                    tail.len(),
+                );
+                chunk.commit_all();
             }
-            for (slot, &sample) in second.iter_mut().zip(tail) {
-                slot.write(sample);
-            }
-            // SAFETY: every slot of both slices was initialised above.
-            unsafe { chunk.commit_all() };
         }
     }
 }
@@ -438,9 +446,6 @@ impl<S: Source> Iterator for PcmTapSource<S> {
             self.flush();
             return None;
         };
-        if self.remaining_in_span.is_some() {
-            self.refresh_span();
-        }
         let channels = self.channels;
         if !self.tap.is_enabled() || usize::from(channels) > BATCH {
             if self.active {
@@ -450,6 +455,10 @@ impl<S: Source> Iterator for PcmTapSource<S> {
             self.advance_position(channels);
             return Some(sample);
         }
+        if self.remaining_in_span.is_some() {
+            self.refresh_span();
+        }
+        let channels = self.channels;
         if self.active || self.position == 0 {
             self.active = true;
             self.staged[self.len] = sample;

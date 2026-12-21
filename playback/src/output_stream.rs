@@ -269,139 +269,150 @@ impl CpalDeviceExt for cpal::Device {
         let (mixer_tx, mut mixer_rx) = mixer::mixer(channels, sample_rate);
         let config = stream_config(&format);
 
+        const SCRATCH_SAMPLES: usize = 256;
+
+        fn fill_converted<T, R>(
+            mixer_rx: &mut R,
+            data: &mut [T],
+            scratch: &mut [f32; SCRATCH_SAMPLES],
+            silence: T,
+        ) where
+            T: Sample + Copy + rodio::cpal::FromSample<f32>,
+            R: Iterator<Item = f32>,
+        {
+            for chunk in data.chunks_mut(SCRATCH_SAMPLES) {
+                let mut n = 0;
+                for slot in scratch.iter_mut().take(chunk.len()) {
+                    if let Some(sample) = mixer_rx.next() {
+                        *slot = sample;
+                        n += 1;
+                    } else {
+                        break;
+                    }
+                }
+                for (dst, &src) in chunk[..n].iter_mut().zip(&scratch[..n]) {
+                    *dst = Sample::from_sample(src);
+                }
+                for dst in &mut chunk[n..] {
+                    *dst = silence;
+                }
+            }
+        }
+
         match format.sample_format() {
             cpal::SampleFormat::F32 => self.build_output_stream::<f32, _, _>(
                 config,
                 move |data, _| {
-                    data.iter_mut()
-                        .for_each(|d| *d = mixer_rx.next().unwrap_or(0f32))
+                    for dst in data.iter_mut() {
+                        *dst = mixer_rx.next().unwrap_or(0f32);
+                    }
                 },
                 error_callback,
                 None,
             ),
-            cpal::SampleFormat::F64 => self.build_output_stream::<f64, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut()
-                        .for_each(|d| *d = mixer_rx.next().map(Sample::from_sample).unwrap_or(0f64))
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::I8 => self.build_output_stream::<i8, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut()
-                        .for_each(|d| *d = mixer_rx.next().map(Sample::from_sample).unwrap_or(0i8))
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::I16 => self.build_output_stream::<i16, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut()
-                        .for_each(|d| *d = mixer_rx.next().map(Sample::from_sample).unwrap_or(0i16))
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::I24 => self.build_output_stream::<cpal::I24, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut().for_each(|d| {
-                        *d = mixer_rx
-                            .next()
-                            .map(Sample::from_sample)
-                            .unwrap_or(cpal::I24::EQUILIBRIUM)
-                    })
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::I32 => self.build_output_stream::<i32, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut()
-                        .for_each(|d| *d = mixer_rx.next().map(Sample::from_sample).unwrap_or(0i32))
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::I64 => self.build_output_stream::<i64, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut()
-                        .for_each(|d| *d = mixer_rx.next().map(Sample::from_sample).unwrap_or(0i64))
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::U8 => self.build_output_stream::<u8, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut().for_each(|d| {
-                        *d = mixer_rx
-                            .next()
-                            .map(Sample::from_sample)
-                            .unwrap_or(u8::MAX / 2)
-                    })
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::U16 => self.build_output_stream::<u16, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut().for_each(|d| {
-                        *d = mixer_rx
-                            .next()
-                            .map(Sample::from_sample)
-                            .unwrap_or(u16::MAX / 2)
-                    })
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::U24 => self.build_output_stream::<cpal::U24, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut().for_each(|d| {
-                        *d = mixer_rx
-                            .next()
-                            .map(Sample::from_sample)
-                            .unwrap_or(cpal::U24::EQUILIBRIUM)
-                    })
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::U32 => self.build_output_stream::<u32, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut().for_each(|d| {
-                        *d = mixer_rx
-                            .next()
-                            .map(Sample::from_sample)
-                            .unwrap_or(u32::MAX / 2)
-                    })
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::U64 => self.build_output_stream::<u64, _, _>(
-                config,
-                move |data, _| {
-                    data.iter_mut().for_each(|d| {
-                        *d = mixer_rx
-                            .next()
-                            .map(Sample::from_sample)
-                            .unwrap_or(u64::MAX / 2)
-                    })
-                },
-                error_callback,
-                None,
-            ),
+            cpal::SampleFormat::F64 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<f64, _, _>(
+                    config,
+                    move |data, _| fill_converted(&mut mixer_rx, data, &mut scratch, 0f64),
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::I8 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<i8, _, _>(
+                    config,
+                    move |data, _| fill_converted(&mut mixer_rx, data, &mut scratch, 0i8),
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::I16 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<i16, _, _>(
+                    config,
+                    move |data, _| fill_converted(&mut mixer_rx, data, &mut scratch, 0i16),
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::I24 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<cpal::I24, _, _>(
+                    config,
+                    move |data, _| {
+                        fill_converted(&mut mixer_rx, data, &mut scratch, cpal::I24::EQUILIBRIUM)
+                    },
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::I32 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<i32, _, _>(
+                    config,
+                    move |data, _| fill_converted(&mut mixer_rx, data, &mut scratch, 0i32),
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::I64 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<i64, _, _>(
+                    config,
+                    move |data, _| fill_converted(&mut mixer_rx, data, &mut scratch, 0i64),
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::U8 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<u8, _, _>(
+                    config,
+                    move |data, _| fill_converted(&mut mixer_rx, data, &mut scratch, u8::MAX / 2),
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::U16 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<u16, _, _>(
+                    config,
+                    move |data, _| fill_converted(&mut mixer_rx, data, &mut scratch, u16::MAX / 2),
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::U24 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<cpal::U24, _, _>(
+                    config,
+                    move |data, _| {
+                        fill_converted(&mut mixer_rx, data, &mut scratch, cpal::U24::EQUILIBRIUM)
+                    },
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::U32 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<u32, _, _>(
+                    config,
+                    move |data, _| fill_converted(&mut mixer_rx, data, &mut scratch, u32::MAX / 2),
+                    error_callback,
+                    None,
+                )
+            }
+            cpal::SampleFormat::U64 => {
+                let mut scratch = [0f32; SCRATCH_SAMPLES];
+                self.build_output_stream::<u64, _, _>(
+                    config,
+                    move |data, _| fill_converted(&mut mixer_rx, data, &mut scratch, u64::MAX / 2),
+                    error_callback,
+                    None,
+                )
+            }
             _ => return Err(cpal::ErrorKind::UnsupportedConfig.into()),
         }
         .map(|stream| (Arc::new(mixer_tx), stream))
@@ -409,19 +420,20 @@ impl CpalDeviceExt for cpal::Device {
 }
 
 /// The config an output stream is built with: `format`, with a buffer of about 100 ms on Linux
-/// and Android.
+/// and 200 ms on Android.
 ///
 /// cpal 0.15 asked ALSA for 100 ms. cpal 0.18 leaves the size to the device and makes the buffer
 /// two of its periods: 32 ms through the PulseAudio plugin, where a stall of the stream's worker
 /// of 50 ms, such as a slow read of the track, was heard as a gap. A fixed size is the size of a
-/// period, and the buffer two of them, so this asks for periods of 50 ms, within the range the
-/// device reports. rodio 0.23 asks for the same periods for its own outputs. On the other
-/// platforms cpal's default did not change this way.
+/// period, and the buffer two of them, so this asks for periods of 50 ms on Linux and 100 ms on
+/// Android, within the range the device reports. rodio 0.23 asks for the same periods for its
+/// own outputs on Linux. On the other platforms cpal's default did not change this way.
 fn stream_config(format: &SupportedStreamConfig) -> cpal::StreamConfig {
     let buffer_size = match *format.buffer_size() {
-        cpal::SupportedBufferSize::Range { min, max }
-            if cfg!(any(target_os = "linux", target_os = "android")) =>
-        {
+        cpal::SupportedBufferSize::Range { min, max } if cfg!(target_os = "android") => {
+            cpal::BufferSize::Fixed((format.sample_rate() / 10).clamp(min, max))
+        }
+        cpal::SupportedBufferSize::Range { min, max } if cfg!(target_os = "linux") => {
             cpal::BufferSize::Fixed((format.sample_rate() / 20).clamp(min, max))
         }
         _ => cpal::BufferSize::Default,

@@ -18,7 +18,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 const SPAN_RING_CAPACITY: usize = 64;
 const MIN_BUFFER_SAMPLES: usize = 32_768;
 const MAX_BUFFER_SAMPLES: usize = 262_144;
-const UNPARK_CHECK_INTERVAL: usize = 256;
+const UNPARK_CHECK_INTERVAL: usize = 2048;
 const SMALL_BUFFER_UNPARK_THRESHOLD: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,8 +179,7 @@ impl BufferedDecoderSource {
     fn maybe_unpark_decoder(&mut self, force: bool) {
         let should_check = force
             || self.capacity <= SMALL_BUFFER_UNPARK_THRESHOLD
-            || self.samples_since_unpark_check >= UNPARK_CHECK_INTERVAL
-            || self.samples_rx.slots() == 0;
+            || self.samples_since_unpark_check >= UNPARK_CHECK_INTERVAL;
         if !should_check {
             return;
         }
@@ -417,7 +416,9 @@ impl Iterator for BufferedDecoderSource {
                 self.consumed_samples += 1;
                 self.samples_since_unpark_check += 1;
                 self.maybe_unpark_decoder(false);
-                self.sync_spans();
+                if self.next_span.is_some() || self.samples_since_unpark_check == 0 {
+                    self.sync_spans();
+                }
                 Some(sample)
             }
             Err(_) => {

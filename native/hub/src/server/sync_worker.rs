@@ -364,10 +364,15 @@ impl SyncTokenStore {
 
     fn get(&self, fingerprint: &str, base: &str) -> Option<String> {
         let mut tokens = self.tokens.lock().ok()?;
-        tokens.retain(|_, token| token.obtained_at.elapsed() < TOKEN_TTL);
-        let token = tokens.get(&(fingerprint.to_owned(), base.to_owned()))?;
-        (token.obtained_at.elapsed() < TOKEN_TTL.saturating_sub(TOKEN_SAFETY_MARGIN))
-            .then(|| token.value.clone())
+        let key = (fingerprint.to_owned(), base.to_owned());
+        let elapsed = tokens.get(&key)?.obtained_at.elapsed();
+        if elapsed >= TOKEN_TTL {
+            tokens.remove(&key);
+            return None;
+        }
+        (elapsed < TOKEN_TTL.saturating_sub(TOKEN_SAFETY_MARGIN))
+            .then(|| tokens.get(&key).map(|token| token.value.clone()))
+            .flatten()
     }
 
     fn insert(&self, fingerprint: &str, base: &str, value: String) {

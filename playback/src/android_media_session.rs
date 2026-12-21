@@ -44,6 +44,7 @@
 //! service under it, so writes reach the service in the order they were decided: the service
 //! posts each one to the main thread, which runs them in order.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -120,12 +121,12 @@ enum Resume {
 /// One write: all that the session shows, and whether the service runs.
 #[derive(Debug)]
 struct Info {
-    title: Option<String>,
-    artist: Option<String>,
-    album: Option<String>,
+    title: Option<Arc<str>>,
+    artist: Option<Arc<str>>,
+    album: Option<Arc<str>>,
     duration: Option<Duration>,
     /// The cover, as a path to an image file.
-    artwork: Option<String>,
+    artwork: Option<Arc<str>>,
     state: State,
     service: Service,
     focus: Focus,
@@ -140,11 +141,11 @@ type Outcome = (Option<MediaControlEvent>, Option<Info>);
 /// What the session shows and what audio focus asks of the player, from which every write is
 /// made.
 struct Session {
-    title: Option<String>,
-    artist: Option<String>,
-    album: Option<String>,
+    title: Option<Arc<str>>,
+    artist: Option<Arc<str>>,
+    album: Option<Arc<str>>,
     duration: Option<Duration>,
-    artwork: Option<String>,
+    artwork: Option<Arc<str>>,
     playback: ShownPlayback,
     state: State,
     resume: Resume,
@@ -209,11 +210,11 @@ impl Session {
     /// A new item, which is always written. `cover_url` is a plain path to an image file on
     /// Android.
     fn set_metadata(&mut self, metadata: &MediaMetadata<'_>, now: Instant) -> Info {
-        self.title = metadata.title.map(str::to_owned);
-        self.artist = metadata.artist.map(str::to_owned);
-        self.album = metadata.album.map(str::to_owned);
+        self.title = metadata.title.map(Arc::from);
+        self.artist = metadata.artist.map(Arc::from);
+        self.album = metadata.album.map(Arc::from);
         self.duration = metadata.duration;
-        self.artwork = metadata.cover_url.map(str::to_owned);
+        self.artwork = metadata.cover_url.map(Arc::from);
         self.playback.new_item(now);
         self.info(now)
     }
@@ -342,7 +343,8 @@ mod android {
     use std::time::{Duration, Instant};
 
     use jni::errors::{Error as JniError, Result as JniResult};
-    use jni::objects::{GlobalRef, JClass, JObject, JValue};
+    use jni::objects::{GlobalRef, JClass, JObject, JStaticMethodID, JValue};
+    use jni::signature::{Primitive, ReturnType};
     use jni::sys::{jint, jlong};
     use jni::{JNIEnv, JavaVM};
     use log::{debug, error};
@@ -534,10 +536,12 @@ mod android {
         }
     }
 
-    /// The JVM and the service's class, found the first time a write needs them.
+    /// The JVM, the service's class, and its `update` method ID, found the first time a write
+    /// needs them.
     struct Java {
         vm: JavaVM,
         class: GlobalRef,
+        update_method: JStaticMethodID,
     }
 
     fn java() -> Option<&'static Java> {
@@ -559,11 +563,17 @@ mod android {
         let mut env = vm.attach_current_thread_permanently()?;
         // The app's class loader, which `JNI_OnLoad` keeps, finds the app's classes from any
         // thread. This thread stays attached, so the local reference it returns is this frame's.
-        let class = env.with_local_frame(4, |env| {
+        let (class, update_method) = env.with_local_frame(4, |env| {
             let class = ndk_saf::find_class(SERVICE_CLASS)?;
-            env.new_global_ref(class)
+            let update_method = env.get_static_method_id(&class, UPDATE.0, UPDATE.1)?;
+            let class = env.new_global_ref(class)?;
+            Ok((class, update_method))
         })?;
-        Ok(Java { vm, class })
+        Ok(Java {
+            vm,
+            class,
+            update_method,
+        })
     }
 
     /// `PlaybackService.update`, which hands `info` to the main thread. The calling thread stays
@@ -586,24 +596,28 @@ mod android {
             let album = string(env, info.album.as_deref())?;
             let artwork = string(env, info.artwork.as_deref())?;
             let class: &JClass = java.class.as_obj().into();
-            env.call_static_method(
-                class,
-                UPDATE.0,
-                UPDATE.1,
-                &[
-                    JValue::Object(context.as_obj()),
-                    JValue::Object(&title),
-                    JValue::Object(&artist),
-                    JValue::Object(&album),
-                    JValue::Long(millis(info.duration)),
-                    JValue::Object(&artwork),
-                    JValue::Int(info.state as jint),
-                    JValue::Int(info.service as jint),
-                    JValue::Long(millis(Some(info.elapsed))),
-                    JValue::Float(info.rate as f32),
-                    JValue::Int(info.focus as jint),
-                ],
-            )?;
+            // SAFETY: `update_method` was resolved from `java.class` with signature `UPDATE.1`,
+            // which matches the argument types and `void` return type passed below.
+            unsafe {
+                env.call_static_method_unchecked(
+                    class,
+                    java.update_method,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[
+                        JValue::Object(context.as_obj()).as_jni(),
+                        JValue::Object(&title).as_jni(),
+                        JValue::Object(&artist).as_jni(),
+                        JValue::Object(&album).as_jni(),
+                        JValue::Long(millis(info.duration)).as_jni(),
+                        JValue::Object(&artwork).as_jni(),
+                        JValue::Int(info.state as jint).as_jni(),
+                        JValue::Int(info.service as jint).as_jni(),
+                        JValue::Long(millis(Some(info.elapsed))).as_jni(),
+                        JValue::Float(info.rate as f32).as_jni(),
+                        JValue::Int(info.focus as jint).as_jni(),
+                    ],
+                )?;
+            }
             Ok(())
         });
         if env.exception_check().unwrap_or(false) {

@@ -84,6 +84,54 @@ struct StoredQueueEntry {
     origin: Option<StoredPlaybackOrigin>,
 }
 
+impl StoredItem {
+    fn matches_item(&self, item: &PlayingItem) -> bool {
+        match (self, item) {
+            (
+                Self::LibraryTrack {
+                    library_id: a_lib,
+                    track: a_track,
+                },
+                PlayingItem::LibraryTrack {
+                    library_id: b_lib,
+                    track: b_track,
+                },
+            ) => a_lib == b_lib && a_track == b_track,
+            (Self::IndependentFile { path: a }, PlayingItem::IndependentFile(b)) => a == b,
+            (
+                Self::Online {
+                    url: a_url,
+                    library: a_lib,
+                },
+                PlayingItem::Online(b_url, b_lib),
+            ) => {
+                a_url == b_url
+                    && match (a_lib.as_ref(), b_lib.as_ref()) {
+                        (None, None) => true,
+                        (Some((a_host, a_fp, a_id)), Some(b)) => {
+                            a_host == &b.host && a_fp == &b.fingerprint && a_id == &b.id
+                        }
+                        _ => false,
+                    }
+            }
+            (Self::Unknown, PlayingItem::Unknown) => true,
+            _ => false,
+        }
+    }
+}
+
+impl StoredQueueEntry {
+    fn matches_entry(&self, entry: &QueueEntry) -> bool {
+        self.block == entry.block.map(|b| b.0)
+            && self.item.matches_item(&entry.item)
+            && match (self.origin.as_ref(), entry.origin.as_ref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.context == b.context && a.entity_uuid == b.entity_uuid,
+                _ => false,
+            }
+    }
+}
+
 impl From<QueueEntry> for StoredQueueEntry {
     fn from(entry: QueueEntry) -> Self {
         Self {
@@ -148,9 +196,10 @@ impl SessionCursor {
         fs::create_dir_all(dir).context("Create session directory")?;
         let target = cursor_path(session_path);
         let temporary = session_path.with_extension("cursor.json.tmp");
-        let mut file = File::create(&temporary).context("Create temporary session cursor")?;
-        file.write_all(&serde_json::to_vec(self)?)
-            .context("Write session cursor")?;
+        let file = File::create(&temporary).context("Create temporary session cursor")?;
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut writer, self).context("Write session cursor")?;
+        writer.flush().context("Flush session cursor")?;
         fs::rename(&temporary, &target).context("Publish session cursor")?;
         Ok(())
     }
@@ -383,10 +432,14 @@ impl SessionState {
         self.update_queue(&status.playlist);
     }
     pub fn update_queue(&mut self, entries: &[QueueEntry]) {
-        let new_queue: Vec<StoredQueueEntry> = entries.iter().cloned().map(Into::into).collect();
-        let queue_changed = self.queue != new_queue;
+        let queue_changed = self.queue.len() != entries.len()
+            || self
+                .queue
+                .iter()
+                .zip(entries)
+                .any(|(stored, entry)| !stored.matches_entry(entry));
         if queue_changed {
-            self.queue = new_queue;
+            self.queue = entries.iter().cloned().map(Into::into).collect();
         }
         let live_blocks = entries
             .iter()
@@ -441,9 +494,14 @@ impl SessionState {
         let dir = path.parent().context("Session store has no directory")?;
         fs::create_dir_all(dir).context("Create session directory")?;
         let temporary = path.with_extension("json.tmp");
-        let mut file = File::create(&temporary).context("Create temporary session store")?;
-        file.write_all(&serde_json::to_vec(self)?)
-            .context("Write session store")?;
+        let file = File::create(&temporary).context("Create temporary session store")?;
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut writer, self).context("Write session store")?;
+        writer.flush().context("Flush session store")?;
+        let file = writer
+            .into_inner()
+            .map_err(|err| err.into_error())
+            .context("Finalize session store writer")?;
         file.sync_all().context("Sync session store")?;
         fs::rename(&temporary, path).context("Publish session store")?;
         match fs::remove_file(cursor_path(path)) {
