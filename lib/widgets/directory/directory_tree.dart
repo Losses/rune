@@ -1,7 +1,8 @@
-import '../../utils/l10n.dart';
-import '../../utils/api/request_failure.dart';
+import 'package:flutter/foundation.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../utils/l10n.dart';
+import '../../utils/api/request_failure.dart';
 import '../../widgets/directory/utils/convertion.dart';
 import '../../bindings/bindings.dart';
 
@@ -34,6 +35,9 @@ class DirectoryTree extends StatefulWidget {
 class _DirectoryTreeState extends State<DirectoryTree> {
   late final DirectoryTreeController _controller;
   Future<TreeViewItem> directoryTree = fetchAndConvertDirectoryTree();
+  TreeViewItem? _cachedSource;
+  TreeViewItem? _cachedRoot;
+  Set<String>? _lastAppliedSelection;
 
   @override
   void initState() {
@@ -47,6 +51,28 @@ class _DirectoryTreeState extends State<DirectoryTree> {
       _controller.dispose();
     }
     super.dispose();
+  }
+
+  TreeViewItem _rootFor(TreeViewItem sourceData, Set<String>? value) {
+    var rebuilt = false;
+    if (!identical(_cachedSource, sourceData) || _cachedRoot == null) {
+      _cachedSource = sourceData;
+      _cachedRoot = TreeViewItem(
+        content: const Text('/'),
+        value: '/',
+        expanded: true,
+        children: sourceData.children,
+      );
+      rebuilt = true;
+    }
+
+    if (value != null &&
+        (rebuilt || !setEquals(_lastAppliedSelection, value))) {
+      updateTreeViewSelection(_cachedRoot!, value);
+      _lastAppliedSelection = Set<String>.from(value);
+    }
+
+    return _cachedRoot!;
   }
 
   @override
@@ -63,18 +89,7 @@ class _DirectoryTreeState extends State<DirectoryTree> {
         } else if (!snapshot.hasData) {
           return const Center(child: Text('No data available'));
         } else {
-          final root = TreeViewItem(
-            content: const Text('/'),
-            value: '/',
-            expanded: true,
-            children: snapshot.data!.children,
-          );
-
-          final value = _controller.value;
-
-          if (value != null) {
-            updateTreeViewSelection(root, value);
-          }
+          final root = _rootFor(snapshot.data!, _controller.value);
 
           return TreeView(
             selectionMode: TreeViewSelectionMode.multiple,
@@ -93,9 +108,11 @@ class _DirectoryTreeState extends State<DirectoryTree> {
               }
             },
             onSelectionChanged: (selectedItems) async {
-              _controller.value = Set.from(
-                selectedItems.map((x) => x.value as String).toList(),
+              final nextSelection = Set<String>.from(
+                selectedItems.map((x) => x.value as String),
               );
+              _lastAppliedSelection = nextSelection;
+              _controller.value = nextSelection;
 
               if (widget.onSelectionChanged != null) {
                 final Iterable<String> items = selectedItems.map(

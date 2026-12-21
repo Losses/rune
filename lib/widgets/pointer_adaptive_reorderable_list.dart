@@ -128,3 +128,56 @@ class PointerAdaptiveReorderableList extends StatelessWidget {
     );
   }
 }
+
+/// A virtualized sliver reorderable list built on Flutter's widget-layer
+/// [SliverReorderableList] with pointer-adaptive drag triggers.
+///
+/// Designed for use inside a [CustomScrollView] so only visible items are
+/// built while preserving the same [PointerAdaptiveReorderableDragStartListener]
+/// behavior and [SliverReorderableList.onReorderItem] index semantics.
+class SliverPointerAdaptiveReorderableList extends StatelessWidget {
+  const SliverPointerAdaptiveReorderableList({
+    super.key,
+    required this.itemCount,
+    required this.itemBuilder,
+    required this.onReorder,
+    this.proxyDecorator,
+  });
+
+  /// The number of items in the list.
+  final int itemCount;
+
+  /// Builds the keyed widget for each visible index.
+  final IndexedWidgetBuilder itemBuilder;
+
+  /// Called when an item is dropped at a new position.
+  ///
+  /// Both `oldIndex` and `newIndex` follow
+  /// [SliverReorderableList.onReorderItem] semantics (`newIndex` is already
+  /// adjusted for removing `oldIndex`).
+  final ReorderCallback onReorder;
+
+  /// Optional decorator for the dragged item proxy.
+  final ReorderItemProxyDecorator? proxyDecorator;
+
+  @override
+  Widget build(BuildContext context) {
+    return SliverReorderableList(
+      itemCount: itemCount,
+      onReorderItem: onReorder,
+      proxyDecorator: proxyDecorator,
+      itemBuilder: (context, index) {
+        final child = itemBuilder(context, index);
+        assert(
+          child.key != null,
+          'All items of SliverPointerAdaptiveReorderableList must have a key.',
+        );
+        return PointerAdaptiveReorderableDragStartListener(
+          key: child.key,
+          index: index,
+          child: child,
+        );
+      },
+    );
+  }
+}

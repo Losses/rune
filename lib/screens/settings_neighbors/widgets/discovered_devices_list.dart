@@ -25,12 +25,14 @@ class DiscoveredDevicesList extends StatefulWidget {
   State<DiscoveredDevicesList> createState() => _DiscoveredDevicesListState();
 }
 
-class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
+class _DiscoveredDevicesListState extends State<DiscoveredDevicesList>
+    with WidgetsBindingObserver {
   String? _selectedFingerprint;
   List<DiscoveredDeviceMessage> _devices = [];
   Timer? _pollingTimer;
   bool _discoveryStarted = false;
   bool _isActive = true;
+  bool _appInForeground = true;
   StreamSubscription<RustSignalPack<GetDiscoveredDeviceResponse>>?
   _subscription;
 
@@ -42,8 +44,31 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
       _devices = initial;
       return;
     }
+    WidgetsBinding.instance.addObserver(this);
     _startListening();
     _startDiscovery();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (widget.initialDevices != null) return;
+    switch (state) {
+      case AppLifecycleState.resumed:
+        if (_appInForeground) return;
+        _appInForeground = true;
+        if (_isActive) {
+          _startPolling();
+          _fetchDevices();
+        }
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _appInForeground = false;
+        _pollingTimer?.cancel();
+        _pollingTimer = null;
+      case AppLifecycleState.inactive:
+        break;
+    }
   }
 
   @override
@@ -55,10 +80,10 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
     final nextActive = routeActive && tickerEnabled;
     if (_isActive == nextActive) return;
     _isActive = nextActive;
-    if (_isActive) {
+    if (_isActive && _appInForeground) {
       _startPolling();
       _fetchDevices();
-    } else {
+    } else if (!_isActive) {
       _pollingTimer?.cancel();
       _pollingTimer = null;
     }
@@ -105,6 +130,7 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
     _pollingTimer = null;
 
     if (widget.initialDevices == null) {
+      WidgetsBinding.instance.removeObserver(this);
       final stopRequest = StopListeningRequest();
       stopRequest.sendSignalToRust();
       _subscription?.cancel();

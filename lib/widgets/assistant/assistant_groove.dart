@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/widgets.dart';
+
 import '../../bindings/bindings.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/character.dart';
@@ -73,7 +75,7 @@ class GroovePicker {
 /// it starts and stops the engine, and the groove starts it at the character
 /// clock's own 20 ticks a second only when no surface is around, stopping it
 /// again on dispose only if it still owns it.
-class AssistantGroove {
+class AssistantGroove with WidgetsBindingObserver {
   final Character _character;
   final Future<VisualizerStatusResponse> Function() _readStatus;
   final void Function(int fps) _startEngine;
@@ -81,6 +83,7 @@ class AssistantGroove {
   final int Function() _activeSurfaces;
   final void Function(bool visible) _onVisibilityChanged;
   final Duration _pollEvery;
+  final Duration _maxPollEvery;
 
   final GroovePicker _picker = GroovePicker();
   StreamSubscription<VisualizerFrameSignal>? _frames;
@@ -92,7 +95,12 @@ class AssistantGroove {
   bool _queuing = false;
   bool _startedEngine = false;
   bool _visible = false;
+  bool _appPaused = false;
+  bool _observerRegistered = false;
   bool _disposed = false;
+  bool? _lastEngineRunning;
+  int _unchangedPolls = 0;
+  late Duration _currentPollInterval;
 
   /// Start watching the music for [character]. The injected readers and
   /// streams stand in for rinf's in tests.
@@ -107,6 +115,7 @@ class AssistantGroove {
     int Function()? activeSurfaces,
     void Function(bool visible)? onVisibilityChanged,
     Duration pollEvery = const Duration(milliseconds: 500),
+    Duration maxPollEvery = const Duration(seconds: 2),
   }) : _character = character,
        _readStatus = readStatus ?? _fetchStatus,
        _startEngine =
@@ -117,7 +126,15 @@ class AssistantGroove {
        _activeSurfaces = activeSurfaces ?? (() => VisualizerSurface.active),
        _onVisibilityChanged =
            onVisibilityChanged ?? _defaultVisibilityChanged,
-       _pollEvery = pollEvery {
+       _pollEvery = pollEvery,
+       _maxPollEvery = maxPollEvery >= pollEvery ? maxPollEvery : pollEvery {
+    _currentPollInterval = _pollEvery;
+    try {
+      WidgetsBinding.instance.addObserver(this);
+      _observerRegistered = true;
+    } on Object {
+      // Pure unit tests may run without a Flutter binding initialized.
+    }
     _setVisible(true);
     _frames = (frames ?? VisualizerFrameSignal.rustSignalStream.map(
       (signal) => signal.message,
@@ -132,10 +149,15 @@ class AssistantGroove {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    if (_observerRegistered) {
+      _observerRegistered = false;
+      WidgetsBinding.instance.removeObserver(this);
+    }
     _frames?.cancel();
     _events?.cancel();
     _characterFrames?.cancel();
     _statusTimer?.cancel();
+    _statusTimer = null;
     _setVisible(false);
     if (_startedEngine && _activeSurfaces() == 0) {
       _stopEngine();
@@ -143,18 +165,58 @@ class AssistantGroove {
     _startedEngine = false;
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_disposed) return;
+    switch (state) {
+      case AppLifecycleState.resumed:
+        if (!_appPaused) return;
+        _appPaused = false;
+        _resetPollBackoff();
+        _syncStatusTimer();
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _appPaused = true;
+        _syncStatusTimer();
+      case AppLifecycleState.inactive:
+        break;
+    }
+  }
+
+  void _resetPollBackoff() {
+    _unchangedPolls = 0;
+    _currentPollInterval = _pollEvery;
+  }
+
+  void _scheduleNextPoll() {
+    _statusTimer?.cancel();
+    _statusTimer = null;
+    if (_disposed || !_visible || _appPaused) return;
+    _statusTimer = Timer(_currentPollInterval, () {
+      _statusTimer = null;
+      unawaited(_pollStatus());
+    });
+  }
+
   void _syncStatusTimer() {
-    if (_disposed || !_visible) {
+    if (_disposed || !_visible || _appPaused) {
       _statusTimer?.cancel();
       _statusTimer = null;
       return;
     }
-    _statusTimer ??= Timer.periodic(_pollEvery, (_) => _pollStatus());
+    _statusTimer ??= Timer(_currentPollInterval, () {
+      _statusTimer = null;
+      unawaited(_pollStatus());
+    });
   }
 
   void _setVisible(bool visible) {
     if (_visible == visible) return;
     _visible = visible;
+    if (visible) {
+      _resetPollBackoff();
+    }
     _syncStatusTimer();
     _onVisibilityChanged(visible);
   }
@@ -211,25 +273,45 @@ class AssistantGroove {
   }
 
   Future<void> _pollStatus() async {
-    if (_disposed || !_visible) return;
-    if (_activeSurfaces() > 0) {
-      // A surface owns the engine now; its own start takes over and its dispose
-      // stops it, and the next poll starts it again if the music still needs it.
-      _startedEngine = false;
-      return;
-    }
+    if (_disposed || !_visible || _appPaused) return;
     try {
+      if (_activeSurfaces() > 0) {
+        // A surface owns the engine now; its own start takes over and its dispose
+        // stops it, and the next poll starts it again if the music still needs it.
+        if (_startedEngine) {
+          _startedEngine = false;
+          _resetPollBackoff();
+        } else {
+          _unchangedPolls += 1;
+          if (_unchangedPolls >= 2) {
+            _currentPollInterval = _maxPollEvery;
+          }
+        }
+        return;
+      }
       final status = await _readStatus();
-      if (_disposed || _activeSurfaces() > 0) return;
+      if (_disposed || _appPaused || _activeSurfaces() > 0) return;
       final running = status.runtime is VisualizerRuntimeStatusRunning;
+      if (_lastEngineRunning != null && _lastEngineRunning == running) {
+        _unchangedPolls += 1;
+        if (_unchangedPolls >= 2) {
+          _currentPollInterval = _maxPollEvery;
+        }
+      } else {
+        _resetPollBackoff();
+      }
+      _lastEngineRunning = running;
       if (!running && !_startedEngine) {
         _startEngine(20);
         _startedEngine = true;
+        _resetPollBackoff();
       }
     } on TimeoutException {
       // The next poll asks again.
     } on RequestFailure catch (failure) {
       warn$('Could not read visualizer status for the assistant: ${failure.detail}');
+    } finally {
+      _scheduleNextPoll();
     }
   }
 

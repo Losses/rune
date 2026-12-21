@@ -47,9 +47,11 @@ class PlayingItem {
     _ => const PlayingItem.unknown(),
   };
 
-  static bool _isUuid(String value) => RegExp(
+  static final RegExp _uuidPattern = RegExp(
     r'^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$',
-  ).hasMatch(value);
+  );
+
+  static bool _isUuid(String value) => _uuidPattern.hasMatch(value);
 
   @override
   bool operator ==(Object other) =>

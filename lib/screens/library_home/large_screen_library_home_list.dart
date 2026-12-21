@@ -58,34 +58,61 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
 
   late LibraryHomeProvider libraryHome;
   bool _offersSummary = true;
+  String? _lastSignature;
+  bool? _lastOffersSummary;
+  Timer? _contentDebounce;
   StreamSubscription? _contentSubscription;
 
   @override
   void initState() {
     super.initState();
     _contentSubscription = LibraryContentChanged.rustSignalStream.listen((_) {
-      if (mounted) updateLibrary(libraryHome);
+      if (!mounted) return;
+      _contentDebounce?.cancel();
+      _contentDebounce = Timer(const Duration(milliseconds: 300), () {
+        if (mounted) updateLibrary(libraryHome);
+      });
     });
+  }
+
+  String _librarySignature(LibraryHomeProvider provider, Locale locale) {
+    if (!provider.loaded) return '${locale.toLanguageTag()}|unloaded';
+    final entries = provider.entries
+        .map((x) {
+          final setting = x.setting;
+          final query = setting is LibraryHomeSettingQuery ? setting.query : '';
+          return '${x.definition.domain}:$query';
+        })
+        .join(',');
+    return '${locale.toLanguageTag()}|$entries';
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
 
-    Localizations.localeOf(context);
+    final locale = Localizations.localeOf(context);
     libraryHome = Provider.of<LibraryHomeProvider>(context);
-    _offersSummary =
+    final offersSummary =
         capabilityForRequest(
               context,
               (capabilities) => capabilities.complexQueryRequest,
             )
             is RequestCapabilityAvailable;
+    final signature = _librarySignature(libraryHome, locale);
+    if (signature == _lastSignature && offersSummary == _lastOffersSummary) {
+      return;
+    }
+    _lastSignature = signature;
+    _lastOffersSummary = offersSummary;
+    _offersSummary = offersSummary;
 
     updateLibrary(libraryHome);
   }
 
   @override
   dispose() {
+    _contentDebounce?.cancel();
     _contentSubscription?.cancel();
     contextController.dispose();
     super.dispose();

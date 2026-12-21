@@ -448,11 +448,11 @@ class _SearchPageImplementationState extends State<SearchPageImplementation> {
                 ),
                 Expanded(
                   child: _resultsArea(
-                    SingleChildScrollView(
+                    MediumScreenSearchTrackList(
+                      items: items,
                       keyboardDismissBehavior:
                           ScrollViewKeyboardDismissBehavior.onDrag,
                       padding: getScrollContainerPadding(context),
-                      child: MediumScreenSearchTrackList(items: items),
                     ),
                   ),
                 ),
