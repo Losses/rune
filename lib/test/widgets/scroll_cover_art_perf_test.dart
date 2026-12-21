@@ -404,6 +404,7 @@ void main() {
         final layout = StartScreenLayoutManager();
         addTearDown(layout.dispose);
         // Mark initial entrance finished so new tiles mount with skipAnimation == true.
+        layout.registerItem(99, 0, 0, () {});
         layout.playAnimations();
         await tester.pump(const Duration(milliseconds: 100));
 
