@@ -2444,5 +2444,1161 @@
     "description": "Section title for layout and window settings on the Theme settings page."
   },
   "visualizerPreparing": "視覚化準備中...",
-  "visualizerPreparingProgress": "視覚化準備中 ({completed}/{total})..."
+  "visualizerPreparingProgress": "視覚化準備中 ({completed}/{total})...",
+  "history": "履歴",
+  "@history": {
+    "description": "Top-level navigation title for playback history."
+  },
+  "historyActivity": "活動",
+  "@historyActivity": {
+    "description": "Navigation title for the listening activity page under History."
+  },
+  "historyTopCharts": "順位表",
+  "@historyTopCharts": {
+    "description": "Navigation title for the top artists, albums, and tracks page under History."
+  },
+  "historyCalendar": "暦",
+  "@historyCalendar": {
+    "description": "Navigation title for the listening calendar page under History."
+  },
+  "historyClock": "時計",
+  "@historyClock": {
+    "description": "Navigation title for the time-of-day listening clock page under History."
+  },
+  "historyTaste": "嗜好",
+  "@historyTaste": {
+    "description": "Navigation title for the listening taste breakdown page under History."
+  },
+  "historyHabits": "習慣",
+  "@historyHabits": {
+    "description": "Navigation title for the listening habits page under History."
+  },
+  "historyCosmos": "宇宙",
+  "@historyCosmos": {
+    "description": "Navigation title for the interactive Cosmos listening map under History."
+  },
+  "historyTimeline": "時系列",
+  "@historyTimeline": {
+    "description": "Navigation title for the chronological listening timeline page under History."
+  },
+  "historyEntity": "詳細",
+  "@historyEntity": {
+    "description": "Fallback navigation title for a History entity detail page."
+  },
+  "historyPeriodScope": "期間",
+  "@historyPeriodScope": {
+    "description": "Tooltip and accessible label for the History period scope selector button."
+  },
+  "historyPeriodSpan": "範囲",
+  "@historyPeriodSpan": {
+    "description": "Section header in the History period selector dialog for selecting a year, week, or all time."
+  },
+  "historyMonthsInYear": "{year} 年各月",
+  "@historyMonthsInYear": {
+    "description": "Section header in the History period selector dialog for picking a specific month in a given year.",
+    "placeholders": {
+      "year": {
+        "type": "int"
+      }
+    }
+  },
+  "historyThisWeek": "今週",
+  "@historyThisWeek": {
+    "description": "Period scope option representing the current ISO week."
+  },
+  "historyAllTime": "全期間",
+  "@historyAllTime": {
+    "description": "Period scope option representing all recorded listening history."
+  },
+  "historyLastDays": "{days, plural, =1{直近一日} other{直近 {days} 日間}}",
+  "@historyLastDays": {
+    "description": "Period scope label representing a rolling window of recent days.",
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "retry": "再試行",
+  "@retry": {
+    "description": "Button label to retry a failed operation."
+  },
+  "previousYear": "前年",
+  "@previousYear": {
+    "description": "Tooltip label for navigating to the previous year in a period selector."
+  },
+  "nextYear": "翌年",
+  "@nextYear": {
+    "description": "Tooltip label for navigating to the next year in a period selector."
+  },
+  "historyNoDataForPeriod": "此期間聴取履歴無",
+  "@historyNoDataForPeriod": {
+    "description": "Empty state message shown when no playback history exists for the selected period."
+  },
+  "historyLoadFailed": "聴取履歴読込不可。",
+  "@historyLoadFailed": {
+    "description": "Error message shown when playback history data fails to load."
+  },
+  "historyFeatureUnavailable": "此資料集聴取履歴利用不可",
+  "@historyFeatureUnavailable": {
+    "description": "Message shown when the current library does not support listening history."
+  },
+  "historyListening": "聴取",
+  "@historyListening": {
+    "description": "Section title for the listening summary block on the History overview."
+  },
+  "historyTopTracks": "上位曲",
+  "@historyTopTracks": {
+    "description": "Section title for the top tracks block on the History overview."
+  },
+  "historySpread": "分布",
+  "@historySpread": {
+    "description": "Section title for the listening spread summary block on the History overview."
+  },
+  "historyPlaysCount": "{count, plural, other{{count} 回再生}}",
+  "@historyPlaysCount": {
+    "description": "Formatted play count label in History views.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyDaysCount": "{count, plural, other{{count} 日}}",
+  "@historyDaysCount": {
+    "description": "Formatted active day count label in History views.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyOpenActivity": "活動開",
+  "@historyOpenActivity": {
+    "description": "Action label to open the History activity page."
+  },
+  "historyOpenTopCharts": "順位表開",
+  "@historyOpenTopCharts": {
+    "description": "Action label to open the History top charts page."
+  },
+  "historyOpenCosmos": "宇宙開",
+  "@historyOpenCosmos": {
+    "description": "Action label to open the History Cosmos listening map."
+  },
+  "historyOpenTimeline": "時系列開",
+  "@historyOpenTimeline": {
+    "description": "Action label to open the History timeline page."
+  },
+  "historyOpenCalendar": "暦開",
+  "@historyOpenCalendar": {
+    "description": "Action label to open the History calendar page."
+  },
+  "historyOpenClock": "時計開",
+  "@historyOpenClock": {
+    "description": "Action label to open the History clock page."
+  },
+  "historyOpenTaste": "嗜好開",
+  "@historyOpenTaste": {
+    "description": "Action label to open the History taste page."
+  },
+  "historyOpenHabits": "習慣開",
+  "@historyOpenHabits": {
+    "description": "Action label to open the History habits page."
+  },
+  "historyRoutesUnavailable": "航路尚利用不可",
+  "@historyRoutesUnavailable": {
+    "description": "Empty state message shown when listening routes are not yet available."
+  },
+  "historyJourneysUnavailable": "旅路尚利用不可",
+  "@historyJourneysUnavailable": {
+    "description": "Empty state message shown when listening journeys are not yet available."
+  },
+  "historyNearbyUnavailable": "近傍曲尚利用不可",
+  "@historyNearbyUnavailable": {
+    "description": "Empty state message shown when nearby tracks are not yet available."
+  },
+  "historyLoading": "読込中…",
+  "@historyLoading": {
+    "description": "Status text shown while playback history data is loading."
+  },
+  "historyUnknownError": "問題発生。",
+  "@historyUnknownError": {
+    "description": "Generic error message shown when a playback history request fails unexpectedly."
+  },
+  "historyNewBadge": "新",
+  "@historyNewBadge": {
+    "description": "Badge label marking a newly discovered artist, album, or track in playback history."
+  },
+  "historyNearby": "近傍",
+  "@historyNearby": {
+    "description": "Mode label in the Cosmos sidebar for exploring tracks near the current selection."
+  },
+  "historyRoutes": "航路",
+  "@historyRoutes": {
+    "description": "Mode label in the Cosmos sidebar for listening routes across sound clusters."
+  },
+  "historyJourneys": "旅路",
+  "@historyJourneys": {
+    "description": "Mode label in the Cosmos sidebar for historical listening trajectories."
+  },
+  "historyClosePanel": "欄閉",
+  "@historyClosePanel": {
+    "description": "Tooltip and accessible label for closing a History side panel."
+  },
+  "historyCollapseSidebar": "側欄折畳",
+  "@historyCollapseSidebar": {
+    "description": "Tooltip and accessible label for collapsing the Cosmos sidebar."
+  },
+  "historyBackToMode": "「{mode}」帰還",
+  "@historyBackToMode": {
+    "description": "Button label to navigate back from a Cosmos detail view to the parent sidebar mode.",
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "historyLensSemantic": "意味",
+  "@historyLensSemantic": {
+    "description": "Cosmos visualization lens grouping tracks by semantic tags."
+  },
+  "historyLensInstruments": "楽器",
+  "@historyLensInstruments": {
+    "description": "Cosmos visualization lens grouping tracks by instruments."
+  },
+  "historyLensMood": "気分",
+  "@historyLensMood": {
+    "description": "Cosmos visualization lens grouping tracks by musical mood."
+  },
+  "historyLensTimeOfDay": "時間帯",
+  "@historyLensTimeOfDay": {
+    "description": "Cosmos visualization lens coloring tracks by typical time of day played."
+  },
+  "historyOpenTrackDetails": "曲詳細開",
+  "@historyOpenTrackDetails": {
+    "description": "Action label to open the History detail page for a track."
+  },
+  "historyOpenInTimeline": "時系列内開",
+  "@historyOpenInTimeline": {
+    "description": "Action label to open the selected date or item in the History timeline."
+  },
+  "historyOpenInCalendar": "暦内開",
+  "@historyOpenInCalendar": {
+    "description": "Action label to open the selected date in the History calendar."
+  },
+  "historyLocateInCosmos": "宇宙内位置表示",
+  "@historyLocateInCosmos": {
+    "description": "Action label to focus the selected track or date in the Cosmos map."
+  },
+  "historyUniqueTracksCount": "{count, plural, other{相異曲 {count} 曲}}",
+  "@historyUniqueTracksCount": {
+    "description": "Formatted count of distinct tracks played in a period or session.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historySkippedCount": "{count, plural, other{{count} 回跳過}}",
+  "@historySkippedCount": {
+    "description": "Formatted count of skipped plays in a period or session.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyCompletedRatio": "{total} 回中 {completed} 回完奏",
+  "@historyCompletedRatio": {
+    "description": "Formatted ratio of completed plays out of total plays.",
+    "placeholders": {
+      "completed": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "historyElectronic": "電子音楽",
+  "historyOther": "其他",
+  "historyNoSkips": "此期間跳過無",
+  "historyArrowKeys": "調整又矢印鍵探索。決定操作又 Enter 鍵選択。",
+  "historyAverage": "平均",
+  "historyTopArtist": "首位音楽家",
+  "historyTopAlbum": "首位音盤",
+  "historyTopTrack": "首位曲",
+  "historyNewArtists": "新音楽家",
+  "historyArtistCredits": "音楽家名義比率",
+  "historyArtists": "音楽家",
+  "historyAlbums": "音盤",
+  "historyTracks": "曲",
+  "historyOpenPeriod": "期間変更",
+  "historyTrackMap": "貴方聴取地図探索",
+  "historyPlays": "再生回数",
+  "historyListened": "聴取時間",
+  "historyPreviousPeriod": "前期間",
+  "historyThroughWeek": "一週間推移",
+  "historyWeekdays": "平日",
+  "historyWeekends": "週末",
+  "historyLongestSessions": "最長連続聴取",
+  "historySessions": "{count, plural, other{連続聴取}}",
+  "@historySessions": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyNoSessions": "此期間連続聴取無",
+  "historyHours": "時間",
+  "historyDays": "日",
+  "historyActiveDays": "音楽聴取日数",
+  "historyLongestStreak": "最長連続日数",
+  "historyActiveDayAverage": "聴取日毎平均再生数",
+  "historyLongestGap": "最長未聴取期間",
+  "historyBiggestDays": "最多聴取日",
+  "historyThisDay": "此日",
+  "historyPeakHour": "最多時間帯",
+  "historyPeakSame": "最多時間帯、前期間同一",
+  "historyPeakEarlier": "{hours, plural, other{較前期間 ({time}) 早 {hours} 時間}}",
+  "@historyPeakEarlier": {
+    "description": "Change in the busiest listening hour, using the shortest distance around midnight.",
+    "placeholders": {
+      "hours": {
+        "type": "int"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPeakLater": "{hours, plural, other{較前期間 ({time}) 遅 {hours} 時間}}",
+  "@historyPeakLater": {
+    "description": "Change in the busiest listening hour, using the shortest distance around midnight.",
+    "placeholders": {
+      "hours": {
+        "type": "int"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPickHour": "時間帯選択、其音探索。",
+  "historyAvgBpm": "平均 BPM",
+  "historyAnalyzed": "解析済再生",
+  "historyHourSound": "此時間帯音",
+  "historyNoHourPlays": "此時間帯再生無",
+  "historyNoTone": "此時間帯音声解析無",
+  "historyArousal": "覚醒度",
+  "historyDanceability": "舞踊適性",
+  "historyAcousticness": "生音度",
+  "historyThroughDay": "一日推移",
+  "historyLateNight": "深夜",
+  "historyMorning": "朝",
+  "historyAfternoon": "午後",
+  "historyEvening": "夕方",
+  "historyNight": "夜",
+  "historySoundWorlds": "音世界",
+  "historyTopSoundWorld": "首位音世界",
+  "historyNoWorlds": "此期間分類済音世界無",
+  "historyThroughSeasons": "四季推移",
+  "historySpring": "春",
+  "historySummer": "夏",
+  "historyAutumn": "秋",
+  "historyWinter": "冬",
+  "historyReleaseYears": "発表年",
+  "historyMedianYear": "発表年中央値",
+  "historyNoReleaseYears": "此期間発表年情報無",
+  "historyFinishing": "完聴",
+  "historyCompletionRate": "完奏率",
+  "historySources": "再生起点",
+  "historySourceAlbum": "音盤",
+  "historySourceMix": "調和構成",
+  "historySourceUnknown": "不明",
+  "historySkips": "跳過",
+  "historySkipWindow": "最多跳過区間",
+  "historySkipEarly": "冒頭三十秒内跳過",
+  "historyMedianSkip": "跳過時点中央値",
+  "historySkipBand": "曲内跳過位置",
+  "historySkipBandRange": "曲 {start}～{end}",
+  "@historySkipBandRange": {
+    "placeholders": {
+      "start": {
+        "type": "String"
+      },
+      "end": {
+        "type": "String"
+      }
+    }
+  },
+  "historySkipBandShare": "{count, plural, other{{count} 回跳過}}、計測済跳過中 {share}",
+  "@historySkipBandShare": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historySkipBandUnavailable": "曲長不明為、跳過位置表示不可。",
+  "historySkipBandSample": "跳過 {total} 回中、{known} 回曲長判明。",
+  "@historySkipBandSample": {
+    "placeholders": {
+      "known": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "historyPlayUnit": "回再生",
+  "@historyPlayUnit": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyCosmosChange": "変更",
+  "historyCosmosDone": "完了",
+  "historySkipPositions": "跳過位置",
+  "historyOutcomes": "再生終了方法",
+  "historyPlayedThrough": "完奏",
+  "historyPartial": "部分再生",
+  "historyPreviousHour": "前時間",
+  "historyNextHour": "次時間",
+  "historyPreviousMonth": "前月",
+  "historyNextMonth": "翌月",
+  "historyPreviousPage": "前頁",
+  "historyNextPage": "次頁",
+  "historySkipped": "跳過",
+  "historyCoverToCover": "通聴",
+  "historyNoFullAlbums": "此期間八回以上再生音盤無",
+  "historyCosmosLens": "地図視点",
+  "historyCosmosCenter": "選択曲中央表示",
+  "historyCosmosZoomIn": "拡大",
+  "historyCosmosZoomOut": "縮小",
+  "historyCosmosViews": "宇宙表示",
+  "historyCosmosControls": "地図操作",
+  "historyCosmosMap": "曲地図",
+  "historyCosmosMapHelp": "星選択時其曲表示。引摺回転、二指操作又画面送拡大縮小。",
+  "historyCosmosKeyHelp": "矢印鍵曲選択。Shift 及矢印鍵回転。+ 及 − 拡大縮小。R 中央。I 欄開。1～4 視点切替。",
+  "historyCosmosNoTracks": "曲再生又解析後、此処表示。",
+  "historyCosmosListening": "聴取地図",
+  "historyCosmosAnalyze": "資料集解析後、音視点及特徴絞込利用可能。",
+  "historyCosmosNoMatch": "一致無",
+  "historyCosmosNoRoutes": "再生一覧表作成後、航路追跡可能。",
+  "historyCosmosNoStops": "此航路地図上曲無。",
+  "historyCosmosPreviousStop": "前寄港地",
+  "historyCosmosNextStop": "次寄港地",
+  "historyCosmosSteer": "近傍曲調整",
+  "historyCosmosSteerHint": "各特徴多少選択。再選択時解除。",
+  "historyCosmosFavor": "多",
+  "historyCosmosAvoid": "少",
+  "historyCosmosAmbient": "環境音楽",
+  "historyCosmosPiano": "洋琴",
+  "historyCosmosSynth": "音響合成装置",
+  "historyCosmosStrings": "弦楽器",
+  "historyCosmosMelancholic": "憂鬱",
+  "historyCosmosLoFi": "低忠実度",
+  "historyCosmosAcoustic": "生音",
+  "historyCosmosEpic": "壮大",
+  "historyCosmosMissing": "選択曲此地図上無。",
+  "historyYears": "年",
+  "historySilent": "再生無",
+  "historyMonthPeak": "今月最多再生日",
+  "historyAlbumOfDay": "当日最多再生音盤",
+  "historyArtist": "音楽家",
+  "historyAlbum": "音盤",
+  "historyTrack": "曲",
+  "historyTopArtists": "上位音楽家",
+  "historyRank": "順位",
+  "historyUp": "上昇",
+  "historyDown": "下降",
+  "historyUnchanged": "順位不変",
+  "historyChartComparison": "前期間比順位変動",
+  "historyOfPlays": "全再生中比率",
+  "historyPlayStrip": "全再生",
+  "historyPlayBins": "各棒、期間内再生回数表示。",
+  "historyChooseYear": "年選択",
+  "historyPlayUnavailable": "此曲既資料集内不存在。",
+  "historyTimelineActions": "聴取日開",
+  "historyTimelineKeyboardHint": "矢印鍵格子内移動、Shift+矢印鍵又 [ 及 ] 聴取日順次移動。",
+  "@historyTimelineKeyboardHint": {
+    "description": "Screen reader hint on a listening timeline month grid explaining directional and sequential day keyboard navigation"
+  },
+  "historyCosmosLit": "点灯星",
+  "historyCosmosLoadMore": "寄港地追加読込",
+  "historyNoArtistData": "此期間音楽家情報無",
+  "historyNoActivity": "音楽再生後、聴取履歴開始。",
+  "historyWaffleUnit": "各升目、音楽家名義 1% 相当。",
+  "historyHoursShort": "時間",
+  "historyMinutesShort": "分",
+  "historySecondsShort": "秒",
+  "historyMappedPlays": "音世界分類済再生",
+  "historySourcePlaylist": "再生一覧表",
+  "historyOfTotalPlays": "全再生中比率",
+  "historyOfMappedPlays": "分類済再生中比率",
+  "historyComparedWith": "{period}比",
+  "@historyComparedWith": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyInspectChart": "調整又矢印鍵探索。",
+  "historyShowChartValue": "現在値表示",
+  "historyHideChartValue": "現在値非表示",
+  "historyNewArtistDescription": "新音楽家複数存在時亦、一再生一回計数。",
+  "historyEntityBy": "音楽家",
+  "@historyEntityBy": {
+    "description": "History detail flyout · by."
+  },
+  "historyEntityOn": "音盤",
+  "@historyEntityOn": {
+    "description": "History detail flyout · on."
+  },
+  "historyEntityIn": "音世界",
+  "@historyEntityIn": {
+    "description": "History detail flyout · in."
+  },
+  "historyEntityCatalog": "{albums, plural, other{音盤 {albums} 枚}}、{tracks, plural, other{{tracks} 曲}}",
+  "@historyEntityCatalog": {
+    "description": "History detail flyout · catalog.",
+    "placeholders": {
+      "albums": {
+        "type": "int"
+      },
+      "tracks": {
+        "type": "int"
+      }
+    }
+  },
+  "historyEntityPlaysIn": "{period}再生回数",
+  "@historyEntityPlaysIn": {
+    "description": "History detail flyout · plays in.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyEntityAmong": "{entities}内順位",
+  "@historyEntityAmong": {
+    "description": "History detail flyout · among.",
+    "placeholders": {
+      "entities": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityListened": "聴取時間",
+  "@historyEntityListened": {
+    "description": "History detail flyout · listened."
+  },
+  "historyEntityShare": "全再生中比率",
+  "@historyEntityShare": {
+    "description": "History detail flyout · share."
+  },
+  "historyEntityUnranked": "圏外",
+  "@historyEntityUnranked": {
+    "description": "History detail flyout · unranked."
+  },
+  "historyEntityOver": "{period}推移",
+  "@historyEntityOver": {
+    "description": "History detail flyout · over.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityMostPlays": "{unit}再生最多、{total} 回中 {plays} 回。",
+  "@historyEntityMostPlays": {
+    "description": "History detail flyout · most plays.",
+    "placeholders": {
+      "unit": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityWhen": "常聴時間帯",
+  "@historyEntityWhen": {
+    "description": "History detail flyout · when."
+  },
+  "historyEntityPeak": "主 {time} 頃聴取。",
+  "@historyEntityPeak": {
+    "description": "History detail flyout · peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntitySamePeak": "主 {time} 頃聴取、他聴取同時間帯。",
+  "@historyEntitySamePeak": {
+    "description": "History detail flyout · same peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityComparedPeak": "主 {time} 頃聴取、他聴取最多 {overall} 頃。",
+  "@historyEntityComparedPeak": {
+    "description": "History detail flyout · compared peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      },
+      "overall": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityFinished": "完奏",
+  "@historyEntityFinished": {
+    "description": "History detail flyout · finished."
+  },
+  "historyEntityEarly": "途中停止",
+  "@historyEntityEarly": {
+    "description": "History detail flyout · early."
+  },
+  "historyEntityPlayedFrom": "再生元",
+  "@historyEntityPlayedFrom": {
+    "description": "History detail flyout · played from."
+  },
+  "historyEntityTopTrackShare": "「{title}」占再生 {share}。",
+  "@historyEntityTopTrackShare": {
+    "description": "History detail flyout · top track share.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityFinishedShare": "{share} 完奏",
+  "@historyEntityFinishedShare": {
+    "description": "History detail flyout · finished share.",
+    "placeholders": {
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityReachedEnd": "{plays}中 {finished} 回完奏。",
+  "@historyEntityReachedEnd": {
+    "description": "History detail flyout · reached end.",
+    "placeholders": {
+      "finished": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityEarlySkips": "全跳過、冒頭一分以内発生。",
+  "@historyEntityEarlySkips": {
+    "description": "History detail flyout · early skips."
+  },
+  "historyEntityTypicalSkip": "跳過主 {time} 頃発生。",
+  "@historyEntityTypicalSkip": {
+    "description": "History detail flyout · typical skip.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityLastPlayed": "最終再生：{when}。",
+  "@historyEntityLastPlayed": {
+    "description": "History detail flyout · last played.",
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityDateTime": "{date} {time}",
+  "@historyEntityDateTime": {
+    "description": "History detail flyout · date time.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityPlayNote": "一棒一再生。高、曲聴取割合。",
+  "@historyEntityPlayNote": {
+    "description": "History detail flyout · play note."
+  },
+  "historyEntityDayNote": "一棒一日。高、当日再生回数。",
+  "@historyEntityDayNote": {
+    "description": "History detail flyout · day note."
+  },
+  "historyEntityWeekNote": "一棒一週。高、当週再生回数。",
+  "@historyEntityWeekNote": {
+    "description": "History detail flyout · week note."
+  },
+  "historyEntityMonthNote": "一棒一月。高、当月再生回数。",
+  "@historyEntityMonthNote": {
+    "description": "History detail flyout · month note."
+  },
+  "historyEntityYearNote": "一棒一年。高、当年再生回数。",
+  "@historyEntityYearNote": {
+    "description": "History detail flyout · year note."
+  },
+  "historyEntityWeekOf": "{date} 週",
+  "@historyEntityWeekOf": {
+    "description": "History detail flyout · week of.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntitySameDays": "{period}同期比",
+  "@historyEntitySameDays": {
+    "description": "History detail flyout · same days.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyCosmosBright": "明朗",
+  "historyCosmosHighEnergy": "高活力",
+  "historyCosmosCalm": "平穏",
+  "historyCosmosCenterLabel": "中央",
+  "historyCosmosSteerLabel": "操舵",
+  "historyCosmosAllTraits": "全特徴",
+  "historyCosmosReset": "全解除",
+  "historyCosmosMonthly": "月別",
+  "historyCosmosSessions": "連続聴取別",
+  "historyWorldAmbient": "夜間環境音楽",
+  "historyWorldAcoustic": "生音及室内楽",
+  "historyWorldElectronic": "合成音航行",
+  "historyWorldIndie": "憂鬱独立系",
+  "historyWorldKinetic": "躍動鼓動",
+  "historyWorldOrchestral": "映画的管弦楽",
+  "historyAlbumLeader": "最多再生音盤、{artist} 作「{title}」。",
+  "@historyAlbumLeader": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTrackLeader": "曲首位、{artist} 作「{title}」。",
+  "@historyTrackLeader": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPeakReading": "{period}最多、{value}。",
+  "@historyPeakReading": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      },
+      "value": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWeekPeak": "最多聴取時間帯、{day} {hour}。",
+  "@historyWeekPeak": {
+    "placeholders": {
+      "day": {
+        "type": "String"
+      },
+      "hour": {
+        "type": "String"
+      }
+    }
+  },
+  "historyLongestSession": "最長、{day} {duration}。通常連続聴取約 {typical}。",
+  "@historyLongestSession": {
+    "placeholders": {
+      "duration": {
+        "type": "String"
+      },
+      "day": {
+        "type": "String"
+      },
+      "typical": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBestSource": "完奏率最高、自{source}再生、{rate}。",
+  "@historyBestSource": {
+    "placeholders": {
+      "source": {
+        "type": "String"
+      },
+      "rate": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTopDay": "{date} {plays}最多、通常日 {ratio} 倍。",
+  "@historyTopDay": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      },
+      "ratio": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTopDaypart": "{daypart}聴取最多。",
+  "@historyTopDaypart": {
+    "placeholders": {
+      "daypart": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestMonth": "{date}最多聴取月。",
+  "@historyBusiestMonth": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestDate": "{date}最多聴取日。",
+  "@historyBusiestDate": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestYear": "{date}最多聴取年。",
+  "@historyBusiestYear": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestMonthBy": "{date}最多聴取月、筆頭 {artist}。",
+  "@historyBusiestMonthBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestDateBy": "{date}最多聴取日、筆頭 {artist}。",
+  "@historyBusiestDateBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestYearBy": "{date}最多聴取年、筆頭 {artist}。",
+  "@historyBusiestYearBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historySameDays": "{period}同期比",
+  "@historySameDays": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyAtHour": "{hour} 時間帯",
+  "@historyAtHour": {
+    "placeholders": {
+      "hour": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPreviousShare": "{period} {share}",
+  "@historyPreviousShare": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTilePrevious": "全再生中比率、{period} {share}",
+  "@historyTilePrevious": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTileTopTracks": "{count, plural, =1{首位曲} other{上位 {count} 曲}}",
+  "@historyTileTopTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTileFiveNote": "全再生中、五曲占有比率",
+  "historyTileTopTracksNote": "全再生中、{count, plural, other{{count} 曲}}占有比率",
+  "@historyTileTopTracksNote": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTileArtistShare": "全聴取中 {share}",
+  "@historyTileArtistShare": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTileAlsoFirst": "{period}亦第一位",
+  "@historyTileAlsoFirst": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTilePriorRank": "{period}第 {rank} 位",
+  "@historyTilePriorRank": {
+    "placeholders": {
+      "rank": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyStarsNote": "全曲即星。最輝星「{title}」。地図開、其中飛行。",
+  "@historyStarsNote": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksClaim": "「{title}」{plays}首位。",
+  "@historyTracksClaim": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksNew": "此 {total} 曲中 {count} 曲、{period}未登場。",
+  "@historyTracksNew": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksFamiliar": "{total, plural, =1{{period}亦此曲聴取済。} other{{total} 曲全{period}亦聴取済。}}",
+  "@historyTracksFamiliar": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksLegend": "{count, plural, =1{首位曲} other{上位 {count} 曲}}占再生 {share}",
+  "@historyTracksLegend": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTracksMove": "{period}比順位変動",
+  "@historyTracksMove": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historySpreadLabel": "上位五音楽家比率",
+  "historySpreadWide": "聴取広範分散、突出音楽家無。",
+  "historySpreadBalanced": "少数音楽家聴取主導。",
+  "historySpreadNarrow": "極少数音楽家、聴取大半占有。",
+  "historyDaysMusic": "音楽聴取日数",
+  "historyDaysStreak": "連続日数",
+  "historyBusiestWeekday": "一週間中最多聴取、{day}。",
+  "@historyBusiestWeekday": {
+    "placeholders": {
+      "day": {
+        "type": "String"
+      }
+    }
+  },
+  "historyHourLeading": "此時間帯 {artist} {plays}最多。",
+  "@historyHourLeading": {
+    "placeholders": {
+      "artist": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWorldTop": "首位音世界",
+  "historyWorldSteady": "音世界構成安定。",
+  "historyWorldIncreased": "{world}最大増加、較{period}増{change, plural, other{{change} 点}}。",
+  "@historyWorldIncreased": {
+    "placeholders": {
+      "world": {
+        "type": "String"
+      },
+      "change": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPlayedFully": "完奏率",
+  "historySkippedWhere": "跳過位置",
+  "historyOverview": "概要",
+  "historyPointsDelta": "{value} 点",
+  "@historyPointsDelta": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      },
+      "magnitude": {
+        "type": "int"
+      }
+    }
+  },
+  "historyRankLeader": "首位音楽家",
+  "historyRankNext": "第二至第五位",
+  "historyRankMiddle": "第六至第二十位",
+  "historyRankTail": "裾野",
+  "historyArtistsReturning": "再聴取音楽家",
+  "historyWeekdayTitle": "曜日別",
+  "historySkipTypical": "最多区間",
+  "historySkipWithin": "冒頭三十秒以内",
+  "historySkipsInPlays": "{plays}中 {skips}",
+  "@historySkipsInPlays": {
+    "placeholders": {
+      "skips": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWholeHours": "{count, plural, other{{count} 時間}}",
+  "@historyWholeHours": {
+    "description": "Number of hours in a rounded listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyWholeMinutes": "{count, plural, other{{count} 分}}",
+  "@historyWholeMinutes": {
+    "description": "Number of minutes in a rounded listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyWholeSeconds": "{count, plural, other{{count} 秒}}",
+  "@historyWholeSeconds": {
+    "description": "Number of seconds in a listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historySubsecond": "一秒未満",
+  "@historySubsecond": {
+    "description": "Spoken equivalent of a listening duration below one second."
+  }
 }
