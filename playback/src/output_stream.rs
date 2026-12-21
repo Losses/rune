@@ -408,7 +408,8 @@ impl CpalDeviceExt for cpal::Device {
     }
 }
 
-/// The config an output stream is built with: `format`, with a buffer of about 100 ms on Linux.
+/// The config an output stream is built with: `format`, with a buffer of about 100 ms on Linux
+/// and Android.
 ///
 /// cpal 0.15 asked ALSA for 100 ms. cpal 0.18 leaves the size to the device and makes the buffer
 /// two of its periods: 32 ms through the PulseAudio plugin, where a stall of the stream's worker
@@ -418,7 +419,9 @@ impl CpalDeviceExt for cpal::Device {
 /// platforms cpal's default did not change this way.
 fn stream_config(format: &SupportedStreamConfig) -> cpal::StreamConfig {
     let buffer_size = match *format.buffer_size() {
-        cpal::SupportedBufferSize::Range { min, max } if cfg!(target_os = "linux") => {
+        cpal::SupportedBufferSize::Range { min, max }
+            if cfg!(any(target_os = "linux", target_os = "android")) =>
+        {
             cpal::BufferSize::Fixed((format.sample_rate() / 20).clamp(min, max))
         }
         _ => cpal::BufferSize::Default,
@@ -567,7 +570,7 @@ mod tests {
             ))
         };
         let periods_of = |frames| {
-            if cfg!(target_os = "linux") {
+            if cfg!(any(target_os = "linux", target_os = "android")) {
                 cpal::BufferSize::Fixed(frames)
             } else {
                 cpal::BufferSize::Default

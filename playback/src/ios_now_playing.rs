@@ -44,7 +44,7 @@ mod ios {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr;
     use std::ptr::NonNull;
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -507,27 +507,113 @@ mod ios {
         handler(event);
     }
 
-    /// Loads the cover at `path` on a thread of its own, and shows it if no newer metadata came
-    /// meanwhile.
-    fn load_artwork(state: Arc<Mutex<State>>, main: Arc<OnMain>, path: String, generation: u64) {
-        let spawned = thread::Builder::new()
-            .name("now-playing-artwork".into())
-            .spawn(move || {
-                let Some(image) = image(&path) else {
-                    return;
-                };
-                let mut state = lock(&state);
-                if state.generation == generation {
-                    state.image = Some(image);
-                    write(&main, &mut state, Instant::now());
+    /// Maximum pixel dimension (width or height) for lock screen artwork.
+    const MAX_ARTWORK_DIMENSION: f64 = 600.0;
+
+    struct ArtworkJob {
+        state: Arc<Mutex<State>>,
+        main: Arc<OnMain>,
+        path: String,
+        generation: u64,
+    }
+
+    struct ArtworkQueue {
+        pending: Mutex<Option<ArtworkJob>>,
+        notify: Condvar,
+    }
+
+    /// Returns the lazily-spawned process-wide artwork worker queue.
+    fn artwork_queue() -> Option<&'static Arc<ArtworkQueue>> {
+        static QUEUE: OnceLock<Option<Arc<ArtworkQueue>>> = OnceLock::new();
+        QUEUE
+            .get_or_init(|| {
+                let queue = Arc::new(ArtworkQueue {
+                    pending: Mutex::new(None),
+                    notify: Condvar::new(),
+                });
+                let worker = Arc::clone(&queue);
+                let spawned = thread::Builder::new()
+                    .name("now-playing-artwork".into())
+                    .spawn(move || run_artwork_worker(worker));
+                match spawned {
+                    Ok(_) => Some(queue),
+                    Err(e) => {
+                        error!("Failed to start loading the Now Playing artwork: {e}");
+                        None
+                    }
                 }
-            });
-        if let Err(e) = spawned {
-            error!("Failed to start loading the Now Playing artwork: {e}");
+            })
+            .as_ref()
+    }
+
+    fn run_artwork_worker(queue: Arc<ArtworkQueue>) {
+        loop {
+            let job = {
+                let mut pending = queue.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(job) = pending.take() {
+                        break job;
+                    }
+                    pending = queue
+                        .notify
+                        .wait(pending)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            // Skip disk read and decode if newer metadata arrived before we started.
+            if lock(&job.state).generation != job.generation {
+                continue;
+            }
+            let Some(image) = image(&job.path) else {
+                continue;
+            };
+            let mut state = lock(&job.state);
+            if state.generation == job.generation {
+                state.image = Some(image);
+                write(&job.main, &mut state, Instant::now());
+            }
         }
     }
 
-    /// The image in the file at `path`, or none if the file cannot be read as an image.
+    /// Enqueues the cover at `path` for the persistent artwork worker thread.
+    /// A pending job that has not started yet is overwritten so rapid skips coalesce.
+    fn load_artwork(state: Arc<Mutex<State>>, main: Arc<OnMain>, path: String, generation: u64) {
+        let Some(queue) = artwork_queue() else {
+            return;
+        };
+        let mut pending = queue.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        *pending = Some(ArtworkJob {
+            state,
+            main,
+            path,
+            generation,
+        });
+        queue.notify.notify_one();
+    }
+
+    /// Returns a downsampled copy of `image` whose longest edge is at most
+    /// `MAX_ARTWORK_DIMENSION` pixels, preserving aspect ratio.
+    fn downsample_image(image: Retained<UIImage>) -> Retained<UIImage> {
+        // SAFETY: `UIImage` is sendable, and an image's size does not change.
+        let size = unsafe { image.size() };
+        let max_edge = size.width.max(size.height);
+        if !max_edge.is_finite() || max_edge <= MAX_ARTWORK_DIMENSION {
+            return image;
+        }
+        let scale = MAX_ARTWORK_DIMENSION / max_edge;
+        let target = CGSize::new(
+            (size.width * scale).round().max(1.0),
+            (size.height * scale).round().max(1.0),
+        );
+        // SAFETY: `imageByPreparingThumbnailOfSize:` is available on iOS 15+ (the app's
+        // deployment target) and returns a nullable `UIImage *` decoded at the target size.
+        let thumbnail: Option<Retained<UIImage>> =
+            unsafe { msg_send![&*image, imageByPreparingThumbnailOfSize: target] };
+        thumbnail.unwrap_or(image)
+    }
+
+    /// The image in the file at `path`, downsampled to `MAX_ARTWORK_DIMENSION`, or none if the
+    /// file cannot be read as an image.
     fn image(path: &str) -> Option<Retained<UIImage>> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -540,6 +626,6 @@ mod ios {
         if image.is_none() {
             warn!("The Now Playing artwork {path:?} is not an image");
         }
-        image
+        image.map(downsample_image)
     }
 }

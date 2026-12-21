@@ -18,7 +18,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 const SPAN_RING_CAPACITY: usize = 64;
 const MIN_BUFFER_SAMPLES: usize = 32_768;
 const MAX_BUFFER_SAMPLES: usize = 262_144;
-const PARK_TIMEOUT: Duration = Duration::from_millis(50);
+const UNPARK_CHECK_INTERVAL: usize = 256;
+const SMALL_BUFFER_UNPARK_THRESHOLD: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SpanMarker {
@@ -79,6 +80,7 @@ pub struct BufferedDecoderSource {
     sample_rate: SampleRate,
     total_duration: Option<Duration>,
     consumed_samples: u64,
+    samples_since_unpark_check: usize,
     next_span: Option<SpanMarker>,
     shared: Arc<SharedState>,
     decoder_handle: Option<JoinHandle<()>>,
@@ -135,6 +137,7 @@ impl BufferedDecoderSource {
             sample_rate,
             total_duration,
             consumed_samples: 0,
+            samples_since_unpark_check: 0,
             next_span: None,
             shared,
             decoder_handle: Some(decoder_handle),
@@ -143,7 +146,7 @@ impl BufferedDecoderSource {
 
     #[inline]
     fn poll_next_span(&mut self) {
-        if self.next_span.is_none() {
+        if self.next_span.is_none() && !self.spans_rx.is_empty() {
             self.next_span = self.spans_rx.pop().ok();
         }
     }
@@ -162,7 +165,26 @@ impl BufferedDecoderSource {
     }
 
     #[inline]
-    fn maybe_unpark_decoder(&self) {
+    fn sync_spans(&mut self) {
+        self.poll_next_span();
+        if self
+            .next_span
+            .is_some_and(|marker| self.consumed_samples >= marker.sample_offset)
+        {
+            self.apply_due_spans();
+        }
+    }
+
+    #[inline]
+    fn maybe_unpark_decoder(&mut self, force: bool) {
+        let should_check = force
+            || self.capacity <= SMALL_BUFFER_UNPARK_THRESHOLD
+            || self.samples_since_unpark_check >= UNPARK_CHECK_INTERVAL
+            || self.samples_rx.slots() == 0;
+        if !should_check {
+            return;
+        }
+        self.samples_since_unpark_check = 0;
         if self.samples_rx.slots() < self.capacity.div_ceil(2)
             && self.shared.decoder_parked.load(Ordering::SeqCst)
             && let Some(handle) = &self.decoder_handle
@@ -283,7 +305,7 @@ where
 fn park_until_space(shared: &SharedState, is_full: impl Fn() -> bool) {
     shared.decoder_parked.store(true, Ordering::SeqCst);
     if !shared.has_pending_control() && is_full() {
-        thread::park_timeout(PARK_TIMEOUT);
+        thread::park();
     }
     shared.decoder_parked.store(false, Ordering::SeqCst);
 }
@@ -390,22 +412,20 @@ impl Iterator for BufferedDecoderSource {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.poll_next_span();
-        self.apply_due_spans();
-
         match self.samples_rx.pop() {
             Ok(sample) => {
                 self.consumed_samples += 1;
-                self.maybe_unpark_decoder();
-                self.poll_next_span();
-                self.apply_due_spans();
+                self.samples_since_unpark_check += 1;
+                self.maybe_unpark_decoder(false);
+                self.sync_spans();
                 Some(sample)
             }
             Err(_) => {
+                self.sync_spans();
                 if self.shared.eof.load(Ordering::Acquire) && self.samples_rx.is_empty() {
                     None
                 } else {
-                    self.maybe_unpark_decoder();
+                    self.maybe_unpark_decoder(true);
                     Some(0.0)
                 }
             }
@@ -470,6 +490,7 @@ impl Source for BufferedDecoderSource {
                 while self.samples_rx.pop().is_ok() {}
                 while self.spans_rx.pop().is_ok() {}
                 self.consumed_samples = 0;
+                self.samples_since_unpark_check = 0;
                 self.next_span = None;
                 self.channels = ch;
                 self.sample_rate = sr;
