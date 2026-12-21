@@ -256,7 +256,7 @@ class CoverArtFrame extends StatelessWidget {
         },
         builder: (context, p, child) {
           return CoverArt(
-            key: p.$1.isNotEmpty ? Key(p.toString()) : null,
+            key: p.$1.isNotEmpty ? ValueKey(p.$1) : null,
             path: p.$1,
             hint: (p.$2, p.$3, 'Total Time ${formatTime(p.$4)}'),
             size: 220,

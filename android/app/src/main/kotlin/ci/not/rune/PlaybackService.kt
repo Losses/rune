@@ -222,6 +222,7 @@ class PlaybackService : Service() {
     @Volatile
     private var artworkPath: String? = null
     private var artwork: Bitmap? = null
+    private val artworkCache = android.util.LruCache<String, Bitmap>(8)
     private var artworkGeneration = 0
     private var artworkPending = false
     private var metadataFlushScheduled = false
@@ -230,6 +231,19 @@ class PlaybackService : Service() {
     private var lastNotificationKey: NotificationKey? = null
     private val artworkExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "playback-artwork").apply { isDaemon = true }
+    }
+    private val openAppIntent: PendingIntent by lazy { openApp() }
+    private val prevAction: Notification.Action by lazy {
+        action(android.R.drawable.ic_media_previous, R.string.previous, ACTION_PREVIOUS)
+    }
+    private val playAction: Notification.Action by lazy {
+        action(android.R.drawable.ic_media_play, R.string.play, ACTION_PLAY)
+    }
+    private val pauseAction: Notification.Action by lazy {
+        action(android.R.drawable.ic_media_pause, R.string.pause, ACTION_PAUSE)
+    }
+    private val nextAction: Notification.Action by lazy {
+        action(android.R.drawable.ic_media_next, R.string.next, ACTION_NEXT)
     }
 
     /** Flushes deferred track-change metadata/notification if artwork decode exceeds [ARTWORK_COALESCE_MS]. */
@@ -293,7 +307,7 @@ class PlaybackService : Service() {
         }
         session = MediaSession(this, TAG)
         session.setCallback(callback, main)
-        session.setSessionActivity(openApp())
+        session.setSessionActivity(openAppIntent)
         // Android 8 and later always give the session these.
         @Suppress("DEPRECATION")
         session.setFlags(
@@ -321,6 +335,13 @@ class PlaybackService : Service() {
                 // Started by `start`: the service goes to the foreground at once, as
                 // `startForegroundService` asks, even if playback paused or stopped meanwhile.
                 enterForeground(notification(shown))
+                lastNotificationKey = NotificationKey(
+                    shown.title,
+                    shown.artist,
+                    shown.album,
+                    plays(shown.state),
+                    artworkGeneration,
+                )
                 show(shown)
             }
         }
@@ -612,21 +633,15 @@ class PlaybackService : Service() {
             .setLargeIcon(artwork)
             .setContentTitle(shown.title)
             .setContentText(shown.artist)
-            .setContentIntent(openApp())
+            .setContentIntent(openAppIntent)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setShowWhen(false)
             .setOnlyAlertOnce(true)
             .setOngoing(playing)
-            .addAction(action(android.R.drawable.ic_media_previous, R.string.previous, ACTION_PREVIOUS))
-            .addAction(
-                if (playing) {
-                    action(android.R.drawable.ic_media_pause, R.string.pause, ACTION_PAUSE)
-                } else {
-                    action(android.R.drawable.ic_media_play, R.string.play, ACTION_PLAY)
-                }
-            )
-            .addAction(action(android.R.drawable.ic_media_next, R.string.next, ACTION_NEXT))
+            .addAction(prevAction)
+            .addAction(if (playing) pauseAction else playAction)
+            .addAction(nextAction)
             .setStyle(
                 Notification.MediaStyle()
                     .setMediaSession(session.sessionToken)
@@ -660,12 +675,21 @@ class PlaybackService : Service() {
             cancelPendingMetadataFlush()
             return
         }
+        val cached = artworkCache.get(path)
+        if (cached != null && !cached.isRecycled) {
+            artwork = cached
+            artworkPending = false
+            cancelPendingMetadataFlush()
+            return
+        }
         artworkPending = true
         artworkExecutor.execute {
             if (released || artworkPath != path) return@execute
             val bitmap = decodeArtwork(path)
+            if (bitmap != null) {
+                artworkCache.put(path, bitmap)
+            }
             if (released || artworkPath != path) {
-                bitmap?.recycle()
                 return@execute
             }
             main.post {
@@ -673,13 +697,11 @@ class PlaybackService : Service() {
                 if (!released && artworkPath == path && shown != null) {
                     artworkPending = false
                     cancelPendingMetadataFlush()
-                    if (bitmap != null) {
+                    if (bitmap != null && !bitmap.isRecycled) {
                         artwork = bitmap
                         artworkGeneration++
                     }
                     applyMetadataAndNotification(shown)
-                } else {
-                    bitmap?.recycle()
                 }
             }
         }

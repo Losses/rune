@@ -35,6 +35,8 @@ class SystemVolume(private val context: Context) {
 
     /** What `changed` last told Dart, so that only a change is reported. */
     private var reported: Map<String, Any>? = null
+    private var minVolume = 0
+    private var maxVolume = 1
 
     // Not in the public SDK, but the broadcast every volume UI and app follows.
     private val volumeAction = "android.media.VOLUME_CHANGED_ACTION"
@@ -47,8 +49,15 @@ class SystemVolume(private val context: Context) {
     }
 
     private val deviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = report()
-        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = report()
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            refreshVolumeRange()
+            report()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            refreshVolumeRange()
+            report()
+        }
     }
 
     /** Creates the channel on the engine's messenger and starts following the system volume. */
@@ -72,6 +81,7 @@ class SystemVolume(private val context: Context) {
         }
         this.channel = channel
         reported = null
+        refreshVolumeRange()
         val filter = IntentFilter(volumeAction)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -89,6 +99,11 @@ class SystemVolume(private val context: Context) {
         channel = null
     }
 
+    private fun refreshVolumeRange() {
+        minVolume = minIndex()
+        maxVolume = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+    }
+
     private fun minIndex() =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             audio.getStreamMinVolume(AudioManager.STREAM_MUSIC)
@@ -97,22 +112,22 @@ class SystemVolume(private val context: Context) {
         }
 
     private fun state(): Map<String, Any> {
-        val min = minIndex()
-        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         val index = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val volume = if (max > min) (index - min).toDouble() / (max - min) else 1.0
+        val volume = if (maxVolume > minVolume) {
+            (index - minVolume).toDouble() / (maxVolume - minVolume)
+        } else {
+            1.0
+        }
         return mapOf("volume" to volume.coerceIn(0.0, 1.0), "settable" to !audio.isVolumeFixed)
     }
 
     private fun setVolume(volume: Double): Boolean {
         if (audio.isVolumeFixed) return false
-        val min = minIndex()
-        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         return try {
             // Flags 0: no system volume panel.
             audio.setStreamVolume(
                 AudioManager.STREAM_MUSIC,
-                (min + Math.round(volume * (max - min))).toInt(),
+                (minVolume + Math.round(volume * (maxVolume - minVolume))).toInt(),
                 0
             )
             true

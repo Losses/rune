@@ -56,6 +56,11 @@ class CoverWallBackgroundPainter extends CustomPainter {
     if (gridSize != oldDelegate.gridSize) return true;
     if (gap != oldDelegate.gap) return true;
 
+    if (identical(images, oldDelegate.images) &&
+        identical(grid, oldDelegate.grid)) {
+      return false;
+    }
+
     if (images.length != oldDelegate.images.length) return true;
 
     for (int i = 0; i < images.length; i++) {

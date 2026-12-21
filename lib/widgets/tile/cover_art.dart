@@ -66,6 +66,7 @@ class CoverArt extends StatefulWidget {
 
 class _CoverArtState extends State<CoverArt> {
   Future<String>? _processedPathFuture;
+  File? _localFile;
 
   bool _isRemotePath(String path) {
     return path.startsWith('http://') || path.startsWith('https://');
@@ -87,10 +88,18 @@ class _CoverArtState extends State<CoverArt> {
 
   void _processPath() {
     final path = widget.path;
-    _processedPathFuture =
-        path != null && path.isNotEmpty && _isRemotePath(path)
-        ? processCoverArtPath(path)
-        : null;
+    if (path != null && path.isNotEmpty) {
+      if (_isRemotePath(path)) {
+        _processedPathFuture = processCoverArtPath(path);
+        _localFile = null;
+      } else {
+        _processedPathFuture = null;
+        _localFile = File(path);
+      }
+    } else {
+      _processedPathFuture = null;
+      _localFile = null;
+    }
   }
 
   Widget _buildFallback() {
@@ -111,7 +120,10 @@ class _CoverArtState extends State<CoverArt> {
     final logicalSize = widget.size;
     final int cachedSize;
     if (logicalSize != null && logicalSize.isFinite) {
-      cachedSize = nearestPowerOfTwo((logicalSize * pixelRatio).floor());
+      cachedSize = min(
+        nearestPowerOfTwo((logicalSize * pixelRatio).floor()),
+        maxFallbackDecodeSize,
+      );
     } else {
       cachedSize = min(
         nearestPowerOfTwo((256 * pixelRatio).ceil()),
@@ -126,9 +138,10 @@ class _CoverArtState extends State<CoverArt> {
 
     // Local paths need no remote fetch: render Image.file synchronously to
     // avoid a 1-frame EmptyCoverArt flash through FutureBuilder.
-    if (!_isRemotePath(path)) {
+    final localFile = _localFile;
+    if (localFile != null) {
       return Image.file(
-        File(path),
+        localFile,
         width: widget.size ?? double.infinity,
         height: widget.size ?? double.infinity,
         fit: BoxFit.cover,

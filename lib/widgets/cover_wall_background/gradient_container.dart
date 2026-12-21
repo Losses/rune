@@ -123,6 +123,16 @@ class CoverWallGradient {
 
   /// The field the last frame drew, kept until the next one replaces it.
   ui.Image? _lastField;
+  Size? _lastSize;
+  double? _lastTime;
+  Offset? _lastMouse;
+  Color? _lastColor;
+  Color? _lastColor2;
+  bool? _lastIsDark;
+  GradientParams? _lastGradientParams;
+  EffectParams? _lastEffectParams;
+  int? _lastWidth;
+  int? _lastHeight;
 
   /// Draws [covers] over [size] at [time], with the pointer at [mouse].
   void paint(
@@ -138,37 +148,76 @@ class CoverWallGradient {
     required bool isDark,
     required NoiseLattice lattice,
   }) {
-    setGradientUniforms(
-      _field,
-      size: size,
-      time: time,
-      mouse: mouse,
-      gradientParams: gradientParams,
-      effectParams: effectParams,
-      color: color,
-      color2: color2,
-      isDark: isDark,
-      lattice: lattice,
-    );
-    // The field shader reads the coordinates before the scaling and moving, so
-    // pixel i of the small image is the field at i grid cells. The first and
-    // the last pixels sit on the edges of the drawing and beyond, so that
-    // every point of the drawing lies between pixels and is interpolated, and
-    // the field covers the whole image, so no pixel is partly transparent.
     final cell = max(1.0, max(size.width, size.height) / fieldSize);
     final width = (size.width / cell).ceil() + 1;
     final height = (size.height / cell).ceil() + 1;
-    final recorder = ui.PictureRecorder();
-    Canvas(recorder)
-      ..scale(1 / cell)
-      ..translate(cell / 2, cell / 2)
-      ..drawRect(
-        Rect.fromLTWH(-cell / 2, -cell / 2, width * cell, height * cell),
-        Paint()..shader = _field,
+
+    final fieldMatches =
+        _lastField != null &&
+        _lastSize == size &&
+        _lastTime == time &&
+        _lastMouse == mouse &&
+        _lastColor == color &&
+        _lastColor2 == color2 &&
+        _lastIsDark == isDark &&
+        _lastWidth == width &&
+        _lastHeight == height &&
+        _lastGradientParams != null &&
+        _lastGradientParams!.multX == gradientParams.multX &&
+        _lastGradientParams!.multY == gradientParams.multY &&
+        _lastGradientParams!.brightness == gradientParams.brightness &&
+        _lastEffectParams != null &&
+        _lastEffectParams!.mouseInfluence == effectParams.mouseInfluence &&
+        _lastEffectParams!.scale == effectParams.scale &&
+        _lastEffectParams!.noise == effectParams.noise &&
+        _lastEffectParams!.bw == effectParams.bw;
+
+    final ui.Image field;
+    if (fieldMatches) {
+      field = _lastField!;
+    } else {
+      setGradientUniforms(
+        _field,
+        size: size,
+        time: time,
+        mouse: mouse,
+        gradientParams: gradientParams,
+        effectParams: effectParams,
+        color: color,
+        color2: color2,
+        isDark: isDark,
+        lattice: lattice,
       );
-    final picture = recorder.endRecording();
-    final field = picture.toImageSync(width, height);
-    picture.dispose();
+      // The field shader reads the coordinates before the scaling and moving, so
+      // pixel i of the small image is the field at i grid cells. The first and
+      // the last pixels sit on the edges of the drawing and beyond, so that
+      // every point of the drawing lies between pixels and is interpolated, and
+      // the field covers the whole image, so no pixel is partly transparent.
+      final recorder = ui.PictureRecorder();
+      Canvas(recorder)
+        ..scale(1 / cell)
+        ..translate(cell / 2, cell / 2)
+        ..drawRect(
+          Rect.fromLTWH(-cell / 2, -cell / 2, width * cell, height * cell),
+          Paint()..shader = _field,
+        );
+      final picture = recorder.endRecording();
+      field = picture.toImageSync(width, height);
+      picture.dispose();
+
+      _lastField?.dispose();
+      _lastField = field;
+      _lastSize = size;
+      _lastTime = time;
+      _lastMouse = mouse;
+      _lastColor = color;
+      _lastColor2 = color2;
+      _lastIsDark = isDark;
+      _lastGradientParams = gradientParams;
+      _lastEffectParams = effectParams;
+      _lastWidth = width;
+      _lastHeight = height;
+    }
 
     _composite
       // resolution
@@ -185,9 +234,6 @@ class CoverWallGradient {
       ..setImageSampler(0, covers)
       ..setImageSampler(1, field, filterQuality: FilterQuality.low);
     canvas.drawRect(Offset.zero & size, Paint()..shader = _composite);
-
-    _lastField?.dispose();
-    _lastField = field;
   }
 
   void dispose() {

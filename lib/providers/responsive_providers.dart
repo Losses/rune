@@ -133,25 +133,6 @@ enum DeviceType {
           ),
         );
   }
-
-  DeviceType? _getActiveForOrientation(List<DeviceType> filteredDeviceTypes) {
-    if (filteredDeviceTypes.isEmpty) return null;
-
-    DeviceType? result;
-
-    for (final entry in filteredDeviceTypes.reversed) {
-      final a = this;
-      final b = entry;
-
-      if (a.start > b.start) {
-        return result;
-      }
-
-      result = entry;
-    }
-
-    return filteredDeviceTypes.first;
-  }
 }
 
 /// The upright layout a window of [size] has by its width, the lying one by
@@ -392,31 +373,40 @@ class ResponsiveProvider extends ChangeNotifier {
   }
 
   DeviceType getActiveDeviceType(List<DeviceType> deviceTypes) {
-    if (_forceDeviceType != null) {
-      deviceTypes = deviceTypes
-          .where(
-            (device) =>
-                device.orientation == _forceDeviceType!.orientation &&
-                device.end <= _forceDeviceType!.end,
-          )
-          .toList();
+    final forced = _forceDeviceType;
+    DeviceType? verticalActive;
+    var verticalDone = false;
+    DeviceType? horizontalActive;
+    var horizontalDone = false;
+    DeviceType? fallback;
 
-      if (deviceTypes.isEmpty) {
-        return _forceDeviceType!;
+    for (var i = deviceTypes.length - 1; i >= 0; i--) {
+      final device = deviceTypes[i];
+      if (forced != null &&
+          (device.orientation != forced.orientation ||
+              device.end > forced.end)) {
+        continue;
+      }
+      fallback ??= device;
+
+      if (device.orientation == DeviceOrientation.vertical) {
+        if (!verticalDone) {
+          if (_currentVerticalDeviceType.start > device.start) {
+            verticalDone = true;
+          } else {
+            verticalActive = device;
+          }
+        }
+      } else {
+        if (!horizontalDone) {
+          if (_currentHorizontalDeviceType.start > device.start) {
+            horizontalDone = true;
+          } else {
+            horizontalActive = device;
+          }
+        }
       }
     }
-
-    final verticalDeviceTypes = deviceTypes
-        .where((bp) => bp.orientation == DeviceOrientation.vertical)
-        .toList();
-    final horizontalDeviceTypes = deviceTypes
-        .where((bp) => bp.orientation == DeviceOrientation.horizontal)
-        .toList();
-
-    DeviceType? verticalActive = _currentVerticalDeviceType
-        ._getActiveForOrientation(verticalDeviceTypes);
-    DeviceType? horizontalActive = _currentHorizontalDeviceType
-        ._getActiveForOrientation(horizontalDeviceTypes);
 
     if (verticalActive != null && horizontalActive != null) {
       return verticalActive.priority >= horizontalActive.priority
@@ -426,12 +416,10 @@ class ResponsiveProvider extends ChangeNotifier {
       return verticalActive;
     } else if (horizontalActive != null) {
       return horizontalActive;
-    } else {
-      if (_forceDeviceType != null) {
-        return _forceDeviceType!;
-      }
-      return deviceTypes.last;
+    } else if (forced != null) {
+      return forced;
     }
+    return fallback ?? deviceTypes.last;
   }
 
   bool _compareDeviceType(

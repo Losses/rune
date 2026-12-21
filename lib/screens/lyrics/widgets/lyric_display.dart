@@ -44,6 +44,7 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
 
   // Lines (indices into `lyrics`) the view is currently centred on.
   List<int> _targetLines = [];
+  Set<int> _activeLinesSet = const {};
 
   // Set while the view still has to be placed without animation (first
   // layout, size changes). It is consumed once the list reports positions.
@@ -57,6 +58,7 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
   @override
   void initState() {
     super.initState();
+    _activeLinesSet = widget.activeLines.toSet();
     _targetLines = _computeTargetLines();
     _itemPositionsListener.itemPositions.addListener(_offsetListener);
   }
@@ -70,6 +72,10 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
   @override
   void didUpdateWidget(LyricsDisplay oldWidget) {
     super.didUpdateWidget(oldWidget);
+
+    if (!identical(oldWidget.activeLines, widget.activeLines)) {
+      _activeLinesSet = widget.activeLines.toSet();
+    }
 
     final lyricsChanged = !identical(oldWidget.lyrics, widget.lyrics);
     if (lyricsChanged) _plain = _hasOnlyUntimedLines();
@@ -227,15 +233,13 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
           final sT = line.startTime;
           final cT = widget.currentTimeMilliseconds;
 
-          return RepaintBoundary(
-            child: LyricLine(
-              sections: line.sections,
-              currentTimeMilliseconds: cT,
-              interpolatedTime: widget.interpolatedTime,
-              isActive: widget.activeLines.contains(actualIndex),
-              isPassed: eT <= cT,
-              isStatic: eT + 500 < cT || sT - 500 > cT,
-            ),
+          return LyricLine(
+            sections: line.sections,
+            currentTimeMilliseconds: cT,
+            interpolatedTime: widget.interpolatedTime,
+            isActive: _activeLinesSet.contains(actualIndex),
+            isPassed: eT <= cT,
+            isStatic: eT + 500 < cT || sT - 500 > cT,
           );
         },
       ),
