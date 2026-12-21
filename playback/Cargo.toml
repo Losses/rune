@@ -92,6 +92,7 @@ objc2-media-player = { version = "0.3", default-features = false, features = ["s
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "UIImage"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9.0", default-features = false, features = ["audio", "api-level-28"] }
 ndk-context = "0.1.1"
 jni = "0.21.1"
 tracing = "0.1.40"

@@ -2410,7 +2410,19 @@ impl PlayerInternal {
         sink.set_volume(self.volume);
         // Hold the track until it stands where it starts, so that nothing before that is heard.
         sink.pause();
-        let buffered = crate::buffered_source::BufferedDecoderSource::new(source);
+        let target_format = new_output
+            .as_ref()
+            .map(|(_, handle)| handle.output_format())
+            .or_else(|| self.output_handle.as_ref().map(|h| h.output_format()));
+        let buffered = if let Some((out_ch, out_sr)) = target_format
+            && (source.channels() != out_ch || source.sample_rate() != out_sr)
+        {
+            crate::buffered_source::BufferedDecoderSource::new(
+                rodio::source::UniformSourceIterator::new(source, out_ch, out_sr),
+            )
+        } else {
+            crate::buffered_source::BufferedDecoderSource::new(source)
+        };
         sink.append(self.pcm_tap.wrap(self.realtime_fft.wrap_source(buffered)));
         if let Some(start) = start
             && let Err(e) = sink.try_seek(start)
