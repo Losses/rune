@@ -33,15 +33,11 @@ class LyricSection extends StatefulWidget {
 
 class _LyricSectionState extends State<LyricSection>
     with TickerProviderStateMixin {
-  late AnimationController _blurAnimationController;
-  late Animation<double> _blurAnimation;
+  AnimationController? _blurAnimationController;
+  Animation<double>? _blurAnimation;
   double _targetBlurValue = 0.0;
 
-  @override
-  void initState() {
-    super.initState();
-    _initBlurAnimation();
-  }
+  double get _currentBlur => _blurAnimation?.value ?? 0.0;
 
   @override
   didChangeDependencies() {
@@ -51,42 +47,48 @@ class _LyricSectionState extends State<LyricSection>
     }
   }
 
-  void _initBlurAnimation() {
-    _blurAnimationController = AnimationController(
+  AnimationController _ensureBlurAnimationController() {
+    final existing = _blurAnimationController;
+    if (existing != null) return existing;
+    final controller = AnimationController(
       duration: const Duration(milliseconds: 500),
       vsync: this,
     );
+    _blurAnimationController = controller;
     _blurAnimation = Tween<double>(
       begin: 0,
       end: 0,
     ).animate(CurvedAnimation(
-      parent: _blurAnimationController,
+      parent: controller,
       curve: Curves.linear,
     ));
+    return controller;
   }
 
   void _updateActiveBlur(double targetBlur) {
     if (targetBlur == _targetBlurValue) {
       return;
     }
-    if (targetBlur == _blurAnimation.value) {
+    final currentBlur = _currentBlur;
+    if (targetBlur == currentBlur) {
       // Avoid unnecessary animation updates
       return;
     }
 
     _targetBlurValue = targetBlur;
+    final controller = _ensureBlurAnimationController();
 
     _blurAnimation = Tween<double>(
-      begin: _blurAnimation.value,
+      begin: currentBlur,
       end: targetBlur,
     ).animate(CurvedAnimation(
-      parent: _blurAnimationController,
+      parent: controller,
       curve: Curves.linear,
     ));
 
     // Reset the animation controller to its initial state
-    _blurAnimationController.reset();
-    _blurAnimationController.forward(from: 0);
+    controller.reset();
+    controller.forward(from: 0);
   }
 
   @override
@@ -104,7 +106,7 @@ class _LyricSectionState extends State<LyricSection>
 
   @override
   void dispose() {
-    _blurAnimationController.dispose();
+    _blurAnimationController?.dispose();
     super.dispose();
   }
 
@@ -129,18 +131,30 @@ class _LyricSectionState extends State<LyricSection>
 
     // Only the active section follows the interpolated time; the others
     // never repaint with it.
+    final listenables = <Listenable>[
+      if (_blurAnimation != null) _blurAnimation!,
+      if (widget.isActive && !widget.wholeLine) widget.interpolatedTime,
+    ];
+    if (listenables.isEmpty) {
+      return _LyricContent(
+        section: widget.section,
+        progress: calculateProgress(widget.interpolatedTime.value),
+        isActive: widget.isActive,
+        isPassed: widget.isPassed,
+        blur: _currentBlur,
+        fontSize: fontSize,
+      );
+    }
+
     return AnimatedBuilder(
-      animation: Listenable.merge([
-        _blurAnimation,
-        if (widget.isActive && !widget.wholeLine) widget.interpolatedTime,
-      ]),
+      animation: Listenable.merge(listenables),
       builder: (context, child) {
         return _LyricContent(
           section: widget.section,
           progress: calculateProgress(widget.interpolatedTime.value),
           isActive: widget.isActive,
           isPassed: widget.isPassed,
-          blur: _blurAnimation.value,
+          blur: _currentBlur,
           fontSize: fontSize,
         );
       },

@@ -79,12 +79,13 @@ void main() {
   ) async {
     await tester.pumpWidget(_page(shown: true));
     await _loadShader(tester);
-    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 35));
     final pagePaints = _pagePaints(tester);
 
     for (var i = 0; i < 10; i++) {
+      await tester.binding.delayed(const Duration(milliseconds: 40));
       expect(tester.binding.hasScheduledFrame, isTrue);
-      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump();
     }
     expect(_pagePaints(tester), pagePaints);
 
@@ -96,17 +97,19 @@ void main() {
   ) async {
     await tester.pumpWidget(_page(shown: true));
     await _loadShader(tester);
-    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 35));
+    await tester.binding.delayed(const Duration(milliseconds: 40));
     expect(tester.binding.hasScheduledFrame, isTrue);
 
     await tester.pumpWidget(_page(shown: false));
-    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 35));
     // Time passes with no frame drawn: nothing may ask for one.
     await tester.binding.delayed(const Duration(milliseconds: 500));
     expect(tester.binding.hasScheduledFrame, isFalse);
 
     await tester.pumpWidget(_page(shown: true));
-    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 35));
+    await tester.binding.delayed(const Duration(milliseconds: 40));
     expect(tester.binding.hasScheduledFrame, isTrue);
 
     await tester.pumpWidget(const SizedBox());

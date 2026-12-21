@@ -490,8 +490,6 @@ class CoverArtDiskState extends State<CoverArtDisk>
       _lastUpdateTime = null;
     }
 
-    const radius = 512;
-
     Color borderColor;
     List<BoxShadow>? boxShadow;
 
@@ -520,8 +518,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
         borderRadius: BorderRadius.circular(512),
         boxShadow: _isFocused ? boxShadow : null,
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(radius - 1),
+      child: ClipOval(
         child: CoverArt(
           size: size,
           path: _currentPath,
@@ -566,8 +563,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
               child: AspectRatio(
                 aspectRatio: 1,
                 child: AxPressure(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(512),
+                  child: ClipOval(
                     child: _currentPath == null
                         ? DecoratedBox(
                             decoration: BoxDecoration(

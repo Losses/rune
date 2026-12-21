@@ -1,3 +1,4 @@
+import 'dart:io' show Platform;
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -156,8 +157,10 @@ class _LyricLineState extends State<LyricLine>
     final blur = (timeDiff.clamp(0, maxTimeDiff) / maxTimeDiff) * 3.0;
 
     // Quantized so a slowly growing blur does not restart the animation on
-    // every position update.
-    return (blur * 4).round() / 4;
+    // every position update. Use coarser steps on mobile to halve animation
+    // triggers while preserving the depth-of-field blur effect.
+    final steps = (Platform.isAndroid || Platform.isIOS) ? 2 : 4;
+    return (blur * steps).round() / steps;
   }
 
   void _openLyricContextMenu(Offset localPosition) async {
@@ -245,48 +248,50 @@ class _LyricLineState extends State<LyricLine>
             onMiddleClick: (_) => {},
             contextAttachKey: _contextAttachKey,
             contextController: _contextController,
-            child: AnimatedBuilder(
-              animation: _blurAnimation,
-              builder: (context, child) {
-                final blur = _blurAnimation.value;
-                if (blur > 0.001) {
-                  return ImageFiltered(
-                    imageFilter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-                    child: child,
-                  );
-                }
-                return child!;
-              },
-              child: FadeTransition(
-                opacity: _opacityAnimation,
-                child: Container(
-                  key: _contentKey,
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 10.0,
-                    horizontal: 16.0,
+            child: RepaintBoundary(
+              child: AnimatedBuilder(
+                animation: _blurAnimation,
+                builder: (context, child) {
+                  final blur = _blurAnimation.value;
+                  if (blur > 0.001) {
+                    return ImageFiltered(
+                      imageFilter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+                      child: child,
+                    );
+                  }
+                  return child!;
+                },
+                child: FadeTransition(
+                  opacity: _opacityAnimation,
+                  child: Container(
+                    key: _contentKey,
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 10.0,
+                      horizontal: 16.0,
+                    ),
+                    child: widget.isStatic
+                        ? Wrap(
+                            children: widget.sections.indexed.map((section) {
+                              return SimpleLyricSection(
+                                key: ValueKey(section.$1),
+                                section: section.$2,
+                                isPassed: widget.isPassed,
+                              );
+                            }).toList(),
+                          )
+                        : Wrap(
+                            children: widget.sections.indexed.map((section) {
+                              return LyricSection(
+                                key: ValueKey(section.$1),
+                                section: section.$2,
+                                interpolatedTime: widget.interpolatedTime,
+                                isActive: widget.isActive,
+                                isPassed: widget.isPassed,
+                                wholeLine: widget.sections.length == 1,
+                              );
+                            }).toList(),
+                          ),
                   ),
-                  child: widget.isStatic
-                      ? Wrap(
-                          children: widget.sections.indexed.map((section) {
-                            return SimpleLyricSection(
-                              key: ValueKey(section.$1),
-                              section: section.$2,
-                              isPassed: widget.isPassed,
-                            );
-                          }).toList(),
-                        )
-                      : Wrap(
-                          children: widget.sections.indexed.map((section) {
-                            return LyricSection(
-                              key: ValueKey(section.$1),
-                              section: section.$2,
-                              interpolatedTime: widget.interpolatedTime,
-                              isActive: widget.isActive,
-                              isPassed: widget.isPassed,
-                              wholeLine: widget.sections.length == 1,
-                            );
-                          }).toList(),
-                        ),
                 ),
               ),
             ),

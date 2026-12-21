@@ -1,9 +1,13 @@
+import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math';
 import 'dart:ui' as ui;
 
-import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:provider/provider.dart';
 
+import '../../bindings/bindings.dart';
+import '../../providers/status.dart';
 import 'gradient_noise.dart';
 import 'shader_sampler.dart';
 
@@ -98,6 +102,9 @@ void setGradientUniforms(
 class CoverWallGradient {
   CoverWallGradient(this._field, this._composite, {this.fieldSize = 320});
 
+  static int get defaultFieldSize =>
+      (Platform.isAndroid || Platform.isIOS) ? 128 : 320;
+
   static Future<CoverWallGradient> load() async {
     final (field, composite) = await (
       ui.FragmentProgram.fromAsset('lib/shaders/gradient_field.frag'),
@@ -106,6 +113,7 @@ class CoverWallGradient {
     return CoverWallGradient(
       field.fragmentShader(),
       composite.fragmentShader(),
+      fieldSize: defaultFieldSize,
     );
   }
 
@@ -236,14 +244,15 @@ class GradientContainer extends StatefulWidget {
 }
 
 class GradientContainerState extends State<GradientContainer>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+    with WidgetsBindingObserver {
   late final Future<CoverWallGradient> _gradient;
 
-  // The gradient moves every frame, and the pointer moves it too. Both reach
-  // the shader through these notifiers, which draw the shader layer again
-  // without a rebuild (see ShaderSampler). The ticker follows the frame clock
-  // and stops while the page is hidden, for example under another page.
-  late final Ticker _ticker = createTicker(_onTick);
+  // The gradient moves on a periodic timer, and the pointer moves it too. Both
+  // reach the shader through these notifiers, which draw the shader layer again
+  // without a rebuild (see ShaderSampler). The timer pauses while the page is
+  // hidden, the app is backgrounded, or playback is not playing.
+  Timer? _timer;
+  final Stopwatch _clock = Stopwatch();
   final ValueNotifier<double> _time = ValueNotifier(0.0);
   final ValueNotifier<Offset?> _globalMousePosition = ValueNotifier(null);
   late final Listenable _shaderInputs = Listenable.merge([
@@ -255,17 +264,48 @@ class GradientContainerState extends State<GradientContainer>
 
   final GlobalKey _containerKey = GlobalKey();
 
-  static const Duration _minFrameInterval = Duration(milliseconds: 33);
-  Duration? _lastElapsed;
-  Duration? _lastTickElapsed;
+  static final Duration _tickInterval = (Platform.isAndroid || Platform.isIOS)
+      ? const Duration(milliseconds: 100)
+      : const Duration(milliseconds: 33);
+  int? _lastTickMicros;
   double _currentTime = 0.0;
   bool _appPaused = false;
+  bool _tickerEnabled = true;
+  bool _isPlaying = true;
   bool _gradientLoaded = false;
+  PlaybackStatusProvider? _playbackStatus;
 
   static bool _isBackgroundState(AppLifecycleState? state) {
     return state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached;
+  }
+
+  bool get _shouldAnimate =>
+      _gradientLoaded && !_appPaused && _tickerEnabled && _isPlaying;
+
+  void _syncTimer() {
+    if (_shouldAnimate) {
+      if (_timer == null) {
+        _clock.start();
+        _lastTickMicros = _clock.elapsedMicroseconds;
+        _timer = Timer.periodic(_tickInterval, _onTimerTick);
+      }
+    } else {
+      _timer?.cancel();
+      _timer = null;
+      _clock.stop();
+      _lastTickMicros = null;
+    }
+  }
+
+  void _handlePlaybackStatusUpdate() {
+    final status = _playbackStatus;
+    final playing =
+        status == null || status.playbackStatus.state == PlaybackState.playing;
+    if (playing == _isPlaying) return;
+    _isPlaying = playing;
+    _syncTimer();
   }
 
   @override
@@ -277,9 +317,7 @@ class GradientContainerState extends State<GradientContainer>
     _gradient.then((gradient) {
       if (mounted) {
         _gradientLoaded = true;
-        if (!_appPaused) {
-          _ticker.start();
-        }
+        _syncTimer();
       } else {
         gradient.dispose();
       }
@@ -290,39 +328,37 @@ class GradientContainerState extends State<GradientContainer>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    final status = Provider.of<PlaybackStatusProvider?>(context, listen: false);
+    if (!identical(status, _playbackStatus)) {
+      _playbackStatus?.removeListener(_handlePlaybackStatusUpdate);
+      _playbackStatus = status;
+      _playbackStatus?.addListener(_handlePlaybackStatusUpdate);
+    }
+    _isPlaying =
+        status == null || status.playbackStatus.state == PlaybackState.playing;
+    _syncTimer();
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final paused = _isBackgroundState(state);
     if (paused == _appPaused) return;
     _appPaused = paused;
-    if (paused) {
-      if (_ticker.isActive) {
-        _ticker.stop();
-      }
-      _lastElapsed = null;
-      _lastTickElapsed = null;
-    } else if (_gradientLoaded && !_ticker.isActive) {
-      _lastElapsed = null;
-      _lastTickElapsed = null;
-      _ticker.start();
-    }
+    _syncTimer();
   }
 
-  void _onTick(Duration elapsed) {
-    if (_lastElapsed == null || _lastTickElapsed == null) {
-      _lastElapsed = elapsed;
-      _lastTickElapsed = elapsed;
-      return;
-    }
-
-    if (elapsed - _lastTickElapsed! < _minFrameInterval) {
-      return;
-    }
-
-    final delta = elapsed - _lastElapsed!;
-    _lastElapsed = elapsed;
-    _lastTickElapsed = elapsed;
+  void _onTimerTick(Timer _) {
+    final nowMicros = _clock.elapsedMicroseconds;
+    final last = _lastTickMicros;
+    _lastTickMicros = nowMicros;
+    if (last == null) return;
+    final deltaMicros = nowMicros - last;
+    if (deltaMicros <= 0) return;
     // A tenth of a unit each second.
-    _currentTime += delta.inMicroseconds / Duration.microsecondsPerSecond / 10;
+    _currentTime += deltaMicros / Duration.microsecondsPerSecond / 10;
     _time.value = _currentTime;
   }
 
@@ -334,7 +370,10 @@ class GradientContainerState extends State<GradientContainer>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _ticker.dispose();
+    _playbackStatus?.removeListener(_handlePlaybackStatusUpdate);
+    _timer?.cancel();
+    _timer = null;
+    _clock.stop();
     WidgetsBinding.instance.pointerRouter.removeGlobalRoute(
       _updateMousePosition,
     );

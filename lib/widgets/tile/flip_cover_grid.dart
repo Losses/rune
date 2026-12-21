@@ -27,7 +27,8 @@ class FlipCoverGrid extends StatefulWidget {
   FlipCoverGridState createState() => FlipCoverGridState();
 }
 
-class FlipCoverGridState extends State<FlipCoverGrid> {
+class FlipCoverGridState extends State<FlipCoverGrid>
+    with WidgetsBindingObserver {
   Timer? _timer;
   final Random _random = Random();
   List<FlipCardController> _controllers = const [];
@@ -36,6 +37,13 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
   late int _gridSize;
   late int hash;
   bool _tickerEnabled = true;
+  bool _appHidden = false;
+
+  static bool _isBackgroundState(AppLifecycleState? state) {
+    return state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+  }
 
   bool _needFlip() {
     final n = widget.paths.length;
@@ -45,7 +53,17 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _appHidden = _isBackgroundState(WidgetsBinding.instance.lifecycleState);
     _showPaths();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden = _isBackgroundState(state);
+    if (hidden == _appHidden) return;
+    _appHidden = hidden;
+    _syncTimer();
   }
 
   @override
@@ -70,7 +88,9 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
 
   void _syncTimer() {
     _timer?.cancel();
-    _timer = _tickerEnabled && _needFlip() ? _startTimer() : null;
+    _timer = _tickerEnabled && !_appHidden && _needFlip()
+        ? _startTimer()
+        : null;
   }
 
   void _showPaths() {
@@ -138,6 +158,7 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     super.dispose();
   }

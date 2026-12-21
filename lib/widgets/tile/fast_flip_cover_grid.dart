@@ -52,7 +52,7 @@ class FastFlipCoverGrid extends StatefulWidget {
 }
 
 class FastFlipCoverGridState extends State<FastFlipCoverGrid>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late int _gridCount;
   late DateTime _lastFlipTime;
   late List<String> _frontPaths;
@@ -74,8 +74,15 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   bool _frontImagesReady = false;
   bool _standaloneRevealFinished = false;
   bool _tickerEnabled = true;
+  bool _appHidden = false;
   int? _targetSize;
   int _loadGeneration = 0;
+
+  static bool _isBackgroundState(AppLifecycleState? state) {
+    return state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+  }
 
   @visibleForTesting
   bool get frontImagesReady => _frontImagesReady;
@@ -83,15 +90,35 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _appHidden = _isBackgroundState(WidgetsBinding.instance.lifecycleState);
     _imageProxy = widget.imageProxy ?? imageMemoryManager.requireProxy();
     _initializeGrid();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden = _isBackgroundState(state);
+    if (hidden == _appHidden) return;
+    _appHidden = hidden;
+    if (hidden) {
+      _checkTimer?.cancel();
+      _checkTimer = null;
+      _ticker?.stop();
+    } else if (_checkTimer == null &&
+        _tickerEnabled &&
+        _frontImagesReady &&
+        !_isExecuting &&
+        widget.paths.length > 1) {
+      _startCheckTimer();
+    }
   }
 
   void _startCheckTimer({Duration minDelay = Duration.zero}) {
     _checkTimer?.cancel();
     _checkTimer = null;
     if (widget.paths.length > 1 && _frontImagesReady) {
-      if (!_tickerEnabled || (_ticker?.muted ?? false)) {
+      if (!_tickerEnabled || _appHidden || (_ticker?.muted ?? false)) {
         return;
       }
       final elapsed = clock.now().difference(_lastFlipTime);
@@ -103,7 +130,7 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
         // A grid under another page (its ticker muted by TickerMode) turns
         // nothing: its turns would draw nowhere, and the covers it loads for
         // them would still ask for frames.
-        if (!_tickerEnabled || (_ticker?.muted ?? false)) {
+        if (!_tickerEnabled || _appHidden || (_ticker?.muted ?? false)) {
           return;
         }
         if (_frontImagesReady && !_isExecuting) {
@@ -221,6 +248,7 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _revealScope?.clearContentGate();
     _ticker?.dispose();
     _checkTimer?.cancel();
