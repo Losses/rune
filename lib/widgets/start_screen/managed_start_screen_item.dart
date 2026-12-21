@@ -37,7 +37,7 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
     with SingleTickerProviderStateMixin {
   StartScreenLayoutManager? provider;
 
-  late final AnimationController _controller;
+  AnimationController? _controller;
   final TileRevealController _revealController = TileRevealController();
   final GlobalKey _contentKey = GlobalKey();
 
@@ -47,13 +47,16 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
   bool _waitedForContent = false;
   StartGroupItemData? _data;
 
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
+  AnimationController _ensureController() {
+    return _controller ??= AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 300),
     )..addStatusListener(_handleAnimationStatus);
+  }
+
+  @override
+  void initState() {
+    super.initState();
     _revealController.attachListener(_handleContentReadyChanged);
   }
 
@@ -111,20 +114,20 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
       _entranceTriggered = true;
       _skipEntranceAnimation = true;
       if (_revealController.isReady) {
-        _controller.value = 1.0;
+        _controller?.value = 1.0;
         if (!_animationFinished) {
           _scheduleSettledUnwrap();
         }
       } else {
         _waitedForContent = true;
-        _controller.value = 0.0;
+        _controller?.value = 0.0;
       }
     } else {
       _entranceTriggered = false;
       _skipEntranceAnimation = false;
       _animationFinished = false;
       _waitedForContent = false;
-      _controller.value = 0.0;
+      _controller?.value = 0.0;
     }
   }
 
@@ -149,20 +152,24 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
       // Synchronously clamp opacity to 0 before the first frame paints so
       // partially decoded covers never flash.
       _waitedForContent = true;
-      if (_controller.isAnimating) {
-        _controller.stop();
-      }
-      if (_controller.value != 0.0) {
-        _controller.value = 0.0;
+      final controller = _controller;
+      if (controller != null) {
+        if (controller.isAnimating) {
+          controller.stop();
+        }
+        if (controller.value != 0.0) {
+          controller.value = 0.0;
+        }
       }
       return;
     }
 
     if (_entranceTriggered) {
-      _controller.duration = Duration(
+      final controller = _ensureController();
+      controller.duration = Duration(
         milliseconds: _skipEntranceAnimation ? 200 : 300,
       );
-      _controller.forward(from: 0.0);
+      controller.forward(from: 0.0);
     }
   }
 
@@ -188,16 +195,17 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
     });
 
     if (_revealController.isReady) {
-      _controller.duration = const Duration(milliseconds: 300);
-      _controller.forward(from: 0.0);
+      final controller = _ensureController();
+      controller.duration = const Duration(milliseconds: 300);
+      controller.forward(from: 0.0);
     }
   }
 
   @override
   void dispose() {
     _revealController.attachListener(null);
-    _controller.removeStatusListener(_handleAnimationStatus);
-    _controller.dispose();
+    _controller?.removeStatusListener(_handleAnimationStatus);
+    _controller?.dispose();
     if (_data != null) {
       provider?.unregisterItem(_data!);
     }
@@ -224,10 +232,26 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
       );
     }
 
+    final controller = _controller;
+    if (controller == null) {
+      if (_skipEntranceAnimation && _revealController.isReady) {
+        return SizedBox(
+          width: widget.width,
+          height: widget.height,
+          child: scopedChild,
+        );
+      }
+      return SizedBox(
+        width: widget.width,
+        height: widget.height,
+        child: Opacity(opacity: 0.0, child: scopedChild),
+      );
+    }
+
     return SizedBox(
       width: widget.width,
       height: widget.height,
-      child: FadeTransition(opacity: _controller, child: scopedChild),
+      child: FadeTransition(opacity: controller, child: scopedChild),
     );
   }
 }

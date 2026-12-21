@@ -365,10 +365,8 @@ class CoverArtDiskState extends State<CoverArtDisk>
     if (_startPosition == null) return;
     if (_isDragging) {
       // Check if the switch is triggered
-      final size = min(
-        MediaQuery.of(context).size.height,
-        MediaQuery.of(context).size.width,
-      );
+      final mediaSize = MediaQuery.sizeOf(context);
+      final size = min(mediaSize.height, mediaSize.width);
 
       if ((_finalOffsetX * _finalOffsetX + _finalOffsetY * _finalOffsetY) >
           (size / 4) * (size / 4)) {

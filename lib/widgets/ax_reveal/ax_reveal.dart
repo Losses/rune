@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../collection_item.dart';
@@ -5,6 +8,9 @@ import 'utils/reveal_config.dart';
 import 'utils/reveal_effect_painter.dart';
 import 'utils/reveal_effect_controller.dart';
 import 'widgets/reveal_effect_context.dart';
+
+bool get _isTouchOnlyMobile =>
+    !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
 class AxReveal extends StatefulWidget {
   final Widget child;
@@ -27,6 +33,7 @@ class _AxRevealState extends State<AxReveal> {
   @override
   didChangeDependencies() {
     super.didChangeDependencies();
+    if (_isTouchOnlyMobile) return;
     if (_controller == null) {
       _controller = RevealEffectController(context, widget.config);
     } else {
@@ -37,7 +44,7 @@ class _AxRevealState extends State<AxReveal> {
   @override
   void didUpdateWidget(covariant AxReveal oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _controller!.config = widget.config;
+    _controller?.config = widget.config;
   }
 
   @override
@@ -48,15 +55,16 @@ class _AxRevealState extends State<AxReveal> {
 
   void _handleMouseDown(PointerEvent event) {
     _mouseDownPosition = event.position;
-    _controller!.mouseDown();
+    _controller?.mouseDown();
   }
 
   void _handleMouseUp(PointerEvent event) {
-    _controller!.mouseUp();
+    _controller?.mouseUp();
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_isTouchOnlyMobile) return widget.child;
     return Listener(
       key: _controller!.widgetKey,
       onPointerDown: _handleMouseDown,
@@ -94,6 +102,7 @@ class AxReveal0 extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (_isTouchOnlyMobile) return child;
     final brightness = FluentTheme.of(context).brightness;
 
     return AxReveal(

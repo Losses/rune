@@ -132,6 +132,10 @@ String? _launchProfile;
 
 void main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+    PaintingBinding.instance.imageCache.maximumSizeBytes = 32 * 1024 * 1024;
+    PaintingBinding.instance.imageCache.maximumSize = 200;
+  }
   // The isolated desktop assistant: its own Flutter engine and window, driven
   // by the main process over stdin/stdout. No Rust hub, no tray, no library.
   if (arguments.contains('--assistant-window')) {
@@ -232,9 +236,33 @@ void main(List<String> arguments) async {
     }
   }
 
-  final String? colorMode = await settingsManager.getValue<String>(
-    kColorModeKey,
+  final colorModeFuture = settingsManager.getValue<String>(kColorModeKey);
+  final themeColorFuture = settingsManager.getValue<int>(kThemeColorKey);
+  final localeFuture = settingsManager.getValue<String>(kLocaleKey);
+  final disableBrandingAnimationFuture = settingsManager.getValue<bool>(
+    kDisableBrandingAnimationKey,
   );
+  final cafeModeFuture = settingsManager.getValue<String>(kCafeModeKey);
+  final linuxCustomWindowControlsFuture = Platform.isLinux
+      ? settingsManager.getValue<bool>(kLinuxCustomWindowControlsKey)
+      : Future<bool?>.value(false);
+  final windowSizeModeFuture = settingsManager.getValue<String>(kWindowSizeKey);
+  final rememberWindowSizeFuture = settingsManager.getValue<bool>(
+    kRememberWindowSizeKey,
+  );
+
+  await Future.wait([
+    colorModeFuture,
+    themeColorFuture,
+    localeFuture,
+    disableBrandingAnimationFuture,
+    cafeModeFuture,
+    linuxCustomWindowControlsFuture,
+    windowSizeModeFuture,
+    rememberWindowSizeFuture,
+  ]);
+
+  final String? colorMode = await colorModeFuture;
 
   updateColorMode(colorMode);
 
@@ -249,31 +277,23 @@ void main(List<String> arguments) async {
 
   await ThemeColorManager().initialize();
 
-  final int? themeColor = await settingsManager.getValue<int>(kThemeColorKey);
+  final int? themeColor = await themeColorFuture;
 
   if (themeColor != null) {
     appTheme.updateThemeColor(Color(themeColor));
   }
 
-  final String? locale = await settingsManager.getValue<String>(kLocaleKey);
+  final String? locale = await localeFuture;
 
   appTheme.locale = localeFromString(locale);
 
-  disableBrandingAnimation =
-      await settingsManager.getValue<bool>(kDisableBrandingAnimationKey) ??
-      false;
+  disableBrandingAnimation = (await disableBrandingAnimationFuture) ?? false;
 
-  cafeMode = (await settingsManager.getValue<String>(kCafeModeKey)) == "true";
+  cafeMode = (await cafeModeFuture) == "true";
 
   // Load Linux custom window controls setting early for window configuration
-  late bool linuxCustomWindowControls;
-  if (Platform.isLinux) {
-    linuxCustomWindowControls =
-        (await settingsManager.getValue<bool>(kLinuxCustomWindowControlsKey)) ??
-        false;
-  } else {
-    linuxCustomWindowControls = false;
-  }
+  final bool linuxCustomWindowControls =
+      (await linuxCustomWindowControlsFuture) ?? false;
 
   if (isDesktop && !Platform.isLinux) {
     try {
@@ -321,10 +341,6 @@ void main(List<String> arguments) async {
   await findSystemLocale();
 
   await $closeManager.initialize();
-  await localNotifier.setup(
-    appName: 'Rune',
-    shortcutPolicy: ShortcutPolicy.requireCreate,
-  );
 
   if (isDesktop) {
     final icon = await TrayManager.getTrayIcon();
@@ -344,11 +360,8 @@ void main(List<String> arguments) async {
     TrayManager.registerEventHandlers();
   }
 
-  final windowSizeMode =
-      await settingsManager.getValue<String>(kWindowSizeKey) ?? 'normal';
-  final bool? rememberWindowSize = await SettingsManager().getValue<bool>(
-    kRememberWindowSizeKey,
-  );
+  final windowSizeMode = (await windowSizeModeFuture) ?? 'normal';
+  final bool? rememberWindowSize = await rememberWindowSizeFuture;
 
   Size windowSize = windowSizes[windowSizeMode]!;
 
@@ -363,11 +376,6 @@ void main(List<String> arguments) async {
   if (isDesktop && !Platform.isLinux) {
     appWindow.size = windowSize;
   }
-
-  setAdaptiveSwitchingEnabled();
-  setMixWithOthers();
-  unawaited(setRoamingConfig());
-  unawaited(setMixVisibilityConfig());
 
   // The assistant window shares these so it reads the same track and declares the
   // same cover-color capability, without a second provider's side effects.
@@ -392,6 +400,18 @@ void main(List<String> arguments) async {
     playbackStatus: playbackStatus,
     playingItemCapabilities: playingItemCapabilities,
   );
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(
+      localNotifier.setup(
+        appName: 'Rune',
+        shortcutPolicy: ShortcutPolicy.requireCreate,
+      ),
+    );
+    setAdaptiveSwitchingEnabled();
+    setMixWithOthers();
+    unawaited(setRoamingConfig());
+    unawaited(setMixVisibilityConfig());
+  });
   if (isDesktop && !Platform.isMacOS) {
     appWindow.show();
   }
