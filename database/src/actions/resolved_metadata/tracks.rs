@@ -52,11 +52,16 @@ pub(super) fn local_quality(query: &mut SelectStatement) {
 }
 
 pub(super) fn title_key(title: &str) -> String {
-    title
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut out = String::with_capacity(title.len());
+    for word in title.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    out
 }
 
 struct TrackEvidence {
@@ -104,8 +109,49 @@ pub(super) async fn reconcile(db: &impl ConnectionTrait) -> Result<()> {
                 .from(orm_dirty_tracks::Entity),
         )
         .await?;
-    for disc in dirty {
-        reconcile_disc(db, uuid(&disc, "disc_id")?).await?;
+    let discs: Vec<Uuid> = dirty
+        .iter()
+        .map(|row| uuid(row, "disc_id"))
+        .collect::<Result<_>>()?;
+    if discs.is_empty() {
+        return Ok(());
+    }
+    prune_stale_track_assets(db, &discs).await?;
+    for disc in discs {
+        reconcile_disc(db, disc).await?;
+    }
+    Ok(())
+}
+
+async fn prune_stale_track_assets(db: &impl ConnectionTrait, discs: &[Uuid]) -> Result<()> {
+    use orm_audio::Column as A;
+    use orm_release_tracks::Column as T;
+    use orm_track_assets::Column as V;
+    for chunk in discs.chunks(500) {
+        let keys: Vec<String> = chunk.iter().map(Uuid::to_string).collect();
+        // Moves can leave a former asset linked to a track on the previous disc.
+        let old_tracks = Query::select()
+            .column(T::Id)
+            .from(orm_release_tracks::Entity)
+            .and_where(T::DiscId.is_in(keys))
+            .to_owned();
+        let current = Query::select()
+            .expr(Expr::val(1))
+            .from(orm_audio::Entity)
+            .inner_join(
+                orm_release_tracks::Entity,
+                column(T::DiscId).eq(column(A::DiscId)),
+            )
+            .and_where(column(T::Id).eq(column(V::TrackId)))
+            .and_where(column(A::FileId).eq(column(V::FileId)))
+            .to_owned();
+        db.execute(
+            Query::delete()
+                .from_table(orm_track_assets::Entity)
+                .and_where(column(V::TrackId).in_subquery(old_tracks))
+                .and_where(Expr::not_exists(current)),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -115,25 +161,6 @@ async fn reconcile_disc(db: &impl ConnectionTrait, disc: Uuid) -> Result<()> {
     use orm_release_tracks::Column as T;
     use orm_track_assets::Column as V;
     let key = disc.to_string();
-
-    // Moves can leave a former asset linked to a track on the previous disc.
-    let old_tracks = Query::select()
-        .column(T::Id)
-        .from(orm_release_tracks::Entity)
-        .and_where(T::DiscId.eq(&key))
-        .to_owned();
-    let current_files = Query::select()
-        .column(A::FileId)
-        .from(orm_audio::Entity)
-        .and_where(A::DiscId.eq(&key))
-        .to_owned();
-    db.execute(
-        Query::delete()
-            .from_table(orm_track_assets::Entity)
-            .and_where(column(V::TrackId).in_subquery(old_tracks))
-            .and_where(column(V::FileId).not_in_subquery(current_files)),
-    )
-    .await?;
 
     // Find the current file assignment only for whole-file, automatically assigned tracks.
     let current = Query::select()

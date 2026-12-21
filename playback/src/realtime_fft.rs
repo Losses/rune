@@ -517,10 +517,12 @@ impl SpectrumAnalyzer {
     }
 
     /// Computes one 512-point `flame_visualization` frame in `0.0..=1.0` from the current sliding
-    /// window.
-    pub(crate) fn compute(&mut self) -> Vec<f32> {
+    /// window, writing into `out` to reuse its allocation across frames.
+    pub(crate) fn compute_into(&mut self, out: &mut Vec<f32>) {
+        out.resize(self.fft_size, 0.0);
         if self.ring_filled == 0 {
-            return vec![0.0; self.fft_size];
+            out.fill(0.0);
+            return;
         }
 
         // Order samples oldest to newest, zero-padded at the leading edge while the window fills
@@ -567,14 +569,21 @@ impl SpectrumAnalyzer {
         }
 
         if max_value <= SILENCE_EPSILON || !max_value.is_finite() {
-            return vec![0.0; self.fft_size];
+            out.fill(0.0);
+            return;
         }
 
         let inv_max = 1.0 / max_value;
-        self.magnitudes
-            .iter()
-            .map(|&v| (v * inv_max).clamp(0.0, 1.0))
-            .collect()
+        for (dst, &v) in out.iter_mut().zip(self.magnitudes.iter()) {
+            *dst = (v * inv_max).clamp(0.0, 1.0);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compute(&mut self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.fft_size);
+        self.compute_into(&mut out);
+        out
     }
 }
 
@@ -794,6 +803,7 @@ fn run_worker(
 ) {
     let mut consumer: Option<Consumer<PcmChunk>> = None;
     let mut analyzer = SpectrumAnalyzer::new(DEFAULT_SAMPLE_RATE);
+    let mut spectrum_buf = Vec::with_capacity(analyzer.fft_size);
     let mut last_epoch: Option<u64> = None;
 
     let has_subscribers =
@@ -871,11 +881,11 @@ fn run_worker(
 
         if ingested && tap.is_enabled() && tap.current_epoch() == active_epoch && has_subscribers()
         {
-            let spectrum = analyzer.compute();
+            analyzer.compute_into(&mut spectrum_buf);
             if tap.is_enabled() && tap.current_epoch() == active_epoch && has_subscribers() {
                 fft_result_tx.send(SpectrumFrame {
                     epoch: active_epoch,
-                    values: spectrum,
+                    values: std::mem::take(&mut spectrum_buf),
                 });
                 #[cfg(test)]
                 control.emitted_frames.fetch_add(1, Ordering::SeqCst);

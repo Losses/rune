@@ -84,20 +84,21 @@ get_cover_ids!(
 pub async fn clean_local_orphans(db: &DatabaseConnection) -> Result<()> {
     use crate::entities::{media_analysis, media_files};
     use sea_orm::{
-        ColumnTrait, EntityTrait, QueryFilter, QuerySelect, QueryTrait, TransactionTrait,
+        ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait, sea_query::Expr,
     };
     let tx = db.begin().await?;
     let analysis = media_analysis::Entity::find()
         .select_only()
         .column(media_analysis::Column::Id)
-        .filter(
-            media_analysis::Column::FileId.not_in_subquery(
-                media_files::Entity::find()
-                    .select_only()
-                    .column(media_files::Column::Id)
-                    .into_query(),
-            ),
-        )
+        .filter(Expr::not_exists(
+            Query::select()
+                .expr(Expr::val(1))
+                .from(media_files::Entity)
+                .and_where(
+                    column(media_files::Column::Id).eq(column(media_analysis::Column::FileId)),
+                )
+                .to_owned(),
+        ))
         .limit(64)
         .into_tuple::<i32>()
         .all(&tx)

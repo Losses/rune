@@ -36,11 +36,14 @@ async fn assign_liked<C: ConnectionTrait>(
 pub async fn get_liked<C: ConnectionTrait>(db: &C, file_id: i32) -> Result<bool> {
     use sea_orm::{JoinType, QuerySelect, RelationTrait};
     Ok(likes::Entity::find()
+        .select_only()
+        .column(likes::Column::Liked)
         .join(JoinType::InnerJoin, likes::Relation::MediaFiles.def())
         .filter(media_files::Column::Id.eq(file_id))
+        .into_tuple::<bool>()
         .one(db)
         .await?
-        .is_some_and(|row| row.liked))
+        .unwrap_or(false))
 }
 
 pub async fn set_liked(
