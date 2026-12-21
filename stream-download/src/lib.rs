@@ -479,27 +479,39 @@ impl<P: StorageProvider> StreamDownload<P> {
     }
 
     fn get_absolute_seek_position(&mut self, relative_position: SeekFrom) -> io::Result<u64> {
-        Ok(match relative_position {
+        match relative_position {
             SeekFrom::Start(position) => {
                 debug!(seek_position = position, "seeking from start");
-                position
+                Ok(position)
             }
             SeekFrom::Current(position) => {
                 debug!(seek_position = position, "seeking from current position");
-                (self.output_reader.stream_position()? as i64 + position) as u64
+                let current = i128::from(self.output_reader.stream_position()?);
+                u64::try_from(current + i128::from(position)).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    )
+                })
             }
             SeekFrom::End(position) => {
                 debug!(seek_position = position, "seeking from end");
                 if let Some(length) = self.handle.content_length() {
-                    (length as i64 + position) as u64
+                    let end = i128::from(length);
+                    u64::try_from(end + i128::from(position)).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid seek to a negative or overflowing position",
+                        )
+                    })
                 } else {
-                    return Err(io::Error::new(
+                    Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "cannot seek from end when content length is unknown",
-                    ));
+                    ))
                 }
             }
-        })
+        }
     }
 
     fn handle_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -620,7 +632,7 @@ impl<P: StorageProvider> Read for StreamDownload<P> {
         trace!(buffer_length = buf.len(), "read requested");
         let stream_position = self.output_reader.stream_position()?;
         let requested_position =
-            self.normalize_requested_position(stream_position + buf.len() as u64);
+            self.normalize_requested_position(stream_position.saturating_add(buf.len() as u64));
         trace!(
             current_position = stream_position,
             requested_position = requested_position
@@ -717,5 +729,86 @@ impl<T> WrapIoResult for io::Result<T> {
         } else {
             self
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::io::{Seek, SeekFrom};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use bytes::Bytes;
+    use futures_util::Stream;
+
+    use super::*;
+    use crate::source::{SourceStream, StreamOutcome};
+    use crate::storage::memory::MemoryStorageProvider;
+
+    struct DummyStream {
+        len: Option<u64>,
+    }
+
+    impl Stream for DummyStream {
+        type Item = io::Result<Bytes>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(None)
+        }
+    }
+
+    impl SourceStream for DummyStream {
+        type Params = Option<u64>;
+        type StreamCreationError = Infallible;
+
+        async fn create(params: Self::Params) -> Result<Self, Self::StreamCreationError> {
+            Ok(Self { len: params })
+        }
+
+        fn content_length(&self) -> Option<u64> {
+            self.len
+        }
+
+        async fn seek_range(&mut self, _start: u64, _end: Option<u64>) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn reconnect(&mut self, _current_position: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn supports_seek(&self) -> bool {
+            false
+        }
+
+        async fn on_finish(
+            &mut self,
+            result: io::Result<()>,
+            _outcome: StreamOutcome,
+        ) -> io::Result<()> {
+            result
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_seek_returns_invalid_input() {
+        let mut reader = StreamDownload::new::<DummyStream>(
+            Some(10),
+            MemoryStorageProvider,
+            Settings::default(),
+        )
+        .await
+        .expect("create stream download");
+
+        let err = reader
+            .seek(SeekFrom::Current(-5))
+            .expect_err("negative current seek should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = reader
+            .seek(SeekFrom::End(-20))
+            .expect_err("negative end seek should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

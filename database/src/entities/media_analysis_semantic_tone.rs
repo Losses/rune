@@ -25,6 +25,10 @@ pub struct Model {
     pub embedding_dim: i32,
     pub embedding_blob: Vec<u8>,
     pub updated_at: String,
+    /// `full_285d`, `fallback_61d`, `custom_187d` or `unknown` (a row written before the column).
+    pub extraction_mode: String,
+    /// The vocabulary that named the tags; empty for a row written before the column.
+    pub vocab_version: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -182,7 +182,21 @@ pub fn fingerprint_status(
     row: &media_file_fingerprint::Model,
     file: &media_files::Model,
 ) -> SourceStatus {
-    let Ok(file_id) = file.source_uuid.parse() else {
+    fingerprint_status_from_source(
+        row,
+        &file.source_uuid,
+        file.content_hash.as_deref(),
+        file.content_size,
+    )
+}
+
+fn fingerprint_status_from_source(
+    row: &media_file_fingerprint::Model,
+    source_uuid: &str,
+    content_hash: Option<&str>,
+    content_size: Option<i64>,
+) -> SourceStatus {
+    let Ok(file_id) = source_uuid.parse() else {
         return SourceStatus::Changed;
     };
     let expected = catalog_identity::fingerprint(
@@ -191,7 +205,7 @@ pub fn fingerprint_status(
         row.configuration.as_deref(),
         row.format_version,
     );
-    if row.track_uuid != file.source_uuid || row.source_uuid != expected.to_string() {
+    if row.track_uuid != source_uuid || row.source_uuid != expected.to_string() {
         return SourceStatus::Changed;
     }
     if row.algorithm.is_none()
@@ -208,7 +222,7 @@ pub fn fingerprint_status(
     {
         return SourceStatus::Unsupported;
     }
-    if row.source_hash != file.content_hash || row.source_size != file.content_size {
+    if row.source_hash.as_deref() != content_hash || row.source_size != content_size {
         return SourceStatus::Changed;
     }
     SourceStatus::Verified
@@ -314,19 +328,62 @@ pub(super) async fn assign_duplicate_mark_on(
     Ok(())
 }
 
+async fn fetch_file_source_metadata(
+    db: &sea_orm::DatabaseConnection,
+    unique_uuids: &[String],
+) -> Result<std::collections::HashMap<String, (Option<String>, Option<i64>)>> {
+    use sea_orm::QuerySelect;
+    use std::collections::HashMap;
+
+    let mut files_by_uuid: HashMap<String, (Option<String>, Option<i64>)> =
+        HashMap::with_capacity(unique_uuids.len());
+    for chunk in unique_uuids.chunks(500) {
+        let fetched = media_files::Entity::find()
+            .select_only()
+            .columns([
+                media_files::Column::SourceUuid,
+                media_files::Column::ContentHash,
+                media_files::Column::ContentSize,
+            ])
+            .filter(media_files::Column::SourceUuid.is_in(chunk.iter().cloned()))
+            .into_tuple::<(String, Option<String>, Option<i64>)>()
+            .all(db)
+            .await?;
+        for (source_uuid, content_hash, content_size) in fetched {
+            files_by_uuid.insert(source_uuid, (content_hash, content_size));
+        }
+    }
+    Ok(files_by_uuid)
+}
+
 /// Return retained fingerprint rows that cannot currently be used for matching.
 pub async fn unavailable_fingerprints(
     db: &sea_orm::DatabaseConnection,
 ) -> Result<Vec<(i32, SourceStatus)>> {
+    use std::collections::HashSet;
+
     let rows = media_file_fingerprint::Entity::find().all(db).await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let unique_uuids: Vec<String> = rows
+        .iter()
+        .map(|row| row.track_uuid.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let files_by_uuid = fetch_file_source_metadata(db, &unique_uuids).await?;
+
     let mut unavailable = Vec::new();
     for row in rows {
-        let status = match media_files::Entity::find()
-            .filter(media_files::Column::SourceUuid.eq(row.track_uuid.clone()))
-            .one(db)
-            .await?
-        {
-            Some(file) => fingerprint_status(&row, &file),
+        let status = match files_by_uuid.get(&row.track_uuid) {
+            Some((content_hash, content_size)) => fingerprint_status_from_source(
+                &row,
+                &row.track_uuid,
+                content_hash.as_deref(),
+                *content_size,
+            ),
             None => SourceStatus::Changed,
         };
         if status != SourceStatus::Verified {
@@ -349,8 +406,30 @@ pub fn similarity_status(
     first: &media_files::Model,
     second: &media_files::Model,
 ) -> SourceStatus {
-    let (Ok(first_id), Ok(second_id)) = (first.source_uuid.parse(), second.source_uuid.parse())
-    else {
+    let default_config = default_similarity_configuration();
+    similarity_status_from_sources(
+        row,
+        (
+            &first.source_uuid,
+            first.content_hash.as_deref(),
+            first.content_size,
+        ),
+        (
+            &second.source_uuid,
+            second.content_hash.as_deref(),
+            second.content_size,
+        ),
+        &default_config,
+    )
+}
+
+fn similarity_status_from_sources(
+    row: &media_file_similarity::Model,
+    first: (&str, Option<&str>, Option<i64>),
+    second: (&str, Option<&str>, Option<i64>),
+    default_config: &str,
+) -> SourceStatus {
+    let (Ok(first_id), Ok(second_id)) = (first.0.parse(), second.0.parse()) else {
         return SourceStatus::Changed;
     };
     let expected = catalog_identity::similarity(
@@ -360,8 +439,8 @@ pub fn similarity_status(
         row.configuration.as_deref(),
         row.format_version,
     );
-    if row.first_track_uuid != first.source_uuid
-        || row.second_track_uuid != second.source_uuid
+    if row.first_track_uuid != first.0
+        || row.second_track_uuid != second.0
         || row.source_uuid != expected.to_string()
     {
         return SourceStatus::Changed;
@@ -378,14 +457,14 @@ pub fn similarity_status(
     }
     if row.algorithm.as_deref() != Some("chromaprint-match")
         || row.format_version != Some(1)
-        || row.configuration.as_deref() != Some(default_similarity_configuration().as_str())
+        || row.configuration.as_deref() != Some(default_config)
     {
         return SourceStatus::Unsupported;
     }
-    if row.first_source_hash != first.content_hash
-        || row.first_source_size != first.content_size
-        || row.second_source_hash != second.content_hash
-        || row.second_source_size != second.content_size
+    if row.first_source_hash.as_deref() != first.1
+        || row.first_source_size != first.2
+        || row.second_source_hash.as_deref() != second.1
+        || row.second_source_size != second.2
     {
         return SourceStatus::Changed;
     }
@@ -395,19 +474,35 @@ pub fn similarity_status(
 pub async fn unavailable_similarities(
     db: &sea_orm::DatabaseConnection,
 ) -> Result<Vec<(i32, SourceStatus)>> {
+    use std::collections::HashSet;
+
     let rows = media_file_similarity::Entity::find().all(db).await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let unique_uuids: Vec<String> = rows
+        .iter()
+        .flat_map(|row| [row.first_track_uuid.clone(), row.second_track_uuid.clone()])
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let files_by_uuid = fetch_file_source_metadata(db, &unique_uuids).await?;
+    let default_config = default_similarity_configuration();
+
     let mut unavailable = Vec::new();
     for row in rows {
-        let first = media_files::Entity::find()
-            .filter(media_files::Column::SourceUuid.eq(row.first_track_uuid.clone()))
-            .one(db)
-            .await?;
-        let second = media_files::Entity::find()
-            .filter(media_files::Column::SourceUuid.eq(row.second_track_uuid.clone()))
-            .one(db)
-            .await?;
+        let first = files_by_uuid.get(&row.first_track_uuid);
+        let second = files_by_uuid.get(&row.second_track_uuid);
         let status = match (first, second) {
-            (Some(first), Some(second)) => similarity_status(&row, &first, &second),
+            (Some((first_hash, first_size)), Some((second_hash, second_size))) => {
+                similarity_status_from_sources(
+                    &row,
+                    (&row.first_track_uuid, first_hash.as_deref(), *first_size),
+                    (&row.second_track_uuid, second_hash.as_deref(), *second_size),
+                    &default_config,
+                )
+            }
             _ => SourceStatus::Changed,
         };
         if status != SourceStatus::Verified {
@@ -415,4 +510,190 @@ pub async fn unavailable_similarities(
         }
     }
     Ok(unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::fixtures::memory_database;
+    use rust_decimal_macros::dec;
+    use uuid::Uuid;
+
+    async fn insert_file(
+        db: &sea_orm::DatabaseConnection,
+        uuid: Uuid,
+        hash: &str,
+        size: i64,
+    ) -> media_files::Model {
+        media_files::ActiveModel {
+            file_name: Set(format!("{uuid}.flac")),
+            directory: Set("/music".to_owned()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set(hash.to_owned()),
+            last_modified: Set("2026-01-01T00:00:00Z".to_owned()),
+            sample_rate: Set(44_100),
+            duration: Set(dec!(180)),
+            local_available: Set(true),
+            content_hash: Set(Some(hash.to_owned())),
+            content_size: Set(Some(size)),
+            source_uuid: Set(uuid.to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn unavailable_fingerprints_and_similarities_classify_batched_statuses() {
+        let db = memory_database(Uuid::new_v4()).await.unwrap();
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let missing = Uuid::new_v4();
+        let hash1 = "a".repeat(64);
+        let hash2 = "b".repeat(64);
+        insert_file(&db, u1, &hash1, 100).await;
+        insert_file(&db, u2, &hash2, 200).await;
+
+        let alg = Some("chromaprint".to_owned());
+        let cfg = Some("rusty-chromaprint-0.3.0/default".to_owned());
+        let ver = Some(1);
+
+        // Verified fingerprint for u1.
+        media_file_fingerprint::ActiveModel {
+            source_uuid: Set(catalog_identity::fingerprint(
+                u1,
+                alg.as_deref(),
+                cfg.as_deref(),
+                ver,
+            )
+            .to_string()),
+            track_uuid: Set(u1.to_string()),
+            fingerprint: Set(vec![1, 2, 3, 4]),
+            is_duplicated: Set(0),
+            source_hash: Set(Some(hash1.clone())),
+            source_size: Set(Some(100)),
+            algorithm: Set(alg.clone()),
+            configuration: Set(cfg.clone()),
+            format_version: Set(ver),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        // Changed fingerprint for u2 (size mismatch).
+        let changed_fp = media_file_fingerprint::ActiveModel {
+            source_uuid: Set(catalog_identity::fingerprint(
+                u2,
+                alg.as_deref(),
+                cfg.as_deref(),
+                ver,
+            )
+            .to_string()),
+            track_uuid: Set(u2.to_string()),
+            fingerprint: Set(vec![5, 6, 7, 8]),
+            is_duplicated: Set(0),
+            source_hash: Set(Some(hash2.clone())),
+            source_size: Set(Some(999)),
+            algorithm: Set(alg.clone()),
+            configuration: Set(cfg.clone()),
+            format_version: Set(ver),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        // Missing file fingerprint.
+        let missing_fp = media_file_fingerprint::ActiveModel {
+            source_uuid: Set(catalog_identity::fingerprint(
+                missing,
+                alg.as_deref(),
+                cfg.as_deref(),
+                ver,
+            )
+            .to_string()),
+            track_uuid: Set(missing.to_string()),
+            fingerprint: Set(vec![9, 10]),
+            is_duplicated: Set(0),
+            source_hash: Set(Some(hash1.clone())),
+            source_size: Set(Some(100)),
+            algorithm: Set(alg),
+            configuration: Set(cfg),
+            format_version: Set(ver),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let bad_fps = unavailable_fingerprints(&db).await.unwrap();
+        assert_eq!(
+            bad_fps,
+            vec![
+                (changed_fp.id, SourceStatus::Changed),
+                (missing_fp.id, SourceStatus::Changed),
+            ]
+        );
+
+        let sim_alg = Some("chromaprint-match".to_owned());
+        let sim_cfg = Some(default_similarity_configuration());
+
+        // Verified similarity between u1 and u2.
+        media_file_similarity::ActiveModel {
+            source_uuid: Set(catalog_identity::similarity(
+                u1,
+                u2,
+                sim_alg.as_deref(),
+                sim_cfg.as_deref(),
+                ver,
+            )
+            .to_string()),
+            first_track_uuid: Set(u1.to_string()),
+            second_track_uuid: Set(u2.to_string()),
+            similarity: Set(0.95),
+            first_source_hash: Set(Some(hash1.clone())),
+            first_source_size: Set(Some(100)),
+            second_source_hash: Set(Some(hash2.clone())),
+            second_source_size: Set(Some(200)),
+            algorithm: Set(sim_alg.clone()),
+            configuration: Set(sim_cfg.clone()),
+            format_version: Set(ver),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        // Changed similarity referencing missing file.
+        let bad_sim = media_file_similarity::ActiveModel {
+            source_uuid: Set(catalog_identity::similarity(
+                u1,
+                missing,
+                sim_alg.as_deref(),
+                sim_cfg.as_deref(),
+                ver,
+            )
+            .to_string()),
+            first_track_uuid: Set(u1.to_string()),
+            second_track_uuid: Set(missing.to_string()),
+            similarity: Set(0.5),
+            first_source_hash: Set(Some(hash1)),
+            first_source_size: Set(Some(100)),
+            second_source_hash: Set(Some(hash2)),
+            second_source_size: Set(Some(200)),
+            algorithm: Set(sim_alg),
+            configuration: Set(sim_cfg),
+            format_version: Set(ver),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let bad_sims = unavailable_similarities(&db).await.unwrap();
+        assert_eq!(bad_sims, vec![(bad_sim.id, SourceStatus::Changed)]);
+        db.close().await.unwrap();
+    }
 }

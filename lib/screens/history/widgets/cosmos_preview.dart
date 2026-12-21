@@ -1,0 +1,821 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' show lerpDouble;
+
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart'
+    show ValueListenable, visibleForTesting;
+import 'package:intl/intl.dart' show NumberFormat;
+import 'package:provider/provider.dart';
+
+import '../../../bindings/bindings.dart';
+import '../../../providers/history_scope.dart';
+import '../../../providers/request_capabilities.dart';
+import '../../../utils/api/history/cosmos_library.dart';
+import '../../../utils/history/history_formatters.dart';
+import '../../../utils/l10n.dart';
+import '../../../widgets/tile/tile.dart';
+import '../../../widgets/visualizer/visualizer_dark_theme.dart';
+import '../cosmos/cosmos_camera.dart';
+import '../cosmos/cosmos_map.dart';
+import '../cosmos/cosmos_sky.dart'
+    show cosmosStarFog, cosmosStarRadius, drawCosmosGuideRings;
+import 'history_metro.dart';
+import 'history_raw_widgets.dart' show HistoryStageLayoutScope;
+
+/// Deep-space charcoal backdrop shared by the Cosmos preview tile and page.
+const Color kCosmosBackdropColor = Color(0xFF0E1015);
+
+/// Shared [Hero] tag connecting the overview preview tile and the full page.
+const Object kCosmosHeroTag = 'history_cosmos_hero';
+
+/// Default orbital pose for the outer overview preview tile.
+const double kCosmosPreviewYaw = .22;
+const double kCosmosPreviewPitch = .40;
+const double kCosmosPreviewDistance = 2.35;
+const CosmosCameraPose kCosmosPreviewPose = CosmosCameraPose(
+  yaw: kCosmosPreviewYaw,
+  pitch: kCosmosPreviewPitch,
+  distance: kCosmosPreviewDistance,
+);
+
+/// Default orbital pose matching [CosmosCamera]'s initial stage view.
+const double kCosmosStageYaw = .48;
+const double kCosmosStagePitch = .54;
+const double kCosmosStageDistance = 2.35;
+const CosmosCameraPose kCosmosStagePose = CosmosCameraPose(
+  yaw: kCosmosStageYaw,
+  pitch: kCosmosStagePitch,
+  distance: kCosmosStageDistance,
+);
+
+/// Star record projected through [CosmosCamera] in both preview and Hero shuttle.
+typedef CosmosPreviewStar = ({
+  double x,
+  double y,
+  double z,
+  double ratio,
+  int plays,
+});
+
+/// Lightweight projected starfield shared between [HistoryCosmosPreview],
+/// [cosmosHeroFlightShuttle], and [HistoryCosmosPage]'s frame-0 Hero surface.
+class CosmosPreviewData {
+  const CosmosPreviewData(
+    this.length,
+    this.stars, {
+    this.initialHighlights = const [],
+  });
+
+  final int length;
+  final List<CosmosPreviewStar> stars;
+
+  /// The brightest star and its nearest neighbor used to compute the exact
+  /// initial destination [CosmosCameraPose] before the full [CosmosMap] loads.
+  final List<CosmosPosition> initialHighlights;
+
+  static CosmosPreviewData decode(CosmosInitResponse response) {
+    final map = CosmosMap.decode(response, interactive: false);
+    return CosmosPreviewData.fromMap(
+      map,
+      maxPlays: response.maxPlays,
+      totalLength: response.totalTracks,
+    );
+  }
+
+  /// Builds preview starfield data directly from a loaded [CosmosMap] so
+  /// Hero surfaces match [CosmosSky] star positions 1:1.
+  factory CosmosPreviewData.fromMap(
+    CosmosMap map, {
+    int? maxPlays,
+    int? totalLength,
+  }) {
+    var peak = maxPlays ?? 1;
+    if (maxPlays == null) {
+      for (final index in map.sample) {
+        final plays = map.plays(index);
+        if (plays > peak) peak = plays;
+      }
+    }
+    final max = math.max(1, peak);
+    final stars = <CosmosPreviewStar>[];
+    for (final index in map.sample) {
+      final p = map.position(index);
+      final plays = map.plays(index);
+      final ratio = (plays / max).clamp(0.0, 1.0);
+      stars.add((x: p.x, y: p.y, z: p.z, ratio: ratio, plays: plays));
+    }
+    final highlights = <CosmosPosition>[];
+    if (map.length > 0) {
+      final brightest = map.brightest;
+      highlights.add(map.position(brightest));
+      final nearby = map.nearby(brightest);
+      if (nearby.isNotEmpty) {
+        highlights.add(map.position(nearby.first));
+      }
+    }
+    return CosmosPreviewData(
+      totalLength ?? map.length,
+      stars,
+      initialHighlights: highlights,
+    );
+  }
+
+  /// Only known ranked tracks are lit until the projection arrives.
+  factory CosmosPreviewData.fromChart(List<HistoryTrackChartEntry> tracks) {
+    final peak = math.max(1, tracks.firstOrNull?.plays ?? 0);
+    return CosmosPreviewData(0, [
+      for (final (i, track) in tracks.indexed)
+        (
+          x: math.cos(i * 2.4) * .46,
+          y: math.sin(i * 1.7) * .18,
+          z: math.sin(i * 2.4) * .6,
+          ratio: track.plays / peak,
+          plays: track.plays,
+        ),
+    ]);
+  }
+}
+
+/// Shared Hero child that carries starfield data and camera pose for seamless
+/// 3D transitions inside [cosmosHeroFlightShuttle] without a hard cut or jump.
+class CosmosHeroSurface extends StatelessWidget {
+  const CosmosHeroSurface({
+    super.key,
+    required this.data,
+    required this.ink,
+    required this.accent,
+    this.highContrast = false,
+    this.pose = kCosmosStagePose,
+    this.hover = false,
+    this.showStars = true,
+    this.starOpacity = 1.0,
+    this.parallaxShift,
+    this.poseResolver,
+  });
+
+  final CosmosPreviewData data;
+  final Color ink;
+  final Color accent;
+  final bool highContrast;
+  final CosmosCameraPose pose;
+  final bool hover;
+  final bool showStars;
+  final double starOpacity;
+  final ValueListenable<double>? parallaxShift;
+
+  /// Optional synchronous pose getter used by Hero pop flights so they never
+  /// lag one post-frame callback behind live camera gestures or animations.
+  final CosmosCameraPose Function()? poseResolver;
+
+  /// Returns the most up-to-date pose synchronously.
+  CosmosCameraPose resolvePose() => poseResolver?.call() ?? pose;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!showStars || starOpacity <= 0) {
+      return const ColoredBox(
+        color: kCosmosBackdropColor,
+        child: SizedBox.expand(),
+      );
+    }
+    final paint = RepaintBoundary(
+      child: CustomPaint(
+        painter: _PreviewPainter(
+          data,
+          null,
+          ink,
+          accent,
+          hover,
+          highContrast: highContrast,
+          pose: pose,
+          parallaxShift: parallaxShift,
+        ),
+        size: Size.infinite,
+      ),
+    );
+    return ColoredBox(
+      color: kCosmosBackdropColor,
+      child: starOpacity < 1.0
+          ? Opacity(opacity: starOpacity.clamp(0.0, 1.0), child: paint)
+          : paint,
+    );
+  }
+}
+
+CosmosHeroSurface? _extractHeroSurface(BuildContext context) {
+  final widget = context.widget;
+  if (widget is Hero) {
+    final child = widget.child;
+    if (child is CosmosHeroSurface) return child;
+    if (child is RepaintBoundary && child.child is CosmosHeroSurface) {
+      return child.child! as CosmosHeroSurface;
+    }
+  }
+  return null;
+}
+
+/// Extracts the interpolated [CosmosCameraPose] from a widget built by
+/// [cosmosHeroFlightShuttle] for frame-by-frame transition verification.
+@visibleForTesting
+CosmosCameraPose? debugCosmosShuttlePose(Widget widget) {
+  if (widget is ClipRRect && widget.child is ColoredBox) {
+    final colored = widget.child! as ColoredBox;
+    if (colored.child is RepaintBoundary) {
+      final boundary = colored.child! as RepaintBoundary;
+      if (boundary.child is CustomPaint) {
+        final painter = (boundary.child! as CustomPaint).painter;
+        if (painter is _PreviewPainter) return painter.pose;
+      }
+    }
+  }
+  return null;
+}
+
+/// GPU-accelerated Hero shuttle that smoothly interpolates the rounded tile
+/// into the full-bleed dark backdrop while cutting the shared 3D starfield
+/// between the preview and destination [CosmosCameraPose] at 60fps.
+///
+/// On [HeroFlightDirection.push], [fromHeroContext] is the overview tile and
+/// [toHeroContext] is the Cosmos stage (`animation`: 0.0 -> 1.0).
+/// On [HeroFlightDirection.pop], Flutter swaps the heroes: [fromHeroContext] is
+/// the Cosmos stage and [toHeroContext] is the overview tile (`animation`:
+/// 1.0 -> 0.0). Mapping `tileSurface` / `stageSurface` by [flightDirection]
+/// guarantees `t = 0.0` always equals the tile pose and `t = 1.0` always equals
+/// the live stage pose in both directions.
+Widget cosmosHeroFlightShuttle(
+  BuildContext flightContext,
+  Animation<double> animation,
+  HeroFlightDirection flightDirection,
+  BuildContext fromHeroContext,
+  BuildContext toHeroContext,
+) {
+  final isPush = flightDirection == HeroFlightDirection.push;
+  final curved = CurvedAnimation(
+    parent: animation,
+    curve: Curves.easeOutCubic,
+    reverseCurve: Curves.easeInCubic,
+  );
+  final fromSurface = _extractHeroSurface(fromHeroContext);
+  final toSurface = _extractHeroSurface(toHeroContext);
+  final tileSurface = isPush ? fromSurface : toSurface;
+  final stageSurface = isPush ? toSurface : fromSurface;
+  final surface = (stageSurface != null && stageSurface.data.stars.isNotEmpty)
+      ? stageSurface
+      : tileSurface;
+  final tilePose = tileSurface?.resolvePose() ?? kCosmosPreviewPose;
+  final stagePose = stageSurface?.resolvePose() ?? kCosmosStagePose;
+  final tileShift = tileSurface?.parallaxShift?.value ?? 0.0;
+  final fromHero = fromHeroContext.widget;
+  final toHero = toHeroContext.widget;
+  final fromChild = fromHero is Hero ? fromHero.child : fromHero;
+  final toChild = toHero is Hero ? toHero.child : toHero;
+  final tileChild = isPush ? fromChild : toChild;
+  final stageChild = isPush ? toChild : fromChild;
+
+  return AnimatedBuilder(
+    animation: curved,
+    builder: (context, _) {
+      final t = curved.value;
+      final radius = BorderRadius.lerp(
+        BorderRadius.circular(Tile.defaultRadius),
+        BorderRadius.zero,
+        t,
+      )!;
+      if (surface != null) {
+        final pose = CosmosCameraPose.lerp(tilePose, stagePose, t);
+        final currentShift = lerpDouble(tileShift, 0.0, t)!;
+        return ClipRRect(
+          borderRadius: radius,
+          child: ColoredBox(
+            color: kCosmosBackdropColor,
+            child: RepaintBoundary(
+              child: CustomPaint(
+                painter: _PreviewPainter(
+                  surface.data,
+                  null,
+                  surface.ink,
+                  surface.accent,
+                  false,
+                  highContrast: surface.highContrast,
+                  pose: pose,
+                  staticShift: currentShift,
+                ),
+                size: Size.infinite,
+              ),
+            ),
+          ),
+        );
+      }
+      return ClipRRect(
+        borderRadius: radius,
+        child: ColoredBox(
+          color: kCosmosBackdropColor,
+          child: RepaintBoundary(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Opacity(opacity: (1 - t).clamp(0.0, 1.0), child: tileChild),
+                Opacity(opacity: t.clamp(0.0, 1.0), child: stageChild),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
+/// A non-interactive preview for the overview pane's accessible link. The
+/// bounded sample is requested only once the pane approaches the viewport.
+class HistoryCosmosPreview extends StatefulWidget {
+  const HistoryCosmosPreview({
+    super.key,
+    required this.scope,
+    this.todayLocalDate,
+    required this.tracks,
+    this.litTracks,
+    this.library = const CosmosLibrary(),
+  });
+
+  final int? litTracks;
+  final HistoryPeriodScope scope;
+  final String? todayLocalDate;
+  final List<HistoryTrackChartEntry> tracks;
+  final CosmosLibrary library;
+
+  @override
+  State<HistoryCosmosPreview> createState() => _HistoryCosmosPreviewState();
+}
+
+class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
+  final _shift = ValueNotifier<double>(0);
+  late Size _viewport;
+  ScrollPosition? _scroll;
+  CosmosPreviewData? _map;
+  int _requested = 0;
+  int? _generation;
+  bool _loaded = false;
+  bool _available = false;
+  bool _scheduled = false;
+  bool _reduced = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _seedFromCache(context.read<HistoryScopeProvider?>());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // A resize can reveal the preview without moving the scroll position.
+    _viewport = MediaQuery.sizeOf(context);
+    final scroll = Scrollable.maybeOf(context)?.position;
+    if (_scroll != scroll) {
+      _scroll?.removeListener(_scheduleFrame);
+      _scroll = scroll?..addListener(_scheduleFrame);
+    }
+    _reduced =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context);
+    final scopeProvider = context.watch<HistoryScopeProvider?>();
+    final generation = scopeProvider?.libraryGeneration;
+    final available = libraryRequestAvailable(
+      context,
+      (p) => p.cosmosInitRequest,
+      listen: true,
+    );
+    if (_generation != generation || _available != available) {
+      _generation = generation;
+      _available = available;
+      _reset(scopeProvider);
+    } else if (_map == null) {
+      _seedFromCache(scopeProvider);
+    }
+    _scheduleFrame();
+  }
+
+  @override
+  void didUpdateWidget(HistoryCosmosPreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.scope != oldWidget.scope ||
+        widget.todayLocalDate != oldWidget.todayLocalDate ||
+        widget.library != oldWidget.library) {
+      _reset(context.read<HistoryScopeProvider?>());
+      _scheduleFrame();
+    }
+  }
+
+  void _seedFromCache(HistoryScopeProvider? scopeProvider) {
+    final today =
+        widget.todayLocalDate ??
+        scopeProvider?.todayLocalDate ??
+        formatLocalDate(DateTime.now());
+    final cached = scopeProvider?.cachedCosmosPreview(widget.scope, today);
+    if (cached == null) return;
+    _map = CosmosPreviewData.decode(cached);
+    _lit = cached.litTracks;
+    _brightest = cached.brightestTrackKey;
+  }
+
+  void _reset([HistoryScopeProvider? scopeProvider]) {
+    _requested++;
+    _loaded = false;
+    _map = null;
+    _brightest = null;
+    _lit = 0;
+    _seedFromCache(scopeProvider);
+  }
+
+  void _scheduleFrame() {
+    if (_scheduled || !mounted) return;
+    _scheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scheduled = false;
+      if (!mounted) return;
+      final rect = HistoryStageLayoutScope.paneBounds(context);
+      if (rect == null ||
+          !rect.overlaps((Offset.zero & _viewport).inflate(80))) {
+        return;
+      }
+      final horizontal = _scroll?.axis == Axis.horizontal;
+      final center = horizontal ? rect.center.dx : rect.center.dy;
+      final extent = horizontal ? _viewport.width : _viewport.height;
+      _shift.value = _reduced
+          ? 0
+          : (center - extent / 2) * (horizontal ? 1 : .25);
+      if (!_loaded && _available && ModalRoute.isCurrentOf(context) != false) {
+        _loaded = true;
+        unawaited(_load(++_requested));
+      }
+    });
+  }
+
+  Future<void> _load(int request) async {
+    try {
+      final today =
+          widget.todayLocalDate ??
+          context.read<HistoryScopeProvider?>()?.todayLocalDate ??
+          formatLocalDate(DateTime.now());
+      final response = await widget.library.map(
+        widget.scope,
+        today,
+        0,
+        previewOnly: true,
+      );
+      if (!mounted || request != _requested) return;
+      context.read<HistoryScopeProvider?>()?.cacheCosmosPreview(
+        widget.scope,
+        today,
+        response,
+      );
+      final map = CosmosPreviewData.decode(response);
+      setState(() {
+        _map = map;
+        _lit = response.litTracks;
+        _brightest = response.brightestTrackKey;
+      });
+    } catch (_) {
+      // The linked map owns the retry affordance. The overview still shows
+      // the known top tracks, without guessing the library's star count.
+    }
+  }
+
+  int _lit = 0;
+  String? _brightest;
+
+  @override
+  void dispose() {
+    _scroll?.removeListener(_scheduleFrame);
+    _shift.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final appTheme = FluentTheme.of(context);
+    final darkTheme = appTheme.brightness.isDark
+        ? appTheme
+        : darkVariantOf(appTheme);
+    return FluentTheme(
+      data: darkTheme,
+      child: Builder(builder: _buildThemed),
+    );
+  }
+
+  Widget _buildThemed(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final s = S.of(context);
+    final map = _map;
+    final lit = map != null && map.length > 0;
+    final top = map != null
+        ? (_brightest == null
+              ? null
+              : widget.tracks.where((t) => t.trackKey == _brightest).firstOrNull)
+        : widget.tracks.firstOrNull;
+    final count = lit ? _lit : widget.litTracks;
+    final format = NumberFormat.decimalPattern(
+      verifiedHistoryDateLocale(context),
+    );
+    final summary = [
+      if (lit)
+        '${s.historyCosmosLit} $_lit / ${map.length}'
+      else if (count != null)
+        '${s.historyCosmosLit} $count',
+      if (top != null) '${s.historyTopTrack} ${top.title}, ${top.artist}',
+      s.historyTrackMap,
+    ].join('. ');
+    final sky = map ?? CosmosPreviewData.fromChart(widget.tracks);
+    return Semantics(
+      label: summary,
+      excludeSemantics: true,
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: LayoutBuilder(
+          builder: (context, bounds) {
+            final small = bounds.maxWidth < 245 || bounds.maxHeight < 175;
+            final pad = small ? 8.0 : 20.0;
+            final maxWidth = (bounds.maxWidth - pad * 2).clamp(1.0, 360.0);
+            final compact = small || bounds.maxHeight < 660;
+            final skyBackdrop = ColoredBox(
+              color: kCosmosBackdropColor,
+              child: RepaintBoundary(
+                child: Stack(
+                  fit: StackFit.expand,
+                  clipBehavior: Clip.hardEdge,
+                  children: [
+                    for (final layer in _Layer.values)
+                      _drifting(
+                        layer.speed,
+                        RepaintBoundary(
+                          child: CustomPaint(
+                            painter: _PreviewPainter(
+                              sky,
+                              layer,
+                              m.ink,
+                              m.accent,
+                              _hovered,
+                              highContrast: m.highContrast,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            );
+            return Stack(
+              clipBehavior: Clip.hardEdge,
+              children: [
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: ClipRect(
+                      child: _reduced
+                          ? skyBackdrop
+                          : Hero(
+                              tag: kCosmosHeroTag,
+                              flightShuttleBuilder: cosmosHeroFlightShuttle,
+                              placeholderBuilder: (_, size, _) =>
+                                  SizedBox.fromSize(size: size),
+                              child: CosmosHeroSurface(
+                                data: sky,
+                                ink: m.ink,
+                                accent: m.accent,
+                                highContrast: m.highContrast,
+                                pose: kCosmosPreviewPose,
+                                hover: _hovered,
+                                parallaxShift: _shift,
+                              ),
+                            ),
+                    ),
+                  ),
+                ),
+                PositionedDirectional(
+                  start: pad,
+                  bottom: pad,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: maxWidth,
+                      maxHeight: math.max(0, bounds.maxHeight - pad * 2),
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.bottomStart,
+                      child: SizedBox(
+                        width: maxWidth,
+                        child: ColoredBox(
+                          color: m.highContrast
+                              ? kCosmosBackdropColor
+                              : Colors.transparent,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (count != null) ...[
+                                Text(
+                                  s.historyCosmosLit.toUpperCase(),
+                                  style: m.type(
+                                    12,
+                                    color: m.muted,
+                                    weight: FontWeight.w600,
+                                    tracking: .1,
+                                    height: 20 / 12,
+                                  ),
+                                ),
+                                const SizedBox(height: 5),
+                                FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text.rich(
+                                    TextSpan(
+                                      children: [
+                                        TextSpan(
+                                          text: format.format(count),
+                                          style: m.type(
+                                            small
+                                                ? 36
+                                                : compact
+                                                ? 56
+                                                : 72,
+                                            height: 1,
+                                            weight: FontWeight.w200,
+                                            tracking: -.03,
+                                            tabular: true,
+                                          ),
+                                        ),
+                                        if (lit)
+                                          TextSpan(
+                                            text:
+                                                '/${format.format(map.length)}',
+                                            style: m.type(
+                                              small ? 18 : 28,
+                                              color: m.muted,
+                                              height: 1,
+                                              weight: FontWeight.w200,
+                                              tabular: true,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                    maxLines: 1,
+                                  ),
+                                ),
+                                SizedBox(height: compact ? 10 : 20),
+                              ],
+                              if (!small || count == null)
+                                Text(
+                                  top == null
+                                      ? s.historyTrackMap
+                                      : s.historyStarsNote(top.title),
+                                  maxLines: 4,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: m.type(
+                                    compact ? 17 : 20,
+                                    weight: FontWeight.w300,
+                                    color: m.secondary,
+                                    height: 1.35,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  bool _hovered = false;
+
+  // Only four translations change while scrolling. Repaint boundaries keep
+  // all glyphs and the individual star diameters out of the per-frame loop.
+  Widget _drifting(double speed, Widget child) {
+    return ValueListenableBuilder<double>(
+      valueListenable: _shift,
+      child: child,
+      builder: (context, distance, child) => Transform.translate(
+        offset: Offset(-distance * speed, 0),
+        child: child,
+      ),
+    );
+  }
+}
+
+enum _Layer {
+  dust(.10),
+  stars(.28);
+
+  const _Layer(this.speed);
+  final double speed;
+}
+
+class _PreviewPainter extends CustomPainter {
+  const _PreviewPainter(
+    this.data,
+    this.layer,
+    this.ink,
+    this.accent,
+    this.hover, {
+    this.highContrast = false,
+    this.pose = kCosmosPreviewPose,
+    this.parallaxShift,
+    this.staticShift = 0,
+  }) : super(repaint: parallaxShift);
+
+  final CosmosPreviewData data;
+  final _Layer? layer;
+  final Color ink, accent;
+  final bool hover;
+  final bool highContrast;
+  final CosmosCameraPose pose;
+  final ValueListenable<double>? parallaxShift;
+  final double staticShift;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final paint = Paint();
+    final baseAlpha = highContrast ? .52 : .28;
+    final shift = layer == null ? (parallaxShift?.value ?? staticShift) : 0.0;
+
+    final camera = CosmosCamera()..applyPose(pose);
+    final projection = camera.project(CosmosViewport(size, shift: pose.shift));
+
+    if (layer == null || layer == _Layer.dust) {
+      if (shift != 0) {
+        canvas.save();
+        canvas.translate(-shift * _Layer.dust.speed, 0);
+      }
+      drawCosmosGuideRings(
+        canvas,
+        projection,
+        ink,
+        highContrast: highContrast,
+      );
+      if (layer == null) {
+        for (final star in data.stars) {
+          if (star.ratio > 0) continue;
+          final projected = projection((x: star.x, y: star.y, z: star.z));
+          if (projected == null) continue;
+          final fog = cosmosStarFog(projected.depth);
+          final color = ink.withValues(alpha: baseAlpha * fog);
+          final r = cosmosStarRadius(star.plays, projected.depth);
+          canvas.drawCircle(projected.point, r, paint..color = color);
+        }
+      }
+      if (shift != 0) canvas.restore();
+    }
+
+    if (layer == null) {
+      if (shift != 0) {
+        canvas.save();
+        canvas.translate(-shift * _Layer.stars.speed, 0);
+      }
+      for (final star in data.stars) {
+        if (star.ratio <= 0) continue;
+        final projected = projection((x: star.x, y: star.y, z: star.z));
+        if (projected == null) continue;
+        final fog = cosmosStarFog(projected.depth);
+        final color = hover && star.ratio > .55
+            ? accent
+            : ink.withValues(alpha: baseAlpha * fog);
+        final r = cosmosStarRadius(star.plays, projected.depth);
+        canvas.drawCircle(projected.point, r, paint..color = color);
+      }
+      if (shift != 0) canvas.restore();
+      return;
+    }
+
+    for (final star in data.stars) {
+      final lit = star.ratio > 0;
+      if (lit != (layer == _Layer.stars)) continue;
+      final projected = projection((x: star.x, y: star.y, z: star.z));
+      if (projected == null) continue;
+      final fog = cosmosStarFog(projected.depth);
+      final color = hover && star.ratio > .55
+          ? accent
+          : ink.withValues(alpha: baseAlpha * fog);
+      final r = cosmosStarRadius(star.plays, projected.depth);
+      canvas.drawCircle(projected.point, r, paint..color = color);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_PreviewPainter old) =>
+      old.data != data ||
+      old.layer != layer ||
+      old.ink != ink ||
+      old.accent != accent ||
+      old.highContrast != highContrast ||
+      old.pose != pose ||
+      old.parallaxShift != parallaxShift ||
+      old.staticShift != staticShift ||
+      (layer != _Layer.dust && old.hover != hover);
+}

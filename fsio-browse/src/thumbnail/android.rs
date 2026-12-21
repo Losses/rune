@@ -50,38 +50,91 @@ pub(super) fn thumbnail(uri: &str, size: ThumbnailSize) -> Result<Option<Thumbna
         }
         // Pixels are copied out as ARGB_8888, which lies in memory as
         // premultiplied RGBA.
-        let config = env
-            .get_static_field(
-                "android/graphics/Bitmap$Config",
-                "ARGB_8888",
-                "Landroid/graphics/Bitmap$Config;",
-            )?
-            .l()?;
-        let bitmap = env
-            .call_method(
-                &bitmap,
-                "copy",
-                "(Landroid/graphics/Bitmap$Config;Z)Landroid/graphics/Bitmap;",
-                &[JValue::Object(&config), JValue::Bool(0)],
-            )?
-            .l()?;
-        let width = env.call_method(&bitmap, "getWidth", "()I", &[])?.i()?;
-        let height = env.call_method(&bitmap, "getHeight", "()I", &[])?.i()?;
-        let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
-            return Ok(None);
+        let target = match (|| -> jni::errors::Result<Option<Option<JObject<'_>>>> {
+            let argb_8888 = env
+                .get_static_field(
+                    "android/graphics/Bitmap$Config",
+                    "ARGB_8888",
+                    "Landroid/graphics/Bitmap$Config;",
+                )?
+                .l()?;
+            let current_config = env
+                .call_method(
+                    &bitmap,
+                    "getConfig",
+                    "()Landroid/graphics/Bitmap$Config;",
+                    &[],
+                )?
+                .l()?;
+            let is_argb_8888 = !current_config.is_null()
+                && env
+                    .call_method(
+                        &current_config,
+                        "equals",
+                        "(Ljava/lang/Object;)Z",
+                        &[JValue::Object(&argb_8888)],
+                    )?
+                    .z()?;
+            if is_argb_8888 {
+                return Ok(Some(None));
+            }
+            let copied = env
+                .call_method(
+                    &bitmap,
+                    "copy",
+                    "(Landroid/graphics/Bitmap$Config;Z)Landroid/graphics/Bitmap;",
+                    &[JValue::Object(&argb_8888), JValue::Bool(0)],
+                )?
+                .l()?;
+            if copied.is_null() {
+                return Ok(None);
+            }
+            Ok(Some(Some(copied)))
+        })() {
+            Ok(Some(Some(copied))) => {
+                let _ = env.call_method(&bitmap, "recycle", "()V", &[]);
+                copied
+            }
+            Ok(Some(None)) => bitmap,
+            Ok(None) => {
+                let _ = env.call_method(&bitmap, "recycle", "()V", &[]);
+                return Ok(None);
+            }
+            Err(err) => {
+                let _ = env.call_method(&bitmap, "recycle", "()V", &[]);
+                return Err(err);
+            }
         };
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        // SAFETY: the buffer outlives the Java object, which is used only
-        // for the copy below.
-        let buffer = unsafe { env.new_direct_byte_buffer(pixels.as_mut_ptr(), pixels.len())? };
-        env.call_method(
-            &bitmap,
-            "copyPixelsToBuffer",
-            "(Ljava/nio/Buffer;)V",
-            &[JValue::Object(&buffer)],
-        )?;
-        env.call_method(&bitmap, "recycle", "()V", &[])?;
-        Ok(Some((width, height, pixels)))
+
+        let result = (|| -> jni::errors::Result<Option<(u32, u32, Vec<u8>)>> {
+            let width = env.call_method(&target, "getWidth", "()I", &[])?.i()?;
+            let height = env.call_method(&target, "getHeight", "()I", &[])?.i()?;
+            let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+                return Ok(None);
+            };
+            let Some(len) = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+            else {
+                return Ok(None);
+            };
+            if len == 0 {
+                return Ok(None);
+            }
+            let mut pixels = vec![0u8; len];
+            // SAFETY: the buffer outlives the Java object, which is used only
+            // for the copy below.
+            let buffer = unsafe { env.new_direct_byte_buffer(pixels.as_mut_ptr(), pixels.len())? };
+            env.call_method(
+                &target,
+                "copyPixelsToBuffer",
+                "(Ljava/nio/Buffer;)V",
+                &[JValue::Object(&buffer)],
+            )?;
+            Ok(Some((width, height, pixels)))
+        })();
+        let _ = env.call_method(&target, "recycle", "()V", &[]);
+        result
     })?;
     let Some((width, height, mut rgba)) = pixels else {
         return Ok(None);

@@ -3,13 +3,14 @@ use std::slice::from_ref;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+#[cfg(test)]
+use database::actions::{file::file_ids_by_uuid, stats::increase_played_through};
 use database::{
-    actions::{
-        cover_art::bake_cover_art_by_media_files, file::file_ids_by_uuid,
-        mixes::query_mix_media_files, stats::increase_played_through,
-    },
+    actions::{cover_art::bake_cover_art_by_media_files, mixes::query_mix_media_files},
+    connection::MainDbConnection,
     playing_item::{PlayingItemMetadataSummary, dispatcher::PlayingItemActionDispatcher},
 };
+use fsio::FsIo;
 use playback::player::PlayingItem;
 use rinf::DartSignal;
 use serde::{Serialize, de::DeserializeOwned};
@@ -132,6 +133,37 @@ pub(crate) enum Implementation {
     Service(Arc<dyn ServiceBinding>),
 }
 
+/// Library tracks, independent files and online audio share the same metadata dispatcher.
+/// Only the summary is required for the player to name and time a track.
+pub(crate) async fn dispatched_item_metadata(
+    item: &PlayingItem,
+    with_cover: bool,
+    fsio: &FsIo,
+    media_root: &str,
+    db: &MainDbConnection,
+) -> Result<(PlayingItemMetadataSummary, Option<String>)> {
+    let dispatcher = PlayingItemActionDispatcher::new();
+    let items = from_ref(item);
+    let metadata = dispatcher
+        .get_metadata_summary(fsio, db, items)
+        .await?
+        .into_iter()
+        .next()
+        .context("Track metadata unavailable")?;
+    let cover = if with_cover {
+        match dispatcher.bake_cover_art(fsio, media_root, db, items).await {
+            Ok(mut covers) => covers.remove(item),
+            Err(error) => {
+                log::warn!("Could not cache the playing track's cover: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok((metadata, cover))
+}
+
 impl Implementation {
     pub(crate) async fn visualizer_covers(
         &self,
@@ -193,23 +225,14 @@ impl Implementation {
                 binding.item_metadata(track, with_cover).await
             }
             _ => {
-                let dispatcher = PlayingItemActionDispatcher::new();
-                let items = from_ref(item);
-                let metadata = dispatcher
-                    .get_metadata_summary(&library.fsio, &library.main_db, items)
-                    .await?
-                    .into_iter()
-                    .next()
-                    .context("Track metadata unavailable")?;
-                let cover = if with_cover {
-                    dispatcher
-                        .bake_cover_art(&library.fsio, &library.media_root, &library.main_db, items)
-                        .await?
-                        .remove(item)
-                } else {
-                    None
-                };
-                Ok((metadata, cover))
+                dispatched_item_metadata(
+                    item,
+                    with_cover,
+                    &library.fsio,
+                    &library.media_root,
+                    &library.main_db,
+                )
+                .await
             }
         }
     }
@@ -271,6 +294,7 @@ impl Implementation {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_played(
         &self,
         item: &PlayingItem,

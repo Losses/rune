@@ -2,7 +2,7 @@
 ; SEE THE DOCUMENTATION FOR DETAILS ON CREATING INNO SETUP SCRIPT FILES!
 
 #define MyAppName "Rune"
-#define MyAppVersion "2.0.0-alpha.25"
+#define MyAppVersion "2.0.0-alpha.29"
 #define MyAppPublisher "Rune Developers"
 #define MyAppURL "https://rune.not.ci"
 #define MyAppExeName "rune.exe"
@@ -130,5 +130,6 @@ begin
 end;
 
 [Run]
+Filename: "{app}\rune-shader-warmup.exe"; Flags: runhidden nowait skipifdoesntexist
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 

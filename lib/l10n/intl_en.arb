@@ -3167,6 +3167,14 @@
   "@appleMusicSyncMixesDescription": {
     "description": "Tooltip for syncing mixes (smart playlists, not remixes). DNT: Apple Music, Rune, Rune Mixes."
   },
+  "appleMusicSyncConfirmDescription": "Rune will sync likes and playlists with your Apple Music account in both directions, as far as Apple Music allows. You can keep using Rune while it syncs.",
+  "@appleMusicSyncConfirmDescription": {
+    "description": "Explains what a sync of an Apple Music library does, in the confirmation dialog of Sync now. DNT: Rune, Apple Music."
+  },
+  "appleMusicSyncStart": "Start sync",
+  "@appleMusicSyncStart": {
+    "description": "Button that starts a sync of an Apple Music library, in its confirmation dialog."
+  },
   "appleMusicSyncLocalOnlyLikes": "{count, plural, one{{count} track you like in Rune is disliked on Apple Music, so its like stays in Rune only.} other{{count} tracks you like in Rune are disliked on Apple Music, so their likes stay in Rune only.}}",
   "@appleMusicSyncLocalOnlyLikes": {
     "description": "Summary line for likes blocked by Apple Music dislikes. DNT: Apple Music, Rune.",
@@ -3564,5 +3572,1151 @@
         "type": "int"
       }
     }
+  },
+  "history": "History",
+  "@history": {
+    "description": "Top-level navigation title for playback history."
+  },
+  "historyActivity": "Activity",
+  "@historyActivity": {
+    "description": "Navigation title for the listening activity page under History."
+  },
+  "historyTopCharts": "Top charts",
+  "@historyTopCharts": {
+    "description": "Navigation title for the top artists, albums, and tracks page under History."
+  },
+  "historyCalendar": "Calendar",
+  "@historyCalendar": {
+    "description": "Navigation title for the listening calendar page under History."
+  },
+  "historyClock": "Clock",
+  "@historyClock": {
+    "description": "Navigation title for the time-of-day listening clock page under History."
+  },
+  "historyTaste": "Taste",
+  "@historyTaste": {
+    "description": "Navigation title for the listening taste breakdown page under History."
+  },
+  "historyHabits": "Habits",
+  "@historyHabits": {
+    "description": "Navigation title for the listening habits page under History."
+  },
+  "historyCosmos": "Cosmos",
+  "@historyCosmos": {
+    "description": "Navigation title for the interactive Cosmos listening map under History."
+  },
+  "historyTimeline": "Timeline",
+  "@historyTimeline": {
+    "description": "Navigation title for the chronological listening timeline page under History."
+  },
+  "historyEntity": "Details",
+  "@historyEntity": {
+    "description": "Fallback navigation title for a History entity detail page."
+  },
+  "historyPeriodScope": "Period",
+  "@historyPeriodScope": {
+    "description": "Tooltip and accessible label for the History period scope selector button."
+  },
+  "historyPeriodSpan": "Span",
+  "@historyPeriodSpan": {
+    "description": "Section header in the History period selector dialog for selecting a year, week, or all time."
+  },
+  "historyMonthsInYear": "Months in {year}",
+  "@historyMonthsInYear": {
+    "description": "Section header in the History period selector dialog for picking a specific month in a given year.",
+    "placeholders": {
+      "year": {
+        "type": "int"
+      }
+    }
+  },
+  "historyThisWeek": "This week",
+  "@historyThisWeek": {
+    "description": "Period scope option representing the current ISO week."
+  },
+  "historyAllTime": "All time",
+  "@historyAllTime": {
+    "description": "Period scope option representing all recorded listening history."
+  },
+  "historyLastDays": "{days, plural, =1{Last day} other{Last {days} days}}",
+  "@historyLastDays": {
+    "description": "Period scope label representing a rolling window of recent days.",
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "retry": "Retry",
+  "@retry": {
+    "description": "Button label to retry a failed operation."
+  },
+  "previousYear": "Previous year",
+  "@previousYear": {
+    "description": "Tooltip label for navigating to the previous year in a period selector."
+  },
+  "nextYear": "Next year",
+  "@nextYear": {
+    "description": "Tooltip label for navigating to the next year in a period selector."
+  },
+  "historyNoDataForPeriod": "No listening history for this period",
+  "@historyNoDataForPeriod": {
+    "description": "Empty state message shown when no playback history exists for the selected period."
+  },
+  "historyLoadFailed": "Couldn't load listening history.",
+  "@historyLoadFailed": {
+    "description": "Error message shown when playback history data fails to load."
+  },
+  "historyFeatureUnavailable": "Listening history isn't available for this library",
+  "@historyFeatureUnavailable": {
+    "description": "Message shown when the current library does not support listening history."
+  },
+  "historyListening": "Listening",
+  "@historyListening": {
+    "description": "Section title for the listening summary block on the History overview."
+  },
+  "historyTopTracks": "Top tracks",
+  "@historyTopTracks": {
+    "description": "Section title for the top tracks block on the History overview."
+  },
+  "historySpread": "Spread",
+  "@historySpread": {
+    "description": "Section title for the listening spread summary block on the History overview."
+  },
+  "historyPlaysCount": "{count, plural, =1{1 play} other{{count} plays}}",
+  "@historyPlaysCount": {
+    "description": "Formatted play count label in History views.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyDaysCount": "{count, plural, =1{1 day} other{{count} days}}",
+  "@historyDaysCount": {
+    "description": "Formatted active day count label in History views.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyOpenActivity": "Open activity",
+  "@historyOpenActivity": {
+    "description": "Action label to open the History activity page."
+  },
+  "historyOpenTopCharts": "Open top charts",
+  "@historyOpenTopCharts": {
+    "description": "Action label to open the History top charts page."
+  },
+  "historyOpenCosmos": "Open Cosmos",
+  "@historyOpenCosmos": {
+    "description": "Action label to open the History Cosmos listening map."
+  },
+  "historyOpenTimeline": "Open timeline",
+  "@historyOpenTimeline": {
+    "description": "Action label to open the History timeline page."
+  },
+  "historyOpenCalendar": "Open calendar",
+  "@historyOpenCalendar": {
+    "description": "Action label to open the History calendar page."
+  },
+  "historyOpenClock": "Open clock",
+  "@historyOpenClock": {
+    "description": "Action label to open the History clock page."
+  },
+  "historyOpenTaste": "Open taste",
+  "@historyOpenTaste": {
+    "description": "Action label to open the History taste page."
+  },
+  "historyOpenHabits": "Open habits",
+  "@historyOpenHabits": {
+    "description": "Action label to open the History habits page."
+  },
+  "historyRoutesUnavailable": "Routes aren't available yet",
+  "@historyRoutesUnavailable": {
+    "description": "Empty state message shown when listening routes are not yet available."
+  },
+  "historyJourneysUnavailable": "Journeys aren't available yet",
+  "@historyJourneysUnavailable": {
+    "description": "Empty state message shown when listening journeys are not yet available."
+  },
+  "historyNearbyUnavailable": "Nearby tracks aren't available yet",
+  "@historyNearbyUnavailable": {
+    "description": "Empty state message shown when nearby tracks are not yet available."
+  },
+  "historyLoading": "Loading…",
+  "@historyLoading": {
+    "description": "Status text shown while playback history data is loading."
+  },
+  "historyUnknownError": "Something went wrong.",
+  "@historyUnknownError": {
+    "description": "Generic error message shown when a playback history request fails unexpectedly."
+  },
+  "historyNewBadge": "New",
+  "@historyNewBadge": {
+    "description": "Badge label marking a newly discovered artist, album, or track in playback history."
+  },
+  "historyNearby": "Nearby",
+  "@historyNearby": {
+    "description": "Mode label in the Cosmos sidebar for exploring tracks near the current selection."
+  },
+  "historyRoutes": "Routes",
+  "@historyRoutes": {
+    "description": "Mode label in the Cosmos sidebar for listening routes across sound clusters."
+  },
+  "historyJourneys": "Journeys",
+  "@historyJourneys": {
+    "description": "Mode label in the Cosmos sidebar for historical listening trajectories."
+  },
+  "historyClosePanel": "Close panel",
+  "@historyClosePanel": {
+    "description": "Tooltip and accessible label for closing a History side panel."
+  },
+  "historyCollapseSidebar": "Collapse sidebar",
+  "@historyCollapseSidebar": {
+    "description": "Tooltip and accessible label for collapsing the Cosmos sidebar."
+  },
+  "historyBackToMode": "Back to {mode}",
+  "@historyBackToMode": {
+    "description": "Button label to navigate back from a Cosmos detail view to the parent sidebar mode.",
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "historyLensSemantic": "Semantic",
+  "@historyLensSemantic": {
+    "description": "Cosmos visualization lens grouping tracks by semantic tags."
+  },
+  "historyLensInstruments": "Instruments",
+  "@historyLensInstruments": {
+    "description": "Cosmos visualization lens grouping tracks by instruments."
+  },
+  "historyLensMood": "Mood",
+  "@historyLensMood": {
+    "description": "Cosmos visualization lens grouping tracks by musical mood."
+  },
+  "historyLensTimeOfDay": "Time of day",
+  "@historyLensTimeOfDay": {
+    "description": "Cosmos visualization lens coloring tracks by typical time of day played."
+  },
+  "historyOpenTrackDetails": "Open track details",
+  "@historyOpenTrackDetails": {
+    "description": "Action label to open the History detail page for a track."
+  },
+  "historyOpenInTimeline": "Open in timeline",
+  "@historyOpenInTimeline": {
+    "description": "Action label to open the selected date or item in the History timeline."
+  },
+  "historyOpenInCalendar": "Open in calendar",
+  "@historyOpenInCalendar": {
+    "description": "Action label to open the selected date in the History calendar."
+  },
+  "historyLocateInCosmos": "Locate in Cosmos",
+  "@historyLocateInCosmos": {
+    "description": "Action label to focus the selected track or date in the Cosmos map."
+  },
+  "historyUniqueTracksCount": "{count, plural, =1{1 unique track} other{{count} unique tracks}}",
+  "@historyUniqueTracksCount": {
+    "description": "Formatted count of distinct tracks played in a period or session.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historySkippedCount": "{count, plural, =1{1 skipped} other{{count} skipped}}",
+  "@historySkippedCount": {
+    "description": "Formatted count of skipped plays in a period or session.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyCompletedRatio": "{completed} of {total} completed",
+  "@historyCompletedRatio": {
+    "description": "Formatted ratio of completed plays out of total plays.",
+    "placeholders": {
+      "completed": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "historyElectronic": "Electronic",
+  "historyOther": "Other",
+  "historyNoSkips": "No skips in this period",
+  "historyArrowKeys": "Adjust or use the arrow keys to explore. Activate or press Enter to select.",
+  "historyAverage": "Average",
+  "historyTopArtist": "Top artist",
+  "historyTopAlbum": "Top album",
+  "historyTopTrack": "Top track",
+  "historyNewArtists": "New artists",
+  "historyArtistCredits": "Share of artist credits",
+  "historyArtists": "Artists",
+  "historyAlbums": "Albums",
+  "historyTracks": "Tracks",
+  "historyOpenPeriod": "Change period",
+  "historyTrackMap": "Explore your listening map",
+  "historyPlays": "Plays",
+  "historyListened": "Listening time",
+  "historyPreviousPeriod": "Previous period",
+  "historyThroughWeek": "Through the week",
+  "historyWeekdays": "Weekdays",
+  "historyWeekends": "Weekends",
+  "historyLongestSessions": "Longest sessions",
+  "historySessions": "{count, plural, =1{Session} other{Sessions}}",
+  "@historySessions": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyNoSessions": "No listening sessions in this period",
+  "historyHours": "Hours",
+  "historyDays": "Days",
+  "historyActiveDays": "Days with music",
+  "historyLongestStreak": "Longest streak",
+  "historyActiveDayAverage": "Plays per active day",
+  "historyLongestGap": "Longest break between listening days",
+  "historyBiggestDays": "Biggest days",
+  "historyThisDay": "This day",
+  "historyPeakHour": "Peak hour",
+  "historyPeakSame": "Same peak hour as last period",
+  "historyPeakEarlier": "{hours, plural, =1{1 hour earlier} other{{hours} hours earlier}} than last period ({time})",
+  "@historyPeakEarlier": {
+    "description": "Change in the busiest listening hour, using the shortest distance around midnight.",
+    "placeholders": {
+      "hours": { "type": "int" },
+      "time": { "type": "String" }
+    }
+  },
+  "historyPeakLater": "{hours, plural, =1{1 hour later} other{{hours} hours later}} than last period ({time})",
+  "@historyPeakLater": {
+    "description": "Change in the busiest listening hour, using the shortest distance around midnight.",
+    "placeholders": {
+      "hours": { "type": "int" },
+      "time": { "type": "String" }
+    }
+  },
+  "historyPickHour": "Choose an hour to explore its sound.",
+  "historyAvgBpm": "Average BPM",
+  "historyAnalyzed": "Plays analyzed",
+  "historyHourSound": "Sound at this hour",
+  "historyNoHourPlays": "No plays at this hour",
+  "historyNoTone": "No audio analysis for this hour",
+  "historyArousal": "Arousal",
+  "historyDanceability": "Danceability",
+  "historyAcousticness": "Acousticness",
+  "historyThroughDay": "Through the day",
+  "historyLateNight": "Late night",
+  "historyMorning": "Morning",
+  "historyAfternoon": "Afternoon",
+  "historyEvening": "Evening",
+  "historyNight": "Night",
+  "historySoundWorlds": "Sound worlds",
+  "historyTopSoundWorld": "Top sound world",
+  "historyNoWorlds": "No sound worlds mapped for this period",
+  "historyThroughSeasons": "Through the seasons",
+  "historySpring": "Spring",
+  "historySummer": "Summer",
+  "historyAutumn": "Autumn",
+  "historyWinter": "Winter",
+  "historyReleaseYears": "Release years",
+  "historyMedianYear": "Median release year",
+  "historyNoReleaseYears": "No release years available for this period",
+  "historyFinishing": "Finishing",
+  "historyCompletionRate": "Played all the way through",
+  "historySources": "Where listening starts",
+  "historySourceAlbum": "Album",
+  "historySourceMix": "Mix",
+  "historySourceUnknown": "Unknown",
+  "historySkips": "Skips",
+  "historySkipWindow": "Most common skip window",
+  "historySkipEarly": "Skips in the first 30 seconds",
+  "historyMedianSkip": "Median skip time",
+  "historySkipBand": "Where in the song skips happen",
+  "historySkipBandRange": "{start} to {end} of the song",
+  "@historySkipBandRange": {
+    "placeholders": {
+      "start": {
+        "type": "String"
+      },
+      "end": {
+        "type": "String"
+      }
+    }
+  },
+  "historySkipBandShare": "{count, plural, one{1 skip} other{{count} skips}}, {share} of measured skips",
+  "@historySkipBandShare": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historySkipBandUnavailable": "Skip positions are unavailable without track durations.",
+  "historySkipBandSample": "{known} of {total} skips {known, plural, =1{has} other{have}} a known track duration.",
+  "@historySkipBandSample": {
+    "placeholders": {
+      "known": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "historyPlayUnit": "{count, plural, one{play} other{plays}}",
+  "@historyPlayUnit": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyCosmosChange": "Change",
+  "historyCosmosDone": "Done",
+  "historySkipPositions": "Where skips happen",
+  "historyOutcomes": "How plays end",
+  "historyPlayedThrough": "Played through",
+  "historyPartial": "Partially played",
+  "historyPreviousHour": "Previous hour",
+  "historyNextHour": "Next hour",
+  "historyPreviousMonth": "Previous month",
+  "historyNextMonth": "Next month",
+  "historyPreviousPage": "Previous page",
+  "historyNextPage": "Next page",
+  "historySkipped": "Skipped",
+  "historyCoverToCover": "Cover to cover",
+  "historyNoFullAlbums": "No albums with eight or more plays in this period",
+  "historyCosmosLens": "Map lens",
+  "historyCosmosCenter": "Center on selected track",
+  "historyCosmosZoomIn": "Zoom in",
+  "historyCosmosZoomOut": "Zoom out",
+  "historyCosmosViews": "Cosmos views",
+  "historyCosmosControls": "Map controls",
+  "historyCosmosMap": "Track map",
+  "historyCosmosMapHelp": "Select a star to see its track. Drag to rotate, pinch or scroll to zoom.",
+  "historyCosmosKeyHelp": "Arrow keys select tracks. Shift and arrows rotate. + and − zoom. R centers. I opens the panel. 1–4 switch lenses.",
+  "historyCosmosNoTracks": "Play or analyze tracks to see them here.",
+  "historyCosmosListening": "Listening map",
+  "historyCosmosAnalyze": "Analyze your library to unlock sound lenses and trait filters.",
+  "historyCosmosNoMatch": "No matches",
+  "historyCosmosNoRoutes": "Create a playlist to trace a route.",
+  "historyCosmosNoStops": "This route has no tracks on the map.",
+  "historyCosmosPreviousStop": "Previous stop",
+  "historyCosmosNextStop": "Next stop",
+  "historyCosmosSteer": "Tune nearby tracks",
+  "historyCosmosSteerHint": "Choose more or less of each trait. Select it again to clear.",
+  "historyCosmosFavor": "More",
+  "historyCosmosAvoid": "Less",
+  "historyCosmosAmbient": "Ambient",
+  "historyCosmosPiano": "Piano",
+  "historyCosmosSynth": "Synthesizer",
+  "historyCosmosStrings": "Strings",
+  "historyCosmosMelancholic": "Melancholic",
+  "historyCosmosLoFi": "Lo-fi",
+  "historyCosmosAcoustic": "Acoustic",
+  "historyCosmosEpic": "Epic",
+  "historyCosmosMissing": "The selected track isn’t on this map.",
+  "historyYears": "Years",
+  "historySilent": "No plays",
+  "historyMonthPeak": "Most plays this month",
+  "historyAlbumOfDay": "Most played album that day",
+  "historyArtist": "Artist",
+  "historyAlbum": "Album",
+  "historyTrack": "Track",
+  "historyTopArtists": "Top artists",
+  "historyRank": "Rank",
+  "historyUp": "Up",
+  "historyDown": "Down",
+  "historyUnchanged": "Same rank",
+  "historyChartComparison": "Rank changes from the previous period",
+  "historyOfPlays": "Share of all plays",
+  "historyPlayStrip": "Every play",
+  "historyPlayBins": "Each bar shows the number of plays in a date range.",
+  "historyChooseYear": "Choose a year",
+  "historyPlayUnavailable": "This track is no longer available in the library.",
+  "historyTimelineActions": "Open listening day",
+  "historyTimelineKeyboardHint": "Use arrow keys to move across the grid, or Shift+Arrow or [ and ] to step through active days.",
+  "@historyTimelineKeyboardHint": {
+    "description": "Screen reader hint on a listening timeline month grid explaining directional and sequential day keyboard navigation"
+  },
+  "historyCosmosLit": "Stars lit",
+  "historyCosmosLoadMore": "Load more stops",
+  "historyNoArtistData": "No artist information for this period",
+  "historyNoActivity": "Play some music to start your listening history.",
+  "historyWaffleUnit": "Each square represents 1% of artist credits.",
+  "historyHoursShort": "h",
+  "historyMinutesShort": "m",
+  "historySecondsShort": "s",
+  "historyMappedPlays": "Plays with a sound world",
+  "historySourcePlaylist": "Playlist",
+  "historyOfTotalPlays": "of plays",
+  "historyOfMappedPlays": "of mapped plays",
+  "historyComparedWith": "vs {period}",
+  "@historyComparedWith": {
+    "placeholders": {
+      "period": { "type": "String" }
+    }
+  },
+  "historyInspectChart": "Adjust or use the arrow keys to explore.",
+  "historyShowChartValue": "show the current value",
+  "historyHideChartValue": "hide the current value",
+  "historyNewArtistDescription": "Each play counts once, even if several artists are new.",
+  "historyEntityBy": "by",
+  "@historyEntityBy": {
+    "description": "History detail flyout · by."
+  },
+  "historyEntityOn": "on",
+  "@historyEntityOn": {
+    "description": "History detail flyout · on."
+  },
+  "historyEntityIn": "in",
+  "@historyEntityIn": {
+    "description": "History detail flyout · in."
+  },
+  "historyEntityCatalog": "{albums, plural, =1{1 album} other{{albums} albums}}, {tracks, plural, =1{1 track} other{{tracks} tracks}}",
+  "@historyEntityCatalog": {
+    "description": "History detail flyout · catalog.",
+    "placeholders": {
+      "albums": {
+        "type": "int"
+      },
+      "tracks": {
+        "type": "int"
+      }
+    }
+  },
+  "historyEntityPlaysIn": "{count, plural, =1{play} other{plays}} in {period}",
+  "@historyEntityPlaysIn": {
+    "description": "History detail flyout · plays in.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyEntityAmong": "among {entities}",
+  "@historyEntityAmong": {
+    "description": "History detail flyout · among.",
+    "placeholders": {
+      "entities": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityListened": "listened",
+  "@historyEntityListened": {
+    "description": "History detail flyout · listened."
+  },
+  "historyEntityShare": "of all plays",
+  "@historyEntityShare": {
+    "description": "History detail flyout · share."
+  },
+  "historyEntityUnranked": "none",
+  "@historyEntityUnranked": {
+    "description": "History detail flyout · unranked."
+  },
+  "historyEntityOver": "over {period}",
+  "@historyEntityOver": {
+    "description": "History detail flyout · over.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityMostPlays": "Most plays in {unit}, {plays} of {total}.",
+  "@historyEntityMostPlays": {
+    "description": "History detail flyout · most plays.",
+    "placeholders": {
+      "unit": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityWhen": "when you play it",
+  "@historyEntityWhen": {
+    "description": "History detail flyout · when."
+  },
+  "historyEntityPeak": "Mostly around {time}.",
+  "@historyEntityPeak": {
+    "description": "History detail flyout · peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntitySamePeak": "Mostly around {time}, the same hour as the rest of your listening.",
+  "@historyEntitySamePeak": {
+    "description": "History detail flyout · same peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityComparedPeak": "Mostly around {time}, while the rest of your listening peaks at {overall}.",
+  "@historyEntityComparedPeak": {
+    "description": "History detail flyout · compared peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      },
+      "overall": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityFinished": "finished",
+  "@historyEntityFinished": {
+    "description": "History detail flyout · finished."
+  },
+  "historyEntityEarly": "stopped early",
+  "@historyEntityEarly": {
+    "description": "History detail flyout · early."
+  },
+  "historyEntityPlayedFrom": "played from",
+  "@historyEntityPlayedFrom": {
+    "description": "History detail flyout · played from."
+  },
+  "historyEntityTopTrackShare": "{title} carries {share} of the plays.",
+  "@historyEntityTopTrackShare": {
+    "description": "History detail flyout · top track share.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityFinishedShare": "{share} finished",
+  "@historyEntityFinishedShare": {
+    "description": "History detail flyout · finished share.",
+    "placeholders": {
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityReachedEnd": "{finished} of {plays} reached the end.",
+  "@historyEntityReachedEnd": {
+    "description": "History detail flyout · reached end.",
+    "placeholders": {
+      "finished": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityEarlySkips": "Every skip came in the first minute.",
+  "@historyEntityEarlySkips": {
+    "description": "History detail flyout · early skips."
+  },
+  "historyEntityTypicalSkip": "Skips typically came at {time}.",
+  "@historyEntityTypicalSkip": {
+    "description": "History detail flyout · typical skip.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityLastPlayed": "Last played {when}.",
+  "@historyEntityLastPlayed": {
+    "description": "History detail flyout · last played.",
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityDateTime": "{date} at {time}",
+  "@historyEntityDateTime": {
+    "description": "History detail flyout · date time.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityPlayNote": "One bar per play. Height is how much of the track you heard.",
+  "@historyEntityPlayNote": {
+    "description": "History detail flyout · play note."
+  },
+  "historyEntityDayNote": "One bar per day. Height is plays that day.",
+  "@historyEntityDayNote": {
+    "description": "History detail flyout · day note."
+  },
+  "historyEntityWeekNote": "One bar per week. Height is plays that week.",
+  "@historyEntityWeekNote": {
+    "description": "History detail flyout · week note."
+  },
+  "historyEntityMonthNote": "One bar per month. Height is plays that month.",
+  "@historyEntityMonthNote": {
+    "description": "History detail flyout · month note."
+  },
+  "historyEntityYearNote": "One bar per year. Height is plays that year.",
+  "@historyEntityYearNote": {
+    "description": "History detail flyout · year note."
+  },
+  "historyEntityWeekOf": "week of {date}",
+  "@historyEntityWeekOf": {
+    "description": "History detail flyout · week of.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntitySameDays": "vs {period}, same days",
+  "@historyEntitySameDays": {
+    "description": "History detail flyout · same days.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyCosmosBright": "Bright",
+  "historyCosmosHighEnergy": "High energy",
+  "historyCosmosCalm": "Calm",
+  "historyCosmosCenterLabel": "Center",
+  "historyCosmosSteerLabel": "Steer",
+  "historyCosmosAllTraits": "All traits",
+  "historyCosmosReset": "Clear all",
+  "historyCosmosMonthly": "By month",
+  "historyCosmosSessions": "By session",
+  "historyWorldAmbient": "Nocturnal ambient",
+  "historyWorldAcoustic": "Acoustic & chamber",
+  "historyWorldElectronic": "Synth transit",
+  "historyWorldIndie": "Melancholic indie",
+  "historyWorldKinetic": "Kinetic pulse",
+  "historyWorldOrchestral": "Cinematic orchestral",
+  "historyAlbumLeader": "{title} by {artist} is the most played album.",
+  "@historyAlbumLeader": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTrackLeader": "{title} by {artist} leads the tracks.",
+  "@historyTrackLeader": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPeakReading": "{period} peaked at {value}.",
+  "@historyPeakReading": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      },
+      "value": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWeekPeak": "The busiest slot is {day} at {hour}.",
+  "@historyWeekPeak": {
+    "placeholders": {
+      "day": {
+        "type": "String"
+      },
+      "hour": {
+        "type": "String"
+      }
+    }
+  },
+  "historyLongestSession": "The longest ran {duration} on {day}. A typical session lasts {typical}.",
+  "@historyLongestSession": {
+    "placeholders": {
+      "duration": {
+        "type": "String"
+      },
+      "day": {
+        "type": "String"
+      },
+      "typical": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBestSource": "{source} plays finish most often, {rate} of the time.",
+  "@historyBestSource": {
+    "placeholders": {
+      "source": {
+        "type": "String"
+      },
+      "rate": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTopDay": "{date} topped the period with {plays}, {ratio} times a typical day.",
+  "@historyTopDay": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      },
+      "ratio": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTopDaypart": "{daypart} carries the most listening.",
+  "@historyTopDaypart": {
+    "placeholders": {
+      "daypart": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestMonth": "{date} was the busiest month.",
+  "@historyBusiestMonth": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestDate": "{date} was the busiest day.",
+  "@historyBusiestDate": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestYear": "{date} was the busiest year.",
+  "@historyBusiestYear": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestMonthBy": "{date} was the busiest month, led by {artist}.",
+  "@historyBusiestMonthBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestDateBy": "{date} was the busiest day, led by {artist}.",
+  "@historyBusiestDateBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestYearBy": "{date} was the busiest year, led by {artist}.",
+  "@historyBusiestYearBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historySameDays": "vs {period}, same days",
+  "@historySameDays": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyAtHour": "at {hour}",
+  "@historyAtHour": {
+    "placeholders": {
+      "hour": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPreviousShare": "vs {share} in {period}",
+  "@historyPreviousShare": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTilePrevious": "of plays, {share} in {period}",
+  "@historyTilePrevious": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTileTopTracks": "{count, plural, =1{Top track} other{Top {count} tracks}}",
+  "@historyTileTopTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTileFiveNote": "of all plays come from five tracks",
+  "historyTileTopTracksNote": "of all plays come from {count, plural, =1{one track} other{{count} tracks}}",
+  "@historyTileTopTracksNote": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTileArtistShare": "{share} of all listening",
+  "@historyTileArtistShare": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTileAlsoFirst": "also #1 in {period}",
+  "@historyTileAlsoFirst": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTilePriorRank": "#{rank} in {period}",
+  "@historyTilePriorRank": {
+    "placeholders": {
+      "rank": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyStarsNote": "Every track is a star. {title} burns brightest. Open the map to fly through it.",
+  "@historyStarsNote": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksClaim": "{title} leads with {plays}.",
+  "@historyTracksClaim": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksNew": "{count} of these {total} {count, plural, =1{is} other{are}} new since {period}.",
+  "@historyTracksNew": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksFamiliar": "{total, plural, =1{You also played it in {period}.} other{All {total} were already playing in {period}.}}",
+  "@historyTracksFamiliar": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksLegend": "{count, plural, =1{top track makes up} other{top {count} tracks make up}} {share} of plays",
+  "@historyTracksLegend": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTracksMove": "places moved vs {period}",
+  "@historyTracksMove": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historySpreadLabel": "Top 5 artists share",
+  "historySpreadWide": "Listening is spread wide: no single artist dominates.",
+  "historySpreadBalanced": "A small group of artists leads the listening.",
+  "historySpreadNarrow": "A few artists carry most of the listening.",
+  "historyDaysMusic": "days with music",
+  "historyDaysStreak": "day streak",
+  "historyBusiestWeekday": "{day}s are the busiest day of the week.",
+  "@historyBusiestWeekday": {
+    "placeholders": {
+      "day": {
+        "type": "String"
+      }
+    }
+  },
+  "historyHourLeading": "{artist} owns this hour, with {plays}.",
+  "@historyHourLeading": {
+    "placeholders": {
+      "artist": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWorldTop": "Top sound world",
+  "historyWorldSteady": "Your mix of sound worlds held steady.",
+  "historyWorldIncreased": "{world} grew the most, {change, plural, =1{1 point} other{{change} points}} since {period}.",
+  "@historyWorldIncreased": {
+    "placeholders": {
+      "world": {
+        "type": "String"
+      },
+      "change": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPlayedFully": "Played all the way through",
+  "historySkippedWhere": "Where skips happen",
+  "historyOverview": "Overview",
+  "historyPointsDelta": "{value} {magnitude, plural, =1{pt} other{pts}}",
+  "@historyPointsDelta": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      },
+      "magnitude": {
+        "type": "int"
+      }
+    }
+  },
+  "historyRankLeader": "#1 artist",
+  "historyRankNext": "Ranks 2 to 5",
+  "historyRankMiddle": "Ranks 6 to 20",
+  "historyRankTail": "Long tail",
+  "historyArtistsReturning": "Returning artists",
+  "historyWeekdayTitle": "By weekday",
+  "historySkipTypical": "most common window",
+  "historySkipWithin": "within the first 30 seconds",
+  "historySkipsInPlays": "{skips} out of {plays}",
+  "@historySkipsInPlays": {
+    "placeholders": {
+      "skips": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWholeHours": "{count, plural, =1{1 hour} other{{count} hours}}",
+  "@historyWholeHours": {
+    "description": "Number of hours in a rounded listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyWholeMinutes": "{count, plural, =1{1 minute} other{{count} minutes}}",
+  "@historyWholeMinutes": {
+    "description": "Number of minutes in a rounded listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyWholeSeconds": "{count, plural, =1{1 second} other{{count} seconds}}",
+  "@historyWholeSeconds": {
+    "description": "Number of seconds in a listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historySubsecond": "less than a second",
+  "@historySubsecond": {
+    "description": "Spoken equivalent of a listening duration below one second."
   }
 }

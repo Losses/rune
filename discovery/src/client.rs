@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     io::Error as IoError,
     path::Path,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -23,7 +26,11 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{net::TcpStream, sync::broadcast, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::broadcast::{self, error::RecvError},
+    time::timeout,
+};
 use tokio_rustls::TlsConnector;
 use webpki_roots::TLS_SERVER_ROOTS;
 use x509_parser::parse_x509_certificate;
@@ -130,6 +137,8 @@ pub struct CertValidator {
     storage: Arc<PersistentDataManager<FingerprintReport>>,
     /// In-memory cache for fingerprint-to-hostname mappings to speed up verification lookups.
     cached_entries: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    /// Monotonic epoch incremented on each committed in-process cache update.
+    cache_epoch: Arc<AtomicU64>,
 }
 
 /// Stores mappings of certificate fingerprints to trusted hostnames for persistent storage.
@@ -184,14 +193,47 @@ impl CertValidator {
         // Initialize cache with initial data from persistent storage
         let initial_entries = storage.read().await.entries.clone();
         let cached_entries = Arc::new(RwLock::new(initial_entries));
+        let cache_epoch = Arc::new(AtomicU64::new(0));
 
-        // Set up background task to monitor storage updates and refresh cache
+        // Set up background task to monitor storage updates and refresh cache.
+        // Hold a weak reference to `storage` so dropping `CertValidator` drops
+        // `PersistentDataManager`, closes the broadcast channel, and terminates
+        // both this task and the underlying filesystem watcher threads.
         let mut subscriber = storage.subscribe();
         let cached_clone = cached_entries.clone();
+        let epoch_clone = cache_epoch.clone();
+        let storage_weak = Arc::downgrade(&storage);
         tokio::spawn(async move {
-            while let Ok(data) = subscriber.recv().await {
-                if let Ok(mut cache) = cached_clone.write() {
-                    *cache = data.entries.clone();
+            loop {
+                match subscriber.recv().await {
+                    Ok(_) => {
+                        let Some(storage_clone) = storage_weak.upgrade() else {
+                            break;
+                        };
+                        let seen_epoch = epoch_clone.load(Ordering::Acquire);
+                        let latest = storage_clone.read().await.entries.clone();
+                        if let Ok(mut cache) = cached_clone.write()
+                            && epoch_clone.load(Ordering::Acquire) == seen_epoch
+                        {
+                            *cache = latest;
+                        }
+                    }
+                    Err(RecvError::Lagged(skipped)) => {
+                        warn!(
+                            "CertValidator storage subscriber lagged by {skipped} updates; resyncing cache"
+                        );
+                        let Some(storage_clone) = storage_weak.upgrade() else {
+                            break;
+                        };
+                        let seen_epoch = epoch_clone.load(Ordering::Acquire);
+                        let latest = storage_clone.read().await.entries.clone();
+                        if let Ok(mut cache) = cached_clone.write()
+                            && epoch_clone.load(Ordering::Acquire) == seen_epoch
+                        {
+                            *cache = latest;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
                 }
             }
         });
@@ -200,7 +242,39 @@ impl CertValidator {
             inner_verifier,
             storage,
             cached_entries,
+            cache_epoch,
         })
+    }
+
+    async fn update_entries<F>(&self, mutate: F) -> Result<(), CertValidatorError>
+    where
+        F: FnOnce(&mut HashMap<String, Vec<String>>),
+    {
+        let pending = Arc::new(Mutex::new(None));
+        let pending_writer = Arc::clone(&pending);
+        let cached_entries = Arc::clone(&self.cached_entries);
+        let cache_epoch = Arc::clone(&self.cache_epoch);
+        self.storage
+            .update_with_commit(
+                move |mut report| async move {
+                    mutate(&mut report.entries);
+                    if let Ok(mut slot) = pending_writer.lock() {
+                        *slot = Some(report.entries.clone());
+                    }
+                    Ok::<_, CertValidatorError>((report, ()))
+                },
+                move || {
+                    if let Ok(mut slot) = pending.lock()
+                        && let Some(entries) = slot.take()
+                        && let Ok(mut cache) = cached_entries.write()
+                    {
+                        *cache = entries;
+                        cache_epoch.fetch_add(1, Ordering::Release);
+                    }
+                    Ok(())
+                },
+            )
+            .await
     }
 
     /// Adds a list of trusted domains for a given certificate fingerprint.
@@ -234,28 +308,19 @@ impl CertValidator {
             .map(|d| d.as_ref().to_string()) // Convert domains to Vec<String>
             .collect();
 
-        self.storage
-            .update(|mut report| async move {
-                // Update operation on persistent storage
-                for domain in &domains {
-                    report
-                        .entries
-                        .entry(fingerprint.clone()) // Get or create entry for fingerprint
-                        .or_default() // Get default (empty Vec) if entry doesn't exist
-                        .push(domain.clone()); // Push domain to the list of hosts for this fingerprint
-                }
-
-                // Ensure hosts are unique and sorted after adding new domains
-                if let Some(hosts) = report.entries.get_mut(&fingerprint) {
-                    hosts.sort(); // Sort the host list
-                    hosts.dedup(); // Remove duplicate entries
-                }
-
-                Ok::<_, CertValidatorError>((report, ())) // Return updated report and success result
-            })
-            .await?;
-
-        Ok(())
+        self.update_entries(|entries| {
+            for domain in &domains {
+                entries
+                    .entry(fingerprint.clone())
+                    .or_default()
+                    .push(domain.clone());
+            }
+            if let Some(hosts) = entries.get_mut(&fingerprint) {
+                hosts.sort();
+                hosts.dedup();
+            }
+        })
+        .await
     }
 
     /// Replaces the list of trusted hosts for a given certificate fingerprint with a new list.
@@ -277,13 +342,11 @@ impl CertValidator {
         fingerprint: &str,
         new_hosts: Vec<String>,
     ) -> Result<(), CertValidatorError> {
-        self.storage
-            .update(|mut report| async move {
-                // Update operation on persistent storage
-                report.entries.insert(fingerprint.to_string(), new_hosts); // Insert new hosts list for the fingerprint, replacing any existing list
-                Ok((report, ())) // Return updated report and success result
-            })
-            .await
+        let fingerprint = fingerprint.to_string();
+        self.update_entries(|entries| {
+            entries.insert(fingerprint, new_hosts);
+        })
+        .await
     }
 
     /// Removes a certificate fingerprint and its associated trusted hosts from the system.
@@ -301,13 +364,11 @@ impl CertValidator {
     /// # Errors
     /// Returns `CertValidatorError::Persistence` if updating the persistent storage fails.
     pub async fn remove_fingerprint(&self, fingerprint: &str) -> Result<(), CertValidatorError> {
-        self.storage
-            .update(|mut report| async move {
-                // Update operation on persistent storage
-                report.entries.remove(fingerprint); // Remove the entry for the given fingerprint
-                Ok((report, ())) // Return updated report and success result
-            })
-            .await
+        let fingerprint = fingerprint.to_string();
+        self.update_entries(|entries| {
+            entries.remove(&fingerprint);
+        })
+        .await
     }
 
     /// Retrieves the list of trusted hostnames associated with a given certificate fingerprint.
@@ -321,13 +382,16 @@ impl CertValidator {
     /// # Returns
     /// `Vec<String>` - A vector of hostnames trusted for the given fingerprint, or an empty vector if the fingerprint is not found.
     pub async fn get_hosts_for_fingerprint(&self, fingerprint: &str) -> Vec<String> {
+        if let Ok(cache) = self.cached_entries.read() {
+            return cache.get(fingerprint).cloned().unwrap_or_default();
+        }
         self.storage
             .read()
-            .await // Acquire read lock on persistent storage
+            .await
             .entries
-            .get(fingerprint) // Get the host list for the fingerprint
-            .cloned() // Clone the list if found
-            .unwrap_or_default() // Return default empty Vec if fingerprint not found
+            .get(fingerprint)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Lists all certificate fingerprints that are currently trusted in the system.
@@ -338,10 +402,16 @@ impl CertValidator {
     /// # Returns
     /// `Vec<String>` - A vector of all trusted certificate fingerprints.
     pub async fn list_trusted_fingerprints(&self) -> Vec<String> {
-        self.storage.read().await.entries.keys().cloned().collect() // Read entries, get keys (fingerprints), clone and collect to Vec
+        if let Ok(cache) = self.cached_entries.read() {
+            return cache.keys().cloned().collect();
+        }
+        self.storage.read().await.entries.keys().cloned().collect()
     }
 
     pub async fn clone_trusted_entries(&self) -> HashMap<String, Vec<String>> {
+        if let Ok(cache) = self.cached_entries.read() {
+            return cache.clone();
+        }
         self.storage.read().await.entries.clone()
     }
 
@@ -358,18 +428,29 @@ impl CertValidator {
     /// `Vec<String>` - A vector of certificate fingerprints that trust the given hostname.
     pub async fn find_fingerprints_by_host(&self, host: &str) -> Vec<String> {
         let host = canonical_host(host);
+        if let Ok(cache) = self.cached_entries.read() {
+            return cache
+                .iter()
+                .filter(|(_, hosts)| {
+                    hosts
+                        .iter()
+                        .any(|candidate| trusted_host_matches(candidate, &host))
+                })
+                .map(|(fp, _)| fp.clone())
+                .collect();
+        }
         self.storage
             .read()
-            .await // Acquire read lock on persistent storage
+            .await
             .entries
-            .iter() // Iterate over fingerprint-to-hosts entries
+            .iter()
             .filter(|(_, hosts)| {
                 hosts
                     .iter()
                     .any(|candidate| trusted_host_matches(candidate, &host))
-            }) // Match a trusted host with or without its explicit port
-            .map(|(fp, _)| fp.clone()) // Map filtered entries to fingerprints (keys)
-            .collect() // Collect fingerprints to Vec<String>
+            })
+            .map(|(fp, _)| fp.clone())
+            .collect()
     }
 
     /// Verifies a server certificate against the stored trusted fingerprints for a given server name.
@@ -634,7 +715,9 @@ pub async fn fetch_server_certificate(url: &str) -> Result<ServerCert, CertValid
     })?
     .map_err(|e| CertValidatorError::TlsError(RustlsError::General(e.to_string())))?; // Establish TLS connection
 
-    let guard = cert_info.lock().unwrap(); // Lock and access the captured certificate info
+    let guard = cert_info.lock().map_err(|_| {
+        CertValidatorError::CertificateParsing("certificate capture lock poisoned".into())
+    })?; // Lock and access the captured certificate info
     guard
         .clone() // Clone the captured CertInfo
         .map(|(cert, fingerprint)| ServerCert { cert, fingerprint }) // Map CertInfo to ServerCert
@@ -723,7 +806,11 @@ impl ServerCertVerifier for TempCertVerifier {
         let fingerprint = calculate_base85_fingerprint(raw_cert.public_key().raw)
             .map_err(|e| RustlsError::General(e.to_string()))?; // Calculate fingerprint
 
-        *self.cert_info.lock().unwrap() = Some((cert, fingerprint)); // Store the certificate info in shared Mutex
+        *self
+            .cert_info
+            .lock()
+            .map_err(|_| RustlsError::General("certificate capture lock poisoned".into()))? =
+            Some((cert, fingerprint)); // Store the certificate info in shared Mutex
         Ok(ServerCertVerified::assertion())
     }
 
@@ -822,7 +909,10 @@ pub async fn trust_server(
 /// - TLS handshake fails.
 pub async fn try_connect(host: &str, config: ClientConfig) -> Result<String> {
     let uri = host.parse::<Uri>()?; // Parse host string to Uri
-    let host_str = uri.host().unwrap().to_string(); // Extract host string from Uri
+    let host_str = uri
+        .host()
+        .ok_or_else(|| anyhow!("missing host in URI: {host}"))?
+        .to_string(); // Extract host string from Uri
     let sni = server_name_for_host(&host_str)?; // Create ServerName for SNI
 
     let connector = TlsConnector::from(Arc::new(config)); // Create TLS connector from ClientConfig
@@ -1311,6 +1401,32 @@ mod tests {
             select_best_host(Vec::new(), accept_any_certificate())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cert_validator_resyncs_cache_when_subscriber_lags() {
+        let dir = tempfile::tempdir().unwrap();
+        let validator = CertValidator::new(dir.path()).await.unwrap();
+        let fp = "test-fingerprint";
+        // Flood updates faster than the broadcast channel buffer so the subscriber lags.
+        for i in 0..150 {
+            let domain = format!("host-{i}.local");
+            validator
+                .storage
+                .update(|mut report| async move {
+                    report.entries.insert(fp.to_owned(), vec![domain.clone()]);
+                    Ok::<_, anyhow::Error>((report, ()))
+                })
+                .await
+                .unwrap();
+        }
+        // Give the background subscriber task a moment to process / resync.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cache = validator.cached_entries.read().unwrap();
+        assert_eq!(
+            cache.get(fp).map(Vec::as_slice),
+            Some(&["host-149.local".to_owned()][..])
         );
     }
 }

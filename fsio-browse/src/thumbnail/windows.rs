@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::HSTRING;
 
-use super::{Thumbnail, ThumbnailSize, fit_pixels, unpremultiply};
+use super::{Thumbnail, ThumbnailSize, fit_pixels};
 use crate::windows_com::Apartment;
 
 pub(super) fn thumbnail(path: &Path, size: ThumbnailSize) -> Result<Option<Thumbnail>> {
@@ -77,7 +77,10 @@ fn bitmap_pixels(bitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         },
         ..Default::default()
     };
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))?;
+    let mut pixels = vec![0u8; len];
     // SAFETY: the buffer holds `height` rows of `width` 32-bit pixels, the
     // format `info` asks for; the memory DC is deleted below.
     let copied = unsafe {
@@ -98,20 +101,20 @@ fn bitmap_pixels(bitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     // Many thumbnail handlers leave alpha at zero for opaque pictures.
-    if pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
-        pixels
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .for_each(|pixel| pixel[3] = 255);
-    } else {
-        unpremultiply(&mut pixels, 3);
+    // Fuse BGRA->RGBA swap with opaque alpha fill / unpremultiplication.
+    let all_zero_alpha = pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        if all_zero_alpha {
+            pixel[3] = 255;
+        } else {
+            let a = u32::from(pixel[3]);
+            if a != 0 && a != 255 {
+                for value in &mut pixel[..3] {
+                    *value = ((u32::from(*value) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
     }
-    // BGRA to RGBA.
-    pixels
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .for_each(|pixel| pixel.swap(0, 2));
     Some((width as u32, height as u32, pixels))
 }

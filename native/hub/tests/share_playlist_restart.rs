@@ -167,6 +167,7 @@ async fn restart_after(boundary: RestartAfter) -> Result<()> {
             limits: database_sync::session_limits(),
             cache_path: cache.clone(),
             capabilities: Default::default(),
+            committed: None,
         }));
         tokio::select! {
             result = &mut primary => bail!("pull ended before playlist promotion: {result:?}"),

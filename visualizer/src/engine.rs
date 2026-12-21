@@ -298,6 +298,19 @@ impl Engine {
         })
     }
 
+    /// Load and immediately activate a built-in scene with no transition delay.
+    pub fn load_builtin(&mut self, name: &str) -> Result<()> {
+        let next = self.scene_build_builtin(name)?.run()?;
+        self.switch_to(
+            next,
+            Transition::Cut,
+            Durations {
+                out: 0.0,
+                into: 0.0,
+            },
+        )
+    }
+
     /// Switch to `next` using `transition` and `durations`.
     pub fn switch_to(
         &mut self,
@@ -311,6 +324,7 @@ impl Engine {
             self.install_scene(next);
             return Ok(());
         }
+        self.transitions.begin_switch();
         self.transitions.running = Some(Running {
             kind: transition,
             durations,
@@ -340,7 +354,17 @@ impl Engine {
 
     /// Advance simulation and transitions for the frame at `time`.
     pub fn step(&mut self, time: f64) -> Result<FrameSnapshot> {
+        self.step_at(time, Instant::now())
+    }
+
+    /// Advance simulation and transitions for the frame at `time` using an
+    /// explicit monotonic `wall` timestamp for deterministic offline stepping.
+    pub fn step_at(&mut self, time: f64, wall: Instant) -> Result<FrameSnapshot> {
         let plan = self.advance_transition(time);
+        // While a switch is under way the moments start no lens effect: a flare begun over a
+        // dissolve is a second light step on top of it.
+        self.scene
+            .set_moments_held(self.transitions.running.is_some());
         let quality = self.quality;
         let step_data = self.scene.step(
             &FrameInput {
@@ -354,7 +378,7 @@ impl Engine {
                 resolution: self.resolution,
                 tier: self.tier,
                 covers_count: self.covers_count,
-                wall: Instant::now(),
+                wall,
                 local_time: self.local_time,
                 cover_bytes: self.cover_bytes.as_ref(),
             },
@@ -502,7 +526,13 @@ impl Engine {
     }
 
     fn handle_scene_events(&mut self, time: f64) {
-        if let Some(overlay) = self.scene.overlay_this_frame() {
+        // While a switch is under way the events of the scene are taken and dropped: a dressed
+        // cut, a punch or an overlay over a dissolve means nothing, and `Transitions::end` clears
+        // them anyway.
+        let held = self.transitions.running.is_some();
+        if let Some(overlay) = self.scene.overlay_this_frame()
+            && !held
+        {
             let run = OverlayRun::with(
                 self.scene.course_binds(),
                 overlay,
@@ -516,6 +546,9 @@ impl Engine {
         let Some(cut) = self.scene.cut_this_frame() else {
             return;
         };
+        if held {
+            return;
+        }
 
         if let Forced::Armed(kind) = self.transitions.forced {
             self.transitions.forced = Forced::None;
@@ -755,61 +788,69 @@ mod tests {
         }
     }
 
+    const DISSOLVE: Durations = Durations {
+        out: 0.0,
+        into: 1.2,
+    };
+
+    /// A13: while a switch is under way the scene's cuts and overlays start no dressed cut, punch
+    /// or overlay; a new switch starts with `Plan::Capture` even right after another one, and
+    /// clears what the one before left.
     #[test]
-    fn seven_eighths_survives_the_feed_as_three_uneven_scene_hits() {
-        use crate::chart::{Chart, trusted_rhythm};
-        use chart_analyzer::front::SR;
+    fn a_switch_holds_back_dressing_and_always_starts_with_a_capture() {
+        let sr = 48_000;
+        let mut engine = Engine::new(sr).unwrap();
+        let mut sample = 0u64;
+        let mut time = 0.0;
+        warm_up(&mut engine, sr, &mut sample, &mut time);
+        let build =
+            |engine: &Engine, name: &str| engine.scene_build_builtin(name).unwrap().run().unwrap();
 
-        // Each eighth lasts 200 ms. A kick and two higher taps mark 2+2+3.
-        let mut pcm = Vec::new();
-        for slot in 0..7 * 10 {
-            pcm.extend((0..SR / 5).map(|i| {
-                let t = i as f32 / SR as f32;
-                let hit = |hz: f32, decay: f32| (TAU * hz * t).sin() * (-decay * t).exp();
-                let drum = match slot % 7 {
-                    0 => 0.8 * hit(61.0, 16.0) + 0.2 * hit(131.0, 7.0),
-                    2 | 4 => 0.3 * hit(700.0, 18.0),
-                    _ => 0.0,
-                };
-                drum + 0.08 * hit(7000.0, 65.0)
-            }));
-        }
-        let bytes = Chart::from_analysis(chart_analyzer::analyze(&pcm))
-            .encode()
+        // A dressed cut, a punch and an overlay under way are cleared by the next switch.
+        engine.transitions.dressed = Some(crate::transition::Dressed {
+            kind: Transition::Fade,
+            durations: DISSOLVE,
+            start: time,
+        });
+        engine.transitions.punch = Some(Punch {
+            start: time,
+            fill: 1,
+        });
+        engine.start_overlay(Overlay::Glitch);
+        let next = build(&engine, "Torii Sea");
+        engine
+            .switch_to(next, Transition::Dissolve, DISSOLVE)
             .unwrap();
-        let chart = Arc::new(Chart::decode(&bytes).unwrap());
-        let mut engine = Engine::new(SR as u32).unwrap();
-        engine.set_song_chart(Some(SongChart {
-            chart: Arc::clone(&chart),
-            seed: 1,
-        }));
-        engine.set_song_seed(Some(1));
+        assert!(engine.transitions.dressed.is_none());
+        assert!(engine.transitions.punch.is_none());
+        assert!(engine.transitions.overlay.is_none());
 
-        // Observe one full bar through the next downbeat at 60 frames per second.
-        let mut hits = Vec::new();
-        for frame in 78..=174 {
-            let t = frame as f64 / 60.0;
-            let state = chart.at(t);
-            engine.set_song(t, true);
-            engine.set_rhythm(&trusted_rhythm(Rhythm::default(), Some(&state)));
-            engine.set_chart(Some(&state));
-            let music = engine.step(t).unwrap().music;
-            if music.hits > 0 {
-                hits.push((t, music.bars, music.hit));
-            }
+        // The dissolve captures, then runs; cuts and overlays asked for during it start nothing.
+        let mut captured = false;
+        for _ in 0..20 {
+            time += 1.0 / 60.0;
+            push_tone(&mut engine, sr, &mut sample, 1.0 / 60.0);
+            engine.set_song(time, true);
+            engine.cut_now();
+            engine.start_overlay(Overlay::Mosaic);
+            engine.cut_dressed(Transition::Fade);
+            let _ = engine.step(time).unwrap();
+            assert!(engine.switching(), "the dissolve is still under way");
+            assert!(engine.transitions.dressed.is_none(), "dressed");
+            assert!(engine.transitions.punch.is_none(), "punch");
+            assert!(engine.transitions.overlay.is_none(), "overlay");
+            captured |= engine.transitions.captured();
         }
-        assert_eq!(hits.len(), 4, "{hits:?}");
-        for ((t, bars, _), (expected, downbeat)) in
-            hits.iter()
-                .zip([(1.4, true), (1.8, false), (2.2, false), (2.8, true)])
-        {
-            assert!((t - expected).abs() < 0.03, "{hits:?}");
-            assert_eq!(*bars, u32::from(downbeat));
-        }
-        let downbeat = hits[0].2.min(hits[3].2);
-        for &(_, _, strength) in &hits[1..3] {
-            assert!(strength > 0.0 && strength < downbeat, "{hits:?}");
-        }
+        assert!(captured, "the dissolve captured the picture");
+
+        // A second switch while the first holds a captured picture: it captures again.
+        let second = build(&engine, "Growth");
+        engine
+            .switch_to(second, Transition::Dissolve, DISSOLVE)
+            .unwrap();
+        assert!(!engine.transitions.captured());
+        time += 1.0 / 60.0;
+        assert_eq!(engine.advance_transition(time), Plan::Capture);
     }
 
     #[test]

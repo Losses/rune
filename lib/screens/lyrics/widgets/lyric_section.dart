@@ -1,5 +1,3 @@
-import 'dart:ui';
-
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
@@ -126,6 +124,9 @@ class _LyricSectionState extends State<LyricSection>
 
   @override
   Widget build(BuildContext context) {
+    final r = Provider.of<ResponsiveProvider>(context);
+    final fontSize = r.smallerOrEqualTo(DeviceType.zune, false) ? 24.0 : 32.0;
+
     // Only the active section follows the interpolated time; the others
     // never repaint with it.
     return AnimatedBuilder(
@@ -140,6 +141,7 @@ class _LyricSectionState extends State<LyricSection>
           isActive: widget.isActive,
           isPassed: widget.isPassed,
           blur: _blurAnimation.value,
+          fontSize: fontSize,
         );
       },
     );
@@ -152,6 +154,7 @@ class _LyricContent extends StatelessWidget {
   final bool isActive;
   final bool isPassed;
   final double blur;
+  final double fontSize;
 
   const _LyricContent({
     required this.section,
@@ -159,27 +162,34 @@ class _LyricContent extends StatelessWidget {
     required this.isActive,
     required this.isPassed,
     required this.blur,
+    required this.fontSize,
   });
 
   @override
   Widget build(BuildContext context) {
+    final glowAlpha = (blur / 5.0).clamp(0.0, 1.0);
+    final shadows = (isActive || blur > 0.0) && glowAlpha > 0.0
+        ? [
+            Shadow(
+              color: Colors.white.withValues(alpha: glowAlpha * 0.65),
+              blurRadius: blur * 2.0,
+            ),
+          ]
+        : null;
+
     return Stack(
       children: [
         _LyricText(
           content: section.content,
-          isPassed: isPassed,
+          fontSize: fontSize,
           alpha: isPassed ? 255 : 160,
         ),
-        if (isActive)
+        if (isActive || blur > 0.0)
           _ProgressHighlight(
             content: section.content,
             progress: progress,
-          ),
-        if (isActive || blur != 0.0)
-          _BlurredProgress(
-            content: section.content,
-            progress: progress,
-            blur: blur,
+            fontSize: fontSize,
+            shadows: shadows,
           ),
       ],
     );
@@ -188,26 +198,26 @@ class _LyricContent extends StatelessWidget {
 
 class _LyricText extends StatelessWidget {
   final String content;
-  final bool isPassed;
+  final double fontSize;
   final int alpha;
+  final List<Shadow>? shadows;
 
   const _LyricText({
     required this.content,
-    required this.isPassed,
+    required this.fontSize,
     required this.alpha,
+    this.shadows,
   });
 
   @override
   Widget build(BuildContext context) {
-    final r = Provider.of<ResponsiveProvider>(context);
-    final isMini = r.smallerOrEqualTo(DeviceType.zune, false);
-
     return Text(
       content,
       style: TextStyle(
-        fontSize: isMini ? 24 : 32,
+        fontSize: fontSize,
         fontWeight: fontWeight,
         color: Colors.white.withAlpha(alpha),
+        shadows: shadows,
       ),
     );
   }
@@ -216,10 +226,14 @@ class _LyricText extends StatelessWidget {
 class _ProgressHighlight extends StatelessWidget {
   final String content;
   final double progress;
+  final double fontSize;
+  final List<Shadow>? shadows;
 
   const _ProgressHighlight({
     required this.content,
     required this.progress,
+    required this.fontSize,
+    this.shadows,
   });
 
   @override
@@ -230,36 +244,10 @@ class _ProgressHighlight extends StatelessWidget {
         widthFactor: progress,
         child: _LyricText(
           content: content,
-          isPassed: false,
+          fontSize: fontSize,
           alpha: 255,
+          shadows: shadows,
         ),
-      ),
-    );
-  }
-}
-
-class _BlurredProgress extends StatelessWidget {
-  final String content;
-  final double progress;
-  final double blur;
-
-  const _BlurredProgress({
-    required this.content,
-    required this.progress,
-    required this.blur,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return ImageFiltered(
-      imageFilter: ImageFilter.blur(
-        sigmaX: blur,
-        sigmaY: blur,
-        tileMode: TileMode.decal,
-      ),
-      child: _ProgressHighlight(
-        content: content,
-        progress: progress,
       ),
     );
   }

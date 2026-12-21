@@ -5,6 +5,7 @@ import '../utils/router/navigation.dart';
 import '../utils/navigation/navigation_item.dart';
 import '../providers/router_path.dart';
 import '../utils/l10n.dart';
+import 'route_paths.dart';
 
 final List<NavigationItem> navigationItems = [
   NavigationItem(
@@ -128,6 +129,52 @@ final List<NavigationItem> navigationItems = [
             shortcuts: [
               const SingleActivator(alt: true, LogicalKeyboardKey.keyT)
             ],
+          ),
+        ],
+      ),
+      NavigationItem(
+        (context) => S.of(context).history,
+        historyRoute,
+        shortcuts: [
+          const SingleActivator(alt: true, LogicalKeyboardKey.keyH)
+        ],
+        children: [
+          NavigationItem(
+            (context) => S.of(context).historyActivity,
+            historyActivityRoute,
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyTopCharts,
+            historyTopChartsRoute,
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyCalendar,
+            historyCalendarRoute,
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyClock,
+            historyClockRoute,
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyTaste,
+            historyTasteRoute,
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyHabits,
+            historyHabitsRoute,
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyCosmos,
+            historyCosmosRoute,
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyTimeline,
+            historyTimelineRoute,
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyEntity,
+            historyEntityRoute,
+            hidden: true,
           ),
         ],
       ),

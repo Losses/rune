@@ -81,8 +81,14 @@ pub(crate) async fn select_pinned_pair_host(
             Ok(DeviceAddress::new(host, port)?.to_string())
         }
         Err(_) => {
-            for url in &urls {
-                if let Ok(certificate) = fetch_server_certificate(url).await
+            use futures::stream::{FuturesUnordered, StreamExt};
+
+            let mut fetches: FuturesUnordered<_> = urls
+                .iter()
+                .map(|url| fetch_server_certificate(url))
+                .collect();
+            while let Some(result) = fetches.next().await {
+                if let Ok(certificate) = result
                     && certificate.fingerprint != fingerprint
                 {
                     return Err(ExpectedRequestError::CertificateMismatch.into());

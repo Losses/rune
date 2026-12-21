@@ -22,6 +22,8 @@ flutter:
       android:
         package: ci.not.rune_gl_texture
         pluginClass: RuneGlTexturePlugin
+      ios:
+        pluginClass: RuneGlTexturePlugin
       linux:
         pluginClass: RuneGlTexturePlugin
       macos:

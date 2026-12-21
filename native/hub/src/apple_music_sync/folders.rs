@@ -5,7 +5,7 @@
 //! is written back to the same way, so a group and its folder always name each other. A folder
 //! without a name adds nothing to the group of what it holds, which is its parent's.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use apple_music::models::PlaylistFolderChild;
 
@@ -76,43 +76,74 @@ impl Folders {
     /// Reads every folder, from the root down, breadth first. A folder Apple lists twice, or
     /// one past the bounds, is not followed.
     pub(crate) async fn read(binding: &AppleMusicBinding) -> Result<Self, AppleError> {
-        let root = binding.read_playlist_root_folder().await?;
+        let root = match binding.read_playlist_root_folder().await {
+            Ok(root) => root,
+            // An account without playlist folders gets a 404 or an empty list for the root
+            // folder: it has no folders, and every playlist is in the root.
+            Err(AppleError::NotFound) => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
         let mut folders = Self {
             root: root.id.clone(),
             ..Self::default()
         };
         let mut seen = HashSet::from([root.id.clone()]);
-        let mut queue = VecDeque::from([(root.id, Vec::<String>::new())]);
-        while let Some((id, path)) = queue.pop_front() {
-            let group = group_of(&path);
-            for child in binding.read_playlist_folder_children(&id).await? {
-                match child {
-                    PlaylistFolderChild::Playlist(playlist) => {
-                        if !path.is_empty() {
-                            folders.groups.entry(playlist.id).or_insert(group.clone());
+        let mut level = vec![(root.id, Vec::<String>::new())];
+        while !level.is_empty() {
+            use futures::stream::{self, StreamExt, TryStreamExt};
+
+            let level_len = level.len();
+            let paths: Vec<Vec<String>> = level.iter().map(|(_, path)| path.clone()).collect();
+            let fetched: Vec<(usize, Vec<PlaylistFolderChild>)> = stream::iter(
+                level
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (id, _))| async move {
+                        let children = binding.read_playlist_folder_children(&id).await?;
+                        Ok::<_, AppleError>((idx, children))
+                    }),
+            )
+            .buffer_unordered(4)
+            .try_collect()
+            .await?;
+            let mut ordered: Vec<Option<Vec<PlaylistFolderChild>>> = vec![None; level_len];
+            for (idx, children) in fetched {
+                ordered[idx] = Some(children);
+            }
+
+            let mut next_level = Vec::new();
+            for (path, children) in paths.into_iter().zip(ordered.into_iter().flatten()) {
+                let group = group_of(&path);
+                for child in children {
+                    match child {
+                        PlaylistFolderChild::Playlist(playlist) => {
+                            if !path.is_empty() {
+                                folders.groups.entry(playlist.id).or_insert(group.clone());
+                            }
                         }
+                        PlaylistFolderChild::Folder(folder) => {
+                            if path.len() >= MAX_DEPTH
+                                || seen.len() >= MAX_FOLDERS
+                                || !seen.insert(folder.id.clone())
+                            {
+                                continue;
+                            }
+                            let mut inner = path.clone();
+                            inner.push(folder.name().to_owned());
+                            let inner_group = group_of(&inner);
+                            if inner_group != APPLE_MUSIC_PLAYLIST_GROUP {
+                                folders
+                                    .by_group
+                                    .entry(inner_group)
+                                    .or_insert(folder.id.clone());
+                            }
+                            next_level.push((folder.id, inner));
+                        }
+                        PlaylistFolderChild::Other(_) => {}
                     }
-                    PlaylistFolderChild::Folder(folder) => {
-                        if path.len() >= MAX_DEPTH
-                            || seen.len() >= MAX_FOLDERS
-                            || !seen.insert(folder.id.clone())
-                        {
-                            continue;
-                        }
-                        let mut inner = path.clone();
-                        inner.push(folder.name().to_owned());
-                        let inner_group = group_of(&inner);
-                        if inner_group != APPLE_MUSIC_PLAYLIST_GROUP {
-                            folders
-                                .by_group
-                                .entry(inner_group)
-                                .or_insert(folder.id.clone());
-                        }
-                        queue.push_back((folder.id, inner));
-                    }
-                    PlaylistFolderChild::Other(_) => {}
                 }
             }
+            level = next_level;
         }
         Ok(folders)
     }

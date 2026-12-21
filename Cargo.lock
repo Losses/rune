@@ -1234,6 +1234,7 @@ name = "chart_analyzer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "fearless_simd",
  "fsio",
  "fsio_media_source",
  "realfft",
@@ -9080,6 +9081,7 @@ dependencies = [
  "playback",
  "rand 0.10.3",
  "realfft",
+ "rodio",
  "rtrb",
  "serde",
  "serde_json",
@@ -9094,6 +9096,8 @@ dependencies = [
  "glow",
  "image",
  "log",
+ "serde",
+ "serde_json",
  "sha2 0.10.8",
  "tempfile",
  "visualizer",

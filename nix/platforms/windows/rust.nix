@@ -49,7 +49,9 @@ let
   # After extraction we merge the target std libs into rustc/ (xcopy
   # /E sinks rust-std-<target>/* into rustc/), reproducing the flat
   # layout that rustup's install.sh creates.  Without this merge rustc
-  # cannot find its target std rlibs.
+  # cannot find its target std rlibs.  Then drop the duplicate
+  # rust-std-<target>/ copy and rust-docs/ (if present) so the store
+  # output and CI cache stay compact.
   # Proven single-line cmd.exe pattern (matching tools.nix & flutter.nix):
   # && chaining avoids multi-line issues; no quotes around env vars
   # (store paths have no spaces).
@@ -57,7 +59,7 @@ let
     name = "rust-${target}-${version}";
     system = system;
     builder = "cmd.exe";
-    args = [ "/c" "mkdir %out% && tar.exe -xf %src% --strip-components=1 -C %out% && xcopy /E /I /Y %out%\\rust-std-${target} %out%\\rustc" ];
+    args = [ "/c" "mkdir %out% && tar.exe -xf %src% --strip-components=1 -C %out% && xcopy /E /I /Y %out%\\rust-std-${target} %out%\\rustc && rmdir /S /Q %out%\\rust-std-${target} && (if exist %out%\\rust-docs rmdir /S /Q %out%\\rust-docs)" ];
     src = rustArchive;
     PATH = "C:\\Windows\\System32";
   };

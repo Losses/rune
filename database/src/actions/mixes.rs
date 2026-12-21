@@ -376,11 +376,20 @@ impl CollectionQuery for mixes::Model {
     }
 
     async fn get_by_ids(main_db: &MainDbConnection, ids: &[i32]) -> Result<Vec<Self>> {
-        mixes::Entity::find()
-            .filter(mixes::Column::Id.is_in(ids.to_vec()))
-            .all(main_db)
-            .await
-            .with_context(|| "Failed to get collection item by ids")
+        let mut unique_ids = ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+
+        let mut items = Vec::with_capacity(unique_ids.len());
+        for chunk in unique_ids.chunks(500) {
+            let mut rows = mixes::Entity::find()
+                .filter(mixes::Column::Id.is_in(chunk.iter().copied()))
+                .all(main_db)
+                .await
+                .with_context(|| "Failed to get collection item by ids")?;
+            items.append(&mut rows);
+        }
+        Ok(items)
     }
 
     async fn list(
@@ -755,35 +764,70 @@ async fn ensure_builtin_semantic_stations_on(
     tx: &DatabaseTransaction,
     store: Option<&SeaOrmSyncStore>,
 ) -> Result<usize> {
-    let mut created = 0usize;
-    for spec in &SEMANTIC_TONE_CHANNELS {
-        let uuid = builtin_station_source_uuid(spec.slug);
-        let name = format!("\u{200B}{}", spec.display_name);
-
-        let existing = mixes::Entity::find()
-            .filter(
-                Condition::any()
-                    .add(mixes::Column::SourceUuid.eq(&uuid))
-                    .add(
-                        Condition::all()
-                            .add(mixes::Column::Name.eq(&name))
-                            .add(mixes::Column::Group.eq(BUILTIN_MIX_GROUP)),
-                    ),
+    let specs: Vec<(String, String, &str)> = SEMANTIC_TONE_CHANNELS
+        .iter()
+        .map(|spec| {
+            (
+                builtin_station_source_uuid(spec.slug),
+                format!("\u{200B}{}", spec.display_name),
+                spec.slug,
             )
-            .one(tx)
-            .await?;
+        })
+        .collect();
+    let uuids: Vec<String> = specs.iter().map(|(uuid, _, _)| uuid.clone()).collect();
+    let names: Vec<String> = specs.iter().map(|(_, name, _)| name.clone()).collect();
 
+    let existing_mixes = mixes::Entity::find()
+        .filter(
+            Condition::any()
+                .add(mixes::Column::SourceUuid.is_in(uuids))
+                .add(
+                    Condition::all()
+                        .add(mixes::Column::Group.eq(BUILTIN_MIX_GROUP))
+                        .add(mixes::Column::Name.is_in(names)),
+                ),
+        )
+        .all(tx)
+        .await?;
+
+    let mut by_uuid: HashMap<String, mixes::Model> = HashMap::with_capacity(existing_mixes.len());
+    let mut by_name: HashMap<String, mixes::Model> = HashMap::with_capacity(existing_mixes.len());
+    let existing_uuids: Vec<String> = existing_mixes
+        .iter()
+        .map(|mix| mix.source_uuid.clone())
+        .collect();
+    for mix in existing_mixes {
+        if mix.group == BUILTIN_MIX_GROUP {
+            by_name
+                .entry(mix.name.clone())
+                .or_insert_with(|| mix.clone());
+        }
+        by_uuid.entry(mix.source_uuid.clone()).or_insert(mix);
+    }
+
+    let mixes_with_queries: HashSet<String> = if existing_uuids.is_empty() {
+        HashSet::new()
+    } else {
+        mix_queries::Entity::find()
+            .select_only()
+            .column(mix_queries::Column::MixUuid)
+            .filter(mix_queries::Column::MixUuid.is_in(existing_uuids))
+            .distinct()
+            .into_tuple::<String>()
+            .all(tx)
+            .await?
+            .into_iter()
+            .collect()
+    };
+
+    let mut created = 0usize;
+    for (uuid, name, slug) in specs {
+        let existing = by_uuid.get(&uuid).or_else(|| by_name.get(&name));
         if let Some(mix) = existing {
-            if mix_queries::Entity::find()
-                .filter(mix_queries::Column::MixUuid.eq(&mix.source_uuid))
-                .count(tx)
-                .await?
-                == 0
-            {
-                replace_queries_on(tx, &mix.source_uuid, builtin_station_queries(spec.slug), 0)
-                    .await?;
+            if !mixes_with_queries.contains(&mix.source_uuid) {
+                replace_queries_on(tx, &mix.source_uuid, builtin_station_queries(slug), 0).await?;
                 if let Some(store) = store {
-                    author_mix(tx, store, &mix).await?;
+                    author_mix(tx, store, mix).await?;
                 }
             }
             continue;
@@ -801,7 +845,7 @@ async fn ensure_builtin_semantic_stations_on(
         .insert(tx)
         .await?;
         add_term(tx, CollectionQueryType::Mix, row.id, &row.name).await?;
-        replace_queries_on(tx, &row.source_uuid, builtin_station_queries(spec.slug), 0).await?;
+        replace_queries_on(tx, &row.source_uuid, builtin_station_queries(slug), 0).await?;
         if let Some(store) = store {
             author_mix(tx, store, &row).await?;
         }

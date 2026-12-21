@@ -293,6 +293,8 @@ pub struct NodeContext {
     renderer_attachment: Mutex<()>,
     ui_library: Arc<StdMutex<UiLibrary>>,
     current_player: Arc<StdMutex<CurrentPlayer>>,
+    suppress_local_session_events: Arc<AtomicBool>,
+    is_local_player: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     pub(crate) mpris_status: Option<MprisStatusChannel>,
     /// Ends when another player takes over from the local player, which cancels the UI
@@ -466,7 +468,9 @@ impl MprisStatusChannel {
 }
 
 struct NodeBroadcaster {
-    current_player: Arc<StdMutex<CurrentPlayer>>,
+    suppress_local_session_events: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    is_local_player: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     mpris_status: Option<MprisStatusChannel>,
     local_session_hidden: Arc<AtomicUsize>,
@@ -510,23 +514,17 @@ pub(crate) enum HandoffPlaybackReport {
 impl Broadcaster for NodeBroadcaster {
     fn broadcast(&self, message: &dyn RinfRustSignal) {
         let remote_event = message.remote_event();
-        let current = self.current_player.lock();
-        let suppress_local_status = (current
-            .as_ref()
-            .is_ok_and(|player| player.suppresses_local_session_events())
-            || self.local_session_hidden.load(Ordering::Acquire) > 0)
-            && remote_event == Some(RemoteEventScope::Session);
+        let suppress_local_status = remote_event == Some(RemoteEventScope::Session)
+            && (self.suppress_local_session_events.load(Ordering::Acquire)
+                || self.local_session_hidden.load(Ordering::Acquire) > 0);
         #[cfg(target_os = "linux")]
         if !suppress_local_status
             && let Some(sender) = &self.mpris_status
             && let Some(status) = message.as_any().downcast_ref::<PlaybackStatus>()
-            && current
-                .as_ref()
-                .is_ok_and(|player| matches!(**player, CurrentPlayer::Local))
+            && self.is_local_player.load(Ordering::Acquire)
         {
             sender.publish(status);
         }
-        drop(current);
         if !suppress_local_status {
             self.local.broadcast(message);
         }
@@ -699,6 +697,8 @@ impl NodeContext {
         let renderer_link = Arc::new(StdMutex::new(None));
         let ui_library = Arc::new(StdMutex::new(UiLibrary::Closed));
         let current_player = Arc::new(StdMutex::new(CurrentPlayer::Local));
+        let suppress_local_session_events = Arc::new(AtomicBool::new(false));
+        let is_local_player = Arc::new(AtomicBool::new(true));
         #[cfg(target_os = "linux")]
         let mpris_status = os_media_controls.then(MprisStatusChannel::new);
         let local_session_hidden = Arc::new(AtomicUsize::new(0));
@@ -752,7 +752,9 @@ impl NodeContext {
             mix_visibility: StdMutex::new(MixVisibilityOptions::default()),
             station_covers: Arc::new(StationCoverCache::new(COVER_TEMP_DIR.clone())),
             broadcaster: Arc::new(NodeBroadcaster {
-                current_player: current_player.clone(),
+                suppress_local_session_events: suppress_local_session_events.clone(),
+                #[cfg(target_os = "linux")]
+                is_local_player: is_local_player.clone(),
                 #[cfg(target_os = "linux")]
                 mpris_status: mpris_status.clone(),
                 local_session_hidden: local_session_hidden.clone(),
@@ -766,6 +768,8 @@ impl NodeContext {
             renderer_attachment: Mutex::new(()),
             ui_library,
             current_player,
+            suppress_local_session_events,
+            is_local_player,
             #[cfg(target_os = "linux")]
             mpris_status,
             local_player_tenure: Arc::default(),
@@ -1690,6 +1694,10 @@ impl NodeContext {
             sender.clear();
         }
         *current = player;
+        self.suppress_local_session_events
+            .store(current.suppresses_local_session_events(), Ordering::Release);
+        self.is_local_player
+            .store(matches!(*current, CurrentPlayer::Local), Ordering::Release);
         // This device's player owns the visualizer again, so its session's reports are the
         // playback to show. Until then they are ignored: the session keeps reporting the paused
         // track it holds beside the current player, which would take the clock away from the
@@ -2800,6 +2808,7 @@ mod tests {
     use visualizer::Visualizer as VisualizerVisualizer;
 
     use discovery::{server::UserStatus, utils::DeviceType};
+    use std::sync::atomic::AtomicBool;
     use tokio::{
         sync::mpsc,
         time::{Duration, timeout},
@@ -2809,7 +2818,6 @@ mod tests {
     use crate::server::utils::device::RunMode;
     use crate::{
         messages::{LibraryContentChanged, TrustListUpdated},
-        request_owner::CurrentPlayer,
         server::WebSocketService,
         utils::{Broadcaster, RinfRustSignal},
     };
@@ -2880,7 +2888,9 @@ mod tests {
         let remote = Arc::new(WebSocketService::new());
         let mut received = remote.broadcast_tx.subscribe();
         let broadcaster = NodeBroadcaster {
-            current_player: Arc::new(StdMutex::new(CurrentPlayer::Local)),
+            suppress_local_session_events: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            is_local_player: Arc::new(AtomicBool::new(true)),
             #[cfg(target_os = "linux")]
             mpris_status: None,
             local_session_hidden: Arc::default(),

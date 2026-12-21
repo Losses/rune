@@ -29,6 +29,16 @@ std::string LookupStdString(NSDictionary* args, NSString* key) {
   return utf8 != nullptr ? std::string(utf8) : std::string();
 }
 
+uint32_t ClampDim(int64_t value) {
+  if (value < 2) {
+    return 2u;
+  }
+  if (value > 8192) {
+    return 8192u;
+  }
+  return static_cast<uint32_t>(value);
+}
+
 }  // namespace
 
 @interface RuneGlTextureHolder : NSObject <FlutterTexture> {
@@ -175,6 +185,10 @@ std::string LookupStdString(NSDictionary* args, NSString* key) {
     [self handleSetSceneWithArgs:args result:result];
   } else if ([method isEqualToString:@"markFrameAvailable"]) {
     [self handleMarkFrameAvailableWithArgs:args result:result];
+  } else if ([method isEqualToString:@"startWarmup"]) {
+    [self handleStartWarmupWithArgs:args result:result];
+  } else if ([method isEqualToString:@"getWarmupProgress"]) {
+    [self handleGetWarmupProgressWithArgs:args result:result];
   } else if ([method isEqualToString:@"dispose"]) {
     [self handleDisposeWithArgs:args result:result];
   } else {
@@ -197,8 +211,8 @@ std::string LookupStdString(NSDictionary* args, NSString* key) {
   LookupInt64(args, @"height", &height);
 
   rune_gl::CreateOptions opts;
-  opts.width = static_cast<uint32_t>(width > 2 ? width : 2);
-  opts.height = static_cast<uint32_t>(height > 2 ? height : 2);
+  opts.width = ClampDim(width);
+  opts.height = ClampDim(height);
   opts.shader_dir = LookupStdString(args, @"shaderDir");
   opts.asset_dir = LookupStdString(args, @"assetDir");
   opts.cache_dir = LookupStdString(args, @"cacheDir");
@@ -273,8 +287,7 @@ std::string LookupStdString(NSDictionary* args, NSString* key) {
 
   auto renderer = [holder renderer];
   if (renderer != nullptr) {
-    renderer->Resize(static_cast<uint32_t>(width > 2 ? width : 2),
-                     static_cast<uint32_t>(height > 2 ? height : 2));
+    renderer->Resize(ClampDim(width), ClampDim(height));
   }
   result(nil);
 }
@@ -338,6 +351,89 @@ std::string LookupStdString(NSDictionary* args, NSString* key) {
     }
   }
   result(nil);
+}
+
+- (NSDictionary*)encodeWarmupProgress:(const rune_gl::WarmupProgress&)p
+                               active:(bool)active {
+  return @{
+    @"active" : @(active),
+    @"completedSteps" : @(p.completed_steps),
+    @"totalSteps" : @(p.total_steps),
+    @"progress" : @(static_cast<double>(p.progress)),
+    @"etaSeconds" : @(static_cast<double>(p.eta_seconds)),
+    @"currentSceneId" : @(p.current_scene_id),
+    @"isComplete" : @(p.is_complete != 0),
+  };
+}
+
+- (void)handleStartWarmupWithArgs:(NSDictionary* _Nullable)args
+                           result:(FlutterResult)result {
+  int64_t textureId = -1;
+  int64_t tier = 2;
+  if (args == nil || !LookupInt64(args, @"textureId", &textureId)) {
+    result([FlutterError errorWithCode:@"INVALID_ARGS"
+                               message:@"startWarmup requires textureId"
+                               details:nil]);
+    return;
+  }
+  LookupInt64(args, @"tier", &tier);
+  if (tier < 0 || tier > 3) {
+    result([FlutterError errorWithCode:@"INVALID_ARGS"
+                               message:@"startWarmup tier must be in 0..=3"
+                               details:nil]);
+    return;
+  }
+
+  RuneGlTextureHolder* holder = self.textures[@(textureId)];
+  if (holder == nil) {
+    result([FlutterError errorWithCode:@"NOT_FOUND"
+                               message:@"Unknown textureId"
+                               details:nil]);
+    return;
+  }
+
+  auto renderer = [holder renderer];
+  rune_gl::WarmupProgress progress{};
+  bool active = false;
+  std::string err;
+  if (renderer == nullptr ||
+      !renderer->StartWarmup(static_cast<uint32_t>(tier), &progress, &active,
+                             &err)) {
+    NSString* message =
+        err.empty() ? @"Failed to start warmup"
+                    : [NSString stringWithUTF8String:err.c_str()];
+    result([FlutterError errorWithCode:@"WARMUP_FAILED"
+                               message:message
+                               details:nil]);
+    return;
+  }
+  result([self encodeWarmupProgress:progress active:active]);
+}
+
+- (void)handleGetWarmupProgressWithArgs:(NSDictionary* _Nullable)args
+                                 result:(FlutterResult)result {
+  int64_t textureId = -1;
+  if (args == nil || !LookupInt64(args, @"textureId", &textureId)) {
+    result([FlutterError errorWithCode:@"INVALID_ARGS"
+                               message:@"getWarmupProgress requires textureId"
+                               details:nil]);
+    return;
+  }
+
+  RuneGlTextureHolder* holder = self.textures[@(textureId)];
+  if (holder == nil) {
+    result(nil);
+    return;
+  }
+
+  auto renderer = [holder renderer];
+  rune_gl::WarmupProgress progress{};
+  bool active = false;
+  if (renderer == nullptr || !renderer->GetWarmupProgress(&progress, &active)) {
+    result(nil);
+    return;
+  }
+  result([self encodeWarmupProgress:progress active:active]);
 }
 
 - (void)handleDisposeWithArgs:(NSDictionary* _Nullable)args

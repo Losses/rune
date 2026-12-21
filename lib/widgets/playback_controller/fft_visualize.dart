@@ -159,8 +159,8 @@ void smoothSpectrumBars(
 }
 
 /// When the spectrum repaints. On T0 and T1 it repaints on the frames the
-/// visualizer draws on ([TierFramePace]): on a 60 Hz screen every third
-/// refresh on T0 and every second on T1, on the same frames as the scene. On
+/// visualizer draws on ([TierFramePace]): on a 60 Hz screen every second
+/// refresh on both T0 and T1 (30 fps), on the same frames as the scene. On
 /// T2 and T3 every tick repaints.
 class SpectrumPace {
   SpectrumPace([TierFramePace? frames])

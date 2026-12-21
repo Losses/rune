@@ -204,9 +204,8 @@ class LibraryRegistryProvider extends ChangeNotifier {
 
   Future<void> refresh() async {
     final response = await _fetchRecords();
-    _setRecords(response.records, response.invalidRecords, response.open);
     _lastOpenRecordId = response.lastOpenRecord;
-    if (!_disposed) notifyListeners();
+    _setRecords(response.records, response.invalidRecords, response.open);
   }
 
   // A list journals the remaining paths (possibly empty while waiting for

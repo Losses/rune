@@ -4,12 +4,14 @@ import 'package:material_symbols_icons/symbols.dart';
 
 import '../../providers/router_path.dart';
 import '../../providers/visualizer_scenes.dart';
+import '../../utils/router/history.dart';
 import '../../utils/router/navigation.dart';
 import '../../utils/navigation/utils/escape_from_cover_art_wall.dart';
 
 import '../rune_clickable.dart';
 
 void showCoverArtWall() {
+  if (!$hasLibraryNavigator || $history.hasModal) return;
   final path = $router.path;
   if (path == '/cover_wall') {
     escapeFromCoverArtWall();

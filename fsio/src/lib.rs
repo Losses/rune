@@ -204,14 +204,24 @@ impl OpenMode {
     }
 }
 
+#[allow(clippy::len_without_is_empty)]
 pub trait FileStream: Read + Write + Seek + Send + Sync {
     /// Persist file contents and metadata before publication.
     fn sync_all(&mut self) -> Result<(), FileIoError>;
+
+    /// Total byte length of the stream when known without seeking.
+    fn len(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl FileStream for fs::File {
     fn sync_all(&mut self) -> Result<(), FileIoError> {
         File::sync_all(self).map_err(FileIoError::Io)
+    }
+
+    fn len(&self) -> Option<u64> {
+        self.metadata().ok().map(|metadata| metadata.len())
     }
 }
 

@@ -58,6 +58,9 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "resize" -> handleResize(call, result)
             "setScene" -> handleSetScene(call, result)
             "markFrameAvailable" -> handleMarkFrameAvailable(call, result)
+            "getCacheDir" -> handleGetCacheDir(result)
+            "startWarmup" -> handleStartWarmup(call, result)
+            "getWarmupProgress" -> handleGetWarmupProgress(call, result)
             "dispose" -> handleDispose(call, result)
             else -> result.notImplemented()
         }
@@ -80,8 +83,8 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
 
-        val width = clampDimension(call.argument<Number>("width")?.toInt() ?: 2)
-        val height = clampDimension(call.argument<Number>("height")?.toInt() ?: 2)
+        val width = clampDimension(call.argument<Number>("width")?.toLong() ?: 2L)
+        val height = clampDimension(call.argument<Number>("height")?.toLong() ?: 2L)
         val shaderDir = call.argument<String>("shaderDir") ?: ""
         val assetDir = call.argument<String>("assetDir") ?: ""
         val rawCacheDir = call.argument<String>("cacheDir")
@@ -157,8 +160,8 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private fun handleResize(call: MethodCall, result: MethodChannel.Result) {
         val textureId = call.argument<Number>("textureId")?.toLong()
-        val rawWidth = call.argument<Number>("width")?.toInt()
-        val rawHeight = call.argument<Number>("height")?.toInt()
+        val rawWidth = call.argument<Number>("width")?.toLong()
+        val rawHeight = call.argument<Number>("height")?.toLong()
         if (textureId == null || rawWidth == null || rawHeight == null) {
             result.error("INVALID_ARGS", "resize requires textureId, width, height", null)
             return
@@ -224,6 +227,68 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         result.success(null)
     }
 
+    private fun handleGetCacheDir(result: MethodChannel.Result) {
+        val context = appContext
+        if (context == null) {
+            result.success(null)
+            return
+        }
+        result.success(File(context.cacheDir, "rune_gl_program_cache").absolutePath)
+    }
+
+    private fun decodeWarmupProgress(arr: DoubleArray): Map<String, Any> = mapOf(
+        "active" to (arr[0] > 0.5),
+        "completedSteps" to arr[1].toInt(),
+        "totalSteps" to arr[2].toInt(),
+        "progress" to arr[3],
+        "etaSeconds" to arr[4],
+        "currentSceneId" to arr[5].toInt(),
+        "isComplete" to (arr[6] > 0.5),
+    )
+
+    private fun handleStartWarmup(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        val tier = call.argument<Number>("tier")?.toInt() ?: 2
+        if (textureId == null) {
+            result.error("INVALID_ARGS", "startWarmup requires textureId", null)
+            return
+        }
+        if (tier !in 0..3) {
+            result.error("INVALID_ARGS", "startWarmup tier must be in 0..=3", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.error("NOT_FOUND", "Unknown textureId", null)
+            return
+        }
+        val progress = nativeStartWarmup(entry.nativeHandle, tier)
+        if (progress == null || progress.size < 7) {
+            result.error("WARMUP_FAILED", "Failed to start warmup", null)
+            return
+        }
+        result.success(decodeWarmupProgress(progress))
+    }
+
+    private fun handleGetWarmupProgress(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        if (textureId == null) {
+            result.error("INVALID_ARGS", "getWarmupProgress requires textureId", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.success(null)
+            return
+        }
+        val progress = nativeGetWarmupProgress(entry.nativeHandle)
+        if (progress == null || progress.size < 7) {
+            result.success(null)
+            return
+        }
+        result.success(decodeWarmupProgress(progress))
+    }
+
     private fun handleDispose(call: MethodCall, result: MethodChannel.Result) {
         val textureId = call.argument<Number>("textureId")?.toLong()
         if (textureId == null) {
@@ -267,6 +332,10 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private external fun nativeRequestFrame(handle: Long)
 
+    private external fun nativeStartWarmup(handle: Long, tier: Int): DoubleArray?
+
+    private external fun nativeGetWarmupProgress(handle: Long): DoubleArray?
+
     private external fun nativeDispose(handle: Long)
 
     companion object {
@@ -289,6 +358,6 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
         }
 
-        private fun clampDimension(value: Int): Int = value.coerceIn(2, 8192)
+        private fun clampDimension(value: Long): Int = value.coerceIn(2L, 8192L).toInt() and 1.inv()
     }
 }

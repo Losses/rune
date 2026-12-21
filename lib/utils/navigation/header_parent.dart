@@ -1,4 +1,7 @@
 import '../../config/navigation_query.dart';
+import '../../config/route_paths.dart';
+import '../../screens/history/history_route_parameters.dart'
+    show HistoryEntityParameter;
 import '../router/artist_section_parameter.dart';
 import '../router/navigation.dart';
 import '../router/navigation_history.dart';
@@ -71,6 +74,23 @@ RouteEntry? headerOpener(
       );
     }
   }
+  if (path == historyEntityRoute && previous != null) {
+    final previousParams = _parameters(previous.arguments);
+    if (previousParams is HistoryEntityParameter) {
+      return (
+        parent: NavigationItem(
+          (_) => previousParams.displayName,
+          previous.name,
+          hidden: true,
+        ),
+        opener: previous,
+      );
+    }
+    final previousItem = navigationQuery.getItem(previous.name, isZune);
+    if (previousItem != null) {
+      return (parent: previousItem, opener: previous);
+    }
+  }
   return (parent: parent, opener: null);
 }
 
@@ -114,6 +134,12 @@ Object? _shown(String? path, NavigationHistory history) {
     ];
     return (links: links, current: links[shown.index]);
   }
+  if (path == historyEntityRoute) {
+    return (
+      links: const <NavigationItem>[],
+      current: navigationQuery.getItem(path, isZune),
+    );
+  }
   return (
     links: navigationQuery.getSiblings(path, isZune),
     current: navigationQuery.getItem(path, isZune),
@@ -124,17 +150,28 @@ Object? _shown(String? path, NavigationHistory history) {
 Object? _parameters(Object? arguments) =>
     arguments is RouterTransitionParameter ? arguments.parameters : arguments;
 
-enum HeaderTapAction { none, pop, replace }
+enum HeaderTapAction { none, pop, popTo, replace }
 
 /// What a tap on the parent title [target] does above the page [currentPath].
-/// A tap on the page already shown does nothing, so that a second tap before
-/// the header rebuilds cannot replace the page it came from.
+/// A tap on the page already shown does nothing, unless the page directly
+/// beneath it shares the same route path (such as stacked entity pages).
 HeaderTapAction headerTapAction(
   String target,
   String? currentPath,
   NavigationHistory history,
 ) {
+  if (!history.isCurrentModal &&
+      !history.isCurrentContextMenu &&
+      history.previousPage?.name == target) {
+    return history.isCurrentLocalState
+        ? HeaderTapAction.popTo
+        : HeaderTapAction.pop;
+  }
   if (target == currentPath) return HeaderTapAction.none;
-  if (history.previousIs(target)) return HeaderTapAction.pop;
+  if (!history.isCurrentModal &&
+      !history.isCurrentContextMenu &&
+      history.containsPage(target)) {
+    return HeaderTapAction.popTo;
+  }
   return HeaderTapAction.replace;
 }

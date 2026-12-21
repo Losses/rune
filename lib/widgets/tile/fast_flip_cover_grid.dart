@@ -86,20 +86,23 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     _initializeGrid();
   }
 
-  void _startCheckTimer() {
+  void _startCheckTimer({Duration minDelay = Duration.zero}) {
     _checkTimer?.cancel();
     _checkTimer = null;
     if (widget.paths.length > 1 && _frontImagesReady) {
-      _checkTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-        if (!mounted) {
-          timer.cancel();
-          return;
-        }
+      final elapsed = clock.now().difference(_lastFlipTime);
+      final remaining = const Duration(seconds: flipInterval) - elapsed;
+      final delay = remaining > minDelay ? remaining : minDelay;
+      _checkTimer = Timer(delay, () {
+        _checkTimer = null;
+        if (!mounted) return;
         // A grid under another page (its ticker muted by TickerMode) turns
         // nothing: its turns would draw nowhere, and the covers it loads for
         // them would still ask for frames.
         if (_frontImagesReady && !_isExecuting && !(_ticker?.muted ?? false)) {
           _check();
+        } else {
+          _startCheckTimer(minDelay: const Duration(seconds: 1));
         }
       });
     }
@@ -251,13 +254,19 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   }
 
   void _check() {
-    if (clock.now().difference(_lastFlipTime).inSeconds >= flipInterval) {
+    if (clock.now().difference(_lastFlipTime) >=
+        const Duration(seconds: flipInterval)) {
       _isExecuting = true;
       _lastFlipTime = clock.now();
       _prepareFlip();
       _updateCache().then((_) {
         _isExecuting = false;
+        if (mounted) {
+          _startCheckTimer();
+        }
       });
+    } else {
+      _startCheckTimer(minDelay: const Duration(seconds: 1));
     }
   }
 

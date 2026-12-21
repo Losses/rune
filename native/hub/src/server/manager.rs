@@ -3,7 +3,6 @@ use super::sync_auth::SyncAuth;
 use super::sync_worker::{authenticated_client, send_authenticated_request, wait_for_revocation};
 use crate::backends::remote::{RemoteConnectError, token_error};
 use database::actions::file::catalog_track;
-use database::sync::model::RuneModel;
 use std::net::TcpListener;
 use std::sync::Mutex as StdMutex;
 use std::{
@@ -48,6 +47,7 @@ use ::discovery::{
 };
 
 use crate::{
+    handlers::history::notify_history_changed,
     library_pool::LibraryHandle,
     messages::{
         LibraryContentChanged, MediaServerFailure, MediaServerStatus, MediaServerStatusUpdated,
@@ -76,7 +76,6 @@ use crate::{
     },
 };
 use anyhow::Error;
-use http_request::sync as http_request_sync;
 use playback::player;
 use reqwest::StatusCode;
 use std::future;
@@ -92,6 +91,18 @@ const ANNOUNCE_STEADY_INTERVAL: Duration = Duration::from_secs(30);
 const ACCESS_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 const ACCESS_PROBE_FIRST_DELAY: Duration = Duration::from_secs(1);
 const ACCESS_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+fn jitter_backoff(delay: Duration) -> Duration {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let factor_permille = 800 + (hasher.finish() % 401);
+    let nanos = (delay.as_nanos() * u128::from(factor_permille)) / 1000;
+    Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+}
 
 /// Asks the serving peer once per `interval` whether this device still has access to a remote
 /// audio track, and ends playback only when the peer says the access was revoked. A peer that
@@ -139,7 +150,7 @@ async fn run_access_probe<Check, Fut>(
                     return;
                 }
                 current_interval = current_interval.saturating_mul(2).min(max_interval);
-                next_delay = current_interval;
+                next_delay = jitter_backoff(current_interval);
                 if mem::replace(&mut unreachable, true) {
                     log::debug!("Audio library access check failed: {error:#}");
                 } else {
@@ -151,39 +162,67 @@ async fn run_access_probe<Check, Fut>(
 }
 
 fn coalesce_worker_notify(
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     cancel: tokio_util_sync::CancellationToken,
-) -> Arc<dyn Fn() + Send + Sync> {
-    let (sender, mut receiver) = unbounded_channel();
+) -> Arc<dyn Fn(Uuid) + Send + Sync> {
+    let (sender, mut receiver) = unbounded_channel::<(Uuid, Instant)>();
     let worker_cancel = cancel.clone();
     tokio::spawn(async move {
-        let mut pending = None;
+        let window = Duration::from_millis(500);
+        let mut deadlines = std::collections::HashMap::<Uuid, Instant>::new();
         loop {
-            let first = match pending.take() {
-                Some(first) => first,
-                None => tokio::select! {
+            if deadlines.is_empty() {
+                let Some((library_id, at)) = (tokio::select! {
                     _ = worker_cancel.cancelled() => return,
-                    event = receiver.recv() => match event { Some(event) => event, None => return },
-                },
+                    event = receiver.recv() => event,
+                }) else {
+                    return;
+                };
+                deadlines.entry(library_id).or_insert(at + window);
+            }
+            let Some(&next_deadline) = deadlines.values().min() else {
+                continue;
             };
-            let deadline = first + Duration::from_millis(500);
             tokio::select! {
                 biased;
                 _ = worker_cancel.cancelled() => return,
-                _ = tokio_time::sleep_until(deadline) => {},
-            }
-            while let Ok(event) = receiver.try_recv() {
-                if event >= deadline {
-                    pending = Some(event);
-                    break;
+                event = receiver.recv() => {
+                    match event {
+                        Some((library_id, at)) => {
+                            deadlines.entry(library_id).or_insert(at + window);
+                        }
+                        None => return,
+                    }
+                }
+                _ = tokio_time::sleep_until(next_deadline) => {
+                    let mut deferred = Vec::new();
+                    while let Ok((library_id, at)) = receiver.try_recv() {
+                        if at >= next_deadline {
+                            deferred.push((library_id, at));
+                        } else {
+                            deadlines.entry(library_id).or_insert(at + window);
+                        }
+                    }
+                    let due: Vec<Uuid> = deadlines
+                        .iter()
+                        .filter_map(|(&library_id, &deadline)| {
+                            (deadline <= next_deadline).then_some(library_id)
+                        })
+                        .collect();
+                    for library_id in due {
+                        deadlines.remove(&library_id);
+                        notify(library_id);
+                    }
+                    for (library_id, at) in deferred {
+                        deadlines.entry(library_id).or_insert(at + window);
+                    }
                 }
             }
-            notify();
         }
     });
-    Arc::new(move || {
+    Arc::new(move |library_id| {
         if !cancel.is_cancelled() {
-            let _ = sender.send(Instant::now());
+            let _ = sender.send((library_id, Instant::now()));
         }
     })
 }
@@ -639,15 +678,17 @@ impl ServerManager {
         anyhow::ensure!(!node.token.is_cancelled(), "node is shutting down");
         let (_, fingerprint) = parse_certificate(&self.certificate)?;
         let weak = Arc::downgrade(&node);
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let notify: Arc<dyn Fn(Uuid) + Send + Sync> = Arc::new(move |changed_library_id| {
             if let Some(node) = weak.upgrade() {
                 tokio::spawn(async move {
                     if let Ok(params) = node.current_ui().await
                         && let Some(library) = &params.library
+                        && library.library_id == changed_library_id
                     {
                         node.broadcaster.broadcast(&LibraryContentChanged {
                             path: library.display_name.clone(),
                         });
+                        notify_history_changed(&node, library);
                     }
                 });
             }
@@ -746,7 +787,13 @@ impl ServerManager {
         let library_id = library.library_sync.identity().await?.namespace;
         let (_, own) = parse_certificate(&self.certificate)?;
         let entries = super::sync_worker::peer_endpoints(&node, &own).await;
+        let mut saw_access_revoked = false;
+        let mut saw_unreachable = false;
         for hosts in entries {
+            if hosts.is_empty() {
+                continue;
+            }
+            let mut peer_revoked = false;
             for endpoint in hosts {
                 let fingerprint = endpoint.fingerprint;
                 let host = endpoint.host;
@@ -769,6 +816,12 @@ impl ServerManager {
                     )
                     .await
                     .map_err(RemoteAudioError::unreachable)?;
+                    if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+                        anyhow::bail!(RemoteAudioError::AccessRevoked);
+                    }
+                    if !response.status().is_success() {
+                        anyhow::bail!(RemoteAudioError::unreachable(format!("unexpected status {}", response.status())));
+                    }
                     let (base, client) = authenticated_client(
                         &node,
                         &own,
@@ -779,22 +832,8 @@ impl ServerManager {
                     )
                     .await?;
                     let base = super::sync::library_base(&base, library_id);
-                    let peer =
-                        http_request_sync::MetadataPeer::<RuneModel>::new(&base, client.clone());
-                    use sync::SyncPeer;
-                    anyhow::ensure!(
-                        peer.identity().await?.namespace == library_id,
-                        "peer library mismatch"
-                    );
                     let url = format!("{base}/sync/blobs/{}", blob.digest);
                     let access_url = format!("{url}?track_id={track_id}");
-                    if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
-                        lifetime.cancel();
-                        anyhow::bail!(RemoteAudioError::AccessRevoked);
-                    }
-                    if !response.status().is_success() {
-                        anyhow::bail!(RemoteAudioError::unreachable(format!("unexpected status {}", response.status())));
-                    }
                     let mut stream_handles = self.stream_handles.lock().await;
                     let cancellation = self.sync_cancel.lock().await.as_ref()
                         .ok_or_else(|| anyhow::anyhow!("node synchronization is closing"))?.child_token();
@@ -861,11 +900,21 @@ impl ServerManager {
                                 })
                         }) =>
                     {
-                        return Err(error);
+                        peer_revoked = true;
+                        break;
                     }
                     Err(_) => {}
                 }
             }
+            if peer_revoked {
+                saw_access_revoked = true;
+            } else {
+                saw_unreachable = true;
+            }
+        }
+        if saw_access_revoked && !saw_unreachable {
+            lifetime.cancel();
+            anyhow::bail!(RemoteAudioError::AccessRevoked);
         }
         anyhow::bail!(RemoteAudioError::unreachable(
             "no paired device currently has this audio"
@@ -1257,47 +1306,60 @@ mod lifecycle_tests {
             *reason.lock().unwrap(),
             Some(UnavailableReason::AccessRevoked)
         );
-        assert_eq!(
-            *timestamps.lock().unwrap(),
-            vec![
-                Duration::from_secs(1),
-                Duration::from_secs(31),
-                Duration::from_secs(91),
-                Duration::from_secs(151),
-                Duration::from_secs(166),
-            ]
+        let recorded = timestamps.lock().unwrap();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded[0], Duration::from_secs(1));
+        let delta1 = recorded[1].saturating_sub(recorded[0]);
+        assert!(
+            (Duration::from_secs(24)..=Duration::from_secs(36)).contains(&delta1),
+            "expected 30s +/- 20% backoff, got {delta1:?}"
         );
+        let delta2 = recorded[2].saturating_sub(recorded[1]);
+        assert!(
+            (Duration::from_secs(48)..=Duration::from_secs(72)).contains(&delta2),
+            "expected 60s +/- 20% backoff, got {delta2:?}"
+        );
+        let delta3 = recorded[3].saturating_sub(recorded[2]);
+        assert!(
+            (Duration::from_secs(48)..=Duration::from_secs(72)).contains(&delta3),
+            "expected 60s +/- 20% capped backoff, got {delta3:?}"
+        );
+        let delta4 = recorded[4].saturating_sub(recorded[3]);
+        assert_eq!(delta4, Duration::from_secs(15));
     }
 
     #[tokio::test(start_paused = true)]
     async fn worker_notifications_are_coalesced() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use std::sync::{Arc, Mutex as StdMutex};
         use std::time::Duration;
-        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(StdMutex::new(Vec::<Uuid>::new()));
         let cancel = CancellationToken::new();
         let notify = super::coalesce_worker_notify(
             Arc::new({
-                let count = count.clone();
-                move || {
-                    count.fetch_add(1, Ordering::SeqCst);
+                let seen = seen.clone();
+                move |library_id| {
+                    seen.lock().unwrap().push(library_id);
                 }
             }),
             cancel.clone(),
         );
+        let lib_a = Uuid::new_v4();
+        let lib_b = Uuid::new_v4();
         for _ in 0..100 {
-            notify();
+            notify(lib_a);
             tokio_time::advance(Duration::from_millis(1)).await;
         }
+        notify(lib_b);
+        tokio_time::advance(Duration::from_millis(450)).await;
+        task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), vec![lib_a]);
+        tokio_time::advance(Duration::from_millis(100)).await;
+        task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), vec![lib_a, lib_b]);
+        notify(lib_a);
         tokio_time::advance(Duration::from_millis(500)).await;
         task::yield_now().await;
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        notify();
-        tokio_time::advance(Duration::from_millis(500)).await;
-        task::yield_now().await;
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(*seen.lock().unwrap(), vec![lib_a, lib_b, lib_a]);
         cancel.cancel();
     }
 
@@ -3624,6 +3686,7 @@ mod lifecycle_tests {
                 playback_mode: Some(PlaybackMode::Sequential),
                 position_seconds: Some(0.0),
                 play: LoadPlay::Play,
+                origin: None,
             },
         )
         .await?;
@@ -4077,6 +4140,7 @@ mod lifecycle_tests {
             playback_mode: Some(PlaybackMode::RepeatAll),
             position_seconds: None,
             play: LoadPlay::Play,
+            origin: None,
         };
         let (name, payload) = socket_request(
             &mut socket,
@@ -4211,6 +4275,7 @@ mod lifecycle_tests {
             playback_mode: Some(PlaybackMode::RepeatAll),
             position_seconds: None,
             play: LoadPlay::Play,
+            origin: None,
         };
         load.handle(load.extract_params(&player.global_params), None, &load)
             .await?;
@@ -4615,6 +4680,8 @@ mod lifecycle_tests {
                                 }),
                                 block: None,
                                 started_playback: None,
+                                origin: None,
+                                item_origins: Vec::new(),
                             },
                             None,
                         ),
@@ -4702,6 +4769,8 @@ mod lifecycle_tests {
                             }),
                             block: None,
                             started_playback: None,
+                            origin: None,
+                            item_origins: Vec::new(),
                         },
                         None,
                     ),
@@ -4804,6 +4873,8 @@ mod lifecycle_tests {
                             }),
                             block: None,
                             started_playback: None,
+                            origin: None,
+                            item_origins: Vec::new(),
                         },
                         None,
                     ),

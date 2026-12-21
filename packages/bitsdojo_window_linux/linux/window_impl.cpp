@@ -89,20 +89,44 @@ class BitsdojoWindowImpl : BitsdojoWindowGtk {
     }
 
     void resetMouseCursor() {
+        if (this->handle == nullptr) {
+            return;
+        }
         GdkWindow *gdw = gtk_widget_get_window(GTK_WIDGET(this->handle));
-        GdkCursor *cursor =
-            gdk_cursor_new_from_name(gdk_window_get_display(gdw), "default");
+        if (gdw == nullptr) {
+            return;
+        }
+        GdkDisplay *display = gdk_window_get_display(gdw);
+        if (display == nullptr) {
+            return;
+        }
+        GdkCursor *cursor = gdk_cursor_new_from_name(display, "default");
+        if (cursor == nullptr) {
+            return;
+        }
         gdk_window_set_cursor(gdw, cursor);
         g_object_unref(cursor);
     }
 
     void updateMouseCursor() {
+        if (this->handle == nullptr) {
+            return;
+        }
         auto cursor_name = (isOnEdge && !isMaximized)
                                ? getCursorForEdge(currentEdge)
                                : "default";
         GdkWindow *gdw = gtk_widget_get_window(GTK_WIDGET(this->handle));
-        GdkCursor *cursor =
-            gdk_cursor_new_from_name(gdk_window_get_display(gdw), cursor_name);
+        if (gdw == nullptr) {
+            return;
+        }
+        GdkDisplay *display = gdk_window_get_display(gdw);
+        if (display == nullptr) {
+            return;
+        }
+        GdkCursor *cursor = gdk_cursor_new_from_name(display, cursor_name);
+        if (cursor == nullptr) {
+            return;
+        }
         gdk_window_set_cursor(gdw, cursor);
         g_object_unref(cursor);
     }
@@ -151,17 +175,16 @@ class BitsdojoWindowImpl : BitsdojoWindowGtk {
     }
 
     void findEventBox(GtkWidget *widget) {
-        GList *children;
-        GtkWidget *currentChild;
-        children = gtk_container_get_all_children(GTK_CONTAINER(widget));
-        while (children) {
-            currentChild = (GtkWidget *)children->data;
+        GList *head = gtk_container_get_all_children(GTK_CONTAINER(widget));
+        for (GList *children = head; children != nullptr;
+             children = children->next) {
+            GtkWidget *currentChild = static_cast<GtkWidget *>(children->data);
             if (GTK_IS_EVENT_BOX(currentChild)) {
                 this->event_box = currentChild;
                 this->addHooks();
             }
-            children = children->next;
         }
+        g_list_free(head);
     }
 };
 

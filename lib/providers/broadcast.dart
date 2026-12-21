@@ -26,6 +26,7 @@ class BroadcastProvider extends ChangeNotifier {
   List<ClientSummary> _pairedServers = const [];
   int _pairedServersGeneration = 0;
   bool _isLoadingPairedServers = false;
+  bool _disposed = false;
 
   /// The devices this device trusts as servers, with the status each reports
   /// for this device.
@@ -49,6 +50,7 @@ class BroadcastProvider extends ChangeNotifier {
 
   Future<void> _initializeFingerprint() async {
     _fingerprint = await getSSLCertificateFingerprint();
+    if (_disposed) return;
     notifyListeners();
   }
 
@@ -65,6 +67,7 @@ class BroadcastProvider extends ChangeNotifier {
       if (hubAlias.isNotEmpty) {
         _deviceAlias = hubAlias;
         await _settingsManager.setValue(kDeviceAliasKey, hubAlias);
+        if (_disposed) return;
         notifyListeners();
         return;
       }
@@ -82,6 +85,7 @@ class BroadcastProvider extends ChangeNotifier {
       _deviceAlias ??= _generateRandomAlias();
       warn$('Could not initialize the stored device name: $error');
     }
+    if (_disposed) return;
     notifyListeners();
   }
 
@@ -92,6 +96,7 @@ class BroadcastProvider extends ChangeNotifier {
     await _deviceAliasReady;
     final updated = await setDeviceAlias(trimmed);
     await _settingsManager.setValue(kDeviceAliasKey, updated);
+    if (_disposed) return;
     _deviceAlias = updated;
     notifyListeners();
   }
@@ -108,6 +113,7 @@ class BroadcastProvider extends ChangeNotifier {
       responseCallId: (response) => response.message.callId?.toInt(),
       send: (callId) => ListClientsRequest(callId: callId).sendSignalToRust(),
     );
+    if (_disposed) return;
     _users = response.message.users;
     notifyListeners();
   }
@@ -131,13 +137,13 @@ class BroadcastProvider extends ChangeNotifier {
         send: (callId) =>
             ListPairedServersRequest(callId: callId).sendSignalToRust(),
       );
-      if (generation == _pairedServersGeneration) {
+      if (!_disposed && generation == _pairedServersGeneration) {
         _pairedServers = response.message.servers;
       }
     } catch (error) {
       warn$('Could not list the paired servers: $error');
     } finally {
-      if (generation == _pairedServersGeneration) {
+      if (!_disposed && generation == _pairedServersGeneration) {
         _isLoadingPairedServers = false;
         notifyListeners();
       }
@@ -146,6 +152,7 @@ class BroadcastProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _clientsChangedSubscription?.cancel();
     // A fetch still in flight must not notify a disposed provider.
     _pairedServersGeneration++;

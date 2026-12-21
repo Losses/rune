@@ -8,6 +8,8 @@ mod cover_art;
 mod device_grants;
 mod directory;
 pub(crate) mod gpu;
+pub(crate) mod history;
+mod history_artwork;
 mod library_home;
 mod library_manage;
 mod license;

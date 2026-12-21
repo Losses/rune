@@ -373,7 +373,8 @@ bool AngleLoader::Load(std::string* error_out) {
       LoadProc(egl_mod, "eglQueryString", &eglQueryString) &&
       LoadProc(egl_mod, "eglReleaseThread", &eglReleaseThread) &&
       LoadProc(gles_mod, "glFlush", &glFlush) &&
-      LoadProc(gles_mod, "glFinish", &glFinish);
+      LoadProc(gles_mod, "glFinish", &glFinish) &&
+      LoadProc(gles_mod, "glGetString", &glGetString);
 
   if (!ok) {
     FreeLibrary(gles_mod);
@@ -396,6 +397,19 @@ bool AngleLoader::Load(std::string* error_out) {
   eglSetBlobCacheFuncsANDROID =
       reinterpret_cast<PfnEglSetBlobCacheFuncsAndroid>(
           eglGetProcAddress("eglSetBlobCacheFuncsANDROID"));
+
+  if (!LoadProc(gles_mod, "glFenceSync", &glFenceSync)) {
+    glFenceSync =
+        reinterpret_cast<PfnGlFenceSync>(eglGetProcAddress("glFenceSync"));
+  }
+  if (!LoadProc(gles_mod, "glClientWaitSync", &glClientWaitSync)) {
+    glClientWaitSync = reinterpret_cast<PfnGlClientWaitSync>(
+        eglGetProcAddress("glClientWaitSync"));
+  }
+  if (!LoadProc(gles_mod, "glDeleteSync", &glDeleteSync)) {
+    glDeleteSync =
+        reinterpret_cast<PfnGlDeleteSync>(eglGetProcAddress("glDeleteSync"));
+  }
 
   egl_module_ = egl_mod;
   gles_module_ = gles_mod;
@@ -422,6 +436,10 @@ void AngleLoader::Unload() {
   eglSetBlobCacheFuncsANDROID = nullptr;
   glFlush = nullptr;
   glFinish = nullptr;
+  glGetString = nullptr;
+  glFenceSync = nullptr;
+  glClientWaitSync = nullptr;
+  glDeleteSync = nullptr;
 
   if (gles_module_ != nullptr) {
     FreeLibrary(gles_module_);

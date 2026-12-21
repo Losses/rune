@@ -57,6 +57,77 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.29" date="2026-12-20">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Upgraded visualizer music analysis and pacing to follow song sections, meter changes, dynamics, and kick rolls by @XMLHexagram in https://github.com/Losses/rune/pull/1088.</li>
+          <li>Added a Song profile page with section timeline tooltips to Visualizer Lab by @XMLHexagram in https://github.com/Losses/rune/pull/1088.</li>
+          <li>Redesigned the History and Cosmos views with a dark Cosmos backdrop, Hero transitions, horizontal panorama layout, Journeys sidebar, and two-column Cosmos Steer controls.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fixed frame-to-frame motion snaps in the Emoji Tunnel visualizer by @XMLHexagram in https://github.com/Losses/rune/pull/1091.</li>
+          <li>Fixed playback handoff rollback leaving an idle target cursor that could wrap into a local track when advancing in Repeat All mode by @FFDVDGD in https://github.com/Losses/rune/pull/1089.</li>
+          <li>Fixed camera jumps, timeline flicker, chart alignment, and keyboard focus navigation issues in History and Cosmos.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="2.0.0-alpha.28" date="2026-12-18">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Upgrade the Emoji Tunnel visualizer to Fluent 3D emoji and dynamic lighting by @XMLHexagram in https://github.com/Losses/rune/pull/1087.</li>
+          <li>Smooth Paperclip visualizer dance transitions and paused scrubbing by @XMLHexagram in https://github.com/Losses/rune/pull/1086.</li>
+          <li>Improve visualizer frame rates and upscaling quality across desktop, mobile, and embedded devices.</li>
+          <li>Speed up visualizer startup and show warmup progress.</li>
+          <li>Enable the native visualizer on embedded Linux and add riscv64 builds.</li>
+          <li>Reduce idle CPU usage and scrolling stutter across the player.</li>
+          <li>Accelerate library scanning, search, and multi-device sync.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Keep listening reports and Cosmos in sync with library updates and fix history timeline boundaries by @mofeisi2333 in https://github.com/Losses/rune/pull/1085.</li>
+          <li>Keep the window draggable by its title bar while a modal dialog is open by @XMLHexagram in https://github.com/Losses/rune/pull/1084.</li>
+          <li>Fix Neon Street geometry clipping and visualizer resize glitches across Linux, Windows, macOS, iOS, and embedded Linux.</li>
+          <li>Fix audio playback crashes, seek recovery, and playback status timing.</li>
+          <li>Fix cover artwork lookup, thumbnail decoding on Android, and certificate reload issues during sync.</li>
+          <li>Fix Linux compatibility with older GLib versions, window leaks, and shortcut conflicts.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="2.0.0-alpha.27" date="2026-12-16">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add Playback History and multi-device listening history sync.</li>
+          <li>Add a sync confirmation dialog, live sync progress, and failure details for Apple Music by @XMLHexagram in https://github.com/Losses/rune/pull/1083.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fix Apple Music sync failures on accounts with no playlist folders by @XMLHexagram in https://github.com/Losses/rune/pull/1083.</li>
+          <li>Fix Desktop Assistant dragging, click-through, hover tracking, and multi-DPI positioning on macOS and Linux by @XMLHexagram in https://github.com/Losses/rune/pull/1082.</li>
+          <li>Fix missing track titles and album names for untagged files on synced devices by @Ovler-Young in https://github.com/Losses/rune/pull/1081.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="2.0.0-alpha.26" date="2026-12-15">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Improve Meadow visualizer frame rates on mobile and low-end GPUs.</li>
+          <li>Update Japanese translations by @NovaDNG in https://github.com/Losses/rune/pull/1074.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fix native visualizer rendering on iOS by @Ovler-Young in https://github.com/Losses/rune/pull/1075.</li>
+          <li>Keep Now Playing track details visible when cover artwork is unavailable by @Ovler-Young in https://github.com/Losses/rune/pull/1076.</li>
+          <li>Fix playback freezes when seeking, resuming streamed tracks, or switching audio output devices by @Ovler-Young in https://github.com/Losses/rune/pull/1077.</li>
+          <li>Restore foliage density, wind animation, and scene alignment in the Meadow visualizer.</li>
+          <li>Fix visualizer shader compilation issues on Windows.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.25" date="2026-12-14">
       <description>
         <p>Features</p>

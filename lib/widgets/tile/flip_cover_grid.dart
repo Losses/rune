@@ -35,6 +35,7 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
   late List<String> _backPaths;
   late int _gridSize;
   late int hash;
+  bool _tickerEnabled = true;
 
   bool _needFlip() {
     final n = widget.paths.length;
@@ -48,6 +49,16 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final enabled = TickerMode.valuesOf(context).enabled;
+    if (enabled != _tickerEnabled) {
+      _tickerEnabled = enabled;
+      _syncTimer();
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant FlipCoverGrid oldWidget) {
     super.didUpdateWidget(oldWidget);
     // A search result keeps its grid while its covers arrive, so the tiles, their flip
@@ -57,6 +68,11 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
     }
   }
 
+  void _syncTimer() {
+    _timer?.cancel();
+    _timer = _tickerEnabled && _needFlip() ? _startTimer() : null;
+  }
+
   void _showPaths() {
     _initializeNumbers();
     _gridSize = _determineGridSize(widget.paths.length);
@@ -64,8 +80,7 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
     _controllers = widget.paths.isEmpty
         ? const []
         : List.generate(_gridSize * _gridSize, (_) => FlipCardController());
-    _timer?.cancel();
-    _timer = _needFlip() ? _startTimer() : null;
+    _syncTimer();
   }
 
   void _initializeNumbers() {
@@ -78,9 +93,10 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
 
   Timer _startTimer() {
     return Timer.periodic(const Duration(seconds: 8), (timer) {
+      if (!mounted) return;
       if (widget.paths.length > 1) {
         for (int i = 0; i < _controllers.length; i++) {
-          if (_random.nextDouble() > 0.64) {
+          if (_controllers[i].state != null && _random.nextDouble() > 0.64) {
             _controllers[i].toggleCard();
           }
         }
@@ -89,6 +105,13 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
   }
 
   void _replaceNumber(int index) {
+    if (!mounted ||
+        index < 0 ||
+        index >= _controllers.length ||
+        _controllers[index].state == null ||
+        widget.paths.isEmpty) {
+      return;
+    }
     const int maxAttempts = 10;
     int attempts = 0;
     String newPath;
@@ -121,25 +144,22 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = FluentTheme.of(context);
-    final colors = [
-      theme.accentColor,
-      theme.accentColor.light,
-      theme.accentColor.lighter,
-      theme.accentColor.lightest,
-      theme.accentColor.dark,
-      theme.accentColor.darker,
-      theme.accentColor.darkest,
-    ];
-
     if (widget.paths.isEmpty) {
+      final theme = FluentTheme.of(context);
+      final colors = [
+        theme.accentColor,
+        theme.accentColor.light,
+        theme.accentColor.lighter,
+        theme.accentColor.lightest,
+        theme.accentColor.dark,
+        theme.accentColor.darker,
+        theme.accentColor.darkest,
+      ];
       return BoringAvatar(
         name: widget.id,
         palette: BoringAvatarPalette(colors),
         type: widget.emptyTileType,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(0),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(0)),
       );
     }
 
@@ -165,10 +185,8 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
                 onFlipDone: (isFront) {
                   _replaceNumber(index);
                 },
-                front: _buildCard(
-                    _frontPaths[index], index + hash),
-                back:
-                    _buildCard(_backPaths[index], index + hash),
+                front: _buildCard(_frontPaths[index], index + hash, tileSize),
+                back: _buildCard(_backPaths[index], index + hash, tileSize),
               ),
             );
           }),
@@ -183,16 +201,13 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
     return 3;
   }
 
-  Widget _buildCard(String? path, int hash) {
+  Widget _buildCard(String? path, int hash, double tileSize) {
     return RepaintBoundary(
       child: SizedBox(
         width: double.infinity,
         height: double.infinity,
         child: Center(
-          child: CoverArt(
-            hash: hash,
-            path: path,
-          ),
+          child: CoverArt(hash: hash, path: path, size: tileSize),
         ),
       ),
     );

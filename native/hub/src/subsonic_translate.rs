@@ -1277,6 +1277,7 @@ async fn jukebox_play_request(binding: &SubsonicBinding, _: &PlayRequest) -> Res
         .jukebox_start()
         .await
         .map_err(|error| jukebox_error(binding, error, PlayRequest::wire_name()))?;
+    binding.wake_jukebox_polling();
     Ok(Some(()))
 }
 
@@ -1286,6 +1287,7 @@ async fn jukebox_pause_request(binding: &SubsonicBinding, _: &PauseRequest) -> R
         .jukebox_stop()
         .await
         .map_err(|error| jukebox_error(binding, error, PauseRequest::wire_name()))?;
+    binding.wake_jukebox_polling();
     Ok(Some(()))
 }
 
@@ -1301,6 +1303,7 @@ async fn jukebox_load_request(
         .jukebox_skip(index, 0)
         .await
         .map_err(|error| jukebox_error(binding, error, LoadRequest::wire_name()))?;
+    binding.wake_jukebox_polling();
     Ok(Some(()))
 }
 
@@ -1330,6 +1333,7 @@ async fn jukebox_next_request(binding: &SubsonicBinding, _: &NextRequest) -> Res
             .await
             .map_err(|error| jukebox_error(binding, error, NextRequest::wire_name()))?;
     }
+    binding.wake_jukebox_polling();
     Ok(Some(()))
 }
 
@@ -1348,6 +1352,7 @@ async fn jukebox_previous_request(
         .jukebox_skip(index, 0)
         .await
         .map_err(|error| jukebox_error(binding, error, PreviousRequest::wire_name()))?;
+    binding.wake_jukebox_polling();
     Ok(Some(()))
 }
 
@@ -1360,6 +1365,7 @@ async fn jukebox_switch_request(
         .jukebox_skip(request.index, 0)
         .await
         .map_err(|error| jukebox_error(binding, error, SwitchRequest::wire_name()))?;
+    binding.wake_jukebox_polling();
     Ok(Some(()))
 }
 
@@ -1380,6 +1386,7 @@ async fn jukebox_seek_request(
         .jukebox_skip(status.current_index.unwrap_or(0), position)
         .await
         .map_err(|error| jukebox_error(binding, error, SeekRequest::wire_name()))?;
+    binding.wake_jukebox_polling();
     Ok(Some(()))
 }
 
@@ -1392,6 +1399,7 @@ async fn jukebox_volume_request(
         .jukebox_set_gain(request.volume)
         .await
         .map_err(|error| jukebox_error(binding, error, VolumeRequest::wire_name()))?;
+    binding.wake_jukebox_polling();
     Ok(Some(VolumeResponse {
         volume: request.volume,
         call_id: request.call_id,
@@ -1414,6 +1422,7 @@ async fn jukebox_playback_mode_request(
         .jukebox_shuffle()
         .await
         .map_err(|error| jukebox_error(binding, error, SetPlaybackModeRequest::wire_name()))?;
+    binding.wake_jukebox_polling();
     Ok(Some(()))
 }
 
@@ -1426,6 +1435,7 @@ async fn jukebox_remove_request(
         .jukebox_remove(request.index)
         .await
         .map_err(|error| jukebox_error(binding, error, RemoveRequest::wire_name()))?;
+    binding.wake_jukebox_polling();
     Ok(Some(()))
 }
 
@@ -1606,6 +1616,7 @@ async fn jukebox_load_resolved_items_request(
             binding.client.jukebox_stop().await.map_err(error)?;
         }
     }
+    binding.wake_jukebox_polling();
     Ok(Some(LoadResolvedItemsResponse {
         call_id: request.call_id,
         result: Default::default(),
@@ -1654,6 +1665,7 @@ async fn jukebox_session_snapshot_request(
         playback_mode: PlaybackMode::Sequential,
         playing: jukebox.status.playing,
         revision,
+        item_origins: Vec::new(),
         call_id: request.call_id,
     }))
 }
@@ -5130,6 +5142,7 @@ mod tests {
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: None,
+            origin: None,
         }
         .translate(&binding)
         .await
@@ -6297,6 +6310,7 @@ mod tests {
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: Some(17),
+            origin: None,
         }
     }
 
@@ -6320,6 +6334,7 @@ mod tests {
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: None,
+            origin: None,
         }
     }
 

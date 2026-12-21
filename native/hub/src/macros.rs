@@ -49,7 +49,7 @@ use requests::define_request_types;
 use rinf::{DartSignal, DartSignalPack, RustSignal, SignalReceiver};
 use uuid::Uuid;
 
-use crate::backends::local::gui_request::{GuiRequest, listen_gui};
+use crate::backends::local::gui_request::{GuiRequest, spawn_gui_listener};
 use crate::node::{NodeContext, NodeSlot};
 use crate::request_error::{ExpectedRequestError, classify, request_failure_cause};
 #[cfg(test)]

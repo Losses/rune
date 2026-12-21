@@ -108,12 +108,55 @@ class TierProfile {
   final double rcasStrength;
   final int maxPassCount;
 
+  /// Whether this tier uses AB-frame offscreen time-slicing when the native GL
+  /// renderer downscales into an offscreen scene FBO: VSync A renders the
+  /// low-res scene and flushes without presenting; VSync B runs upscale/post
+  /// and presents, yielding 30 presented fps from 60 Hz VSync ticks.
+  bool get supportsAbTimeSlicing =>
+      tier == VisualizerTier.t0 && targetFps == 30;
+
+  static const Set<String> _abTimeSlicedGlScenes = {
+    'armillary',
+    'bellamy',
+    'crtwall',
+    'emojitunnel',
+    'growth',
+    'neonstreet',
+    'paperclip',
+    'toriisea',
+  };
+
+  /// Whether T0 AB-frame offscreen time-slicing activates for [sceneId].
+  ///
+  /// Only enabled on T0 for the 8 native GL scenes that render into a
+  /// downscaled offscreen scene FBO (`out_w < width || out_h < height`).
+  /// `meadow`, `validation`, and non-GL/unknown scenes never defer Phase A and
+  /// must stay on 30 fps `TierFramePace.shared`.
+  bool usesAbTimeSlicingForScene(String? sceneId) {
+    if (!supportsAbTimeSlicing || sceneId == null) {
+      return false;
+    }
+    var normalized = sceneId.trim().toLowerCase();
+    if (normalized.startsWith('builtin:')) {
+      normalized = normalized.substring('builtin:'.length);
+    }
+    normalized = normalized.replaceAll(RegExp(r'[\s\-_]'), '');
+    return _abTimeSlicedGlScenes.contains(normalized);
+  }
+
+  /// Whether the native GL renderer executes non-pixel-art scenes internally
+  /// at `0.5x` and upscales 2x on GPU (`SceneCnn`), so Dart supplies the
+  /// tier-capped display target texture (1024x768 on T0, 1920x1080 on T1)
+  /// instead of shrinking the Flutter texture.
+  bool get usesGlInternalHalfRes =>
+      tier == VisualizerTier.t0 || tier == VisualizerTier.t1;
+
   static const TierProfile t0Profile = TierProfile(
     tier: VisualizerTier.t0,
-    renderScale: 0.35,
-    maxWidth: 640,
-    maxHeight: 480,
-    targetFps: 20,
+    renderScale: 0.50,
+    maxWidth: 1024,
+    maxHeight: 768,
+    targetFps: 30,
     bloomLevels: 0,
     maxRaymarchSteps: 16,
     enableTrailPasses: false,
@@ -125,9 +168,9 @@ class TierProfile {
 
   static const TierProfile t1Profile = TierProfile(
     tier: VisualizerTier.t1,
-    renderScale: 0.55,
-    maxWidth: 960,
-    maxHeight: 540,
+    renderScale: 0.50,
+    maxWidth: 1920,
+    maxHeight: 1080,
     targetFps: 30,
     bloomLevels: 0,
     maxRaymarchSteps: 28,
@@ -168,11 +211,16 @@ class TierProfile {
     maxPassCount: 8,
   );
 
-  /// Compute the tier-scaled, aspect-preserving render dimensions, capped at
-  /// both the legacy 1920x1080 ceiling and this tier's `(maxWidth, maxHeight)`.
+  /// Compute the tier-scaled, aspect-preserving target texture dimensions,
+  /// capped at both the 1920x1080 ceiling and this tier's `(maxWidth, maxHeight)`.
+  ///
+  /// For T0 and T1 (`usesGlInternalHalfRes`), returns the display-sized target
+  /// texture (capped at 1024x768 on T0, 1920x1080 on T1) so
+  /// `GlVisualizerRenderer` renders internally at `0.5x` and upscales 2x via
+  /// `SceneCnn` (with AB-frame time-slicing on T0).
   (int, int) resolveRenderSize(Size logicalSize, double devicePixelRatio) {
     final (baseW, baseH) = visualizerRenderSize(logicalSize, devicePixelRatio);
-    final scale = renderScale.clamp(0.25, 1.0);
+    final scale = usesGlInternalHalfRes ? 1.0 : renderScale.clamp(0.25, 1.0);
     final scaledW = baseW * scale;
     final scaledH = baseH * scale;
     final fit = math.min(

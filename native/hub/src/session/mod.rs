@@ -1,6 +1,7 @@
 //! Node-owned render state. Catalog resources are leased only while resolving an item.
 pub(crate) mod hosted;
 mod item_capabilities;
+mod prior_cache;
 pub(crate) mod store;
 
 use std::{
@@ -10,15 +11,20 @@ use std::{
     slice::from_ref,
     sync::{
         Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Error, Result};
+use chrono::{DateTime, Local, Utc};
 use database::{
     actions::{
         file::file_ids_by_uuid,
+        history::{
+            MediaSourceKind, PlaySourceContext, PlaybackOrigin as HistoryPlaybackOrigin,
+            RecordPlayInput, RecordingPolicy, canonical_track_key, record_playback_event,
+        },
         logging::{LogLevel, insert_log},
     },
     connection::MainDbConnection,
@@ -34,9 +40,10 @@ use playback::{
     controller::{MediaControlManager, handle_media_control_event},
     hosted::is_hosted_path,
     player::{
-        HandoffBlockId, InterruptedItem, Playable, PlaybackSource, PlaybackState, PlayedThrough,
-        Player, PlayerCommandError, PlayerStatus, PlayingItem, PlaylistStatus, QueueEntry,
-        TakeBackBlockResult, UnavailableReason,
+        HandoffBlockId, InterruptedItem, Playable, PlaybackOrigin as PlayerPlaybackOrigin,
+        PlaybackSource, PlaybackState, PlayedThrough, Player, PlayerCommandError, PlayerStatus,
+        PlayingItem, PlaylistStatus, QueueEntry, TakeBackBlockResult, TrackEndedEvent,
+        UnavailableReason,
     },
     stream_audio::{StreamAudios, WeakStreamAudio},
 };
@@ -45,10 +52,8 @@ use scrobbling::{
     manager::{LoginStatus, ScrobblingError, ScrobblingManager, ScrobblingServiceManager},
 };
 use sea_orm::TransactionTrait;
-#[cfg(target_os = "linux")]
-use tokio::sync::watch;
 use tokio::{
-    sync::{Mutex, Notify, mpsc, oneshot},
+    sync::{Mutex, Notify, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep_until, timeout},
 };
@@ -56,7 +61,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    handlers::playback::playing_item_requests,
+    handlers::{history::notify_history_changed, playback::playing_item_requests},
     messages::{
         AttachedControllerInfo, ControllersUpdated, CrashResponse, PlaybackStatus, PlayingItemRef,
         PlaylistItem, PlaylistUnavailableReason, PlaylistUpdate, RealtimeFFT, RequestErrorKind,
@@ -65,7 +70,7 @@ use crate::{
     },
     node::{HiddenLocalSession, NodeContext},
     request_error::{ExpectedRequestError, player_command_error},
-    request_owner::Implementation,
+    request_owner::{Implementation, dispatched_item_metadata},
     server::PairedAudioResolver,
     service::ServiceBinding,
     utils::{
@@ -75,7 +80,7 @@ use crate::{
             metadata_summary_to_scrobbling_track, update_media_controls_metadata,
             update_media_controls_progress,
         },
-        record_library_item_played, report_item_played_through,
+        report_item_played_through,
     },
     visualizer::{
         FeedChartStep, FeedWaiter, StreamFeedChart, feed_cover_bytes, playing_cover_changed,
@@ -93,6 +98,7 @@ pub(crate) struct HandoffLoadParams {
     pub position: Duration,
     pub play: bool,
     pub playback_mode: Option<PlaybackMode>,
+    pub origin: Option<PlayerPlaybackOrigin>,
     /// Who started this load when it starts playback: the controller device's identity for a
     /// remote load, `None` for one this device itself made.
     pub initiator: Option<PeerIdentity>,
@@ -126,6 +132,26 @@ pub struct PlayerSession {
     /// The chart of the streamed track the session plays, as it goes to the controllers: shared
     /// by the event loop and the session shown again, so that they analyse a download once.
     stream_feed_chart: Arc<StreamFeedChart>,
+    /// Controls whether playback events, stats, and scrobbles are recorded (`0` = Normal, `1` = Incognito).
+    recording_policy: Arc<AtomicU8>,
+}
+
+const RECORDING_POLICY_NORMAL: u8 = 0;
+const RECORDING_POLICY_INCOGNITO: u8 = 1;
+
+fn decode_recording_policy(raw: u8) -> RecordingPolicy {
+    if raw == RECORDING_POLICY_INCOGNITO {
+        RecordingPolicy::Incognito
+    } else {
+        RecordingPolicy::Normal
+    }
+}
+
+fn encode_recording_policy(policy: RecordingPolicy) -> u8 {
+    match policy {
+        RecordingPolicy::Normal => RECORDING_POLICY_NORMAL,
+        RecordingPolicy::Incognito => RECORDING_POLICY_INCOGNITO,
+    }
 }
 
 /// Asks the event loop to show this session in the UI again once it has handled everything the
@@ -541,13 +567,14 @@ impl PlayerSession {
                 &crate::access_policy::Action::Control,
             )?;
         }
-        let response = player.handoff_load(
+        let response = player.handoff_load_with_origin(
             params.tracks,
             params.block,
             params.start_index,
             params.position,
             params.play,
             params.playback_mode,
+            params.origin,
         );
         player.clear_queue_revision_tag();
         // Ownership moves with the command itself, in the same serialized step as in
@@ -935,6 +962,7 @@ impl PlayerSession {
             item_capabilities_changed: Arc::new(Notify::new()),
             playback_owner_changed: Arc::new(Notify::new()),
             stream_feed_chart: Arc::default(),
+            recording_policy: Arc::new(AtomicU8::new(RECORDING_POLICY_NORMAL)),
         });
         session.start_events(node, show_receiver).await;
         // The restored queue is the queue the persisted revision describes: restore is no
@@ -947,6 +975,17 @@ impl PlayerSession {
             state.queue_revision,
         );
         Ok(session)
+    }
+
+    /// Returns the current playback recording policy (`Normal` or `Incognito`).
+    pub fn recording_policy(&self) -> RecordingPolicy {
+        decode_recording_policy(self.recording_policy.load(Ordering::Acquire))
+    }
+
+    /// Updates the playback recording policy (`Normal` or `Incognito`).
+    pub fn set_recording_policy(&self, policy: RecordingPolicy) {
+        self.recording_policy
+            .store(encode_recording_policy(policy), Ordering::Release);
     }
 
     /// Flush durable state and await the event listeners before terminating playback.
@@ -1033,11 +1072,16 @@ impl PlayerSession {
         let (now_playing_tx, mut now_playing_rx) = mpsc::unbounded_channel();
         let report_scrobbler = self.scrobbler.clone();
         let report_cancel = self.cancel.clone();
+        let now_playing_policy = Arc::clone(&self.recording_policy);
         let now_playing_task = tokio::spawn(async move {
             let _ = report_cancel
                 .run_until_cancelled(async {
                     while let Some(track) = now_playing_rx.recv().await {
-                        report_scrobbler.lock().await.update_now_playing_all(track);
+                        if decode_recording_policy(now_playing_policy.load(Ordering::Acquire))
+                            == RecordingPolicy::Normal
+                        {
+                            report_scrobbler.lock().await.update_now_playing_all(track);
+                        }
                     }
                 })
                 .await;
@@ -1045,6 +1089,26 @@ impl PlayerSession {
         let (late_cover_tx, mut late_cover_rx) = mpsc::unbounded_channel();
         let stream_audios = self.player.lock().await.stream_audios();
         let stream_feed_chart = Arc::clone(&self.stream_feed_chart);
+        let recording_policy = Arc::clone(&self.recording_policy);
+        let (fft_watch_tx, mut fft_watch_rx) = watch::channel::<Option<Vec<f32>>>(None);
+        let fft_broadcaster = broadcaster.clone();
+        let fft_cancel = cancel.clone();
+        let fft_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = fft_cancel.cancelled() => return,
+                    changed = fft_watch_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let value = fft_watch_rx.borrow_and_update().clone();
+                        if let Some(value) = value {
+                            fft_broadcaster.broadcast(&RealtimeFFT { value });
+                        }
+                    }
+                }
+            }
+        });
         let event_task = tokio::spawn(async move {
             let mut item_state = ItemEventState {
                 late_covers: Some(late_cover_tx),
@@ -1087,7 +1151,10 @@ impl PlayerSession {
                         let Some(node) = weak.upgrade() else { return };
                         match event {
                             playback::player::PlaybackEvent::Played(played) => {
-                                handle_played_event(&node, played, &mut item_state, &scrobbler).await;
+                                handle_played_event(&node, played, &mut item_state, &scrobbler, &recording_policy).await;
+                            }
+                            playback::player::PlaybackEvent::TrackEnded(ended) => {
+                                handle_track_ended_event(&node, ended, &recording_policy).await;
                             }
                             playback::player::PlaybackEvent::Status(value) => {
                                 if persist_status_tx.send(StatusCursor::from(&value)).await.is_err() { return; }
@@ -1176,7 +1243,9 @@ impl PlayerSession {
                             handle_playlist_event(&node, playlist, broadcaster.as_ref(), &session_id).await;
                         }
                     }
-                    Ok(value) = fft.recv() => broadcaster.broadcast(&RealtimeFFT { value }),
+                    Ok(value) = fft.recv() => {
+                        let _ = fft_watch_tx.send(Some(value));
+                    }
                     Ok(detail) = crash.recv() => broadcaster.broadcast(&CrashResponse { detail }),
                     Ok(error) = logs.recv() => {
                         if let Some(node) = weak.upgrade() {
@@ -1276,6 +1345,7 @@ impl PlayerSession {
         });
         self.tasks.lock().await.extend([
             event_task,
+            fft_task,
             persistence_task,
             now_playing_task,
             revoke_task,
@@ -1548,6 +1618,18 @@ async fn persist_session_state(
     Ok(())
 }
 
+#[derive(Clone)]
+struct CachedStatusFields {
+    artist: Option<String>,
+    album: Option<String>,
+    title: Option<String>,
+    duration: f64,
+    item: Option<String>,
+    item_request: Option<PlayingItemRef>,
+    cover_art_path: Option<String>,
+    root: String,
+}
+
 #[derive(Default)]
 struct ItemEventState {
     last_item: Option<PlayingItem>,
@@ -1559,10 +1641,20 @@ struct ItemEventState {
     /// `last_item` as sent to Dart, valid for `request_ui_library`.
     request: Option<PlayingItemRef>,
     request_ui_library: Option<Uuid>,
+    /// Cached formatted fields for `last_item` while `item_changed` is `false`.
+    cached_fields: Option<Box<CachedStatusFields>>,
     /// What the UI was last told `request` supports.
     capabilities: item_capabilities::Declared,
     feed_item: Option<PlayingItemRef>,
+    /// The prior key of the chart last sent to the controllers for `feed_item`: a prior that
+    /// resolves to another key later (a failed lookup that came right) sends it again.
+    feed_prior_key: Option<String>,
     feed_controller_count: usize,
+    /// The semantic prior of the playing file, resolved once (see `prior_cache`).
+    prior_cache: prior_cache::PriorCache,
+    /// Which feed analysis may still deliver: a newer one, or a change of item, makes the ones
+    /// in flight stale.
+    feed_generation: prior_cache::FeedGeneration,
     /// Where a cover that finishes downloading after its track started is sent, when the
     /// caller follows the player and can show it.
     late_covers: Option<mpsc::UnboundedSender<LateCover>>,
@@ -1592,6 +1684,45 @@ struct ItemEventState {
     /// The download whose chart this state asked to go to its broadcaster, for the controllers
     /// it had then: the event loop and a session shown again each ask for their own.
     feed_chart_download: Option<u64>,
+    /// Last `PlaybackStatus` broadcast to the UI so identical paused/stopped ticks are skipped.
+    last_emitted_status: Option<PlaybackStatus>,
+    /// Last `(playback, buffering)` sent to system media controls.
+    last_controls_progress: Option<(MediaPlayback, bool)>,
+}
+
+fn playback_status_eq(a: &PlaybackStatus, b: &PlaybackStatus) -> bool {
+    a.session_id == b.session_id
+        && a.state == b.state
+        && a.progress_seconds == b.progress_seconds
+        && a.progress_percentage == b.progress_percentage
+        && a.artist == b.artist
+        && a.album == b.album
+        && a.title == b.title
+        && a.duration == b.duration
+        && a.index == b.index
+        && a.item == b.item
+        && a.item_request == b.item_request
+        && a.playback_mode == b.playback_mode
+        && a.ready == b.ready
+        && a.cover_art_path == b.cover_art_path
+        && a.lib_path == b.lib_path
+}
+
+fn emit_status_if_changed(
+    item_state: &mut ItemEventState,
+    broadcaster: &dyn Broadcaster,
+    report: PlaybackStatus,
+) -> bool {
+    if item_state
+        .last_emitted_status
+        .as_ref()
+        .is_some_and(|prev| playback_status_eq(prev, &report))
+    {
+        return false;
+    }
+    broadcaster.broadcast(&report);
+    item_state.last_emitted_status = Some(report);
+    true
 }
 
 /// What one status report is, for the system's Now Playing.
@@ -1721,6 +1852,104 @@ struct ResolvedLibrary {
     fsio: Option<Arc<FsIo>>,
     media_root: String,
     implementation: Implementation,
+}
+
+/// The semantic prior of the audio file at `path` of the playing library and the key that names
+/// what it depends on (see `database::actions::semantic_prior`): the pure signal analysis (no
+/// prior, an empty key) for a streamed or hosted track, a service library, a file the catalog does
+/// not know, or any failure.
+///
+/// Kept in `cache` for the file: it is resolved again only when `refresh` is set (the item
+/// changed, a controller attached or detached), never on every status report.
+async fn resolve_file_prior(
+    node: &Arc<NodeContext>,
+    library: Option<&ResolvedLibrary>,
+    cache: &mut prior_cache::PriorCache,
+    path: Option<&Path>,
+    refresh: bool,
+) -> prior_cache::ResolvedPrior {
+    let (Some(library), Some(path)) = (library, path) else {
+        return prior_cache::ResolvedPrior::default();
+    };
+    if library.fsio.is_none() || path.as_os_str().is_empty() {
+        return prior_cache::ResolvedPrior::default();
+    }
+    if let Some(kept) = cache.get(library.library_id, path, refresh, std::time::Instant::now()) {
+        return kept.clone();
+    }
+    let (resolved, settled) = resolve_file_prior_uncached(node, library, path).await;
+    // A failed query or a file the catalog does not know yet is a miss: the signal alone for a few
+    // seconds, then looked up again, so a scan that ends meanwhile is found without an item change.
+    if settled {
+        cache.put(library.library_id, path, resolved.clone());
+    } else {
+        cache.put_miss(
+            library.library_id,
+            path,
+            resolved.clone(),
+            std::time::Instant::now(),
+        );
+    }
+    resolved
+}
+
+/// The prior of the file and whether the catalog settled it: `false` for a failed query or a file
+/// it does not have yet, which the cache keeps only for a short time.
+async fn resolve_file_prior_uncached(
+    node: &Arc<NodeContext>,
+    library: &ResolvedLibrary,
+    path: &Path,
+) -> (prior_cache::ResolvedPrior, bool) {
+    let none = prior_cache::ResolvedPrior::default;
+    let Some(fsio) = &library.fsio else {
+        return (none(), true);
+    };
+    use database::actions::file::get_file_by_path;
+    use database::actions::semantic_prior::resolve_semantic_prior;
+    use database::actions::semantic_tone::load_song_tone;
+    let resolved = async {
+        let pooled = node.library_pool.acquire(library.library_id).await?;
+        let relative = path.strip_prefix(&library.media_root).unwrap_or(path);
+        let Some(file) = get_file_by_path(&pooled.main_db, relative).await? else {
+            return Ok::<_, anyhow::Error>(None);
+        };
+        let resolved = resolve_semantic_prior(&*pooled.main_db, fsio, &file, path).await?;
+        // The prior read the row of the lab's tone already; only where it read none (no content
+        // hash, the prior off) is there one more read, which a failure of leaves the prior as it
+        // is.
+        let (tone, tone_settled) = if resolved.tone_read {
+            (resolved.song_tone.clone(), true)
+        } else {
+            match load_song_tone(&*pooled.main_db, file.id).await {
+                Ok(tone) => (tone, true),
+                // A failed read is no answer: the lookup comes again after the retry time.
+                Err(error) => {
+                    log::debug!("No Semantic Tone for {}: {error:#}", path.display());
+                    (None, false)
+                }
+            }
+        };
+        Ok(Some((resolved, tone, tone_settled)))
+    }
+    .await;
+    match resolved {
+        Ok(Some((resolved, tone, tone_settled))) => {
+            let settled = prior_cache::answer_settled(&resolved.prior_key, tone_settled);
+            (
+                prior_cache::ResolvedPrior {
+                    prior: resolved.prior,
+                    prior_key: resolved.prior_key,
+                    tone: tone.map(Arc::new),
+                },
+                settled,
+            )
+        }
+        Ok(None) => (none(), false),
+        Err(error) => {
+            log::debug!("No semantic prior for {}: {error:#}", path.display());
+            (none(), false)
+        }
+    }
 }
 
 /// A playing track's cover that was not cached when the track started.
@@ -1854,6 +2083,7 @@ async fn show_late_cover(
         return false;
     }
     item_state.cover = Some(late.cover);
+    item_state.cached_fields = None;
     let (controls_behind, publish) =
         late_metadata_update(item_state.controls_yielded, item_state.controls_behind);
     item_state.controls_behind = controls_behind;
@@ -1898,6 +2128,7 @@ async fn name_late_track(
         Some(_) => return false,
         None => {
             item_state.last_item = None;
+            item_state.cached_fields = None;
             return true;
         }
     };
@@ -1906,6 +2137,7 @@ async fn name_late_track(
     };
     item_state.metadata = metadata;
     item_state.metadata_found = true;
+    item_state.cached_fields = None;
     item_state.now_playing_pending = now_playing && scrobbled_here(item_state.library.as_ref());
     if let Some(late_covers) = &item_state.late_covers {
         fetch_late_cover(&binding, &item, track, late_covers);
@@ -1962,6 +2194,8 @@ async fn handle_status_event(
     }
     let item_changed = value.item != item_state.last_item;
     if item_changed {
+        item_state.feed_prior_key = None;
+        item_state.cached_fields = None;
         item_state.stream_audio = None;
         item_state.metadata = PlayingItemMetadataSummary::default();
         item_state.cover = None;
@@ -2038,49 +2272,108 @@ async fn handle_status_event(
         .await;
     }
     if value.state == PlaybackState::Playing && !item_state.track_started {
-        let start_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let recording_allowed = node
+            .session()
             .ok()
-            .and_then(|time| u64::try_from(time.as_millis()).ok());
-        if let (Some(start_time), Some(item), Some(library)) =
-            (start_time, value.item.as_ref(), item_state.library.as_ref())
-        {
-            item_state.track_started = true;
-            library.implementation.track_started(item, start_time).await;
+            .map_or(RecordingPolicy::Normal, |session| {
+                session.recording_policy()
+            })
+            == RecordingPolicy::Normal;
+        if recording_allowed {
+            let start_time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|time| u64::try_from(time.as_millis()).ok());
+            if let (Some(start_time), Some(item), Some(library)) =
+                (start_time, value.item.as_ref(), item_state.library.as_ref())
+            {
+                item_state.track_started = true;
+                library.implementation.track_started(item, start_time).await;
+            }
         }
     }
-    let root = item_state
-        .library
-        .as_ref()
-        .map(|library| library.media_root.clone())
-        .unwrap_or_default();
     let playing = value.state == PlaybackState::Playing;
+    // The attached controllers are read once for this report: the local playback's prior, the
+    // controller feed below and the stored count all decide from the same reading, so a
+    // controller that attaches meanwhile is seen by the next report and never swallowed.
+    let attached_controllers = node
+        .session()
+        .map_or(0, |session| session.attached_controller_count());
+    let snapshot = prior_cache::ControllerSnapshot::new(
+        attached_controllers,
+        item_state.feed_controller_count,
+        item_changed,
+    );
+    let controller_set_changed = snapshot.controller_set_changed;
+    item_state.feed_controller_count = snapshot.attached;
     // A track a platform host plays has no file here, and its audio never reaches the player.
     let file_path = value.path.as_deref().filter(|path| !is_hosted_path(path));
     // A track the player streams has no file either: the player's download of it is analysed.
     let stream = playing_stream(item_state, &value, file_path);
     // This device is the source: its player gives the spectrum and the chart is analysed here,
     // whether or not an item is loaded.
+    // The prior this report resolved for the file, which the controller feed below reuses.
+    let mut file_resolved: Option<prior_cache::ResolvedPrior> = None;
     match &stream {
-        Some((id, _)) => node.visualizer().set_stream_playback(
-            id.clone(),
-            item_state.stream_audio.clone(),
-            value.position,
-            playing,
-        ),
-        None => node.visualizer().set_playback(
-            file_path,
-            value.position,
-            playing,
-            item_state
-                .library
-                .as_ref()
-                .and_then(|library| library.fsio.clone()),
-        ),
+        Some((id, _)) => {
+            let taken = node.visualizer().set_stream_playback(
+                id.clone(),
+                item_state.stream_audio.clone(),
+                value.position,
+                playing,
+            );
+            item_state.feed_prior_key = None;
+            // A stream has no Semantic Tone row here; what a local song left must not stay. A
+            // remote source owns the visualizer: the song it names is not cleared by this one.
+            if taken {
+                node.node_visualizer().set_song_info(None);
+            }
+        }
+        None => {
+            // Resolved once for the file; again for a new item or when the controllers change,
+            // not on every progress report.
+            let refresh = snapshot.refresh;
+            if item_changed {
+                // Whatever a feed analysis of the item before was doing is stale now.
+                item_state.feed_generation.next();
+            }
+            let resolved = resolve_file_prior(
+                node,
+                item_state.library.as_ref(),
+                &mut item_state.prior_cache,
+                file_path,
+                refresh,
+            )
+            .await;
+            // What the lab shows of the song: after the playback names the song, so that a
+            // reader that sees the new version finds the song it is of.
+            let song_info = file_path.map(|path| crate::visualizer::LabSongInfo {
+                song: path.display().to_string(),
+                tone: resolved.tone.clone(),
+                prior: crate::visualizer::LabPriorState::of(resolved.prior.as_ref()),
+            });
+            let taken = node.visualizer().set_playback_with_prior(
+                file_path,
+                value.position,
+                playing,
+                item_state
+                    .library
+                    .as_ref()
+                    .and_then(|library| library.fsio.clone()),
+                resolved.prior.clone(),
+                resolved.prior_key.clone(),
+            );
+            file_resolved = Some(resolved);
+            // A remote source owns the visualizer: the song it names is not this one.
+            if taken {
+                node.node_visualizer().set_song_info(song_info);
+            }
+        }
     }
     let ui_library_id = current_ui_library_id(node).await;
     if item_changed || ui_library_id != item_state.request_ui_library {
         item_state.request_ui_library = ui_library_id;
+        item_state.cached_fields = None;
         item_state.request = match &value.item {
             Some(item) => playing_item_requests(from_ref(item), &node.library_pool, ui_library_id)
                 .await
@@ -2093,30 +2386,40 @@ async fn handle_status_event(
     } else {
         item_capabilities::send_if_untold(node, item_state, broadcaster.as_ref());
     }
-    let item_request = item_state.request.clone();
-    let report = format_status(
-        &value,
-        &item_state.metadata,
-        item_state.cover.clone(),
-        root,
-        item_request,
-        session_id,
-    );
+    let cached = item_state.cached_fields.get_or_insert_with(|| {
+        let root = item_state
+            .library
+            .as_ref()
+            .map(|library| library.media_root.clone())
+            .unwrap_or_default();
+        Box::new(CachedStatusFields {
+            artist: Some(item_state.metadata.artist.clone()),
+            album: Some(item_state.metadata.album.clone()),
+            title: Some(item_state.metadata.title.clone()),
+            duration: item_state.metadata.duration,
+            item: value.item.as_ref().map(|item| item.to_string()),
+            item_request: item_state.request.clone(),
+            cover_art_path: item_state.cover.clone(),
+            root,
+        })
+    });
+    let report = format_status_from_cache(&value, cached, session_id);
     if let Some(manager) = controls
         && system_now_playing.progress
     {
         let (playback, buffering) = now_playing_playback(&value, item_state.metadata_found);
-        let _ = update_media_controls_progress(manager.clone(), playback, buffering).await;
+        let skip_redundant =
+            !playing && item_state.last_controls_progress == Some((playback.clone(), buffering));
+        if !skip_redundant {
+            item_state.last_controls_progress = Some((playback.clone(), buffering));
+            let _ = update_media_controls_progress(manager.clone(), playback, buffering).await;
+        }
     }
-    broadcaster.broadcast(&report);
+    emit_status_if_changed(item_state, broadcaster.as_ref(), report);
 
-    let attached_controllers = node
-        .session()
-        .map_or(0, |session| session.attached_controller_count());
-    let controller_set_changed = attached_controllers != item_state.feed_controller_count;
-    item_state.feed_controller_count = attached_controllers;
     if attached_controllers == 0 {
         item_state.feed_item = None;
+        item_state.feed_prior_key = None;
     }
     // Only the chart of the download playing goes to controllers, and only while there are any:
     // the analysis of another stops, and so does its own when they go, though a chart analysed
@@ -2141,6 +2444,12 @@ async fn handle_status_event(
     let feed_item_changed = feed_item
         .as_ref()
         .is_some_and(|item| item_state.feed_item.as_ref() != Some(item));
+    // A prior that resolved to another key since the chart went out (a lookup that failed and
+    // came right) makes that chart stale: it goes out again, and the analyses in flight for the
+    // old prior stop.
+    let prior_key_changed = file_resolved.as_ref().is_some_and(|resolved| {
+        prior_cache::prior_key_changed(item_state.feed_prior_key.as_deref(), resolved)
+    });
     // The chart of a streamed track goes to the controllers once the player's download of it is
     // whole, and again for another download of it (the track loaded again) or other controllers.
     if attached_controllers > 0
@@ -2167,23 +2476,49 @@ async fn handle_status_event(
         );
     }
     if attached_controllers > 0
-        && (item_changed || controller_set_changed || feed_item_changed)
+        && (item_changed || controller_set_changed || feed_item_changed || prior_key_changed)
         && let Some(item) = feed_item
         && let Some(path) = file_path
         && let Some(library) = &item_state.library
         && let Some(library_fsio) = &library.fsio
     {
         item_state.feed_item = Some(item.clone());
+        if let Some(resolved) = &file_resolved {
+            item_state.feed_prior_key = Some(resolved.prior_key.clone());
+        }
         // A streamed track's path is empty: its chart goes to the controllers from the
         // player's download (above).
         if !path.as_os_str().is_empty() {
+            // The playback above resolved it for this report: the same answer goes to the
+            // controllers.
+            let resolved = match file_resolved {
+                Some(resolved) => resolved,
+                None => {
+                    resolve_file_prior(
+                        node,
+                        item_state.library.as_ref(),
+                        &mut item_state.prior_cache,
+                        Some(path),
+                        false,
+                    )
+                    .await
+                }
+            };
+            let prior = resolved.prior.clone();
             let source = visualizer::ChartSource::LocalFile {
                 path: path.to_path_buf(),
                 fsio: Some(Arc::clone(library_fsio)),
+                prior: resolved.prior,
+                prior_key: resolved.prior_key,
             };
+            // This request makes the analyses still running (for an older prior) stale.
+            let generation_now = item_state.feed_generation.next();
+            let generation = item_state.feed_generation.clone();
             let chart = node.visualizer().cached_chart(&source).ok().flatten();
             if let Some(chart) = chart {
-                broadcaster.broadcast(&VisualizerFeedChart { item, chart });
+                generation.with_current(generation_now, || {
+                    broadcaster.broadcast(&VisualizerFeedChart { item, chart })
+                });
             } else {
                 let fsio = Arc::clone(library_fsio);
                 let path = path.to_path_buf();
@@ -2191,19 +2526,24 @@ async fn handle_status_event(
                 let broadcaster = Arc::clone(broadcaster);
                 let weak_node = Arc::downgrade(node);
                 tokio::spawn(async move {
-                    let chart =
-                        task::spawn_blocking(move || visualizer::analyze_chart_file(&fsio, &path))
-                            .await;
+                    let chart = task::spawn_blocking(move || {
+                        visualizer::analyze_chart_file_with_prior(&fsio, &path, prior.as_ref())
+                    })
+                    .await;
                     let Ok(Ok(chart)) = chart else {
                         return;
                     };
-                    if weak_node
-                        .upgrade()
-                        .and_then(|node| node.session().ok())
-                        .is_some_and(|session| session.attached_controller_count() > 0)
-                    {
-                        broadcaster.broadcast(&VisualizerFeedChart { item, chart });
-                    }
+                    // The generation check and the broadcast are one step: a newer request
+                    // cannot slip in between and then be overwritten by this stale chart.
+                    generation.with_current(generation_now, || {
+                        if weak_node
+                            .upgrade()
+                            .and_then(|node| node.session().ok())
+                            .is_some_and(|session| session.attached_controller_count() > 0)
+                        {
+                            broadcaster.broadcast(&VisualizerFeedChart { item, chart });
+                        }
+                    });
                 });
             }
         }
@@ -2511,31 +2851,36 @@ async fn handle_played_event(
     played: PlayedThrough,
     item_state: &mut ItemEventState,
     scrobbler: &Arc<Mutex<dyn ScrobblingServiceManager>>,
+    recording_policy: &Arc<AtomicU8>,
 ) {
     let PlayedThrough {
         item,
         listened,
         started_at,
     } = played;
-    if let Err(error) = record_played(node, &item).await {
-        log::warn!("Could not record played item: {error:#}");
-    }
-    if let Ok((metadata, _)) = item_metadata(node, &item, false).await {
-        scrobbler.lock().await.scrobble_all(
-            metadata_summary_to_scrobbling_track(&metadata, started_at),
-            listened,
-        );
-    }
-    let report = if item_state.last_item.as_ref() == Some(&item)
-        && let Some(library) = item_state.library.as_ref()
+    // Stats (media_file_stats.played_through) are dual-written atomically via
+    // handle_track_ended_event -> database::actions::history::record_playback_event.
+    // Gate scrobbling and remote service play reporting on RecordingPolicy::Normal so Incognito
+    // skips all recording atomically.
+    if decode_recording_policy(recording_policy.load(Ordering::Acquire)) == RecordingPolicy::Normal
     {
-        library.implementation.track_played_through(&item).await;
-        Ok(())
-    } else {
-        report_item_played_through(node, &item).await
-    };
-    if let Err(error) = report {
-        log::warn!("Could not report library track completion: {error:#}");
+        if let Ok((metadata, _)) = item_metadata(node, &item, false).await {
+            scrobbler.lock().await.scrobble_all(
+                metadata_summary_to_scrobbling_track(&metadata, started_at),
+                listened,
+            );
+        }
+        let report = if item_state.last_item.as_ref() == Some(&item)
+            && let Some(library) = item_state.library.as_ref()
+        {
+            library.implementation.track_played_through(&item).await;
+            Ok(())
+        } else {
+            report_item_played_through(node, &item).await
+        };
+        if let Err(error) = report {
+            log::warn!("Could not report library track completion: {error:#}");
+        }
     }
     // The occurrence of the item ended, so the next one starts and reports anew: Repeat One
     // and adjacent entries of the same track report the item again without a change of item,
@@ -2544,6 +2889,129 @@ async fn handle_played_event(
     // this occurrence still in flight after it cannot start again.
     item_state.track_started = false;
     item_state.now_playing_pending = true;
+}
+
+async fn resolve_history_target_library(
+    node: &NodeContext,
+    item: &PlayingItem,
+) -> Option<(crate::library_pool::LibraryHandle, MediaSourceKind, String)> {
+    match item {
+        PlayingItem::LibraryTrack { library_id, track } => {
+            let library = node.library_pool.acquire(*library_id).await.ok()?;
+            if library.descriptor.protocol.service().is_some() {
+                let track_key = canonical_track_key(
+                    MediaSourceKind::Service,
+                    &library_id.to_string(),
+                    Some(track),
+                );
+                let target = first_open_local_library(node).await?;
+                Some((target, MediaSourceKind::Service, track_key))
+            } else {
+                let track_key = canonical_track_key(MediaSourceKind::Local, track, None);
+                Some((library, MediaSourceKind::Local, track_key))
+            }
+        }
+        PlayingItem::IndependentFile(path) => {
+            let target = first_open_local_library(node).await?;
+            let track_key = canonical_track_key(MediaSourceKind::Independent, path, None);
+            Some((target, MediaSourceKind::Independent, track_key))
+        }
+        PlayingItem::Online(url, _) => {
+            let target = first_open_local_library(node).await?;
+            let track_key = canonical_track_key(MediaSourceKind::Online, url, None);
+            Some((target, MediaSourceKind::Online, track_key))
+        }
+        PlayingItem::Unknown => None,
+    }
+}
+
+async fn first_open_local_library(
+    node: &NodeContext,
+) -> Option<crate::library_pool::LibraryHandle> {
+    for id in node.library_pool.ui_library_ids().await {
+        if let Ok(lib) = node.library_pool.acquire(id).await
+            && lib.descriptor.protocol.service().is_none()
+        {
+            return Some(lib);
+        }
+    }
+    None
+}
+
+async fn handle_track_ended_event(
+    node: &NodeContext,
+    ended: TrackEndedEvent,
+    recording_policy: &Arc<AtomicU8>,
+) {
+    let policy = decode_recording_policy(recording_policy.load(Ordering::Acquire));
+    if policy == RecordingPolicy::Incognito {
+        return;
+    }
+
+    let Some((library, media_source_kind, track_key)) =
+        resolve_history_target_library(node, &ended.item).await
+    else {
+        return;
+    };
+
+    let metadata = item_metadata(node, &ended.item, false)
+        .await
+        .map(|(meta, _)| meta)
+        .unwrap_or_default();
+
+    let listened_ms = i64::try_from(ended.listened.as_millis()).unwrap_or(i64::MAX);
+    let track_duration_ms = if !ended.duration.is_zero() {
+        i64::try_from(ended.duration.as_millis()).unwrap_or(i64::MAX)
+    } else if metadata.duration.is_finite() && metadata.duration > 0.0 {
+        (metadata.duration * 1000.0).round() as i64
+    } else {
+        0
+    };
+
+    let ended_at = Utc::now();
+    let started_at = ended
+        .started_at
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(|| ended_at - chrono::Duration::milliseconds(listened_ms.max(0)));
+    // A session can cross a daylight saving transition. History buckets
+    // the play by its start, so the offset must describe the same instant.
+    let local_tz_offset_min = started_at.with_timezone(&Local).offset().local_minus_utc() / 60;
+
+    let origin = ended
+        .origin
+        .map(|o| HistoryPlaybackOrigin {
+            context: PlaySourceContext::from_str_lossy(&o.context),
+            entity_uuid: o.entity_uuid,
+        })
+        .unwrap_or_default();
+
+    let store = library.library_sync.record_store();
+    let device_id = store.author();
+    let input = RecordPlayInput {
+        event_uuid: None,
+        media_source_kind,
+        track_key,
+        content_hash: None,
+        device_id,
+        started_at,
+        ended_at,
+        local_tz_offset_min,
+        listened_ms,
+        track_duration_ms,
+        ended_naturally: ended.ended_naturally,
+        origin,
+        snap_title: metadata.title,
+        snap_artist: metadata.artist,
+        snap_album: metadata.album,
+        ext_json: None,
+        policy,
+    };
+
+    match record_playback_event(&library.main_db, &store, input).await {
+        Ok(Some(_)) => notify_history_changed(node, &library),
+        Ok(None) => {}
+        Err(error) => log::warn!("Could not record playback history event: {error:#}"),
+    }
 }
 
 /// A playback failure reaches the application log, and when no request answer already carried
@@ -2617,34 +3085,11 @@ async fn item_metadata(
     if matches!(item, PlayingItem::LibraryTrack { .. }) {
         return library_item_metadata(node, item, with_cover).await;
     }
-    let dispatcher = PlayingItemActionDispatcher::new();
-    let items = from_ref(item);
-    {
-        #[cfg(not(target_os = "android"))]
-        let fsio = FsIo::new();
-        #[cfg(target_os = "android")]
-        let fsio = FsIo::new(Path::new(".rune/.android-fs.db"), "")?;
-        let db = MainDbConnection::default();
-        let metadata = dispatcher
-            .get_metadata_summary(&fsio, &db, items)
-            .await?
-            .into_iter()
-            .next()
-            .context("File metadata unavailable")?;
-        let cover = if with_cover {
-            dispatcher
-                .bake_cover_art(&fsio, &"", &db, items)
-                .await?
-                .remove(item)
-        } else {
-            None
-        };
-        Ok((metadata, cover))
-    }
-}
-
-async fn record_played(node: &NodeContext, item: &PlayingItem) -> Result<()> {
-    record_library_item_played(node, item).await
+    #[cfg(not(target_os = "android"))]
+    let fsio = FsIo::new();
+    #[cfg(target_os = "android")]
+    let fsio = FsIo::new(Path::new(".rune/.android-fs.db"), "")?;
+    dispatched_item_metadata(item, with_cover, &fsio, "", &MainDbConnection::default()).await
 }
 
 async fn item_log(
@@ -2771,34 +3216,31 @@ async fn send_playlist(
     });
 }
 
-fn format_status(
+fn format_status_from_cache(
     status: &PlayerStatus,
-    metadata: &PlayingItemMetadataSummary,
-    cover_art_path: Option<String>,
-    lib_path: String,
-    item_request: Option<PlayingItemRef>,
+    cached: &CachedStatusFields,
     session_id: &str,
 ) -> PlaybackStatus {
     PlaybackStatus {
         session_id: session_id.to_string(),
         state: status.state.into(),
         progress_seconds: status.position.as_secs_f32(),
-        progress_percentage: if metadata.duration > 0.0 {
-            status.position.as_secs_f32() / metadata.duration as f32
+        progress_percentage: if cached.duration > 0.0 {
+            status.position.as_secs_f32() / cached.duration as f32
         } else {
             0.0
         },
-        artist: Some(metadata.artist.clone()),
-        album: Some(metadata.album.clone()),
-        title: Some(metadata.title.clone()),
-        duration: metadata.duration,
+        artist: cached.artist.clone(),
+        album: cached.album.clone(),
+        title: cached.title.clone(),
+        duration: cached.duration,
         index: status.index.map(|i| i as i32),
-        item: status.item.clone().map(|item| item.to_string()),
-        item_request,
+        item: cached.item.clone(),
+        item_request: cached.item_request.clone(),
         playback_mode: status.playback_mode.into(),
         ready: status.ready,
-        cover_art_path,
-        lib_path,
+        cover_art_path: cached.cover_art_path.clone(),
+        lib_path: cached.root.clone(),
     }
 }
 
@@ -3324,3 +3766,127 @@ mod now_playing_tests;
 
 #[cfg(test)]
 mod stream_tests;
+
+#[cfg(test)]
+mod status_dedup_tests {
+    use super::*;
+    use crate::RinfRustSignal;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingBroadcaster {
+        count: AtomicUsize,
+    }
+
+    impl Broadcaster for CountingBroadcaster {
+        fn broadcast(&self, _message: &dyn RinfRustSignal) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn sample_status(
+        state: crate::messages::PlaybackState,
+        progress_seconds: f32,
+    ) -> PlaybackStatus {
+        PlaybackStatus {
+            session_id: "session-1".into(),
+            state,
+            progress_seconds,
+            progress_percentage: progress_seconds / 100.0,
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            title: Some("Title".into()),
+            duration: 100.0,
+            index: Some(0),
+            item: Some("track-1".into()),
+            item_request: None,
+            playback_mode: crate::messages::PlaybackMode::Sequential,
+            ready: true,
+            cover_art_path: None,
+            lib_path: String::new(),
+        }
+    }
+
+    #[test]
+    fn duplicate_paused_playback_status_is_suppressed() {
+        let mut item_state = ItemEventState::default();
+        let broadcaster = CountingBroadcaster {
+            count: AtomicUsize::new(0),
+        };
+
+        assert!(emit_status_if_changed(
+            &mut item_state,
+            &broadcaster,
+            sample_status(crate::messages::PlaybackState::Paused, 12.0),
+        ));
+        assert!(!emit_status_if_changed(
+            &mut item_state,
+            &broadcaster,
+            sample_status(crate::messages::PlaybackState::Paused, 12.0),
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 1);
+
+        // Changing position (e.g. seek while paused) or state emits again.
+        assert!(emit_status_if_changed(
+            &mut item_state,
+            &broadcaster,
+            sample_status(crate::messages::PlaybackState::Paused, 24.0),
+        ));
+        assert!(emit_status_if_changed(
+            &mut item_state,
+            &broadcaster,
+            sample_status(crate::messages::PlaybackState::Playing, 24.0),
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn realtime_fft_watch_coalesces_pending_frames_to_latest() {
+        let (fft_watch_tx, mut fft_watch_rx) = watch::channel::<Option<Vec<f32>>>(None);
+        let _ = fft_watch_tx.send(Some(vec![0.1, 0.2]));
+        let _ = fft_watch_tx.send(Some(vec![0.3, 0.4]));
+        let _ = fft_watch_tx.send(Some(vec![0.9, 1.0]));
+
+        fft_watch_rx.changed().await.unwrap();
+        let latest = fft_watch_rx.borrow_and_update().clone().unwrap();
+        assert_eq!(latest, vec![0.9, 1.0]);
+        assert!(!fft_watch_rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn cached_status_fields_preserve_metadata_and_update_progress() {
+        let cached = CachedStatusFields {
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            title: Some("Title".into()),
+            duration: 200.0,
+            item: Some("item-1".into()),
+            item_request: None,
+            cover_art_path: Some("cover.png".into()),
+            root: "/music".into(),
+        };
+        let status = PlayerStatus {
+            item: Some(PlayingItem::IndependentFile("/music/song.flac".into())),
+            index: Some(0),
+            path: None,
+            position: Duration::from_secs(50),
+            state: PlaybackState::Playing,
+            playlist: Arc::from(Vec::new()),
+            unavailable: Arc::from(Vec::new()),
+            unavailable_reasons: Arc::default(),
+            playback_mode: PlaybackMode::Sequential,
+            ready: true,
+            volume: 1.0,
+            hosted_by: None,
+            host_shows_in_media_controls: false,
+            host_buffering: false,
+        };
+        let formatted = format_status_from_cache(&status, &cached, "sess-1");
+        assert_eq!(formatted.artist.as_deref(), Some("Artist"));
+        assert_eq!(formatted.album.as_deref(), Some("Album"));
+        assert_eq!(formatted.title.as_deref(), Some("Title"));
+        assert_eq!(formatted.cover_art_path.as_deref(), Some("cover.png"));
+        assert_eq!(formatted.lib_path, "/music");
+        assert!((formatted.progress_seconds - 50.0).abs() < 1e-5);
+        assert!((formatted.progress_percentage - 0.25).abs() < 1e-5);
+    }
+}

@@ -191,8 +191,9 @@ fn quantile_sorted_f64(sorted: &[f64], q: f64) -> f64 {
 // Temporal Summary Statistics & 187-D Feature Bank Assembly
 // ---------------------------------------------------------------------------
 
-/// Compute 7 temporal summary statistics `[mean, std, p10, p50, p90, iqr, delta]` in `f32`.
-pub fn summarize_curve(x: &[f64]) -> [f32; 7] {
+/// Compute 7 temporal summary statistics `[mean, std, p10, p50, p90, iqr, delta]` in `f32`,
+/// reusing `scratch` to avoid per-curve sort buffer allocations.
+pub fn summarize_curve_with_scratch(x: &[f64], scratch: &mut Vec<f64>) -> [f32; 7] {
     if x.is_empty() {
         return [0.0; 7];
     }
@@ -208,13 +209,14 @@ pub fn summarize_curve(x: &[f64]) -> [f32; 7] {
         / n;
     let std_v = var_v.sqrt();
 
-    let mut sorted = x.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let p10 = quantile_sorted_f64(&sorted, 0.10);
-    let p25 = quantile_sorted_f64(&sorted, 0.25);
-    let p50 = quantile_sorted_f64(&sorted, 0.50);
-    let p75 = quantile_sorted_f64(&sorted, 0.75);
-    let p90 = quantile_sorted_f64(&sorted, 0.90);
+    scratch.clear();
+    scratch.extend_from_slice(x);
+    scratch.sort_by(|a, b| a.total_cmp(b));
+    let p10 = quantile_sorted_f64(scratch, 0.10);
+    let p25 = quantile_sorted_f64(scratch, 0.25);
+    let p50 = quantile_sorted_f64(scratch, 0.50);
+    let p75 = quantile_sorted_f64(scratch, 0.75);
+    let p90 = quantile_sorted_f64(scratch, 0.90);
     let iqr = p75 - p25;
 
     let delta = if x.len() > 1 {
@@ -232,6 +234,12 @@ pub fn summarize_curve(x: &[f64]) -> [f32; 7] {
         iqr as f32,
         delta as f32,
     ]
+}
+
+/// Compute 7 temporal summary statistics `[mean, std, p10, p50, p90, iqr, delta]` in `f32`.
+pub fn summarize_curve(x: &[f64]) -> [f32; 7] {
+    let mut scratch = Vec::with_capacity(x.len());
+    summarize_curve_with_scratch(x, &mut scratch)
 }
 
 /// Borrowed `chart-analyzer` curves & tempo fields required to assemble the 187-D feature bank.
@@ -320,8 +328,9 @@ pub fn assemble_semantic_tone_187(
         chart.raw_high,
         chart.raw_harmonic,
     ];
+    let mut curve_scratch = Vec::new();
     for (idx, curve) in curves.iter().enumerate() {
-        let stats = summarize_curve(curve);
+        let stats = summarize_curve_with_scratch(curve, &mut curve_scratch);
         let start = 71 + idx * 7;
         out[start..start + 7].copy_from_slice(&stats);
     }
@@ -1444,6 +1453,22 @@ mod tests {
                 max_err < 1e-11,
                 "n={n}: Bluestein DFT diverged from naive DFT by {max_err:e}"
             );
+        }
+    }
+
+    #[test]
+    fn summarize_curve_with_scratch_matches_summarize_curve() {
+        let mut scratch = Vec::new();
+        let curves: [&[f64]; 4] = [
+            &[],
+            &[42.5],
+            &[3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0],
+            &[-12.5, -3.25, 0.0, 7.75, 2.5, -1.0, 100.0, 50.0, -25.0],
+        ];
+        for curve in curves {
+            let expected = summarize_curve(curve);
+            let actual = summarize_curve_with_scratch(curve, &mut scratch);
+            assert_eq!(actual, expected);
         }
     }
 }

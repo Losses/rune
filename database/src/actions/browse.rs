@@ -521,10 +521,17 @@ pub(super) async fn groups<T: FromQueryResult>(
     if groups.is_empty() {
         return Ok(Vec::new());
     }
+    let cte = CommonTableExpression::new()
+        .table_name(Alias::new("items"))
+        .query(browse_rows(kind))
+        .materialized(true)
+        .to_owned();
+    let with = WithClause::new().cte(cte).to_owned();
     let mut query = Query::select();
     query
+        .with_cte(with)
         .columns(["id", "name", "source_uuid", "group"].map(Alias::new))
-        .from_subquery(browse_rows(kind), "items")
+        .from(Alias::new("items"))
         .and_where(Expr::col(Alias::new("group")).is_in(groups.iter().map(String::as_str)))
         .order_by_expr(nocase(Expr::col(Alias::new("name"))), Order::Asc)
         .order_by(Alias::new("id"), Order::Asc);

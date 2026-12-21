@@ -51,14 +51,14 @@ fn with_lengths(lengths: &[(usize, u32)]) -> Vec<u8> {
 #[test]
 fn an_empty_signature_round_trips() {
     let original = Signature::new(16_000, 16_000, Default::default());
-    let decoded = Signature::decode(&original.encode()).unwrap();
+    let decoded = Signature::decode(&original.encode().unwrap()).unwrap();
     assert_same_signature(&decoded, &original);
 }
 
 #[test]
 fn nonempty_signatures_match_the_independent_fixture() {
     let original = reference_signature();
-    let encoded = original.encode();
+    let encoded = original.encode().unwrap();
     let decoded = Signature::decode(&encoded).unwrap();
     assert_same_signature(&decoded, &original);
 

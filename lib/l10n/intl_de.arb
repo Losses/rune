@@ -685,6 +685,8 @@
   "syncInterruptedTimeout": "Android hat die Hintergrundsynchronisierung beendet, weil das tägliche Daten-Synchronisierungslimit erreicht wurde. Holen Sie Rune in den Vordergrund, um das Limit zurückzusetzen.",
   "appleMusicSyncMixes": "Mixes mit Apple Music synchronisieren",
   "appleMusicSyncMixesDescription": "Bei der Synchronisierung fügt Rune Katalogtitel aus Ihren Mixes zu einer Wiedergabeliste namens „Rune Mixes“ in Apple Music hinzu.",
+  "appleMusicSyncConfirmDescription": "Rune gleicht Likes und Wiedergabelisten mit Ihrem Apple-Music-Konto in beide Richtungen ab, soweit Apple Music es zulässt. Sie können Rune währenddessen weiter verwenden.",
+  "appleMusicSyncStart": "Synchronisierung starten",
   "appleMusicSyncLocalOnlyLikes": "{count, plural, one{{count} Titel, den Sie in Rune mit „Gefällt mir“ markiert haben, ist in Apple Music mit „Gefällt mir nicht“ markiert. Die Markierung bleibt daher nur in Rune erhalten.} other{{count} Titel, die Sie in Rune mit „Gefällt mir“ markiert haben, sind in Apple Music mit „Gefällt mir nicht“ markiert. Die Markierungen bleiben daher nur in Rune erhalten.}}",
   "appleMusicSyncAccountChanged": "Sie sind bei einem anderen Apple Music-Account angemeldet als bei der letzten Synchronisierung. Rune hat beide Bibliotheken zusammengeführt und alle lokalen Elemente behalten.",
   "appleMusicSyncUnconfirmedTracks": "{count, plural, one{Rune hat {count} Titel an Apple Music gesendet, aber Apple Music zeigt ihn nicht an. Er bleibt daher nur in Rune erhalten.} other{Rune hat {count} Titel an Apple Music gesendet, aber Apple Music zeigt sie nicht an. Sie bleiben daher nur in Rune erhalten.}}",

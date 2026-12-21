@@ -276,9 +276,9 @@ async fn update_sync_settings_inner(
         }
     }
     let config_path = Path::new(&**node.config_path);
-    let mut saved = SyncSettings::load(config_path);
+    let mut saved = SyncSettings::load_async(config_path).await;
     change(&mut saved);
-    if let Err(save_error) = saved.save(config_path) {
+    if let Err(save_error) = saved.save_async(config_path).await {
         let restore = match manager {
             Some(manager) if started && manager.is_running() => manager.stop().await,
             Some(manager) if stopped && !manager.is_running() => {

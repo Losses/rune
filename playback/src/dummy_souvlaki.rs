@@ -14,14 +14,14 @@ pub struct MediaMetadata<'a> {
 }
 
 /// The status of media playback.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediaPlayback {
     Stopped,
     Paused { progress: Option<MediaPosition> },
     Playing { progress: Option<MediaPosition> },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaPosition(pub Duration);
 
 #[derive(Clone, Debug)]

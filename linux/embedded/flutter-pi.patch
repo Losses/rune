@@ -1,12 +1,33 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 734aba5..5d5b340 100644
+index 734aba5..27a7af7 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -147,6 +147,7 @@ add_library(
+@@ -147,6 +147,8 @@ add_library(
    src/window.c
    src/dummy_render_surface.c
    src/plugins/services.c
 +  src/plugins/desktop_stubs.c
++  src/plugins/rune_gl_texture.c
  )
  
  target_link_libraries(flutterpi_module PUBLIC
+diff --git a/src/texture_registry.c b/src/texture_registry.c
+index a2ab95b..57fe802 100644
+--- a/src/texture_registry.c
++++ b/src/texture_registry.c
+@@ -317,10 +317,12 @@ texture_gl_external_texture_frame_callback(struct texture *texture, size_t width
+             LOG_ERROR("Couldn't resolve texture frame.\n");
+             counted_texture_frame_unrefp(&frame);
+             counted_texture_frame_unrefp(&texture->next_frame);
++        } else {
++            if (frame->unresolved_frame.destroy != NULL) {
++                frame->unresolved_frame.destroy(frame->unresolved_frame.userdata);
++            }
++            frame->is_resolved = true;
+         }
+-
+-        frame->unresolved_frame.destroy(frame->unresolved_frame.userdata);
+-        frame->is_resolved = true;
+     }
+ 
+     texture_unlock(texture);

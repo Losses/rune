@@ -14,6 +14,7 @@ class BandScreenLyricsView extends StatefulWidget {
   final int currentTimeMilliseconds;
   final List<int> activeLines;
   final ValueListenable<double> interpolatedTime;
+  final WidgetBuilder? displayBuilder;
 
   const BandScreenLyricsView({
     super.key,
@@ -22,6 +23,7 @@ class BandScreenLyricsView extends StatefulWidget {
     required this.currentTimeMilliseconds,
     required this.activeLines,
     required this.interpolatedTime,
+    this.displayBuilder,
   });
 
   @override
@@ -31,6 +33,10 @@ class BandScreenLyricsView extends StatefulWidget {
 class LibraryHomeListState extends State<BandScreenLyricsView> {
   @override
   Widget build(BuildContext context) {
+    if (widget.displayBuilder != null) {
+      return widget.displayBuilder!(context);
+    }
+
     final r = Provider.of<ResponsiveProvider>(context);
     final isMini = r.smallerOrEqualTo(DeviceType.dock, false);
 

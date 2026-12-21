@@ -25,12 +25,51 @@ import '../../cover_wall/widgets/cover_wall_layout.dart';
 
 import 'lyric_display.dart';
 
+class LyricsLayoutDisplay extends StatelessWidget {
+  final PlayingItem? item;
+  final List<LyricContentLine> lyrics;
+  final int currentTimeMilliseconds;
+  final List<int> activeLines;
+  final ValueListenable<double> interpolatedTime;
+  final bool rotateForMini;
+
+  const LyricsLayoutDisplay({
+    super.key,
+    required this.item,
+    required this.lyrics,
+    required this.currentTimeMilliseconds,
+    required this.activeLines,
+    required this.interpolatedTime,
+    this.rotateForMini = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final display = LyricsDisplay(
+      key: ValueKey(item),
+      lyrics: lyrics,
+      currentTimeMilliseconds: currentTimeMilliseconds,
+      activeLines: activeLines,
+      interpolatedTime: interpolatedTime,
+    );
+
+    if (!rotateForMini) return display;
+
+    final r = Provider.of<ResponsiveProvider>(context);
+    final isMini = r.smallerOrEqualTo(DeviceType.dock, false);
+    if (!isMini) return display;
+
+    return RotatedBox(quarterTurns: 1, child: display);
+  }
+}
+
 class LyricsLayout extends StatefulWidget {
   final PlayingItem? item;
   final List<LyricContentLine> lyrics;
   final int currentTimeMilliseconds;
   final List<int> activeLines;
   final ValueListenable<double> interpolatedTime;
+  final WidgetBuilder? displayBuilder;
   const LyricsLayout({
     super.key,
     required this.item,
@@ -38,6 +77,7 @@ class LyricsLayout extends StatefulWidget {
     required this.currentTimeMilliseconds,
     required this.activeLines,
     required this.interpolatedTime,
+    this.displayBuilder,
   });
 
   @override
@@ -135,13 +175,16 @@ class LyricsLayoutState extends State<LyricsLayout> {
                   left: isMini,
                   bottom: false,
                   child: PageContentFrame(
-                    child: LyricsDisplay(
-                      key: ValueKey(widget.item),
-                      lyrics: widget.lyrics,
-                      currentTimeMilliseconds: widget.currentTimeMilliseconds,
-                      activeLines: widget.activeLines,
-                      interpolatedTime: widget.interpolatedTime,
-                    ),
+                    child:
+                        widget.displayBuilder?.call(context) ??
+                        LyricsDisplay(
+                          key: ValueKey(widget.item),
+                          lyrics: widget.lyrics,
+                          currentTimeMilliseconds:
+                              widget.currentTimeMilliseconds,
+                          activeLines: widget.activeLines,
+                          interpolatedTime: widget.interpolatedTime,
+                        ),
                   ),
                 ),
               ),

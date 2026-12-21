@@ -277,6 +277,18 @@ float emojiFoot(float z, float pixel, float size) {
 }
 
 vec4 emojiTexelFiltered(vec2 q, float k, float foot) {
+#if defined(RV_T0) || defined(RV_T1)
+  // Hardware mipmap 1-tap lookup (uEmoji mip chain is capped at level 3 = 32x32
+  // per cell). Half-texel inset at ceil(lod) prevents any cross-cell bleeding.
+  float lod = clamp(log2(max(foot * 128.0, 1.0)), 0.0, 3.0);
+  float inset = max(0.002, exp2(ceil(lod)) / 512.0);
+  vec2 uv = q * 0.5 + 0.5;
+  uv.y = 1.0 - uv.y;
+  uv = clamp(uv, vec2(inset), vec2(1.0 - inset));
+  float kf = floor(k + 0.5);
+  vec2 cell = vec2(mod(kf, 8.0), floor(kf / 8.0));
+  return textureLod(uEmoji, (cell + uv) / 8.0, lod);
+#else
   // One emojiTexel call site serves both paths: the narrow path takes only the
   // zero offset (equal to emojiTexel(q, k)) and the wide path the four rotated
   // taps. The taps are summed pairwise, (a+b)+(c+d), to keep the result
@@ -302,6 +314,7 @@ vec4 emojiTexelFiltered(vec2 q, float k, float foot) {
     }
   }
   return wide ? (lo + hi) * 0.25 : lo;
+#endif
 }
 
 bool insideEmoji(vec2 q, float k, float foot) {
@@ -327,6 +340,27 @@ vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality, float foot) {
   float last = t0;
   float hitT = t0;
   bool found = false;
+#if defined(RV_T0)
+  for (int s = 1; s <= 2; s++) {
+    float t = mix(t0, t1, float(s) * 0.5);
+    if (insideEmoji(ro.xy + rd.xy * t, k, foot * 0.5)) {
+      hitT = t;
+      found = true;
+      break;
+    }
+    last = t;
+  }
+#elif defined(RV_T1)
+  for (int s = 1; s <= 3; s++) {
+    float t = mix(t0, t1, float(s) * (1.0 / 3.0));
+    if (insideEmoji(ro.xy + rd.xy * t, k, foot * 0.5)) {
+      hitT = t;
+      found = true;
+      break;
+    }
+    last = t;
+  }
+#else
   int steps = 2 + int(floor(4.0 * quality + 0.5));
   float invSteps = 1.0 / float(steps);
   for (int s = 1; s <= 6; s++) {
@@ -339,9 +373,14 @@ vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality, float foot) {
     }
     last = t;
   }
+#endif
   if (found) {
+#if defined(RV_T0)
+    float th = hitT;
+#else
     float mid = 0.5 * (last + hitT);
     float th = insideEmoji(ro.xy + rd.xy * mid, k, foot * 0.5) ? mid : hitT;
+#endif
     vec2 q = ro.xy + rd.xy * th;
     float e = max(0.02, foot * 0.5);
     // The four gradient taps share one emojiTexelFiltered call site, so it is
@@ -413,7 +452,11 @@ vec3 backdrop(vec3 d, float pixel, float focal) {
   float b2 = b * b;
 
   float radius = 4.5;
+#ifdef RV_T0
+  for (int wi = 0; wi < 2; wi++) {
+#else
   for (int wi = 0; wi < 3; wi++) {
+#endif
     float w = float(wi);
     float lines = 40.0 + 40.0 * w;
     float t = (-b + sqrt(max(b2 - a * (oo - radius * radius), 0.0))) * invA;
@@ -462,13 +505,16 @@ vec3 backdrop(vec3 d, float pixel, float focal) {
   float radiusHaze = 13.0;
   float th = (-b + sqrt(max(b2 - a * (oo - radiusHaze * radiusHaze), 0.0))) * invA;
   vec3 ph = o + d * th;
+#ifdef RV_T0
+  float nh = rvLiteFbm(vec2(ph.x * 0.07 + ph.z * 0.015, ph.y * 0.07 - ph.z * 0.01), 2);
+#else
   float nh = rvLiteFbm(vec2(ph.x * 0.07 + ph.z * 0.015, ph.y * 0.07 - ph.z * 0.01), 3);
+#endif
   c += stCol(10) * smoothstep(0.1, 0.5, nh) * 0.22 * pClouds * exp(-th * 0.012);
   return c;
 }
 
-vec3 sparkle(int i, vec2 at) {
-  vec4 sc = stScr(i);
+vec3 sparkle(int i, vec2 at, vec4 sc) {
   vec2 q = (at - sc.xy) / max(sc.z, 1e-4);
   float rays = exp(-abs(q.y) * 30.0) * max(1.0 - abs(q.x), 0.0) + exp(-abs(q.x) * 30.0) * max(1.0 - abs(q.y), 0.0);
   float core = exp(-dot(q, q) * 40.0);
@@ -477,9 +523,7 @@ vec3 sparkle(int i, vec2 at) {
   return stCol(11) * (rays * 1.2 + core * 3.0) * twinkle * fade * 0.9;
 }
 
-vec3 drawLight(int i, vec2 at) {
-  vec4 sc = stScr(i);
-  float focal = max(uHead[0].w, 0.1);
+vec3 drawLight(int i, vec2 at, vec4 sc, float focal) {
   float d = length(at - sc.xy) / max(sc.z, 1e-4);
   float trueGlow = focal * stPos(i).w / max(sc.w, 1e-4);
   float area = min(1.0, trueGlow * trueGlow / max(sc.z * sc.z, 1e-8));
@@ -527,36 +571,42 @@ void main() {
   int ty = int(clamp(floor(uvInit.y * 9.0), 0.0, 8.0));
   vec2 meta = stTileMeta(ty * 16 + tx);
   float csrOff = meta.x;
-  int count = int(clamp(floor(meta.y + 0.5), 0.0, 32.0));
+  int packedCounts = int(floor(meta.y + 0.5));
+  int fxCount = clamp(packedCounts / 64, 0, 32);
+  int solidCount = clamp(packedCounts - fxCount * 64, 0, 32);
 
   vec4 best = vec4(1e9, 0.0, 0.0, 0.0);
   int who = 0;
   for (int j = 0; j < 32; j++) {
-    if (j >= count) break;
+    if (j >= solidCount) break;
     int i = stTileItem(csrOff, j);
     vec4 sc = stScr(i);
     vec2 off = pxP - sc.xy;
     if (dot(off, off) > sc.z * sc.z) {
       continue;
     }
-    float scW = sc.w;
-    vec4 rx = stRx(i);
-    float kind = floor(rx.w / 10.0);
-    if (kind == SPARK || kind == LIGHT) {
+    vec4 pos = stPos(i);
+    vec3 rel = uHead[1].xyz - pos.xyz;
+    float projT = -dot(rel, d);
+    float bound = pos.w * 1.5;
+    if (projT - bound >= best.x || projT + bound < 0.0) {
       continue;
     }
-    vec4 pos = stPos(i);
+    if (dot(rel, rel) - projT * projT > bound * bound) {
+      continue;
+    }
+    vec4 rx = stRx(i);
+    float kind = floor(rx.w / 10.0);
     vec4 ry = stRy(i);
     vec4 rz = stRz(i);
     float invW = 1.0 / max(pos.w, 1e-4);
-    vec3 rel = uHead[1].xyz - pos.xyz;
     vec3 ro = vec3(dot(rel, rx.xyz), dot(rel, ry.xyz), dot(rel, rz.xyz)) * invW;
     vec3 rd = vec3(dot(d, rx.xyz), dot(d, ry.xyz), dot(d, rz.xyz)) * invW;
     vec4 h;
     if (kind == BADGE) {
       h = badgeHit(ro, rd, rx.w - BADGE * 10.0);
     } else if (kind == EMOJI) {
-      h = emojiHit(ro, rd, rz.w, rvReadCore(24.0), emojiFoot(scW, pixel, pos.w));
+      h = emojiHit(ro, rd, rz.w, rvReadCore(24.0), emojiFoot(sc.w, pixel, pos.w));
     } else {
       h = flakeHit(ro, rd);
     }
@@ -566,46 +616,50 @@ void main() {
     }
   }
 
-  vec3 bg = backdrop(d, pixel, focal);
-  vec3 rest = bg;
+  vec3 rest = vec3(0.0);
   vec3 emojiCol = vec3(0.0);
+  float bgWeight = 1.0;
   if (best.x < 1e8) {
-    int i = who;
-    vec4 rx = stRx(i);
+    vec4 rx = stRx(who);
     float kind = floor(rx.w / 10.0);
-    vec4 pos = stPos(i);
-    vec4 ry = stRy(i);
-    vec4 rz = stRz(i);
+    vec4 pos = stPos(who);
+    vec4 ry = stRy(who);
+    vec4 rz = stRz(who);
     float invW = 1.0 / max(pos.w, 1e-4);
     vec3 rel = uHead[1].xyz + d * best.x - pos.xyz;
     vec3 q = vec3(dot(rel, rx.xyz), dot(rel, ry.xyz), dot(rel, rz.xyz)) * invW;
     float far = smoothstep(55.0, 95.0, best.x);
     if (kind == EMOJI) {
-      vec4 e = shadeEmoji(rx, ry, rz, d, best.yzw, q, emojiFoot(stScr(i).w, pixel, pos.w));
+      vec4 e = shadeEmoji(rx, ry, rz, d, best.yzw, q, emojiFoot(stScr(who).w, pixel, pos.w));
       float k = e.a * (1.0 - far);
       emojiCol = e.rgb * k;
-      rest = bg * (1.0 - k);
+      bgWeight = 1.0 - k;
     } else {
-      vec3 c = (kind == BADGE) ? shadeBadge(rx, ry, rz, pos.w, d, best.x, best.yzw, q, pixel) : shadeFlake(rx, ry, rz, d, best.yzw);
-      rest = mix(c, bg, far);
+      vec3 c = (kind == BADGE)
+        ? shadeBadge(rx, ry, rz, pos.w, d, best.x, best.yzw, q, pixel)
+        : shadeFlake(rx, ry, rz, d, best.yzw);
+      rest = c * (1.0 - far);
+      bgWeight = far;
     }
+  }
+  if (bgWeight > 0.0) {
+    rest += backdrop(d, pixel, focal) * bgWeight;
   }
 
   float depth = best.x * dot(d, uHead[2].xyz);
+  float fxOff = csrOff + float(solidCount);
   for (int j = 0; j < 32; j++) {
-    if (j >= count) break;
-    int i = stTileItem(csrOff, j);
-    float what = floor(stRx(i).w / 10.0);
-    if (what == SPARK || what == LIGHT) {
-      vec4 sc = stScr(i);
-      if (sc.w < depth) {
-        vec2 off = pxP - sc.xy;
-        if (dot(off, off) < sc.z * sc.z) {
-          if (what == LIGHT) {
-            rest += drawLight(i, pxP);
-          } else {
-            rest += sparkle(i, pxP);
-          }
+    if (j >= fxCount) break;
+    int i = stTileItem(fxOff, j);
+    vec4 sc = stScr(i);
+    if (sc.w < depth) {
+      vec2 off = pxP - sc.xy;
+      if (dot(off, off) < sc.z * sc.z) {
+        float what = floor(stRx(i).w / 10.0);
+        if (what == LIGHT) {
+          rest += drawLight(i, pxP, sc, focal);
+        } else {
+          rest += sparkle(i, pxP, sc);
         }
       }
     }

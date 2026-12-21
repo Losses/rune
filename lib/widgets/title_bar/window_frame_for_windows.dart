@@ -17,6 +17,7 @@ import '../visualizer/lab/lab_mode_builder.dart';
 
 import 'window_icon_button.dart';
 import 'drag_move_window_area.dart';
+import 'title_bar_metrics.dart';
 
 class WindowFrameForWindows extends StatefulWidget {
   final Widget child;
@@ -33,7 +34,8 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
     return Consumer<LinuxCustomWindowControlsProvider>(
       builder: (context, linuxControlsProvider, child) {
         // Show custom frame for Windows or Linux with custom controls enabled
-        final shouldShowCustomFrame = Platform.isWindows ||
+        final shouldShowCustomFrame =
+            Platform.isWindows ||
             (Platform.isLinux && linuxControlsProvider.enabled);
 
         if (!shouldShowCustomFrame) {
@@ -56,7 +58,7 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
                 DeviceType.dock,
                 DeviceType.belt,
                 DeviceType.zune,
-                DeviceType.tv
+                DeviceType.tv,
               ],
               builder: (context, activeBreakpoint) {
                 if (activeBreakpoint == DeviceType.band ||
@@ -65,13 +67,11 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
                 }
 
                 final titleRow = SizedBox(
-                  height: 30,
+                  height: windowsTitleBarHeight,
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.end,
                     children: [
-                      Expanded(
-                        child: DragMoveWindowArea(),
-                      ),
+                      Expanded(child: DragMoveWindowArea()),
                       if (fullScreen.isFullScreen)
                         WindowIconButton(
                           onPressed: () {
@@ -82,10 +82,7 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
                             }
                           },
                           child: Center(
-                            child: Icon(
-                              FluentIcons.search,
-                              size: 12,
-                            ),
+                            child: Icon(FluentIcons.search, size: 12),
                           ),
                         ),
                       if (fullScreen.isFullScreen)
@@ -94,10 +91,7 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
                             fullScreen.setFullScreen(false);
                           },
                           child: Center(
-                            child: Icon(
-                              FluentIcons.full_screen,
-                              size: 12,
-                            ),
+                            child: Icon(FluentIcons.full_screen, size: 12),
                           ),
                         ),
                       if (!fullScreen.isFullScreen)
@@ -113,10 +107,7 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
                                   }
                                 },
                                 child: Center(
-                                  child: Icon(
-                                    FluentIcons.search,
-                                    size: 12,
-                                  ),
+                                  child: Icon(FluentIcons.search, size: 12),
                                 ),
                               ),
                       if (!fullScreen.isFullScreen)
@@ -185,7 +176,10 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
                 return LabModeBuilder(
                   builder: (context, value, on, child) => IgnorePointer(
                     ignoring: on,
-                    child: Opacity(opacity: 1 - value, child: child),
+                    child: FadeTransition(
+                      opacity: AlwaysStoppedAnimation(1 - value),
+                      child: child,
+                    ),
                   ),
                   child: titleRow,
                 );

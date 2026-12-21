@@ -34,6 +34,16 @@ bool lookup_int(FlValue* map, const char* key, int64_t* out) {
   return true;
 }
 
+uint32_t clamp_dim_i64(int64_t value) {
+  if (value < 2) {
+    return 2u;
+  }
+  if (value > 8192) {
+    return 8192u;
+  }
+  return static_cast<uint32_t>(value);
+}
+
 }  // namespace
 
 struct _RuneGlTexturePlugin {
@@ -60,8 +70,7 @@ static FlMethodResponse* handle_create(RuneGlTexturePlugin* self,
 
   g_autoptr(GError) error = nullptr;
   RuneGlTexture* texture = rune_gl_texture_new(
-      static_cast<uint32_t>(w > 2 ? w : 2),
-      static_cast<uint32_t>(h > 2 ? h : 2), shader_dir, asset_dir, cache_dir,
+      clamp_dim_i64(w), clamp_dim_i64(h), shader_dir, asset_dir, cache_dir,
       scene_id, &error);
   if (texture == nullptr) {
     return FL_METHOD_RESPONSE(fl_method_error_response_new(
@@ -104,8 +113,7 @@ static FlMethodResponse* handle_resize(RuneGlTexturePlugin* self,
         "NOT_FOUND", "Unknown textureId", nullptr));
   }
 
-  rune_gl_texture_resize(texture, static_cast<uint32_t>(w > 2 ? w : 2),
-                         static_cast<uint32_t>(h > 2 ? h : 2));
+  rune_gl_texture_resize(texture, clamp_dim_i64(w), clamp_dim_i64(h));
   return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
 }
 
@@ -133,6 +141,87 @@ static FlMethodResponse* handle_set_scene(RuneGlTexturePlugin* self,
   }
 
   return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+}
+
+static FlValue* make_warmup_progress_value(const RuneGlWarmupProgress& p,
+                                           gboolean active) {
+  FlValue* map = fl_value_new_map();
+  fl_value_set_string_take(map, "active", fl_value_new_bool(active != FALSE));
+  fl_value_set_string_take(map, "completedSteps",
+                           fl_value_new_int(p.completed_steps));
+  fl_value_set_string_take(map, "totalSteps", fl_value_new_int(p.total_steps));
+  fl_value_set_string_take(map, "progress", fl_value_new_float(p.progress));
+  fl_value_set_string_take(map, "etaSeconds",
+                           fl_value_new_float(p.eta_seconds));
+  fl_value_set_string_take(map, "currentSceneId",
+                           fl_value_new_int(p.current_scene_id));
+  fl_value_set_string_take(map, "isComplete",
+                           fl_value_new_bool(p.is_complete != 0));
+  return map;
+}
+
+static FlMethodResponse* handle_start_warmup(RuneGlTexturePlugin* self,
+                                             FlValue* args) {
+  int64_t texture_id = -1;
+  int64_t tier = 2;
+  if (!lookup_int(args, "textureId", &texture_id)) {
+    return FL_METHOD_RESPONSE(fl_method_error_response_new(
+        "INVALID_ARGS", "startWarmup requires textureId", nullptr));
+  }
+  lookup_int(args, "tier", &tier);
+  if (tier < 0 || tier > 3) {
+    return FL_METHOD_RESPONSE(fl_method_error_response_new(
+        "INVALID_ARGS", "startWarmup tier must be in 0..=3", nullptr));
+  }
+
+  auto* texture = static_cast<RuneGlTexture*>(
+      g_hash_table_lookup(self->textures, &texture_id));
+  if (texture == nullptr) {
+    return FL_METHOD_RESPONSE(fl_method_error_response_new(
+        "NOT_FOUND", "Unknown textureId", nullptr));
+  }
+
+  RuneGlWarmupProgress progress{};
+  gboolean active = FALSE;
+  g_autoptr(GError) error = nullptr;
+  if (!rune_gl_texture_start_warmup(texture, static_cast<uint32_t>(tier),
+                                    &progress, &active, &error)) {
+    return FL_METHOD_RESPONSE(fl_method_error_response_new(
+        "WARMUP_FAILED",
+        error != nullptr ? error->message : "Failed to start warmup", nullptr));
+  }
+
+  if (active) {
+    fl_texture_registrar_mark_texture_frame_available(self->texture_registrar,
+                                                      FL_TEXTURE(texture));
+  }
+
+  g_autoptr(FlValue) result = make_warmup_progress_value(progress, active);
+  return FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+}
+
+static FlMethodResponse* handle_get_warmup_progress(RuneGlTexturePlugin* self,
+                                                    FlValue* args) {
+  int64_t texture_id = -1;
+  if (!lookup_int(args, "textureId", &texture_id)) {
+    return FL_METHOD_RESPONSE(fl_method_error_response_new(
+        "INVALID_ARGS", "getWarmupProgress requires textureId", nullptr));
+  }
+
+  auto* texture = static_cast<RuneGlTexture*>(
+      g_hash_table_lookup(self->textures, &texture_id));
+  if (texture == nullptr) {
+    return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+  }
+
+  RuneGlWarmupProgress progress{};
+  gboolean active = FALSE;
+  if (!rune_gl_texture_get_warmup_progress(texture, &progress, &active)) {
+    return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+  }
+
+  g_autoptr(FlValue) result = make_warmup_progress_value(progress, active);
+  return FL_METHOD_RESPONSE(fl_method_success_response_new(result));
 }
 
 static FlMethodResponse* handle_mark_frame_available(RuneGlTexturePlugin* self,
@@ -277,6 +366,10 @@ static void method_call_cb(FlMethodChannel* /*channel*/,
     response = handle_set_scene(self, args);
   } else if (strcmp(method, "markFrameAvailable") == 0) {
     response = handle_mark_frame_available(self, args);
+  } else if (strcmp(method, "startWarmup") == 0) {
+    response = handle_start_warmup(self, args);
+  } else if (strcmp(method, "getWarmupProgress") == 0) {
+    response = handle_get_warmup_progress(self, args);
   } else if (strcmp(method, "dispose") == 0) {
     response = handle_dispose(self, args);
   } else {

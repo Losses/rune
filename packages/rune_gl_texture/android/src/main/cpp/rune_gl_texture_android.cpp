@@ -25,12 +25,24 @@ namespace {
 constexpr const char* kLogTag = "RuneGlTextureAndroid";
 constexpr uint32_t kSurfaceFlagFlipY = 1u;
 
+struct WarmupProgress {
+  uint32_t completed_steps = 0;
+  uint32_t total_steps = 0;
+  float progress = 0.0f;
+  float eta_seconds = -1.0f;
+  int32_t current_scene_id = -1;
+  uint8_t is_complete = 0;
+};
+
 using GetProcAddrFn = const void* (*)(const char*);
 using RuneGlCreateFn = void* (*)(const char*, const char*, const char*);
 using RuneGlDestroyFn = void (*)(void*, GetProcAddrFn);
 using RuneGlSetSceneFn = int32_t (*)(void*, const char*);
 using RuneGlRenderToSurfaceFn =
     int32_t (*)(void*, uint32_t, uint32_t, uint32_t, GetProcAddrFn);
+using RuneGlWarmupBeginFn = int32_t (*)(void*, uint32_t, WarmupProgress*);
+using RuneGlWarmupStepFn = int32_t (*)(void*, GetProcAddrFn, WarmupProgress*);
+using RuneGlWarmupGetProgressFn = int32_t (*)(const void*, WarmupProgress*);
 
 struct HubSymbols {
   void* handle = nullptr;
@@ -38,6 +50,9 @@ struct HubSymbols {
   RuneGlDestroyFn destroy = nullptr;
   RuneGlSetSceneFn set_scene = nullptr;
   RuneGlRenderToSurfaceFn render_to_surface = nullptr;
+  RuneGlWarmupBeginFn warmup_begin = nullptr;
+  RuneGlWarmupStepFn warmup_step = nullptr;
+  RuneGlWarmupGetProgressFn warmup_get_progress = nullptr;
 };
 
 struct CreateOptions {
@@ -56,7 +71,7 @@ uint32_t ClampDimension(int32_t value) {
   if (value > 8192) {
     return 8192u;
   }
-  return static_cast<uint32_t>(value);
+  return static_cast<uint32_t>(value) & ~1u;
 }
 
 std::string JStringToStdString(JNIEnv* env, jstring jstr) {
@@ -210,6 +225,64 @@ class RuneGlTextureAndroid {
     cv_.notify_one();
   }
 
+  bool StartWarmup(uint32_t tier,
+                   WarmupProgress* out_progress,
+                   bool* out_active) {
+    if (tier > 3u) {
+      return false;
+    }
+    WarmupProgress snapshot{};
+    bool active = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_) {
+        return false;
+      }
+      if (hub_.warmup_begin == nullptr || hub_.warmup_step == nullptr) {
+        warmup_active_ = false;
+        warmup_begin_pending_ = false;
+        warmup_has_progress_ = true;
+        warmup_progress_ = WarmupProgress{0, 0, 1.0f, 0.0f, -1, 1};
+        snapshot = warmup_progress_;
+        active = false;
+      } else {
+        pending_warmup_tier_ = tier;
+        warmup_begin_pending_ = true;
+        warmup_active_ = true;
+        warmup_has_progress_ = true;
+        warmup_progress_ =
+            WarmupProgress{0, tier == 0 ? 9u : 11u, 0.0f, -1.0f, -1, 0};
+        frame_requested_ = true;
+        snapshot = warmup_progress_;
+        active = true;
+      }
+    }
+    if (active) {
+      cv_.notify_one();
+    }
+    if (out_progress != nullptr) {
+      *out_progress = snapshot;
+    }
+    if (out_active != nullptr) {
+      *out_active = active;
+    }
+    return true;
+  }
+
+  bool GetWarmupProgress(WarmupProgress* out_progress, bool* out_active) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!warmup_has_progress_) {
+      return false;
+    }
+    if (out_progress != nullptr) {
+      *out_progress = warmup_progress_;
+    }
+    if (out_active != nullptr) {
+      *out_active = warmup_active_;
+    }
+    return true;
+  }
+
   void Dispose() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -257,6 +330,12 @@ class RuneGlTextureAndroid {
       dlclose(handle);
       return false;
     }
+    syms.warmup_begin = reinterpret_cast<RuneGlWarmupBeginFn>(
+        dlsym(handle, "rune_gl_warmup_begin"));
+    syms.warmup_step = reinterpret_cast<RuneGlWarmupStepFn>(
+        dlsym(handle, "rune_gl_warmup_step"));
+    syms.warmup_get_progress = reinterpret_cast<RuneGlWarmupGetProgressFn>(
+        dlsym(handle, "rune_gl_warmup_get_progress"));
     hub_ = syms;
     return true;
   }
@@ -512,6 +591,9 @@ class RuneGlTextureAndroid {
       std::string scene_to_set;
       bool apply_scene = false;
       bool should_render = false;
+      bool run_warmup_begin = false;
+      uint32_t warmup_tier = 2;
+      bool run_warmup_step = false;
       uint32_t target_w = 2;
       uint32_t target_h = 2;
 
@@ -519,7 +601,8 @@ class RuneGlTextureAndroid {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [this]() {
           return stopping_ || pending_surface_op_ != SurfaceOp::kNone ||
-                 has_pending_scene_ || frame_requested_;
+                 has_pending_scene_ || warmup_begin_pending_ ||
+                 warmup_active_ || frame_requested_;
         });
 
         if (stopping_) {
@@ -541,6 +624,10 @@ class RuneGlTextureAndroid {
           apply_scene = true;
         }
 
+        run_warmup_begin = warmup_begin_pending_;
+        warmup_tier = pending_warmup_tier_;
+        warmup_begin_pending_ = false;
+        run_warmup_step = warmup_active_;
         should_render = frame_requested_;
         frame_requested_ = false;
         target_w = desired_width_;
@@ -577,6 +664,51 @@ class RuneGlTextureAndroid {
         }
       }
 
+      if (run_warmup_step && rust_renderer_ != nullptr) {
+        if (pbuffer_surface_ != EGL_NO_SURFACE &&
+            eglMakeCurrent(egl_display_, pbuffer_surface_, pbuffer_surface_,
+                           egl_context_) == EGL_TRUE) {
+          WarmupProgress progress{};
+          if (run_warmup_begin && hub_.warmup_begin != nullptr) {
+            hub_.warmup_begin(rust_renderer_, warmup_tier, &progress);
+          }
+          if (hub_.warmup_step != nullptr) {
+            const int32_t step_rc =
+                hub_.warmup_step(rust_renderer_, &ResolveGlProcAddr, &progress);
+            if (step_rc != 0) {
+              progress.is_complete = 1;
+              progress.progress = 1.0f;
+              progress.eta_seconds = 0.0f;
+              progress.current_scene_id = -1;
+            }
+          } else {
+            progress.is_complete = 1;
+            progress.progress = 1.0f;
+            progress.eta_seconds = 0.0f;
+            progress.current_scene_id = -1;
+          }
+          const bool done = progress.is_complete != 0;
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            warmup_progress_ = progress;
+            warmup_has_progress_ = true;
+            if (done && !warmup_begin_pending_) {
+              warmup_active_ = false;
+            }
+          }
+          if (!done) {
+            continue;
+          }
+        } else {
+          std::lock_guard<std::mutex> lock(mutex_);
+          warmup_progress_ = WarmupProgress{0, 0, 1.0f, 0.0f, -1, 1};
+          warmup_has_progress_ = true;
+          if (!warmup_begin_pending_) {
+            warmup_active_ = false;
+          }
+        }
+      }
+
       if (!should_render || window_surface_ == EGL_NO_SURFACE ||
           active_window_ == nullptr || rust_renderer_ == nullptr) {
         continue;
@@ -594,9 +726,20 @@ class RuneGlTextureAndroid {
       const int32_t rc = hub_.render_to_surface(
           rust_renderer_, target_w, target_h, kSurfaceFlagFlipY,
           &ResolveGlProcAddr);
-      if (rc != 0) {
-        __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                            "rune_gl_render_to_surface failed with %d", rc);
+      if (rc == 0) {
+        // T0 AB-frame Phase A completed offscreen render and flushed; skip
+        // eglSwapBuffers until Phase B presents on the next VSync.
+        continue;
+      }
+      if (rc != 1) {
+        ++render_error_log_count_;
+        if (render_error_log_count_ <= 5 ||
+            render_error_log_count_ % 60 == 0) {
+          __android_log_print(
+              ANDROID_LOG_WARN, kLogTag,
+              "rune_gl_render_to_surface failed with %d (count=%u)", rc,
+              render_error_log_count_);
+        }
         continue;
       }
 
@@ -648,6 +791,12 @@ class RuneGlTextureAndroid {
   bool frame_requested_ = false;
   bool has_pending_scene_ = false;
   std::string pending_scene_id_;
+  bool warmup_begin_pending_ = false;
+  uint32_t pending_warmup_tier_ = 2;
+  bool warmup_active_ = false;
+  uint32_t render_error_log_count_ = 0;
+  bool warmup_has_progress_ = false;
+  WarmupProgress warmup_progress_{};
 };
 
 jlong NativeCreate(JNIEnv* env, jobject /*thiz*/, jobject surface, jint width,
@@ -730,6 +879,54 @@ void NativeRequestFrame(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
   instance->RequestFrame();
 }
 
+jdoubleArray EncodeWarmupProgressArray(JNIEnv* env,
+                                       const WarmupProgress& p,
+                                       bool active) {
+  jdoubleArray arr = env->NewDoubleArray(7);
+  if (arr == nullptr) {
+    return nullptr;
+  }
+  const jdouble values[7] = {
+      active ? 1.0 : 0.0,
+      static_cast<jdouble>(p.completed_steps),
+      static_cast<jdouble>(p.total_steps),
+      static_cast<jdouble>(p.progress),
+      static_cast<jdouble>(p.eta_seconds),
+      static_cast<jdouble>(p.current_scene_id),
+      p.is_complete != 0 ? 1.0 : 0.0,
+  };
+  env->SetDoubleArrayRegion(arr, 0, 7, values);
+  return arr;
+}
+
+jdoubleArray NativeStartWarmup(JNIEnv* env, jobject /*thiz*/, jlong handle,
+                               jint tier) {
+  if (handle == 0 || tier < 0 || tier > 3) {
+    return nullptr;
+  }
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  WarmupProgress progress{};
+  bool active = false;
+  if (!instance->StartWarmup(static_cast<uint32_t>(tier), &progress, &active)) {
+    return nullptr;
+  }
+  return EncodeWarmupProgressArray(env, progress, active);
+}
+
+jdoubleArray NativeGetWarmupProgress(JNIEnv* env, jobject /*thiz*/,
+                                     jlong handle) {
+  if (handle == 0) {
+    return nullptr;
+  }
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  WarmupProgress progress{};
+  bool active = false;
+  if (!instance->GetWarmupProgress(&progress, &active)) {
+    return nullptr;
+  }
+  return EncodeWarmupProgressArray(env, progress, active);
+}
+
 void NativeDispose(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
   if (handle == 0) {
     return;
@@ -752,6 +949,10 @@ const JNINativeMethod kNativeMethods[] = {
      reinterpret_cast<void*>(&NativeSetScene)},
     {"nativeRequestFrame", "(J)V",
      reinterpret_cast<void*>(&NativeRequestFrame)},
+    {"nativeStartWarmup", "(JI)[D",
+     reinterpret_cast<void*>(&NativeStartWarmup)},
+    {"nativeGetWarmupProgress", "(J)[D",
+     reinterpret_cast<void*>(&NativeGetWarmupProgress)},
     {"nativeDispose", "(J)V", reinterpret_cast<void*>(&NativeDispose)},
 };
 

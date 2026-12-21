@@ -1,6 +1,5 @@
-//! A real-time beat tracker, so that scenes can move with the music's tempo instead of only its
-//! loudness: the tempo, a beat clock that runs ahead of the detected onsets, and onsets per
-//! drum-like band.
+//! A real-time onset tracker, so that scenes can move with the music's drums and loudness: the
+//! onsets of three drum-like bands and the loudness of the last second against the song so far.
 //!
 //! The method is the textbook one (Müller, *Fundamentals of Music Processing*, ch. 6):
 //!
@@ -8,20 +7,15 @@
 //!    bin from two hops before, against the louder of its neighbours then (SuperFlux, Böck and
 //!    Widmer 2013), summed over three bands: kick (30 to 160 Hz), snare and the rest (160 Hz to
 //!    4 kHz) and hats (5 to 16 kHz). Each band is divided by its own running average, so a quiet
-//!    track and a loud one look alike, and the square root of their sum is the onset strength.
-//! 2. **Tempo.** Every quarter second, the autocorrelation of the last 8 s of onset strength,
-//!    with each lag scored together with its multiples and its half (a beat repeats over the
-//!    bar and is divided in two, a syncopated accent every three eighths is neither), weighted
-//!    by a prior around 150 bpm against octave errors (Ellis 2007). The prior sits above the usual
-//!    120 so that between a tempo and its double fitting about as well, the faster one wins:
-//!    better too fast than too slow. A different tempo has to win
-//!    for a second before it replaces the current one, which otherwise follows small changes
-//!    smoothly.
-//! 3. **Beat clock.** A phase that advances by one per beat period, pulled towards the phase the
-//!    recent onsets agree on (a comb over the last eight beats, Davies and Plumbley 2007) like a
-//!    phase-locked loop: the rate changes, the phase never jumps back, and the clock keeps
-//!    running through breaks. Because it is a clock, its beats can be shown when they happen
-//!    instead of after the onset has been heard and detected.
+//!    track and a loud one look alike.
+//! 2. **Energy.** The K-weighted power of the last second against the loudness integrated since the song began.
+//! 3. **Loudness gate.** The K-weighted momentary loudness (400 ms blocks every 100 ms, EBU Tech
+//!    3341) of the song so far in a histogram of 0.1 LU bins (libebur128's), for the absolute gate
+//!    of BS.1770-5 (-70 LUFS) and the 10th percentile of what is above the relative gate (`audible`).
+//!
+//! There is no tempo and no beat clock here. Production takes the beat only from the song's chart
+//! ([`crate::chart::trusted_rhythm`]: without a chart the tempo, beat and confidence are 0), so a
+//! tempo tracker would compute values that are always thrown away.
 //!
 //! Everything is driven by the samples pushed, not the wall clock, so it pauses with the music
 //! and runs the same in tests.
@@ -29,93 +23,49 @@
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
+use chart_analyzer::loudness::{
+    FLOOR_LUFS, KWeighting, LRA_LOW_PERCENTILE, LRA_RELATIVE_GATE_LU, LUFS_OFFSET, MOMENTARY_S,
+    SHORT_TERM_S, lufs, silent_power,
+};
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
 /// What the tracker knows at the last sample pushed.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rhythm {
-    /// Beats per minute, 0 until a tempo is found.
+    /// Beats per minute, 0 until a tempo is found. The tracker does not set it (0): the scenes' value
+    /// is the chart's, put there by [`crate::chart::trusted_rhythm`].
     pub bpm: f64,
-    /// Beats since the tracker started: whole beats counted, the fraction is the phase (0 on the
-    /// beat). It only ever grows.
+    /// Beats since the song started: whole beats counted, the fraction is the phase (0 on the
+    /// beat). It only ever grows. Not set by the tracker (0); the chart's, as `bpm`.
     pub beat: f64,
-    /// How sure the tracker is of tempo and phase, 0 to 1. Low in silence, rubato, ambient music.
+    /// How sure the beat is, 0 to 1. Not set by the tracker (0); the chart's, as `bpm`.
     pub confidence: f64,
     /// Onsets of the three bands, 0 to 1: 1 on a hit as strong as the strongest of the last few
     /// seconds, decaying within about 0.1 s.
     pub kick: f64,
     pub snare: f64,
     pub hat: f64,
-    /// Loudness of the last second against the last 20 seconds: about 1, more in a chorus or a
+    /// Loudness of the last second against the song so far (integrated): about 1, more in a chorus or a
     /// drop, less in a break. 0 in silence.
     pub energy: f64,
+    /// How much is heard, 0 to 1: the momentary loudness against the song's 10th percentile above
+    /// its gate; the absolute gate alone (1 over it, 0 under) until 3 s are above it.
+    pub audible: f64,
 }
 
-/// Onset strengths per second.
-const HOPS_PER_SECOND: f64 = 100.0;
+/// Onset strengths per second: the chart analyzer's frame rate (`chart_analyzer::front::FPS`), so that
+/// a lag, a time constant or a window counted in hops is the same length of time here and there.
+const HOPS_PER_SECOND: f64 = chart_analyzer::front::FPS;
 /// The window of the spectrum, in seconds (rounded up to a power of two in samples).
 const WINDOW_SECONDS: f64 = 0.02;
-/// SuperFlux compares with the spectrum this many hops before.
+/// SuperFlux compares with the spectrum this many hops before: the analyzer's `raw_low` lag.
 const FLUX_LAG: usize = 2;
 /// Band edges in Hz.
 const BANDS: [(f64, f64); 3] = [(30.0, 160.0), (160.0, 4_000.0), (5_000.0, 16_000.0)];
-/// `ln(1 + COMPRESSION * amplitude)`.
+/// `ln(1 + COMPRESSION * amplitude)`: the analyzer's `compression`.
 const COMPRESSION: f32 = 1_000.0;
-/// Average flux per bin below which a band counts as silent rather than very soft.
-const FLUX_FLOOR: f32 = 0.02;
 /// Time constant of a band's running average flux, in seconds.
 const FLUX_AVERAGE_SECONDS: f64 = 3.0;
-
-/// Onset strength kept, in seconds.
-const HISTORY_SECONDS: f64 = 10.0;
-/// Onset strength the tempo is found from, in seconds.
-const TEMPO_WINDOW_SECONDS: f64 = 8.0;
-/// The least onset strength before a first tempo, in seconds.
-const TEMPO_MIN_SECONDS: f64 = 2.5;
-/// How often the tempo is estimated, in hops.
-const TEMPO_EVERY: u32 = 25;
-const MIN_BPM: f64 = 50.0;
-const MAX_BPM: f64 = 220.0;
-/// Centre and width (in octaves) of the tempo prior; above 120 so that the faster of two
-/// readings that fit about as well wins.
-const PRIOR_BPM: f64 = 150.0;
-const PRIOR_OCTAVES: f64 = 1.0;
-/// The multiples of a lag that make its score, with their weights. Tuned on songs mixed from
-/// Apple Loops of known tempo: with these, 2% of the estimates on songs with drums were neither
-/// the tempo nor its double or half, against 19% for the lag alone with decreasing multiples.
-const MULTIPLES: [(f64, f64); 5] = [(0.5, 0.5), (1.0, 1.0), (2.0, 1.0), (3.0, 1.0), (4.0, 1.0)];
-/// Tempi within this ratio are the same tempo.
-const SAME_TEMPO: f64 = 0.04;
-/// A rival tempo replaces the current one when the current one scores below this share of it ...
-const KEEP_SHARE: f64 = 0.8;
-/// ... in this many estimates in a row.
-const RIVAL_ESTIMATES: u32 = 4;
-/// How far each estimate moves a tempo that stays the same.
-const TEMPO_FOLLOW: f64 = 0.3;
-
-/// Beats the comb that finds the phase looks back over, and the weight of each older one.
-const COMB_BEATS: usize = 8;
-const COMB_DECAY: f64 = 0.85;
-/// Phase-locked loop: share of the phase error corrected per beat (proportional) and added to
-/// the rate per beat (integral), and the most the rate may differ from the tempo.
-const LOCK_GAIN: f64 = 0.6;
-const RATE_GAIN: f64 = 0.05;
-const MAX_RATE_CHANGE: f64 = 0.3;
-const MAX_RATE_DRIFT: f64 = 0.05;
-/// Seconds over which the integral part forgets.
-const DRIFT_LEAK_SECONDS: f64 = 8.0;
-/// A locked clock follows the best phase within this many beats of its own ...
-const PHASE_REACH: f64 = 0.2;
-/// ... until a phase elsewhere scores this much better for this long.
-const RIVAL_PHASE: f64 = 1.3;
-const RIVAL_PHASE_SECONDS: f64 = 1.5;
-/// Time constant of the confidence, in seconds.
-const CONFIDENCE_SECONDS: f64 = 0.7;
-/// Below this confidence the tracker is unsure: an unlocked clock does not lock (it would jump
-/// to a new phase every hop in free time) and runs on at the tempo.
-const UNSURE: f64 = 0.15;
-/// Seconds of low confidence after which the next lock may move the phase at once.
-const UNLOCK_SECONDS: f64 = 2.0;
 
 /// Decay of the band onsets handed out, in seconds, and of their peak, which scales them.
 const ONSET_DECAY_SECONDS: f64 = 0.06;
@@ -123,15 +73,206 @@ const PEAK_DECAY_SECONDS: f64 = 5.0;
 /// The least peak, in units of the band's average flux: steady music does not make every
 /// small change a full hit.
 const MIN_PEAK: f32 = 3.0;
-/// Time constants of the loudness averages, in seconds, and the power below which it is silent.
-const ENERGY_SHORT_SECONDS: f64 = 1.0;
-const ENERGY_LONG_SECONDS: f64 = 20.0;
-const SILENT_POWER: f64 = 1e-7;
+/// The short loudness average is the S time weighting of the chart's gate, one number in both
+/// crates (seconds); the long one is the integrated loudness since the song began: the blocks over
+/// the relative gate, this many LU under the mean of the blocks over the absolute gate (BS.1770).
+const ENERGY_SHORT_SECONDS: f64 = chart_analyzer::loudness::S_WEIGHTING_S;
+const INTEGRATED_GATE_LU: f64 = -10.0;
+/// The momentary blocks overlap by this share (BS.1770-5): one starts every
+/// `(1 - BLOCK_OVERLAP) * MOMENTARY_S` seconds, 100 ms.
+const BLOCK_OVERLAP: f64 = 0.75;
+/// The histogram of the momentary loudness has this many bins of [`BIN_LU`] LU from -70 LUFS: the
+/// one of libebur128 (`ebur128.c`: `histogram_energy_boundaries`, 1000 bins at i / 10 - 70 + 0.691).
+const BINS: usize = 1000;
+const BIN_LU: f64 = 0.1;
+
+/// The power at the lower edge of each bin of the histogram, made once.
+fn bin_energies() -> &'static [f64] {
+    static TABLE: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..BINS)
+            .map(|i| 10f64.powf((FLOOR_LUFS + i as f64 * BIN_LU - LUFS_OFFSET) / 10.0))
+            .collect()
+    })
+}
+
+/// The momentary loudness of what has been played so far, kept in a histogram: every update is
+/// O(1) per block and a read is a walk over the bins.
+#[derive(Clone)]
+struct LiveLoudness {
+    filter: KWeighting,
+    /// The mean squares of the hops of the last momentary block, a ring.
+    ring: Vec<f64>,
+    ring_pos: usize,
+    ring_sum: f64,
+    filled: usize,
+    /// Hops between two blocks.
+    step: usize,
+    since_block: usize,
+    /// The K-weighted squares of the hop so far.
+    hop_sum: f64,
+    /// The momentary power now, and the blocks above the absolute gate: how many, their power
+    /// sum and the histogram of their loudness.
+    momentary: f64,
+    blocks: u64,
+    power_sum: f64,
+    histogram: Vec<u32>,
+    /// The lowest and the highest bin with a block in it (`BINS` and 0 before the first).
+    min_bin: usize,
+    max_bin: usize,
+    /// The loudness of the relative gate and the 10th percentile above it (LUFS) as of the last block.
+    gate: f64,
+    p10: f64,
+    /// The integrated power since the song began (see [`INTEGRATED_GATE_LU`]); 0 before a block.
+    integrated: f64,
+    /// The power under which a block is under the absolute gate.
+    silent: f64,
+}
+
+impl LiveLoudness {
+    fn new(sample_rate: u32, hops_per_second: f64) -> Self {
+        let block = (MOMENTARY_S * hops_per_second).round().max(1.0) as usize;
+        let step = ((1.0 - BLOCK_OVERLAP) * MOMENTARY_S * hops_per_second)
+            .round()
+            .max(1.0) as usize;
+        Self {
+            filter: KWeighting::new(f64::from(sample_rate)),
+            ring: vec![0.0; block],
+            ring_pos: 0,
+            ring_sum: 0.0,
+            filled: 0,
+            step,
+            since_block: 0,
+            hop_sum: 0.0,
+            momentary: 0.0,
+            blocks: 0,
+            power_sum: 0.0,
+            histogram: vec![0; BINS],
+            min_bin: BINS,
+            max_bin: 0,
+            gate: FLOOR_LUFS,
+            p10: FLOOR_LUFS,
+            integrated: 0.0,
+            silent: silent_power(),
+        }
+    }
+
+    /// Samples of the hop being filled.
+    fn push(&mut self, x: &[f32]) {
+        self.hop_sum = self.filter.add_squares(x, self.hop_sum);
+    }
+
+    /// A hop of `samples` samples is over: its mean square goes into the momentary block, and
+    /// the block makes a histogram entry every [`BLOCK_OVERLAP`]-th step. Returns the K-weighted
+    /// mean square of the hop.
+    fn hop(&mut self, samples: usize) -> f64 {
+        let power = self.hop_sum / samples as f64;
+        self.hop_sum = 0.0;
+        self.ring_sum += power - self.ring[self.ring_pos];
+        self.ring[self.ring_pos] = power;
+        self.ring_pos = (self.ring_pos + 1) % self.ring.len();
+        self.filled = (self.filled + 1).min(self.ring.len());
+        // The sum is kept by adding and taking away; it must not drift under 0.
+        self.momentary = (self.ring_sum / self.filled as f64).max(0.0);
+        self.since_block += 1;
+        if self.since_block >= self.step {
+            self.since_block = 0;
+            self.block();
+        }
+        power
+    }
+
+    fn block(&mut self) {
+        if self.momentary < self.silent {
+            return;
+        }
+        let bin = (((lufs(self.momentary) - FLOOR_LUFS) / BIN_LU) as usize).min(BINS - 1);
+        self.histogram[bin] += 1;
+        self.min_bin = self.min_bin.min(bin);
+        self.max_bin = self.max_bin.max(bin);
+        self.blocks += 1;
+        self.power_sum += self.momentary;
+        // The relative gate and the 10th percentile above it.
+        let mean = lufs(self.power_sum / self.blocks as f64);
+        self.gate = (mean + LRA_RELATIVE_GATE_LU).max(FLOOR_LUFS);
+        let from = (((self.gate - FLOOR_LUFS) / BIN_LU) as usize).min(BINS - 1);
+        let (lo, hi) = (from.max(self.min_bin), self.max_bin);
+        let kept: u64 = self.histogram[lo..=hi.max(lo)]
+            .iter()
+            .map(|&c| u64::from(c))
+            .sum();
+        let want = (LRA_LOW_PERCENTILE / 100.0 * kept as f64).ceil().max(1.0) as u64;
+        let mut seen = 0;
+        self.p10 = FLOOR_LUFS + BINS as f64 * BIN_LU;
+        for (i, &c) in self.histogram.iter().enumerate().take(hi + 1).skip(lo) {
+            seen += u64::from(c);
+            if seen >= want {
+                self.p10 = FLOOR_LUFS + (i as f64 + 0.5) * BIN_LU;
+                break;
+            }
+        }
+        self.integrated = self.integrate();
+    }
+
+    /// The integrated power: the mean of the blocks over the relative gate, each at the energy of its
+    /// bin's lower edge; until [`SHORT_TERM_S`] of blocks are
+    /// over the absolute gate, the mean of those blocks alone.
+    fn integrate(&self) -> f64 {
+        let mean = self.power_sum / self.blocks as f64;
+        if (self.blocks as f64) * (1.0 - BLOCK_OVERLAP) * MOMENTARY_S < SHORT_TERM_S {
+            return mean;
+        }
+        let relative = lufs(mean) + INTEGRATED_GATE_LU;
+        let from = (((relative - FLOOR_LUFS) / BIN_LU) as usize).min(BINS - 1);
+        let (mut sum, mut n) = (0.0, 0u64);
+        let energies = bin_energies();
+        let lo = from.max(self.min_bin);
+        for (&c, &energy) in self
+            .histogram
+            .iter()
+            .zip(energies)
+            .take(self.max_bin + 1)
+            .skip(lo)
+        {
+            if c > 0 {
+                sum += f64::from(c) * energy;
+                n += u64::from(c);
+            }
+        }
+        if n > 0 { sum / n as f64 } else { mean }
+    }
+
+    /// Whether the momentary loudness is under the absolute gate of BS.1770-5 (-70 LUFS).
+    fn gated(&self) -> bool {
+        self.momentary < self.silent
+    }
+
+    /// How much is heard: 0 under the absolute gate; from there up to the 10th percentile of the
+    /// loudness above the relative gate, 0 to 1 (the loudness of `loud01` made on a chart's
+    /// frames); until [`SHORT_TERM_S`] of blocks are above the gate, 1 over it.
+    fn audible(&self) -> f64 {
+        if self.gated() {
+            return 0.0;
+        }
+        let ready = self.blocks as f64 * (1.0 - BLOCK_OVERLAP) * MOMENTARY_S >= SHORT_TERM_S;
+        if !ready || self.p10 <= self.gate {
+            return 1.0;
+        }
+        ((lufs(self.momentary) - self.gate) / (self.p10 - self.gate)).clamp(0.0, 1.0)
+    }
+}
 
 pub struct BeatTracker {
     sample_rate: u32,
+    /// Samples per hop, as a fraction (`sample_rate / HOPS_PER_SECOND`): the hops are cut where the
+    /// running sum of it crosses a sample.
+    hop_exact: f64,
+    /// The running sum of `hop_exact` up to the end of the hop being filled, and its rounding.
+    edge_exact: f64,
+    edge_samples: usize,
+    /// The samples of the hop being filled.
     hop: usize,
-    /// Hops per second (`sample_rate / hop`).
+    /// Hops per second (`HOPS_PER_SECOND`).
     rate: f64,
 
     // Spectrum
@@ -140,9 +281,10 @@ pub struct BeatTracker {
     /// The last `window.len()` mono samples, oldest first at `ring_pos`.
     ring: Vec<f32>,
     ring_pos: usize,
-    /// Samples since the last hop, and their power.
+    /// Samples since the last hop.
     pending: usize,
-    pending_power: f64,
+    /// The mono samples of the run being pushed (kept to not allocate per push).
+    mono: Vec<f32>,
     frame: Vec<f32>,
     spectrum: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
@@ -158,41 +300,20 @@ pub struct BeatTracker {
     recent: [[f32; 8]; 3],
     peak: [f32; 3],
     onset: [f64; 3],
-    /// Onset strength, the newest at `odf_pos`.
-    odf: Vec<f32>,
-    odf_pos: usize,
-    odf_len: usize,
-
-    // Tempo
-    /// Hops per beat, 0 while there is no tempo.
-    period: f64,
-    tempo_confidence: f64,
-    rival: Option<(f64, u32)>,
-    since_tempo: u32,
-    acf: Vec<f64>,
-
-    // Beat clock
-    beat: f64,
-    /// The integral part of the loop: the rate against the tempo.
-    drift: f64,
-    /// Beats per hop at the last hop.
-    beat_rate: f64,
-    locked: bool,
-    unsure_hops: u32,
-    rival_hops: u32,
-    /// The comb's score per phase, see [`BeatTracker::score_phases`].
-    comb: Vec<f64>,
-    confidence: f64,
 
     // Loudness
     power_short: f64,
-    power_long: f64,
+    loud: LiveLoudness,
+    /// The power under which the K-weighted power is silent (BS.1770-5's -70 LUFS).
+    silent: f64,
 }
 
 impl BeatTracker {
     pub fn new(sample_rate: u32) -> Self {
         let sample_rate = sample_rate.max(8_000);
-        let hop = (f64::from(sample_rate) / HOPS_PER_SECOND).round() as usize;
+        let hop_exact = f64::from(sample_rate) / HOPS_PER_SECOND;
+        let edge_exact = hop_exact;
+        let edge_samples = edge_exact.round() as usize;
         let size = ((f64::from(sample_rate) * WINDOW_SECONDS) as usize).next_power_of_two();
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(size);
         let window = (0..size)
@@ -208,11 +329,13 @@ impl BeatTracker {
             let hi = ((hi / bin_hz).round() as usize).clamp(lo + 1, nyquist_bin + 1);
             (lo, hi)
         });
-        let rate = f64::from(sample_rate) / hop as f64;
-        let odf_len = (HISTORY_SECONDS * rate) as usize;
+        let rate = HOPS_PER_SECOND;
         Self {
             sample_rate,
-            hop,
+            hop_exact,
+            edge_exact,
+            edge_samples,
+            hop: edge_samples,
             rate,
             spectrum: fft.make_output_vec(),
             scratch: fft.make_scratch_vec(),
@@ -221,7 +344,7 @@ impl BeatTracker {
             ring: vec![0.0; size],
             ring_pos: 0,
             pending: 0,
-            pending_power: 0.0,
+            mono: Vec::new(),
             spectra: vec![vec![0.0; nyquist_bin + 1]; FLUX_LAG + 1],
             spectra_pos: 0,
             window,
@@ -231,24 +354,9 @@ impl BeatTracker {
             recent: [[0.0; 8]; 3],
             peak: [MIN_PEAK; 3],
             onset: [0.0; 3],
-            odf: vec![0.0; odf_len],
-            odf_pos: 0,
-            odf_len: 0,
-            period: 0.0,
-            tempo_confidence: 0.0,
-            rival: None,
-            since_tempo: 0,
-            acf: Vec::new(),
-            beat: 0.0,
-            drift: 1.0,
-            beat_rate: 0.0,
-            locked: false,
-            unsure_hops: 0,
-            rival_hops: 0,
-            comb: Vec::new(),
-            confidence: 0.0,
             power_short: 0.0,
-            power_long: 0.0,
+            loud: LiveLoudness::new(sample_rate, rate),
+            silent: silent_power(),
         }
     }
 
@@ -259,67 +367,81 @@ impl BeatTracker {
     /// Feed interleaved samples.
     pub fn push(&mut self, interleaved: &[f32], channels: usize) {
         let channels = channels.max(1);
-        for frame in interleaved.chunks_exact(channels) {
-            let mono = frame.iter().sum::<f32>() / channels as f32;
-            self.ring[self.ring_pos] = mono;
-            self.ring_pos = (self.ring_pos + 1) % self.ring.len();
-            self.pending += 1;
-            self.pending_power += f64::from(mono * mono);
+        let mut frames = interleaved.chunks_exact(channels);
+        let mut mono = std::mem::take(&mut self.mono);
+        loop {
+            // Up to the end of the hop: the filter takes the run in one call.
+            mono.clear();
+            for frame in frames.by_ref().take(self.hop - self.pending) {
+                let m = frame.iter().sum::<f32>() / channels as f32;
+                self.ring[self.ring_pos] = m;
+                self.ring_pos = (self.ring_pos + 1) % self.ring.len();
+                mono.push(m);
+            }
+            if mono.is_empty() {
+                break;
+            }
+            self.pending += mono.len();
+            self.loud.push(&mono);
             if self.pending == self.hop {
                 self.step();
             }
         }
+        self.mono = mono;
     }
 
-    /// The rhythm at the last sample pushed.
+    /// The rhythm at the last sample pushed: the onsets and the energy; `bpm`, `beat` and
+    /// `confidence` are 0 (see the head of the file).
     pub fn rhythm(&self) -> Rhythm {
-        let beat = self.beat + self.beat_rate * self.pending as f64 / self.hop as f64;
-        let energy = if self.power_long > SILENT_POWER {
-            (self.power_short / self.power_long).sqrt().min(4.0)
+        // `10^((L_S - L_I) / 20)`: the short loudness against the integrated one (the offsets of
+        // both cancel). Before the first block the song has no integrated loudness yet: 1 if it
+        // is heard at all.
+        let energy = if self.loud.integrated > 0.0 {
+            (self.power_short / self.loud.integrated).sqrt().min(4.0)
+        } else if self.power_short > self.silent {
+            1.0
         } else {
             0.0
         };
         Rhythm {
-            // The clock's own correction makes up for the tempo's coarse lags.
-            bpm: if self.period > 0.0 {
-                60.0 * self.rate * self.drift / self.period
-            } else {
-                0.0
-            },
-            beat,
-            confidence: self.confidence,
             kick: self.onset[0],
             snare: self.onset[1],
             hat: self.onset[2],
             energy,
+            audible: self.loud.audible(),
+            ..Rhythm::default()
         }
     }
 
-    /// One hop: spectrum, onsets, and every so often the tempo; then the clock.
+    /// One hop: spectrum, onsets, loudness.
     fn step(&mut self) {
-        let power = self.pending_power / self.pending as f64;
+        let power = self.loud.hop(self.pending);
         self.pending = 0;
-        self.pending_power = 0.0;
+        self.edge_exact += self.hop_exact;
+        let edge = self.edge_exact.round() as usize;
+        self.hop = (edge - self.edge_samples).max(1);
+        self.edge_samples = edge;
         self.hops += 1;
-        let short = 1.0 / (ENERGY_SHORT_SECONDS * self.rate);
-        let long = 1.0 / (ENERGY_LONG_SECONDS * self.rate);
+        // The exact discrete step of an exponential average of time constant tau over a hop of
+        // `1 / rate` seconds: `1 - exp(-dt / tau)`.
+        let short = 1.0 - (-1.0 / (ENERGY_SHORT_SECONDS * self.rate)).exp();
         self.power_short += (power - self.power_short) * short;
-        self.power_long = if self.power_long == 0.0 {
-            power
-        } else {
-            self.power_long + (power - self.power_long) * long
-        };
 
         let flux = self.flux();
         // The plain mean of everything so far until there is enough for the running average.
         let average = (1.0 / (FLUX_AVERAGE_SECONDS * self.rate)).max(1.0 / self.hops as f64) as f32;
         let onset_decay = (-1.0 / (ONSET_DECAY_SECONDS * self.rate)).exp();
         let peak_decay = (-1.0 / (PEAK_DECAY_SECONDS * self.rate)).exp() as f32;
-        let mut strength = 0.0;
         for (b, flux) in flux.into_iter().enumerate() {
             self.flux_average[b] += (flux - self.flux_average[b]) * average;
-            let relative = flux / self.flux_average[b].max(FLUX_FLOOR);
-            strength += relative;
+            // Under the absolute gate there is no onset to find; over it the flux is read against
+            // the band's own average, whatever that is (it is never 0 for long: the average
+            // starts at the first flux).
+            let relative = if self.loud.gated() {
+                0.0
+            } else {
+                flux / self.flux_average[b].max(f32::MIN_POSITIVE)
+            };
             // A hit stands out from the band's last few hops.
             let recent = &mut self.recent[b];
             let local = recent.iter().sum::<f32>() / recent.len() as f32;
@@ -333,16 +455,6 @@ impl BeatTracker {
             let level = f64::from((hit / self.peak[b]).min(1.0));
             self.onset[b] = (self.onset[b] * onset_decay).max(level);
         }
-        self.odf_pos = (self.odf_pos + 1) % self.odf.len();
-        self.odf[self.odf_pos] = strength.sqrt();
-        self.odf_len = (self.odf_len + 1).min(self.odf.len());
-
-        self.since_tempo += 1;
-        if self.since_tempo >= TEMPO_EVERY {
-            self.since_tempo = 0;
-            self.estimate_tempo();
-        }
-        self.advance_clock(power);
     }
 
     /// SuperFlux of each band: the average positive change per bin.
@@ -383,237 +495,14 @@ impl BeatTracker {
         })
     }
 
-    /// Onset strength `hops` before the newest, interpolated.
-    fn odf_at(&self, hops: f64) -> f64 {
-        if hops < 0.0 || hops > (self.odf_len - 1) as f64 {
-            return 0.0;
-        }
-        let i = hops.floor() as usize;
-        let t = hops - i as f64;
-        let n = self.odf.len();
-        let at = |k: usize| f64::from(self.odf[(self.odf_pos + n - k.min(self.odf_len - 1)) % n]);
-        at(i) * (1.0 - t) + at(i + 1) * t
-    }
-
-    fn estimate_tempo(&mut self) {
-        if (self.odf_len as f64) < TEMPO_MIN_SECONDS * self.rate {
-            return;
-        }
-        let window = self
-            .odf_len
-            .min((TEMPO_WINDOW_SECONDS * self.rate) as usize);
-        let n = self.odf.len();
-        let mut x: Vec<f64> = (0..window)
-            .map(|k| f64::from(self.odf[(self.odf_pos + n - k) % n]))
-            .collect();
-        let mean = x.iter().sum::<f64>() / window as f64;
-        x.iter_mut().for_each(|v| *v -= mean);
-        let max_lag = window - window / 4;
-        self.acf.clear();
-        self.acf.extend((0..max_lag).map(|lag| {
-            let sum: f64 = x[..window - lag]
-                .iter()
-                .zip(&x[lag..])
-                .map(|(a, b)| a * b)
-                .sum();
-            sum / (window - lag) as f64
-        }));
-        if self.acf[0] <= 1e-9 {
-            self.tempo_confidence = 0.0;
-            return;
-        }
-
-        let shortest = 60.0 * self.rate / MAX_BPM;
-        let longest = 60.0 * self.rate / MIN_BPM;
-        let mut best = (0.0, f64::MIN);
-        let mut lag = shortest;
-        while lag <= longest {
-            let score = self.tempo_score(lag);
-            if score > best.1 {
-                best = (lag, score);
-            }
-            lag += 0.25;
-        }
-        let (best_lag, best_score) = best;
-        if best_score <= 0.0 {
-            self.tempo_confidence = 0.0;
-            return;
-        }
-        let peak = self.acf_at(best_lag) / self.acf[0];
-        self.tempo_confidence = ((peak - 0.05) / 0.25).clamp(0.0, 1.0);
-
-        if self.period == 0.0 || !self.locked && self.confidence < 0.2 {
-            self.set_period(best_lag);
-            return;
-        }
-        let same = |a: f64, b: f64| (a / b - 1.0).abs() < SAME_TEMPO;
-        // The current tempo, refined around where it is.
-        let mut current = (self.period, f64::MIN);
-        let mut lag = self.period * (1.0 - SAME_TEMPO);
-        while lag <= self.period * (1.0 + SAME_TEMPO) {
-            let score = self.tempo_score(lag);
-            if score > current.1 {
-                current = (lag, score);
-            }
-            lag += 0.1;
-        }
-        if same(best_lag, self.period) || current.1 >= KEEP_SHARE * best_score {
-            self.rival = None;
-            self.period += (current.0 - self.period) * TEMPO_FOLLOW;
-            return;
-        }
-        let count = match self.rival {
-            Some((lag, count)) if same(lag, best_lag) => count + 1,
-            _ => 1,
-        };
-        if count >= RIVAL_ESTIMATES {
-            self.set_period(best_lag);
-        } else {
-            self.rival = Some((best_lag, count));
-        }
-    }
-
-    /// A tempo of a new kind: the clock may move to its phase at once.
-    fn set_period(&mut self, lag: f64) {
-        self.period = lag;
-        self.rival = None;
-        self.drift = 1.0;
-        self.locked = false;
-    }
-
-    /// The autocorrelation of a lag and its multiples, weighted by the prior.
-    fn tempo_score(&self, lag: f64) -> f64 {
-        let mut score = 0.0;
-        for (multiple, weight) in MULTIPLES {
-            let at = lag * multiple;
-            if at >= (self.acf.len() - 1) as f64 {
-                continue;
-            }
-            // Multiples blur with the quantised lag: take the best within a hop or so.
-            let spread = (multiple - 1.0).max(0.0) * 0.5;
-            let value = [-spread, 0.0, spread]
-                .iter()
-                .map(|d| self.acf_at(at + d))
-                .fold(f64::MIN, f64::max);
-            score += weight * value;
-        }
-        let bpm = 60.0 * self.rate / lag;
-        let octaves = (bpm / PRIOR_BPM).log2() / PRIOR_OCTAVES;
-        score * (-0.5 * octaves * octaves).exp()
-    }
-
-    fn acf_at(&self, lag: f64) -> f64 {
-        let i = (lag.floor() as usize).min(self.acf.len() - 2);
-        let t = (lag - i as f64).clamp(0.0, 1.0);
-        self.acf[i] * (1.0 - t) + self.acf[i + 1] * t
-    }
-
-    /// The comb's score for each offset of the beat grid (hops since the last beat in the onset
-    /// strength), into `self.comb`; how clearly the best one stands out, 0 to 1.
-    fn score_phases(&mut self) -> f64 {
-        let period = self.period;
-        let beats = COMB_BEATS.min(((self.odf_len as f64) / period) as usize);
-        self.comb.clear();
-        if beats < 2 {
-            return 0.0;
-        }
-        for i in 0..period.ceil() as usize {
-            let mut score = 0.0;
-            let mut weight = 1.0;
-            for k in 0..beats {
-                score += weight * self.odf_at(i as f64 + k as f64 * period);
-                weight *= COMB_DECAY;
-            }
-            self.comb.push(score);
-        }
-        let best = self.comb.iter().copied().fold(f64::MIN, f64::max);
-        let mean = self.comb.iter().sum::<f64>() / self.comb.len() as f64;
-        let clarity = if best > 1e-9 {
-            (best - mean) / best
-        } else {
-            0.0
-        };
-        ((clarity - 0.25) / 0.35).clamp(0.0, 1.0)
-    }
-
-    /// The best offset of the comb within `reach` beats of `expected` (hops), and its score.
-    fn best_phase(&self, expected: f64, reach: f64) -> (f64, f64) {
-        let n = self.comb.len();
-        let mut best = (expected, f64::MIN);
-        for (i, &score) in self.comb.iter().enumerate() {
-            let apart = ((i as f64 - expected) / self.period + 0.5).rem_euclid(1.0) - 0.5;
-            if apart.abs() <= reach && score > best.1 {
-                best = (i as f64, score);
-            }
-        }
-        // Between hops, where a parabola through the best and its neighbours peaks.
-        let i = best.0 as usize;
-        if n >= 3 && best.1 > f64::MIN {
-            let (a, b, c) = (self.comb[(i + n - 1) % n], best.1, self.comb[(i + 1) % n]);
-            let curve = a - 2.0 * b + c;
-            if curve < 0.0 {
-                best.0 += (0.5 * (a - c) / curve).clamp(-0.5, 0.5);
-            }
-        }
-        best
-    }
-
-    fn advance_clock(&mut self, power: f64) {
-        if self.period == 0.0 {
-            return;
-        }
-        // `rhythm` showed the clock up to here between the hops, at the old rate.
-        let shown = self.beat + self.beat_rate * (self.hop - 1) as f64 / self.hop as f64;
-        let clarity = self.score_phases();
-        // The onset strength peaks about half a window after the sound starts.
-        let latency = self.ring.len() as f64 / 2.0 / self.hop as f64;
-        // Where the clock says the last beat is in the onset strength.
-        let expected = (self.beat.fract() * self.period - latency).rem_euclid(self.period);
-        let error_of =
-            |offset: f64| ((offset - expected) / self.period + 0.5).rem_euclid(1.0) - 0.5;
-        let (near, near_score) = self.best_phase(expected, PHASE_REACH);
-        let (anywhere, best_score) = self.best_phase(expected, 0.5);
-
-        let audible = self.power_short > SILENT_POWER || power > SILENT_POWER;
-        let sure = self.tempo_confidence * clarity * f64::from(u8::from(audible));
-        let smoothing = 1.0 / (CONFIDENCE_SECONDS * self.rate);
-        self.confidence += (sure - self.confidence) * smoothing;
-        if self.confidence < UNSURE {
-            self.unsure_hops += 1;
-            if f64::from(self.unsure_hops) > UNLOCK_SECONDS * self.rate {
-                self.locked = false;
-            }
-        } else {
-            self.unsure_hops = 0;
-        }
-        // Another phase that keeps beating the one followed takes over.
-        if self.locked && best_score > RIVAL_PHASE * near_score {
-            self.rival_hops += 1;
-            if f64::from(self.rival_hops) > RIVAL_PHASE_SECONDS * self.rate {
-                self.locked = false;
-            }
-        } else {
-            self.rival_hops = 0;
-        }
-
-        let mut correction = 0.0;
-        if !self.locked {
-            if clarity > 0.5 && self.confidence >= UNSURE {
-                // Move to the observed phase, forwards only.
-                self.beat += error_of(anywhere).rem_euclid(1.0);
-                self.locked = true;
-                self.rival_hops = 0;
-            }
-        } else {
-            correction = error_of(near) * clarity;
-        }
-        // The integral part leaks back to the tempo, so that noise does not build up in it.
-        self.drift += RATE_GAIN * correction / self.period
-            - (self.drift - 1.0) / (DRIFT_LEAK_SECONDS * self.rate);
-        self.drift = self.drift.clamp(1.0 - MAX_RATE_DRIFT, 1.0 + MAX_RATE_DRIFT);
-        let pull = (LOCK_GAIN * correction).clamp(-MAX_RATE_CHANGE, MAX_RATE_CHANGE);
-        self.beat_rate = self.drift * (1.0 + pull) / self.period;
-        self.beat = (self.beat + self.beat_rate).max(shown);
+    /// Start over for another song at the same sample rate: the sample ring, the part of a hop
+    /// pushed, the spectra, the flux averages, the peaks, the onsets and the loudness (the short average
+    /// and the integrated histogram) all go, so that the next samples give what a tracker made for
+    /// them gives, bit for bit. The player does this when `playback.generation` changes (a new
+    /// song); without it the integrated loudness and the band averages of the last song would
+    /// still weigh on the new song's energy and onsets.
+    pub fn restart(&mut self) {
+        *self = Self::new(self.sample_rate);
     }
 }
 
@@ -679,135 +568,103 @@ mod tests_support {
         }
         out
     }
-
-    /// Times at which the beat count went up.
-    pub fn ticks(run: &[(f64, Rhythm)]) -> Vec<f64> {
-        run.windows(2)
-            .filter(|w| w[1].1.beat.floor() > w[0].1.beat.floor())
-            .map(|w| {
-                // Interpolate where the count crossed the integer.
-                let (t0, b0) = (w[0].0, w[0].1.beat);
-                let (t1, b1) = (w[1].0, w[1].1.beat);
-                t0 + (t1 - t0) * (b1.floor() - b0) / (b1 - b0)
-            })
-            .collect()
-    }
-
-    /// The distance from `t` to the nearest of `beats`.
-    pub fn off(t: f64, beats: &[f64]) -> f64 {
-        beats.iter().map(|b| (t - b).abs()).fold(f64::MAX, f64::min)
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::BeatTracker;
     use super::tests_support::*;
+    use super::{
+        BIN_LU, BINS, BeatTracker, COMPRESSION, ENERGY_SHORT_SECONDS, FLUX_LAG, HOPS_PER_SECOND,
+        INTEGRATED_GATE_LU, LiveLoudness,
+    };
+    use chart_analyzer::loudness::{FLOOR_LUFS, lufs};
+    use std::f64::consts::TAU;
 
+    /// What a tracker gives after each chunk, as bits: the onsets and the energy (the rest is 0).
+    fn feed(tracker: &mut BeatTracker, samples: &[f32], sizes: &[usize]) -> Vec<[u64; 7]> {
+        let mut out = Vec::new();
+        let (mut at, mut i) = (0, 0);
+        while at < samples.len() {
+            let end = (at + sizes[i % sizes.len()]).min(samples.len());
+            tracker.push(&samples[at..end], 1);
+            at = end;
+            i += 1;
+            let r = tracker.rhythm();
+            out.push([
+                r.bpm.to_bits(),
+                r.beat.to_bits(),
+                r.confidence.to_bits(),
+                r.kick.to_bits(),
+                r.snare.to_bits(),
+                r.hat.to_bits(),
+                r.energy.to_bits(),
+            ]);
+        }
+        out
+    }
+
+    /// A change of song at the same sample rate (`playback.generation`, `lib.rs`): after
+    /// `restart` the second song's whole output is that of a tracker made for it, bit for bit,
+    /// however the first ended: here in the middle of a hop, after empty frames, with a loud song
+    /// behind a quiet one. Without the restart the integrated loudness of the first song is still
+    /// there (the test says so, so that it can fail).
     #[test]
-    fn locks_to_a_steady_beat() {
-        for (bpm, hats) in [(90.0, false), (120.0, true), (140.0, true)] {
-            let (samples, beats) = drums(16.0, |_| bpm, hats);
-            let run = track(&samples);
-            let (_, last) = run.last().unwrap();
-            assert!((last.bpm / bpm - 1.0).abs() < 0.015, "{bpm}: {last:?}");
-            assert!(last.confidence > 0.6, "{bpm}: {last:?}");
-            let late: Vec<_> = ticks(&run).into_iter().filter(|&t| t > 8.0).collect();
-            assert!(
-                late.len() as f64 >= 7.0 * bpm / 60.0,
-                "{bpm}: {} ticks",
-                late.len()
+    fn a_new_song_at_the_same_rate_starts_the_tracker_over() {
+        // Frames of different sizes, with empty ones: nothing lines up with a hop (441 samples).
+        const SIZES: [usize; 8] = [735, 0, 1_100, 17, 735, 0, 0, 2_205];
+        let (loud, _) = drums(12.0, |_| 128.0, true);
+        let first = &loud[..12 * RATE as usize - 250];
+        let (quiet, _) = drums(9.0, |_| 90.0, false);
+        let second: Vec<f32> = quiet.iter().map(|x| x * 0.1).collect();
+
+        let fresh = feed(&mut BeatTracker::new(RATE), &second, &SIZES);
+
+        let mut played = BeatTracker::new(RATE);
+        feed(&mut played, first, &SIZES);
+        assert!(played.pending > 0, "the first song ends inside a hop");
+        assert!(played.loud.integrated > 0.0);
+        played.restart();
+        assert_eq!(feed(&mut played, &second, &SIZES), fresh);
+
+        // A song that ends on an empty frame, and one restart after another.
+        let mut again = BeatTracker::new(RATE);
+        feed(&mut again, first, &SIZES);
+        again.push(&[], 1);
+        again.restart();
+        again.restart();
+        assert_eq!(feed(&mut again, &second, &SIZES), fresh);
+
+        // The restart is what makes it so: the same samples after no restart are not B's.
+        let mut stale = BeatTracker::new(RATE);
+        feed(&mut stale, first, &SIZES);
+        assert_ne!(feed(&mut stale, &second, &SIZES), fresh);
+    }
+
+    /// The tracker gives onsets and energy and nothing of a tempo: `bpm`, `beat` and `confidence`
+    /// are 0 on any input (the scenes' values are the chart's, `trusted_rhythm`), and the onsets and
+    /// the energy are there.
+    #[test]
+    fn the_tracker_has_onsets_and_energy_and_no_tempo() {
+        let (samples, _) = drums(10.0, |_| 120.0, true);
+        let run = track(&samples);
+        for (_, r) in &run {
+            assert_eq!(
+                [r.bpm.to_bits(), r.beat.to_bits(), r.confidence.to_bits()],
+                [0.0f64.to_bits(); 3],
+                "{r:?}"
             );
-            for t in late {
-                assert!(off(t, &beats) < 0.03, "{bpm}: tick at {t:.3} is off");
-            }
         }
-    }
-
-    /// Hats on every off-beat as loud as the kicks on the beat: a pulse at either speed is right,
-    /// and the faster one is taken (better too fast than too slow).
-    #[test]
-    fn off_beat_hats_give_the_double() {
-        let (samples, beats) = drums(16.0, |_| 90.0, true);
-        let run = track(&samples);
-        let (_, last) = run.last().unwrap();
-        let ratio = last.bpm / 90.0;
-        assert!((ratio - 2.0).abs() < 0.03, "{last:?}");
-        let halves: Vec<f64> = beats.iter().flat_map(|b| [*b, b + 60.0 / 180.0]).collect();
-        for t in ticks(&run).into_iter().filter(|&t| t > 8.0) {
-            assert!(off(t, &halves) < 0.03, "tick at {t:.3} is off");
-        }
+        assert!(run.iter().any(|(_, r)| r.kick > 0.5 && r.energy > 0.0));
     }
 
     #[test]
-    fn follows_a_tempo_change() {
-        let (samples, beats) = drums(30.0, |t| if t < 12.0 { 124.0 } else { 100.0 }, false);
-        let run = track(&samples);
-        let (_, last) = run.last().unwrap();
-        assert!((last.bpm / 100.0 - 1.0).abs() < 0.015, "{last:?}");
-        for t in ticks(&run).into_iter().filter(|&t| t > 22.0) {
-            assert!(off(t, &beats) < 0.03, "tick at {t:.3} is off");
-        }
-    }
-
-    /// Also between hops, where the clock is extrapolated, and across a change of tempo.
-    #[test]
-    fn the_beat_only_grows() {
-        let (samples, _) = drums(20.0, |t| if t < 10.0 { 128.0 } else { 172.0 }, true);
-        let mut tracker = BeatTracker::new(RATE);
-        let mut last = 0.0;
-        for chunk in samples.chunks(97) {
-            tracker.push(chunk, 1);
-            let beat = tracker.rhythm().beat;
-            assert!(beat >= last, "{last} then {beat}");
-            last = beat;
-        }
-    }
-
-    /// Free time (rubato) and noise have no beat to lock to: the clock may wander, but never runs
-    /// faster than the fastest tempo it could have, however long it stays unsure.
-    #[test]
-    fn an_unsure_clock_never_races() {
-        // Hits whose spacing keeps changing, between 0.3 and 1.4 s.
-        let free = drums(
-            40.0,
-            |t| 90.0 + 70.0 * (1.7 * t).sin() * (0.31 * t).cos(),
-            false,
-        )
-        .0;
-        let mut seed = 3u32;
-        let noise: Vec<f32> = (0..40 * RATE as usize)
-            .map(|_| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                ((seed >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0) * 0.3
-            })
-            .collect();
-        // The fastest tempo, sped up by the most the clock may pull and drift.
-        let fastest =
-            super::MAX_BPM * (1.0 + super::MAX_RATE_CHANGE) * (1.0 + super::MAX_RATE_DRIFT) / 60.0;
-        for (name, samples) in [("free time", free), ("noise", noise)] {
-            let run = track(&samples);
-            let ticks = ticks(&run);
-            for second in 0..40 {
-                let window = (second as f64, second as f64 + 1.0);
-                let n = ticks
-                    .iter()
-                    .filter(|&&t| t >= window.0 && t < window.1)
-                    .count();
-                assert!(
-                    n as f64 <= fastest.ceil(),
-                    "{name}: {n} ticks in {window:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn is_unsure_of_silence_and_noise() {
+    fn is_silent_on_silence_and_steady_on_noise() {
         let silence = vec![0.0f32; 10 * RATE as usize];
         let (_, last) = *track(&silence).last().unwrap();
-        assert_eq!(last.confidence, 0.0);
-        assert_eq!(last.energy, 0.0);
+        assert_eq!(
+            [last.kick, last.snare, last.hat, last.energy],
+            [0.0, 0.0, 0.0, 0.0]
+        );
 
         let mut seed = 7u32;
         let noise: Vec<f32> = (0..10 * RATE as usize)
@@ -817,7 +674,6 @@ mod tests {
             })
             .collect();
         let (_, last) = *track(&noise).last().unwrap();
-        assert!(last.confidence < 0.2, "{last:?}");
         assert!((last.energy - 1.0).abs() < 0.2, "{last:?}");
     }
 
@@ -832,5 +688,201 @@ mod tests {
         }
         let (_, between) = run.iter().find(|(t, _)| *t > beats[6] + 0.3).unwrap();
         assert!(between.kick < 0.1, "{between:?}");
+    }
+
+    /// `BLOCK_OVERLAP`, `BINS` and `BIN_LU` are the blocks and the histogram of libebur128: a tone
+    /// at -20 dBFS (997 Hz) reads -23 LUFS in the 400 ms window, a block starts every 100 ms
+    /// (the overlap of 75 %), and the loudness falls in the bin of tenth of an LU from -70 LUFS
+    /// (470 for -23.0, the histogram spans 100 LU).
+    #[test]
+    fn the_live_loudness_reads_a_tone_in_the_blocks_and_bins_of_ebur128() {
+        let mut live = LiveLoudness::new(44_100, 100.0);
+        assert_eq!(
+            live.step, 10,
+            "BLOCK_OVERLAP of 0.75 makes a block every 100 ms"
+        );
+        assert_eq!(
+            live.ring.len(),
+            40,
+            "a block is MOMENTARY_S, 400 ms, of hops"
+        );
+        assert_eq!(BINS as f64 * BIN_LU, 100.0, "the bins span 100 LU");
+        for n in 0..1500usize {
+            for i in 0..441 {
+                let t = (n * 441 + i) as f64 / 44_100.0;
+                live.push(&[(0.1 * (TAU * 997.0 * t).sin()) as f32]);
+            }
+            live.hop(441);
+        }
+        let got = lufs(live.momentary);
+        assert!((got + 23.0).abs() < 0.1, "{got}");
+        let bin = ((got - FLOOR_LUFS) / BIN_LU) as usize;
+        assert!(live.histogram[bin] > 0, "bin {bin}");
+        let kept: u32 = live.histogram.iter().sum();
+        assert_eq!(kept as u64, live.blocks);
+        // The tenth percentile of a steady tone is its own loudness (to a bin) and it is all heard.
+        assert!((live.p10 - got).abs() < 0.1, "{} against {got}", live.p10);
+        assert_eq!(live.audible(), 1.0);
+        // After 400 ms of nothing the window holds nothing: under the absolute gate, nothing heard.
+        for _ in 0..40 {
+            live.hop(441);
+        }
+        assert!(live.gated() && live.audible() == 0.0);
+    }
+
+    /// The integrated loudness gates as BS.1770 does (the clause is not read, so the row is `C`):
+    /// 30 s of a 997 Hz tone at -23 LUFS and then 10 s at about -50 LUFS. The quiet blocks are over
+    /// the absolute gate but under the relative one (10 LU under the mean of all), so they are out
+    /// of the integrated loudness, which reads -23; the mean over the absolute gate alone reads
+    /// about -24.2.
+    #[test]
+    fn conformance_the_live_integrated_loudness_leaves_out_blocks_under_the_relative_gate() {
+        let mut live = LiveLoudness::new(44_100, 100.0);
+        for n in 0..4000usize {
+            let amplitude = if n < 3000 {
+                0.1
+            } else {
+                0.1 * 10f64.powf(-27.0 / 20.0)
+            };
+            for i in 0..441 {
+                let t = (n * 441 + i) as f64 / 44_100.0;
+                live.push(&[(amplitude * (TAU * 997.0 * t).sin()) as f32]);
+            }
+            live.hop(441);
+        }
+        assert_eq!(INTEGRATED_GATE_LU, -10.0);
+        let integrated = lufs(live.integrated);
+        let absolute_only = lufs(live.power_sum / live.blocks as f64);
+        assert!((integrated + 23.0).abs() < 0.15, "{integrated}");
+        assert!(absolute_only < integrated - 0.8, "{absolute_only}");
+    }
+
+    /// `ENERGY_SHORT_SECONDS` is the time constant of the S time weighting: after a second of a
+    /// steady power the short average has gone `1 - 1/e` of the way, to the hop (the exact
+    /// discrete step `1 - exp(-dt / tau)`, not the `dt / tau` of the first order approximation).
+    #[test]
+    fn the_short_energy_is_the_s_weighting_with_the_exact_discrete_step() {
+        let mut tracker = BeatTracker::new(44_100);
+        let tone = |tracker: &mut BeatTracker, hops: usize| {
+            for n in 0..hops {
+                let block: Vec<f32> = (0..441)
+                    .map(|i| {
+                        let t = (n * 441 + i) as f64 / 44_100.0;
+                        (0.3 * (TAU * 997.0 * t).sin()) as f32
+                    })
+                    .collect();
+                tracker.push(&block, 1);
+            }
+        };
+        tone(&mut tracker, 600);
+        let settled = tracker.power_short;
+        assert!(settled > 0.0);
+        // A step to nothing: after ENERGY_SHORT_SECONDS (100 hops) the average is 1/e of it.
+        let rate = tracker.rate;
+        let hops = (ENERGY_SHORT_SECONDS * rate).round() as usize;
+        let zeros = vec![0.0f32; 441 * hops];
+        tracker.push(&zeros, 1);
+        let ratio = tracker.power_short / settled;
+        // The K-weighted filter rings for a few ms and the tone's last hop is inside the ratio.
+        assert!((ratio - (-1.0f64).exp()).abs() < 0.02, "{ratio}");
+    }
+
+    /// `FLUX_FLOOR` is gone: under the absolute gate (-70 LUFS) a band has no flux and nothing is
+    /// an onset, whatever the band's own average is (noise at -120 dBFS, which the old floor of
+    /// 0.02 per bin did not see as silent when the average was as small).
+    #[test]
+    fn nothing_is_an_onset_under_the_absolute_gate() {
+        let mut seed = 3u32;
+        let noise: Vec<f32> = (0..4 * RATE as usize)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0) * 1e-6
+            })
+            .collect();
+        for (_, r) in track(&noise) {
+            assert_eq!([r.kick, r.snare, r.hat, r.audible], [0.0; 4], "FLUX_FLOOR");
+        }
+    }
+
+    /// `SILENT_POWER` decides the energy where a song comes out of digital silence: the tracker's
+    /// `energy` is 0 while the long power average is under it and `sqrt(short / long)` (at most
+    /// 4) once it is over, so the series steps from exactly 0 to a positive value at the hop
+    /// where the average crosses it: by about 0.2 in a 6 s fade-in and about 0.1 in a song that
+    /// starts at once (the energy of a steady song is about 1). The threshold changes the live
+    /// output on normal audio.
+    #[test]
+    fn silent_power_decides_the_energy_at_a_fade_in() {
+        let run = |fade: f64| {
+            let mut tracker = BeatTracker::new(44_100);
+            let mut energy = vec![];
+            for second in 0..8 {
+                for chunk in 0..100 {
+                    let t0 = f64::from(second) + f64::from(chunk) / 100.0;
+                    let gain = if fade > 0.0 {
+                        ((t0 - 1.0) / fade).clamp(0.0, 1.0)
+                    } else {
+                        f64::from(u8::from(t0 >= 1.0))
+                    };
+                    let block: Vec<f32> = (0..441)
+                        .map(|i| {
+                            let t = t0 + f64::from(i) / 44_100.0;
+                            (gain * 0.5 * (TAU * 220.0 * t).sin()) as f32
+                        })
+                        .collect();
+                    tracker.push(&block, 1);
+                    energy.push(tracker.rhythm().energy);
+                }
+            }
+            assert!(energy[..100].iter().all(|&e| e == 0.0), "digital silence");
+            energy
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .fold(0.0f64, f64::max)
+        };
+        let slow = run(6.0);
+        assert!(
+            slow > 0.1,
+            "SILENT_POWER: the energy steps by {slow} in a fade-in"
+        );
+        let sudden = run(0.0);
+        assert!(
+            sudden > 0.05,
+            "SILENT_POWER: the energy steps by {sudden} at once"
+        );
+    }
+
+    /// `HOPS_PER_SECOND`, `FLUX_LAG` and `COMPRESSION` are the analyzer's (`C (mirror: ...)`): a lag, a
+    /// time constant or a window counted in hops is the same length of time on both paths.
+    #[test]
+    fn the_live_constants_mirror_the_analyzer_s() {
+        let p = chart_analyzer::Params::default();
+        assert_eq!(HOPS_PER_SECOND, chart_analyzer::front::FPS);
+        assert_eq!(FLUX_LAG, p.raw_low.lag);
+        assert_eq!(COMPRESSION, p.compression);
+        assert_eq!(
+            ENERGY_SHORT_SECONDS,
+            chart_analyzer::loudness::S_WEIGHTING_S
+        );
+    }
+
+    /// The hops come at `HOPS_PER_SECOND`, whole samples apart: at 48 kHz a hop is 478.9 samples, so
+    /// the hops are cut where the running sum of the fraction crosses a sample.
+    #[test]
+    fn the_hops_come_at_the_frame_rate_of_the_analyzer_at_any_sample_rate() {
+        for rate in [44_100u32, 48_000, 96_000] {
+            let mut tracker = BeatTracker::new(rate);
+            let seconds = 60;
+            let block = vec![0.0f32; rate as usize];
+            for _ in 0..seconds {
+                tracker.push(&block, 1);
+            }
+            let expected = (f64::from(seconds) * HOPS_PER_SECOND).floor() as u64;
+            assert!(
+                tracker.hops.abs_diff(expected) <= 1,
+                "{rate} Hz: {} hops in {seconds} s, expected {expected}",
+                tracker.hops
+            );
+            assert_eq!(tracker.rate, HOPS_PER_SECOND);
+        }
     }
 }

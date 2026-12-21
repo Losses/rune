@@ -46,6 +46,8 @@ void main() {
   Future<void> pumpApp(
     WidgetTester tester, {
     void Function(Offset delta)? onDrag,
+    VoidCallback? onDragStart,
+    VoidCallback? onDragEnd,
     bool Function()? announceEnabled,
     void Function(bool value)? onAnnounceChanged,
     void Function(String name)? onSkinChanged,
@@ -63,6 +65,8 @@ void main() {
             characterSize: const Size(240, 220),
             locale: const Locale('en'),
             onDrag: onDrag ?? (_) {},
+            onDragStart: onDragStart ?? () {},
+            onDragEnd: onDragEnd ?? () {},
             announceEnabled: announceEnabled ?? () => false,
             onAnnounceChanged: onAnnounceChanged ?? (_) {},
             skin: skin,
@@ -207,14 +211,50 @@ void main() {
     bubble.addListener(() {
       if (bubble.isOpen) bubbleEverOpened = true;
     });
-    await pumpApp(tester, onDrag: deltas.add);
+    final calls = <String>[];
+    await pumpApp(
+      tester,
+      onDrag: (delta) {
+        calls.add('drag');
+        deltas.add(delta);
+      },
+      onDragStart: () => calls.add('start'),
+      onDragEnd: () => calls.add('end'),
+    );
     await tester.drag(characterDetector(), const Offset(40, 30));
     await tester.pump(const Duration(milliseconds: 400));
+    // W1: exactly one start, before the first delta, and one end.
+    expect(calls.where((c) => c == 'start'), hasLength(1));
+    expect(calls.where((c) => c == 'end'), hasLength(1));
+    expect(calls.first, 'start');
+    expect(calls.last, 'end');
     expect(bubbleEverOpened, isFalse);
     expect(bubble.isOpen, isFalse);
     expect(deltas, isNotEmpty);
     final total = deltas.fold<Offset>(Offset.zero, (a, b) => a + b);
     expect(total.dx, greaterThan(0));
     expect(total.dy, greaterThan(0));
+  });
+
+  testWidgets('W2 a click opens the bubble without starting a drag', (
+    tester,
+  ) async {
+    var starts = 0;
+    await pumpApp(tester, onDragStart: () => starts++);
+    await tester.tap(characterDetector());
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(starts, 0);
+    expect(bubble.isOpen, isTrue);
+  });
+
+  testWidgets('W3 the middle button opens options without starting a drag', (
+    tester,
+  ) async {
+    var starts = 0;
+    await pumpApp(tester, onDragStart: () => starts++);
+    await tester.tap(characterDetector(), buttons: kMiddleMouseButton);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(starts, 0);
+    expect(bubble.content, isA<AssistantOptionsBubble>());
   });
 }

@@ -33,6 +33,15 @@ struct CreateError {
   std::string message;
 };
 
+struct WarmupProgress {
+  uint32_t completed_steps = 0;
+  uint32_t total_steps = 0;
+  float progress = 0.0f;
+  float eta_seconds = -1.0f;
+  int32_t current_scene_id = -1;
+  uint8_t is_complete = 0;
+};
+
 // Owns a dedicated macOS CGL OpenGL 3.2 Core Profile context on a background
 // render thread and renders Rune visualizer scenes into double-buffered
 // IOSurface-backed CVPixelBuffers for zero-copy FlutterTexture presentation.
@@ -57,6 +66,11 @@ class RuneGlTextureMacos
   void Resize(uint32_t width, uint32_t height);
   bool SetScene(const std::string& scene_id, std::string* error_out);
   void RequestFrame();
+  bool StartWarmup(uint32_t tier,
+                   WarmupProgress* out_progress,
+                   bool* out_active,
+                   std::string* error_out);
+  bool GetWarmupProgress(WarmupProgress* out_progress, bool* out_active);
   void Dispose();
 
   // Returns a retained CVPixelBufferRef for Flutter's raster thread (caller
@@ -75,6 +89,9 @@ class RuneGlTextureMacos
                                           uint32_t,
                                           uint32_t,
                                           GetProcAddrFn);
+  using RuneGlWarmupBeginFn = int32_t (*)(void*, uint32_t, WarmupProgress*);
+  using RuneGlWarmupStepFn = int32_t (*)(void*, GetProcAddrFn, WarmupProgress*);
+  using RuneGlWarmupGetProgressFn = int32_t (*)(const void*, WarmupProgress*);
 
   struct HubSymbols {
     void* handle = nullptr;
@@ -83,6 +100,9 @@ class RuneGlTextureMacos
     RuneGlDestroyFn destroy = nullptr;
     RuneGlSetSceneFn set_scene = nullptr;
     RuneGlRenderToFboFn render_to_fbo = nullptr;
+    RuneGlWarmupBeginFn warmup_begin = nullptr;
+    RuneGlWarmupStepFn warmup_step = nullptr;
+    RuneGlWarmupGetProgressFn warmup_get_progress = nullptr;
   };
 
   struct SurfaceSlot {
@@ -135,6 +155,11 @@ class RuneGlTextureMacos
   bool frame_requested_ = false;
   bool has_pending_scene_ = false;
   std::string pending_scene_id_;
+  bool warmup_begin_pending_ = false;
+  uint32_t pending_warmup_tier_ = 2;
+  bool warmup_active_ = false;
+  bool warmup_has_progress_ = false;
+  WarmupProgress warmup_progress_{};
 
   // Protects front-buffer swap and CopyPixelBuffer() reads from Flutter's
   // raster thread so CopyPixelBuffer() never blocks on GL rendering.

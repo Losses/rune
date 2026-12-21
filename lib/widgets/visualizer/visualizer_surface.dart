@@ -22,6 +22,7 @@ import 'engine/tier_frame_pace.dart';
 import 'visualizer_controller.dart';
 import 'visualizer_loading_indicator.dart';
 import 'visualizer_render_size.dart';
+import 'visualizer_warmup_overlay.dart';
 
 const int _engineTickFps = 60;
 
@@ -29,6 +30,7 @@ bool _supportsNativeGlPlatform() =>
     Platform.isLinux ||
     Platform.isWindows ||
     Platform.isMacOS ||
+    Platform.isIOS ||
     Platform.isAndroid;
 
 const Set<String> _kSupportedNativeGlScenes = {
@@ -195,7 +197,7 @@ class VisualizerProblemCoordinator {
 
 /// The visualizer surface: renders all 9 GPU scenes via the native
 /// `visualizer-gl` (`RuneGlTextureView`) backend by default across Linux,
-/// Windows, macOS, and Android, and renders the 3 CPU pixel-art scenes
+/// Windows, macOS, iOS, and Android, and renders the 3 CPU pixel-art scenes
 /// (`aquarium`, `city_craft`, `endless_subway`) via [PixelSurfaceRenderer].
 class VisualizerSurface extends StatefulWidget {
   final VisualizerController controller;
@@ -269,6 +271,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   bool _sceneRendered = false;
   Timer? _statusTimer;
   final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
+  RuneGlWarmupProgress? _warmupProgress;
 
   VisualizerController get _controller => widget.controller;
   bool get _isUsingNativeGl =>
@@ -348,6 +351,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           _renderer.clearVisualState();
           _hasFrame.value = false;
         } else {
+          _warmupProgress = null;
           if (!_controller.isDisposed) {
             _controller.nativeTextureId.value = null;
           }
@@ -414,6 +418,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _preparedScenePath = null;
     _stableFrameCount = 0;
     _sceneRendered = false;
+    _warmupProgress = null;
     _sleep.cancel();
     if (_ticker.isActive) {
       _ticker.stop();
@@ -508,7 +513,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     // so their art scales by whole physical pixels; Paperclip uses the
     // 1920x1080-capped screen render size (`scaleOfScreen: true`); all other
     // GPU scenes keep the tier's render-scale budget.
-    final spec = SceneRegistry.byName(_latestFrame?.sceneName ?? '');
+    final spec = SceneRegistry.byName(
+      _preparedSceneId ?? _latestFrame?.sceneName ?? '',
+    );
     final (width, height) = spec.rendersAtPhysicalSize
         ? visualizerPhysicalSize(size, pixelRatio)
         : spec.pixelArt
@@ -721,6 +728,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _problems.setShaderError(error.toString());
   }
 
+  void _handleNativeGlWarmupProgress(RuneGlWarmupProgress progress) {
+    if (_disposed || !mounted) return;
+    setState(() {
+      _warmupProgress = progress;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
@@ -762,29 +776,48 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         _pixelRatio,
         profile,
       );
+      // T0 AB-frame offscreen time-slicing activates only for T0 scenes that
+      // downscale into an offscreen FBO (continuous 3D scenes at 0.5x upscaled
+      // via SceneCnn, and Paperclip at 0.25x). Tick at 60 Hz VSync so odd
+      // ticks run Phase A (low-res render + glFlush, no present) and even
+      // ticks run Phase B (upscale/post + present), yielding 30 presented fps.
+      // Scenes that render at 1:1 (`meadow`, `validation`) never defer Phase A
+      // and must stay on 30 fps `TierFramePace.shared`.
+      final usesAbTimeSlicing = profile.usesAbTimeSlicingForScene(nativeScene);
       return ColoredBox(
         key: const ValueKey('visualizer_native_gl'),
         color: Colors.black,
-        child: RuneGlTextureView(
-          sceneId: nativeScene,
-          active: _visible != false,
-          targetWidth: renderSize?.$1,
-          targetHeight: renderSize?.$2,
-          filterQuality: spec.pixelArt ? FilterQuality.none : FilterQuality.low,
-          shouldRenderFrame: profile.targetFps < 60
-              ? (frameTime) =>
-                    TierFramePace.shared.due(frameTime, profile.targetFps)
-              : null,
-          sleepAfterTick: profile.tier.number <= 1
-              ? () => TierFramePace.shared.sleep(
-                  profile.targetFps,
-                  refreshRate,
-                )
-              : null,
-          onTextureReady: _handleNativeGlReady,
-          onTextureIdChanged: _handleNativeGlTextureIdChanged,
-          onFrameRendered: _handleNativeGlFrameRendered,
-          onError: _handleNativeGlError,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            RuneGlTextureView(
+              sceneId: nativeScene,
+              active: _visible != false,
+              targetWidth: renderSize?.$1,
+              targetHeight: renderSize?.$2,
+              filterQuality: spec.pixelArt
+                  ? FilterQuality.none
+                  : FilterQuality.low,
+              shouldRenderFrame: !usesAbTimeSlicing && profile.targetFps < 60
+                  ? (frameTime) =>
+                        TierFramePace.shared.due(frameTime, profile.targetFps)
+                  : null,
+              sleepAfterTick: !usesAbTimeSlicing && profile.tier.number <= 1
+                  ? () => TierFramePace.shared.sleep(
+                      profile.targetFps,
+                      refreshRate,
+                    )
+                  : null,
+              onTextureReady: _handleNativeGlReady,
+              onTextureIdChanged: _handleNativeGlTextureIdChanged,
+              onFrameRendered: _handleNativeGlFrameRendered,
+              onError: _handleNativeGlError,
+              warmupOnFirstOpen: true,
+              warmupTier: tier.number,
+              onWarmupProgress: _handleNativeGlWarmupProgress,
+            ),
+            VisualizerWarmupOverlay(progress: _warmupProgress),
+          ],
         ),
       );
     }

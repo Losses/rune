@@ -6,10 +6,13 @@ import '../../utils/fetch_flyout_items.dart';
 import '../../bindings/bindings.dart';
 import '../../utils/is_cover_art_wall_layout.dart';
 import '../../utils/kept_clear.dart';
+import '../../utils/playing_item.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../utils/unavailable_menu_entry.dart';
 import '../../widgets/ax_reveal/ax_reveal.dart';
 import '../../widgets/playback_controller/constants/controller_items.dart';
+import '../../providers/playing_item_capabilities.dart';
+import '../../providers/request_capabilities.dart';
 import '../../providers/status.dart';
 import '../../providers/router_path.dart';
 import '../../providers/playback_controller.dart';
@@ -60,7 +63,7 @@ class _ControllerButtonsState extends State<ControllerButtons> {
   final _menuController = RouterAwareFlyoutController();
 
   Widget _buildEntryButton(ControllerEntry entry) {
-    final capability = entry.capability(context, true);
+    final capability = entry.capability(context, false);
     if (capability case RequestCapabilityDisabled(:final reason)
         when entry.id == 'previous' ||
             entry.id == 'next' ||
@@ -113,19 +116,30 @@ class _ControllerButtonsState extends State<ControllerButtons> {
         ).smallerOrEqualTo(DeviceType.phone) &&
         isCoverArtWallLayout(path);
 
-    Provider.of<PlaybackStatusProvider>(context);
+    Provider.of<RequestCapabilitiesProvider?>(context);
+    Provider.of<PlayingItemCapabilitiesProvider?>(context);
+    context.select<
+      PlaybackStatusProvider,
+      ({PlaybackState state, bool ready, PlayingItem? item})
+    >(
+      (provider) => (
+        state: provider.playbackStatus.state,
+        ready: provider.playbackStatus.ready,
+        item: provider.playingItem,
+      ),
+    );
 
     final entries = controllerProvider
         .availableEntries(context)
         .where(
           (entry) =>
-              entry.capability(context, true) is! RequestCapabilityHidden,
+              entry.capability(context, false) is! RequestCapabilityHidden,
         )
         .toList();
     final miniEntries = [controllerItems[1], controllerItems[2]]
         .where(
           (entry) =>
-              entry.capability(context, true) is! RequestCapabilityHidden,
+              entry.capability(context, false) is! RequestCapabilityHidden,
         )
         .toList();
     final hiddenIndex = entries.indexWhere((entry) => entry.id == 'hidden');

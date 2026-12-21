@@ -705,8 +705,10 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
   Timer? _restTimer;
   Timer? _retryTimer;
   bool? _reduceMotion;
+  bool? _tickerEnabled;
   int? _targetSize;
   int _loadGeneration = 0;
+  int _imageRevision = 0;
 
   @visibleForTesting
   RollingCircles get circles => _circles;
@@ -746,10 +748,12 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
     super.didChangeDependencies();
     _updateTargetSize();
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    if (reduceMotion != _reduceMotion) {
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    if (reduceMotion != _reduceMotion || tickerEnabled != _tickerEnabled) {
       _reduceMotion = reduceMotion;
+      _tickerEnabled = tickerEnabled;
       _stop();
-      if (!reduceMotion) _rest();
+      if (!reduceMotion && tickerEnabled) _rest();
     }
   }
 
@@ -763,7 +767,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
       _circles = _buildCircles();
       _targetSize = null;
       _updateTargetSize();
-      if (_reduceMotion == false) _rest();
+      if (_reduceMotion == false && _tickerEnabled == true) _rest();
     } else if (oldWidget.size != widget.size) {
       _updateTargetSize();
     }
@@ -775,6 +779,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
     _retryTimer?.cancel();
     _controller.dispose();
     _images.clear();
+    _imageRevision++;
     _imageProxy.dispose();
     super.dispose();
   }
@@ -791,13 +796,14 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
 
   void _rest() {
     _restTimer?.cancel();
+    if (_reduceMotion != false || _tickerEnabled != true) return;
     final spread = rollingRestMax - rollingRestMin;
     _restTimer = Timer(rollingRestMin + spread * _random.nextDouble(), _roll);
   }
 
   void _roll() {
     _restTimer = null;
-    if (!mounted || _reduceMotion != false) return;
+    if (!mounted || _reduceMotion != false || _tickerEnabled != true) return;
     final turn = _circles.pickTurn();
     // There is no turn to take: the tile rests once more.
     if (turn == null) {
@@ -855,6 +861,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
     _images.clear();
     _requested.clear();
     _broken.clear();
+    _imageRevision++;
     _loadCovers();
   }
 
@@ -876,6 +883,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
       final cached = _imageProxy.getCachedImage(path, targetSize);
       if (cached != null) {
         _images[path] = cached;
+        _imageRevision++;
       } else {
         _loadCover(path, targetSize);
       }
@@ -901,6 +909,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
         _broken.remove(path);
         _images[path] = image;
       }
+      _imageRevision++;
     });
   }
 
@@ -912,6 +921,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
           circles: _circles,
           images: _images,
           broken: _broken,
+          imageRevision: _imageRevision,
           turn: _turn,
           progress: _controller,
           background: widget.background,
@@ -934,6 +944,9 @@ class RollingCirclesPainter extends CustomPainter {
   /// The covers that could not be loaded, drawn as fillers.
   final Set<String> broken;
 
+  /// Incremented whenever [images] or [broken] is mutated in place.
+  final int imageRevision;
+
   final RollingTurn? turn;
   final Animation<double> progress;
   final Color background;
@@ -943,6 +956,7 @@ class RollingCirclesPainter extends CustomPainter {
     required this.circles,
     required this.images,
     required this.broken,
+    this.imageRevision = 0,
     required this.turn,
     required this.progress,
     required this.background,
@@ -1024,5 +1038,17 @@ class RollingCirclesPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant RollingCirclesPainter oldDelegate) => true;
+  bool shouldRepaint(covariant RollingCirclesPainter oldDelegate) {
+    if (oldDelegate.background != background ||
+        oldDelegate.turn != turn ||
+        oldDelegate.circles != circles ||
+        oldDelegate.imageRevision != imageRevision) {
+      return true;
+    }
+    if (oldDelegate.fillers.length != fillers.length) return true;
+    for (int i = 0; i < fillers.length; i++) {
+      if (oldDelegate.fillers[i] != fillers[i]) return true;
+    }
+    return false;
+  }
 }

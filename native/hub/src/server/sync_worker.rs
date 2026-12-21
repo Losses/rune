@@ -66,6 +66,7 @@ use sha2::{Digest, Sha256};
 use std::future as std_future;
 use std::path::PathBuf;
 use std::result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time as std_time;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -234,28 +235,44 @@ async fn share_sync_pass(
     pass: SharePass,
     notify: impl Fn(),
 ) -> Result<bool, ShareSyncFailure> {
-    let pulled = library_sync
-        .pull_share(
+    let committed = AtomicBool::new(false);
+    let pulled = match library_sync
+        .pull_share_with_commit_flag(
             session.store.clone(),
             library_id,
             cache_path.clone(),
             session.capabilities,
+            Some(&committed),
         )
         .await
-        .map_err(share_pull_failure)?;
-    if !pulled.is_empty() {
+    {
+        Ok(pulled) => pulled,
+        Err(error) => {
+            if committed.load(Ordering::Acquire) {
+                notify();
+            }
+            return Err(share_pull_failure(error));
+        }
+    };
+    if !pulled.is_empty() || committed.swap(false, Ordering::AcqRel) {
         notify();
     }
     if pass == SharePass::PullAndPush {
-        library_sync
-            .push_share(
+        let push_result = library_sync
+            .push_share_with_commit_flag(
                 session.store.clone(),
                 library_id,
                 cache_path,
                 session.capabilities,
+                Some(&committed),
             )
-            .await
-            .map_err(share_push_failure)?;
+            .await;
+        if committed.load(Ordering::Acquire) {
+            notify();
+        }
+        if let Err(error) = push_result {
+            return Err(share_push_failure(error));
+        }
     }
     Ok(!pulled.is_empty())
 }
@@ -387,6 +404,7 @@ pub(crate) enum PeerHttpProfile {
 #[derive(Clone, Default)]
 pub(crate) struct PeerHttpClientPool {
     clients: Arc<StdMutex<HashMap<(String, PeerHttpProfile), reqwest::Client>>>,
+    auth_clients: Arc<StdMutex<HashMap<String, (String, reqwest::Client)>>>,
 }
 
 impl PeerHttpClientPool {
@@ -423,11 +441,47 @@ impl PeerHttpClientPool {
         Ok(clients.entry(key).or_insert(client).clone())
     }
 
+    pub(crate) fn get_or_create_authenticated(
+        &self,
+        fingerprint: &str,
+        validator: client::CertValidator,
+        token: &str,
+    ) -> Result<reqwest::Client> {
+        if let Some((cached_token, client)) = self
+            .auth_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(fingerprint)
+            && cached_token == token
+        {
+            return Ok(client.clone());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        let client = Client::builder()
+            .use_preconfigured_tls(tls_config(validator, fingerprint))
+            .tcp_nodelay(true)
+            .default_headers(headers)
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .redirect(Policy::none())
+            .build()?;
+        self.auth_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(fingerprint.to_owned(), (token.to_owned(), client.clone()));
+        Ok(client)
+    }
+
     pub(crate) fn remove_peer(&self, fingerprint: &str) {
         self.clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(peer, _), _| peer != fingerprint);
+        self.auth_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(fingerprint);
     }
 
     #[cfg(test)]
@@ -554,7 +608,7 @@ impl Default for PeerSession {
 
 pub async fn run(
     global: Weak<NodeContext>,
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     own_fingerprint: String,
     private_key: String,
     cancel: CancellationToken,
@@ -684,7 +738,7 @@ async fn share_library_pass(
     state: &mut ShareWorkerState,
     factory: &dyn ShareStoreFactory,
     timers: &ShareWorkerTimers,
-    notify: &Arc<dyn Fn() + Send + Sync>,
+    notify: &Arc<dyn Fn(Uuid) + Send + Sync>,
     force: bool,
 ) -> Result<Option<bool>, ShareSyncFailure> {
     // Asked of the registry before acquiring, so that this worker never opens a library that
@@ -777,7 +831,7 @@ async fn share_library_pass(
     if !pull_due && !push_due {
         return Ok(Some(false));
     }
-    let pass_notify = pass_notification(global, &library, notify).await;
+    let pass_notify = pass_notification(global, &library, notify);
     let pulled = share_sync_pass(
         &library.library_sync,
         library.library_id,
@@ -807,7 +861,7 @@ fn report_share_sync_success(global: &NodeContext, id: Uuid) {
 
 async fn run_share_worker(
     global: Weak<NodeContext>,
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     cancel: CancellationToken,
     factory: Arc<dyn ShareStoreFactory>,
     timers: ShareWorkerTimers,
@@ -979,7 +1033,7 @@ async fn scheduled_share_libraries(global: &NodeContext, served: Vec<Uuid>) -> V
 async fn flush_share_worker(
     global: &Weak<NodeContext>,
     sessions: &HashMap<Uuid, ShareStoreSession>,
-    notify: &Arc<dyn Fn() + Send + Sync>,
+    notify: &Arc<dyn Fn(Uuid) + Send + Sync>,
 ) {
     let Some(global) = global.upgrade() else {
         return;
@@ -1002,7 +1056,7 @@ async fn flush_share_worker(
         let cache_path = PathBuf::from(global.config_path.as_str())
             .join("share-cache")
             .join(id.to_string());
-        let pass_notify = pass_notification(&global, &library, notify).await;
+        let pass_notify = pass_notification(&global, &library, notify);
         if let Err(error) = share_sync_pass(
             &library.library_sync,
             library.library_id,
@@ -1021,6 +1075,7 @@ async fn flush_share_worker(
 fn share_pull_failure(error: SharePullError) -> ShareSyncFailure {
     match error {
         SharePullError::ShareChanged => ShareSyncFailure::ShareChanged,
+        SharePullError::SchemaMismatch { .. } => ShareSyncFailure::SchemaMismatch,
         SharePullError::ReadOnly => ShareSyncFailure::ReadOnlyShare,
         SharePullError::CredentialsRejected => ShareSyncFailure::CredentialsRejected,
         SharePullError::MissingObject(_) => ShareSyncFailure::ObjectMissing,
@@ -1034,6 +1089,7 @@ fn share_pull_failure(error: SharePullError) -> ShareSyncFailure {
 fn share_push_failure(error: SharePushError) -> ShareSyncFailure {
     match error {
         SharePushError::ShareChanged => ShareSyncFailure::ShareChanged,
+        SharePushError::SchemaMismatch { .. } => ShareSyncFailure::SchemaMismatch,
         SharePushError::ReadOnly => ShareSyncFailure::ReadOnlyShare,
         SharePushError::CredentialsRejected => ShareSyncFailure::CredentialsRejected,
         SharePushError::MissingObject => ShareSyncFailure::ObjectMissing,
@@ -1188,22 +1244,35 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
     }
 }
 
-async fn pass_notification(
-    global: &NodeContext,
+fn pass_notification(
+    global: &Arc<NodeContext>,
     library: &LibraryHandle,
-    ui_notify: &Arc<dyn Fn() + Send + Sync>,
+    ui_notify: &Arc<dyn Fn(Uuid) + Send + Sync>,
 ) -> Arc<dyn Fn() + Send + Sync> {
-    if global
-        .current_ui()
-        .await
-        .ok()
-        .and_then(|params| params.library_id)
-        == Some(library.library_id)
-    {
-        ui_notify.clone()
-    } else {
-        library_notification(global, &library.display_name.clone())
-    }
+    let weak = Arc::downgrade(global);
+    let library_id = library.library_id;
+    let ui_notify = ui_notify.clone();
+    let fallback = library_notification(global, library);
+    Arc::new(move || {
+        let Some(node) = weak.upgrade() else {
+            return;
+        };
+        let ui_notify = ui_notify.clone();
+        let fallback = fallback.clone();
+        tokio::spawn(async move {
+            if node
+                .current_ui()
+                .await
+                .ok()
+                .and_then(|params| params.library_id)
+                == Some(library_id)
+            {
+                ui_notify(library_id);
+            } else {
+                fallback();
+            }
+        });
+    })
 }
 
 const MANAGED_AUDIO_CYCLE_COOLDOWN: Duration = Duration::from_secs(300);
@@ -1212,7 +1281,7 @@ const MANAGED_AUDIO_ACTIVE_POLL: Duration = Duration::from_secs(1);
 
 async fn verify_managed_audio(
     global: Weak<NodeContext>,
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     cancel: tokio_util_sync::CancellationToken,
 ) {
     let (mut registry_changes, library_opened) = match global.upgrade() {
@@ -1275,7 +1344,7 @@ async fn verify_managed_audio(
                     )
                     .await?;
                 if step.invalidated {
-                    (pass_notification(&global, &library, &notify).await)();
+                    (pass_notification(&global, &library, &notify))();
                 }
                 Ok::<_, anyhow::Error>(Some(step))
             };
@@ -1386,7 +1455,7 @@ fn publish_peer_metadata_progress(
 
 async fn run_loop(
     global: Weak<NodeContext>,
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     credentials: LocalCredentials,
     cancel: tokio_util_sync::CancellationToken,
     metadata: bool,
@@ -1452,7 +1521,7 @@ async fn run_loop(
                     return (key, Duration::from_secs(30), true);
                 }
             };
-            let notify = pass_notification(&global, &library, &notify).await;
+            let notify = pass_notification(&global, &library, &notify);
             // Keep the sweep in the map while the pass runs so cancellation and
             // endpoint failures release the guard without discarding progress.
             let progress = if metadata {
@@ -1680,8 +1749,7 @@ async fn schedule_peers_with_wake<P, Q, D, DF, W, WF, K, C, CF>(
     let mut tasks: JoinSet<PeerTaskResult<Q>> = JoinSet::new();
     let mut next_due: Option<Instant> = None;
     let mut first_pass = true;
-    let mut has_peers = false;
-    let mut discovery_failed = false;
+    let mut discovery_retry_delay: Option<Duration> = None;
     loop {
         let mut should_cleanup = first_pass;
         if first_pass {
@@ -1691,11 +1759,15 @@ async fn schedule_peers_with_wake<P, Q, D, DF, W, WF, K, C, CF>(
                 return;
             }
         } else {
-            let sleep_deadline = if has_peers || !tasks.is_empty() || discovery_failed {
+            let sleep_deadline = if !tasks.is_empty() {
                 let safety = Instant::now() + PEER_ACTIVE_DISCOVERY_INTERVAL;
                 next_due.map_or(safety, |deadline| deadline.min(safety))
+            } else if let Some(retry_delay) = discovery_retry_delay {
+                let retry_deadline = Instant::now() + retry_delay;
+                next_due.map_or(retry_deadline, |deadline| deadline.min(retry_deadline))
             } else {
-                Instant::now() + PEER_IDLE_SAFETY_INTERVAL
+                let safety = Instant::now() + PEER_IDLE_SAFETY_INTERVAL;
+                next_due.map_or(safety, |deadline| deadline.min(safety))
             };
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -1745,12 +1817,15 @@ async fn schedule_peers_with_wake<P, Q, D, DF, W, WF, K, C, CF>(
         let Some(peers) = peers else {
             // A failed discovery does not invalidate the previous snapshot.
             next_due = None;
-            discovery_failed = true;
+            discovery_retry_delay = Some(
+                discovery_retry_delay.map_or(PEER_ACTIVE_DISCOVERY_INTERVAL, |delay| {
+                    delay.saturating_mul(2).min(PEER_IDLE_SAFETY_INTERVAL)
+                }),
+            );
             continue;
         };
-        discovery_failed = false;
+        discovery_retry_delay = None;
         let eligible: HashSet<_> = peers.iter().map(&key).collect();
-        has_peers = !eligible.is_empty();
         due.retain(|fingerprint, _| eligible.contains(fingerprint));
         backoff.retain(|fingerprint, _| eligible.contains(fingerprint));
         for (key, handle) in &running {
@@ -2408,16 +2483,10 @@ pub(super) async fn authenticated_client(
         fingerprint,
     )
     .await?;
-    let mut headers = HeaderMap::new();
-    headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
-    let client = Client::builder()
-        .use_preconfigured_tls(tls_config(validator, fingerprint))
-        .tcp_nodelay(true)
-        .default_headers(headers)
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .redirect(Policy::none())
-        .build()?;
+    let client =
+        global
+            .peer_http_clients
+            .get_or_create_authenticated(fingerprint, validator, &token)?;
     Ok((base, client))
 }
 

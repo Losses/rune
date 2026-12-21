@@ -44,6 +44,45 @@ async fn canonical_node_async(path: &Path) -> Result<FsNode, FileIoError> {
         .map_err(|error| FileIoError::Io(Error::other(error)))?
 }
 
+/// The entries directly inside `dir`, leaving out any whose path is not valid
+/// Unicode.
+fn list_nodes(dir: &Path) -> Result<Vec<FsNode>, FileIoError> {
+    let mut nodes = Vec::new();
+    for entry in std_fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let (Some(filename), Some(raw_path)) = (file_name.to_str(), path.to_str()) else {
+            log::warn!("Skipped {path:?}: its path is not valid Unicode");
+            continue;
+        };
+        let file_type = entry.file_type()?;
+        let (is_dir, is_file, size) = if file_type.is_dir() {
+            (true, false, 0)
+        } else if file_type.is_symlink() {
+            let metadata = entry.metadata()?;
+            let dir = metadata.is_dir();
+            (
+                dir,
+                metadata.is_file(),
+                if dir { 0 } else { metadata.len() },
+            )
+        } else {
+            let metadata = entry.metadata()?;
+            (false, metadata.is_file(), metadata.len())
+        };
+        nodes.push(FsNode {
+            filename: filename.to_string(),
+            raw_path: raw_path.to_string(),
+            path,
+            is_dir,
+            is_file,
+            size,
+        });
+    }
+    Ok(nodes)
+}
+
 /// The entries of `dir` with their details. A link counts as what it points
 /// to; one whose target is gone is listed as [`EntryKind::Other`]. An entry
 /// removed while the directory is read is left out.
@@ -195,26 +234,10 @@ impl FileIo for StdFsIo {
     }
 
     async fn read_dir(&self, path: &Path) -> Result<Vec<FsNode>, FileIoError> {
-        let mut entries = fs::read_dir(path).await?;
-        let mut nodes = Vec::new();
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            let file_name = entry.file_name();
-            let (Some(filename), Some(raw_path)) = (file_name.to_str(), path.to_str()) else {
-                log::warn!("Skipped {path:?}: its path is not valid Unicode");
-                continue;
-            };
-            let metadata = entry.metadata().await?;
-            nodes.push(FsNode {
-                filename: filename.to_string(),
-                raw_path: raw_path.to_string(),
-                path,
-                is_dir: metadata.is_dir(),
-                is_file: metadata.is_file(),
-                size: metadata.len(),
-            });
-        }
-        Ok(nodes)
+        let path = path.to_path_buf();
+        task::spawn_blocking(move || list_nodes(&path))
+            .await
+            .map_err(|error| FileIoError::Io(Error::other(error)))?
     }
 
     async fn read_dir_details(&self, path: &Path) -> Result<Vec<DirEntryDetails>, FileIoError> {
@@ -278,25 +301,31 @@ impl FileIo for StdFsIo {
                 Err(error) if error.depth() == 0 => return Err(FileIoError::Io(error.into())),
                 Err(_) => continue,
             };
-            let (Some(filename), Some(raw_path)) =
-                (entry.file_name().to_str(), entry.path().to_str())
-            else {
-                // walkdir enters a root that links to a directory even without
-                // follow_links, and that entry does not report itself as one.
-                if entry.depth() == 0 || entry.file_type().is_dir() {
-                    entries.skip_current_dir();
+            let (filename, raw_path) = match (entry.file_name().to_str(), entry.path().to_str()) {
+                (Some(filename), Some(raw_path)) => (filename.to_owned(), raw_path.to_owned()),
+                _ => {
+                    // walkdir enters a root that links to a directory even without
+                    // follow_links, and that entry does not report itself as one.
+                    if entry.depth() == 0 || entry.file_type().is_dir() {
+                        entries.skip_current_dir();
+                    }
+                    walk.skipped.push(entry.into_path());
+                    continue;
                 }
-                walk.skipped.push(entry.into_path());
-                continue;
             };
-            let metadata = entry.metadata().map_err(|e| FileIoError::Io(e.into()))?;
+            let (is_dir, is_file, size) = if entry.file_type().is_dir() {
+                (true, false, 0)
+            } else {
+                let metadata = entry.metadata().map_err(|e| FileIoError::Io(e.into()))?;
+                (metadata.is_dir(), metadata.is_file(), metadata.len())
+            };
             walk.nodes.push(FsNode {
-                filename: filename.to_string(),
-                raw_path: raw_path.to_string(),
-                path: entry.path().to_path_buf(),
-                is_dir: metadata.is_dir(),
-                is_file: metadata.is_file(),
-                size: metadata.len(),
+                filename,
+                raw_path,
+                path: entry.into_path(),
+                is_dir,
+                is_file,
+                size,
             });
         }
         Ok(walk)
@@ -376,5 +405,90 @@ impl FileIo for StdFsIo {
             fs::create_dir_all(path).await?;
         }
         canonical_node_async(path).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StdFsIo;
+    use crate::{FileIo, FileIoError};
+    use std::fs;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn read_dir_and_walk_dir_return_expected_nodes_and_sizes() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("album");
+        fs::create_dir(&nested).unwrap();
+        let top_file = root.path().join("cover.jpg");
+        let track = nested.join("01.flac");
+        fs::write(&top_file, b"12345").unwrap();
+        fs::write(&track, b"abcdefghij").unwrap();
+
+        let io = StdFsIo::new();
+
+        let mut direct = io.read_dir(root.path()).await.unwrap();
+        direct.sort_by(|a, b| a.filename.cmp(&b.filename));
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0].filename, "album");
+        assert!(direct[0].is_dir);
+        assert!(!direct[0].is_file);
+        assert_eq!(direct[0].path, nested);
+        assert_eq!(direct[1].filename, "cover.jpg");
+        assert!(direct[1].is_file);
+        assert!(!direct[1].is_dir);
+        assert_eq!(direct[1].size, 5);
+        assert_eq!(direct[1].path, top_file);
+
+        let walk = io.walk_dir(root.path(), false, None).unwrap();
+        assert!(walk.skipped.is_empty());
+        let album_node = walk
+            .nodes
+            .iter()
+            .find(|node| node.path == nested)
+            .expect("album directory listed");
+        assert!(album_node.is_dir);
+        assert!(!album_node.is_file);
+        assert_eq!(album_node.size, 0);
+
+        let track_node = walk
+            .nodes
+            .iter()
+            .find(|node| node.path == track)
+            .expect("nested track listed");
+        assert!(track_node.is_file);
+        assert!(!track_node.is_dir);
+        assert_eq!(track_node.size, 10);
+        assert_eq!(track_node.raw_path, track.to_str().unwrap());
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            io.walk_dir(root.path(), false, Some(&cancelled)),
+            Err(FileIoError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn list_nodes_reports_zero_size_for_directories_and_file_size_for_files() {
+        let root = tempfile::tempdir().unwrap();
+        let subdir = root.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let file = root.path().join("track.flac");
+        fs::write(&file, b"hello").unwrap();
+
+        let mut nodes = super::list_nodes(root.path()).unwrap();
+        nodes.sort_by(|a, b| a.filename.cmp(&b.filename));
+
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].filename, "subdir");
+        assert!(nodes[0].is_dir);
+        assert!(!nodes[0].is_file);
+        assert_eq!(nodes[0].size, 0);
+
+        assert_eq!(nodes[1].filename, "track.flac");
+        assert!(nodes[1].is_file);
+        assert!(!nodes[1].is_dir);
+        assert_eq!(nodes[1].size, 5);
     }
 }

@@ -90,6 +90,8 @@ class _LensFlareOverlayPainter extends CustomPainter {
     required this.alpha,
   });
 
+  static final Paint _paint = Paint()..blendMode = BlendMode.plus;
+
   final ui.FragmentShader shader;
   final Offset flarePosition;
   final double alpha;
@@ -106,12 +108,8 @@ class _LensFlareOverlayPainter extends CustomPainter {
       ..setFloat(3, flarePosition.dx)
       ..setFloat(4, flarePosition.dy);
 
-    canvas.drawRect(
-      Offset.zero & size,
-      Paint()
-        ..shader = shader
-        ..blendMode = BlendMode.plus,
-    );
+    _paint.shader = shader;
+    canvas.drawRect(Offset.zero & size, _paint);
   }
 
   @override

@@ -34,6 +34,7 @@ class FullScreenProvider with ChangeNotifier, FullScreenListener {
 
   @override
   void onFullScreenChanged(bool enabled, SystemUiMode? systemUiMode) {
+    if (enabled == _isFullScreen) return;
     _isFullScreen = enabled;
     _saveFullScreenState();
     notifyListeners();

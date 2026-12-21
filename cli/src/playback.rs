@@ -5,8 +5,7 @@ use database::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    thread,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -89,41 +88,47 @@ async fn play_files(
         }
     };
 
-    player.lock().unwrap().add_to_playlist(
-        files
-            .into_iter()
-            .filter_map(|file| {
-                if let Err(error) = Uuid::parse_str(&file.source_uuid) {
-                    error!("Invalid file UUID {}: {error}", file.source_uuid);
-                    return None;
-                }
-                let path = canonicalized_path.join(file.directory).join(file.file_name);
-                let path = match canonicalize(&path) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        error!(
-                            "Failed to canonicalize file {} at {}: {error}",
-                            file.id,
-                            path.display()
-                        );
+    player
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_to_playlist(
+            files
+                .into_iter()
+                .filter_map(|file| {
+                    if let Err(error) = Uuid::parse_str(&file.source_uuid) {
+                        error!("Invalid file UUID {}: {error}", file.source_uuid);
                         return None;
                     }
-                };
-                Some((
-                    PlayingItem::LibraryTrack {
-                        library_id: library_uuid,
-                        track: file.source_uuid,
-                    },
-                    path,
-                ))
-            })
-            .collect(),
-        AddMode::AppendToEnd,
-    );
+                    let path = canonicalized_path.join(file.directory).join(file.file_name);
+                    let path = match canonicalize(&path) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            error!(
+                                "Failed to canonicalize file {} at {}: {error}",
+                                file.id,
+                                path.display()
+                            );
+                            return None;
+                        }
+                    };
+                    Some((
+                        PlayingItem::LibraryTrack {
+                            library_id: library_uuid,
+                            track: file.source_uuid,
+                        },
+                        path,
+                    ))
+                })
+                .collect(),
+            AddMode::AppendToEnd,
+        );
 
-    player.lock().unwrap().play();
+    player.lock().unwrap_or_else(PoisonError::into_inner).play();
 
-    let status_receiver = player.lock().unwrap().subscribe_status();
+    let status_receiver = player
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .subscribe_status();
 
     info!("Initializing event listeners");
     task::spawn(async move {
@@ -140,7 +145,7 @@ async fn play_files(
         }
     });
 
-    thread::sleep(Duration::from_millis(30000));
+    tokio::time::sleep(Duration::from_millis(30000)).await;
 }
 
 pub async fn play_random(main_db: &MainDbConnection, canonicalized_path: &Path, library_id: &str) {

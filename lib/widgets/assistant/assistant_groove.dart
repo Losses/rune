@@ -80,6 +80,7 @@ class AssistantGroove {
   final void Function() _stopEngine;
   final int Function() _activeSurfaces;
   final void Function(bool visible) _onVisibilityChanged;
+  final Duration _pollEvery;
 
   final GroovePicker _picker = GroovePicker();
   StreamSubscription<VisualizerFrameSignal>? _frames;
@@ -115,7 +116,8 @@ class AssistantGroove {
            stopEngine ?? (() => StopVisualizerRequest().sendSignalToRust()),
        _activeSurfaces = activeSurfaces ?? (() => VisualizerSurface.active),
        _onVisibilityChanged =
-           onVisibilityChanged ?? _defaultVisibilityChanged {
+           onVisibilityChanged ?? _defaultVisibilityChanged,
+       _pollEvery = pollEvery {
     _setVisible(true);
     _frames = (frames ?? VisualizerFrameSignal.rustSignalStream.map(
       (signal) => signal.message,
@@ -124,7 +126,6 @@ class AssistantGroove {
     _characterFrames = (characterFrames ?? character.frames).listen(
       _onCharacterFrame,
     );
-    _statusTimer = Timer.periodic(pollEvery, (_) => _pollStatus());
   }
 
   /// Stop watching and give the engine back. Safe to call more than once.
@@ -142,9 +143,19 @@ class AssistantGroove {
     _startedEngine = false;
   }
 
+  void _syncStatusTimer() {
+    if (_disposed || !_visible) {
+      _statusTimer?.cancel();
+      _statusTimer = null;
+      return;
+    }
+    _statusTimer ??= Timer.periodic(_pollEvery, (_) => _pollStatus());
+  }
+
   void _setVisible(bool visible) {
     if (_visible == visible) return;
     _visible = visible;
+    _syncStatusTimer();
     _onVisibilityChanged(visible);
   }
 
@@ -200,7 +211,7 @@ class AssistantGroove {
   }
 
   Future<void> _pollStatus() async {
-    if (_disposed) return;
+    if (_disposed || !_visible) return;
     if (_activeSurfaces() > 0) {
       // A surface owns the engine now; its own start takes over and its dispose
       // stops it, and the next poll starts it again if the music still needs it.

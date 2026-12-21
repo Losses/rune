@@ -113,7 +113,10 @@ pub fn calculate_base85_fingerprint(data: &[u8]) -> Result<String> {
 
     while !n.is_zero() {
         let (quotient, remainder) = n.div_rem(&base);
-        chars.push(BASE85[remainder.to_usize().unwrap()]);
+        let digit = remainder
+            .to_usize()
+            .ok_or_else(|| anyhow::anyhow!("base85 remainder out of range"))?;
+        chars.push(BASE85[digit]);
         n = quotient;
     }
     chars.reverse();

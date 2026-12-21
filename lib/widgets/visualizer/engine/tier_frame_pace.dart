@@ -106,9 +106,9 @@ class TierFramePace {
 
 /// Puts a ticker to sleep between the frames a tier draws. A ticker asks for
 /// every frame, and every frame goes through the raster thread and the GPU,
-/// those that draw nothing new too: on T0 two of every three, between the
-/// scene's frames, on a Radxa ZERO 3 enough to hold the scene at 17 to 19
-/// fps of its 20.
+/// those that draw nothing new too: on a 60 Hz screen, half of all refreshes
+/// at 30 fps (T0/T1) or two of every three at 20 fps, which on a Radxa ZERO 3
+/// was enough to hold a 20 fps scene down to 17 to 19 fps.
 class TierTickerSleep {
   /// [timer] makes the timer that wakes the ticker; a test makes late ones.
   TierTickerSleep({Timer Function(Duration wait, void Function() wake)? timer})

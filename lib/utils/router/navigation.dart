@@ -7,6 +7,7 @@ import '../../providers/router_path.dart';
 import '../dialogs/unavailable_dialog_on_band.dart';
 import 'context_menu_route_entry.dart';
 import 'history.dart';
+import 'local_state_route_entry.dart';
 import 'modal_route_entry.dart';
 import 'route_entry.dart';
 import 'modal_route_wrapper.dart';
@@ -51,10 +52,20 @@ bool $pop() {
     return true;
   }
 
+  // An in-page local state entry dismisses before leaving the owning route.
+  if (current is LocalStateRouteEntry) {
+    $history.remove(current);
+    current.onPop();
+    return true;
+  }
+
   // Pages live in the library's navigator; the welcome screens, which can
   // show dialogs, have none.
   if (current is RouteEntry && $hasLibraryNavigator) {
     final (success, result) = $history.pop();
+    if (result is RouteEntry) {
+      $history.removeLocalStatesForRoute(result.name);
+    }
     // Menus left under the page go with it.
     _closeContextMenus();
 
@@ -77,17 +88,24 @@ bool $pop() {
 /// it at once, as [$pop] goes back one page. Returns false and does nothing
 /// when no page [name] is below the current one.
 bool $popTo(String name) {
-  final current = $history.current;
-  if (current is! RouteEntry) return false;
+  final currentPage = $history.currentPage;
+  if (currentPage == null ||
+      $history.isCurrentModal ||
+      $history.isCurrentContextMenu) {
+    return false;
+  }
 
+  final pagesBefore = $history.history.whereType<RouteEntry>().length;
   final revealed = $history.popTo(name);
   if (revealed == null) return false;
+  final pagesAfter = $history.history.whereType<RouteEntry>().length;
+  var remaining = pagesBefore - pagesAfter;
 
   $router.update(
     revealed.name,
-    popTransitionParameter(current.name, revealed.name, revealed.arguments),
+    popTransitionParameter(currentPage.name, revealed.name, revealed.arguments),
   );
-  $state().popUntil((route) => route.settings.name == name);
+  $state().popUntil((_) => remaining-- <= 0);
   return true;
 }
 
@@ -121,7 +139,7 @@ Future<T?> $showModal<T extends Object?>(
   RouteTransitionsBuilder? transitionBuilder,
   bool staysUsableWhenShrunk = true,
   bool useRootNavigator = true,
-}) {
+}) async {
   // A dialog already open when the window shrinks stays mounted and scrolls,
   // so what the user typed survives. Dialogs with their own answer to a small
   // layout ([UnavailableDialogOnBand], [RemoveDialogOnBand]) opt out.
@@ -134,24 +152,33 @@ Future<T?> $showModal<T extends Object?>(
               ScrollableDialogFrame(child: builder(context, close))
         : builder,
   );
-  // Fluent's own transition when none is given.
-  if (transitionBuilder == null) {
-    return showDialog<T>(
+  if (name != null) {
+    $history.markModalPending(name);
+  }
+  try {
+    // Fluent's own transition when none is given.
+    if (transitionBuilder == null) {
+      return await showDialog<T>(
+        context: context,
+        barrierDismissible: barrierDismissible,
+        dismissWithEsc: dismissWithEsc,
+        useRootNavigator: useRootNavigator,
+        builder: wrapped,
+      );
+    }
+    return await showDialog<T>(
       context: context,
       barrierDismissible: barrierDismissible,
       dismissWithEsc: dismissWithEsc,
+      transitionBuilder: transitionBuilder,
       useRootNavigator: useRootNavigator,
       builder: wrapped,
     );
+  } finally {
+    if (name != null) {
+      $history.unmarkModalPending(name);
+    }
   }
-  return showDialog<T>(
-    context: context,
-    barrierDismissible: barrierDismissible,
-    dismissWithEsc: dismissWithEsc,
-    transitionBuilder: transitionBuilder,
-    useRootNavigator: useRootNavigator,
-    builder: wrapped,
-  );
 }
 
 /// Closes the context menus open over the current page, as a menu item that

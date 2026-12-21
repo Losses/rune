@@ -20,6 +20,9 @@ class MainActivity: FlutterActivity() {
     private var gpuInfoExecutor: ExecutorService? = null
     private var popChannel: MethodChannel? = null
     private var gpuInfoChannel: MethodChannel? = null
+    private val gpuInfoLock = Any()
+    private var gpuInfoQueried = false
+    private var cachedRendererGpu: String? = null
     private var systemVolume: SystemVolume? = null
     private var syncForeground: SyncForeground? = null
     private var documentTreeRecovery: DocumentTreeRecovery? = null
@@ -75,9 +78,19 @@ class MainActivity: FlutterActivity() {
         gpuInfoChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ci.not.rune/gpu_info")
         gpuInfoChannel?.setMethodCallHandler { call, result ->
             if (call.method == "getRendererGpu") {
+                synchronized(gpuInfoLock) {
+                    if (gpuInfoQueried) {
+                        result.success(cachedRendererGpu)
+                        return@setMethodCallHandler
+                    }
+                }
                 executor.execute {
                     try {
                         val renderer = queryRendererGpu()
+                        synchronized(gpuInfoLock) {
+                            cachedRendererGpu = renderer
+                            gpuInfoQueried = true
+                        }
                         mainHandler.post { result.success(renderer) }
                     } catch (e: Throwable) {
                         mainHandler.post {
@@ -163,6 +176,7 @@ class MainActivity: FlutterActivity() {
         systemVolume = null
         syncForeground?.detach()
         syncForeground = null
+        mainHandler.removeCallbacksAndMessages(null)
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -181,22 +195,31 @@ class MainActivity: FlutterActivity() {
      */
     @Deprecated("Deprecated in newer Android versions for predictive back feature.")
     override fun onBackPressed() {
+        val channel = popChannel
+        if (channel == null) {
+            super.onBackPressed()
+            return
+        }
         // Check if the Flutter side wants to handle the back button press event
-        popChannel?.invokeMethod("pop", null, object: MethodChannel.Result {
+        channel.invokeMethod("pop", null, object: MethodChannel.Result {
             override fun success(result: Any?) {
                 if (result is Boolean) {
                     // true: Flutter side handled the back button press event, popping the route
                     // false: Flutter side did not handle, let's go to background
                     if (result) return else moveTaskToBack(true)
+                } else {
+                    super@MainActivity.onBackPressed()
                 }
             }
 
             override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
                 Log.e("Pop", "Error: $errorCode, $errorMessage, $errorDetails")
+                super@MainActivity.onBackPressed()
             }
 
             override fun notImplemented() {
                 Log.e("Pop", "Not implemented")
+                super@MainActivity.onBackPressed()
             }
         })
     }

@@ -19,6 +19,18 @@ use crate::{
     },
 };
 
+fn jitter_backoff(delay: Duration) -> Duration {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let factor_permille = 800 + (hasher.finish() % 401);
+    let nanos = (delay.as_nanos() * u128::from(factor_permille)) / 1000;
+    Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+}
+
 #[derive(Clone)]
 pub(crate) struct ReconnectConfig {
     pub delays: [Duration; 4],
@@ -60,7 +72,7 @@ impl ReconnectTask {
                 _ = sleep_until(deadline) => (None, None),
                 connected = async {
                     for delay in config.delays.into_iter().chain(repeat(config.interval)) {
-                        sleep(delay).await;
+                        sleep(jitter_backoff(delay)).await;
                         let Some(node) = node.upgrade() else { return (None, None); };
                         if !node.begin_reconnect_attempt(&fingerprint, &task_cancel) { return (None, None); }
                         match RendererLink::connect(node.clone(), &fingerprint, RendererLinkUse::Control).await {

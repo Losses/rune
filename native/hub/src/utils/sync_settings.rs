@@ -69,6 +69,21 @@ impl SyncSettings {
         }
         Ok(())
     }
+
+    pub async fn load_async(config_path: &Path) -> Self {
+        let config_path = config_path.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::load(&config_path))
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn save_async(&self, config_path: &Path) -> Result<()> {
+        let settings = self.clone();
+        let config_path = config_path.to_path_buf();
+        tokio::task::spawn_blocking(move || settings.save(&config_path))
+            .await
+            .context("save sync settings task failed")?
+    }
 }
 
 #[cfg(test)]

@@ -47,7 +47,8 @@ use crate::{
         api::fetch_device_info_at_port,
         generate_or_load_certificates, get_or_generate_alias,
         sync_worker::{
-            SyncTokenStore, obtain_or_reuse_token, peer_base, tls_config, trusted_fingerprint,
+            PeerHttpClientPool, PeerHttpProfile, SyncTokenStore, obtain_or_reuse_token, peer_base,
+            tls_config, trusted_fingerprint,
         },
     },
     utils::{
@@ -296,13 +297,16 @@ impl RendererLink {
             .map_err(protocol)?;
         let host = address.host().to_owned();
         let port = address.port();
-        let stream = connect_remote_with_version(
+        let stream = connect_remote_with_min_minor_and_pool(
             &host,
             port,
+            None,
             &node.config_path,
             validator.clone(),
             &node.sync_tokens,
             node.protocol_version(),
+            0,
+            Some(&node.peer_http_clients),
         )
         .await?;
         let device_info = fetch_device_info_at_port(
@@ -811,6 +815,32 @@ pub(crate) async fn connect_remote_with_min_minor(
     local_version: ProtocolVersion,
     min_peer_minor: u32,
 ) -> result::Result<RemoteStream, RemoteConnectError> {
+    connect_remote_with_min_minor_and_pool(
+        host,
+        port,
+        expected_fingerprint,
+        config_path,
+        validator,
+        sync_tokens,
+        local_version,
+        min_peer_minor,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_remote_with_min_minor_and_pool(
+    host: &str,
+    port: u16,
+    expected_fingerprint: Option<&str>,
+    config_path: &str,
+    validator: CertValidator,
+    sync_tokens: &SyncTokenStore,
+    local_version: ProtocolVersion,
+    min_peer_minor: u32,
+    peer_http_clients: Option<&PeerHttpClientPool>,
+) -> result::Result<RemoteStream, RemoteConnectError> {
     tokio_time::timeout(Duration::from_secs(10), async {
         let is_endpoint = |candidate: &String| {
             candidate
@@ -848,12 +878,17 @@ pub(crate) async fn connect_remote_with_min_minor(
         let (fingerprint, _, private_key) = generate_or_load_certificates(config_path, &alias)
             .await
             .map_err(protocol)?;
-        let pinned_config = tls_config(validator, &server_fingerprint);
-        let client = Client::builder()
-            .use_preconfigured_tls(pinned_config.clone())
-            .redirect(Policy::none())
-            .build()
-            .map_err(protocol)?;
+        let pinned_config = tls_config(validator.clone(), &server_fingerprint);
+        let client = if let Some(pool) = peer_http_clients {
+            pool.get_or_create(&server_fingerprint, PeerHttpProfile::Sync, validator)
+                .map_err(protocol)?
+        } else {
+            Client::builder()
+                .use_preconfigured_tls(pinned_config.clone())
+                .redirect(Policy::none())
+                .build()
+                .map_err(protocol)?
+        };
         let base = peer_base(host, port).map_err(protocol)?;
         let token = obtain_or_reuse_token(
             sync_tokens,

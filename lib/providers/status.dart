@@ -125,6 +125,7 @@ class PlaybackStatusProvider with ChangeNotifier {
   late StreamSubscription<RustSignalPack<PlaybackStatus>> statusSubscription;
 
   bool _hasPendingNotification = false;
+  bool _disposed = false;
 
   /// A notification of a new playback position, waiting for the tier's next
   /// frame ([_scheduleNotification]).
@@ -150,9 +151,11 @@ class PlaybackStatusProvider with ChangeNotifier {
 
   @override
   void dispose() {
-    super.dispose();
+    _disposed = true;
     _positionNotification?.cancel();
+    _positionNotification = null;
     statusSubscription.cancel();
+    super.dispose();
   }
 
   // Updates that arrive together reach the listeners once, at the start of
@@ -162,17 +165,19 @@ class PlaybackStatusProvider with ChangeNotifier {
   //
   // A new position alone, ten times a second while playing, waits while the
   // visualizer or the spectrum sleeps between the frames it draws on T0 and
-  // T1 (TierFramePace), and is drawn with their next frame, at most 50 ms
-  // after it arrived at 20 fps. Asked for at once it took a frame between
+  // T1 (TierFramePace), and is drawn with their next frame, at most ~33 ms
+  // after it arrived at 30 fps. Asked for at once it took a frame between
   // theirs, one more frame to raster and composite when the GPU had none to
   // spare. Anything else (a pause, a new track) still draws at once.
   void _scheduleNotification({required bool positionOnly}) {
+    if (_disposed) return;
     if (positionOnly) {
       final wait = _framePace.untilTickersWake();
       if (wait != null) {
         if (!_hasPendingNotification) {
           _positionNotification ??= Timer(wait, () {
             _positionNotification = null;
+            if (_disposed) return;
             _scheduleNotification(positionOnly: false);
           });
         }
@@ -185,6 +190,7 @@ class PlaybackStatusProvider with ChangeNotifier {
       _hasPendingNotification = true;
       SchedulerBinding.instance.scheduleFrameCallback((_) {
         _hasPendingNotification = false;
+        if (_disposed) return;
         notifyListeners();
       });
       // A post-frame callback runs only when a frame happens, and an idle
@@ -193,59 +199,71 @@ class PlaybackStatusProvider with ChangeNotifier {
     }
   }
 
+  bool _nonPositionFieldsChanged(PlaybackStatus newStatus) {
+    return _playbackStatusState.state != newStatus.state ||
+        _playbackStatusState.ready != newStatus.ready ||
+        _playbackStatusState.artist != newStatus.artist ||
+        _playbackStatusState.album != newStatus.album ||
+        _playbackStatusState.title != newStatus.title ||
+        _playbackStatusState.duration != newStatus.duration ||
+        _playbackStatusState.index != newStatus.index ||
+        _playbackStatusState.item != newStatus.item ||
+        _playbackStatusState.playbackMode != newStatus.playbackMode ||
+        _playbackStatusState.coverArtPath != newStatus.coverArtPath ||
+        _playbackStatusState.libPath != newStatus.libPath;
+  }
+
   void _updatePlaybackStatus(RustSignalPack<PlaybackStatus> signal) {
+    if (_disposed) return;
     final newStatus = signal.message;
-    final previousState = PlaybackStatusState.from(_playbackStatusState);
+    final nonPositionChanged = _nonPositionFieldsChanged(newStatus);
+    final positionChanged =
+        _playbackStatusState.progressSeconds != newStatus.progressSeconds ||
+        _playbackStatusState.progressPercentage != newStatus.progressPercentage;
 
-    final tempState = PlaybackStatusState.from(_playbackStatusState);
-    tempState.updateFrom(newStatus);
+    if (!nonPositionChanged && !positionChanged) return;
 
-    if (previousState != tempState) {
-      final bool isNewTrack = _playbackStatusState.item != newStatus.item;
-      final moved = PlaybackStatusState.from(previousState)
-        ..progressSeconds = tempState.progressSeconds
-        ..progressPercentage = tempState.progressPercentage;
-      final positionOnly = moved == tempState;
+    final bool isNewTrack = _playbackStatusState.item != newStatus.item;
+    final positionOnly = !nonPositionChanged;
 
-      _playbackStatusState.state = newStatus.state;
+    _playbackStatusState.state = newStatus.state;
 
-      if (newStatus.state != PlaybackState.stopped ||
-          _playbackStatusState.libPath != newStatus.libPath) {
-        _playbackStatusState.progressSeconds = newStatus.progressSeconds;
-        _playbackStatusState.progressPercentage = newStatus.progressPercentage;
-        _playbackStatusState.artist = newStatus.artist;
-        _playbackStatusState.album = newStatus.album;
-        _playbackStatusState.title = newStatus.title;
-        _playbackStatusState.duration = newStatus.duration;
-        _playbackStatusState.index = newStatus.index;
-        _playbackStatusState.item = newStatus.item;
-        _playbackStatusState.playbackMode = newStatus.playbackMode;
-        _playbackStatusState.ready = newStatus.ready;
-        _playbackStatusState.coverArtPath = newStatus.coverArtPath;
-        _playbackStatusState.libPath = newStatus.libPath;
+    if (newStatus.state != PlaybackState.stopped ||
+        _playbackStatusState.libPath != newStatus.libPath) {
+      _playbackStatusState.progressSeconds = newStatus.progressSeconds;
+      _playbackStatusState.progressPercentage = newStatus.progressPercentage;
+      _playbackStatusState.artist = newStatus.artist;
+      _playbackStatusState.album = newStatus.album;
+      _playbackStatusState.title = newStatus.title;
+      _playbackStatusState.duration = newStatus.duration;
+      _playbackStatusState.index = newStatus.index;
+      _playbackStatusState.item = newStatus.item;
+      _playbackStatusState.playbackMode = newStatus.playbackMode;
+      _playbackStatusState.ready = newStatus.ready;
+      _playbackStatusState.coverArtPath = newStatus.coverArtPath;
+      _playbackStatusState.libPath = newStatus.libPath;
 
-        final newPlayingItem = newStatus.itemRequest != null
-            ? PlayingItem.fromRequest(newStatus.itemRequest!)
-            : newStatus.item?.isEmpty == true || newStatus.item == null
-            ? null
-            : PlayingItem.fromString(newStatus.item!);
-        _playingItem = newPlayingItem;
+      final newPlayingItem = newStatus.itemRequest != null
+          ? PlayingItem.fromRequest(newStatus.itemRequest!)
+          : newStatus.item?.isEmpty == true || newStatus.item == null
+          ? null
+          : PlayingItem.fromString(newStatus.item!);
+      _playingItem = newPlayingItem;
 
-        if (isNewTrack) {
-          if (newPlayingItem != null) {
-            ThemeColorManager().handleCoverArtColorChange(
-              newPlayingItem,
-              _colorCapability(newPlayingItem),
-            );
-          }
-          if (newStatus.index != null) {
-            SettingsManager().setValue(kLastQueueIndexKey, newStatus.index!);
-          }
+      if (isNewTrack) {
+        if (newPlayingItem != null) {
+          ThemeColorManager().handleCoverArtColorChange(
+            newPlayingItem,
+            _colorCapability(newPlayingItem),
+          );
+        }
+        if (newStatus.index != null) {
+          SettingsManager().setValue(kLastQueueIndexKey, newStatus.index!);
         }
       }
-
-      _scheduleNotification(positionOnly: positionOnly);
     }
+
+    _scheduleNotification(positionOnly: positionOnly);
   }
 
   bool get notReady {

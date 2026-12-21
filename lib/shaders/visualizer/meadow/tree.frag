@@ -1,9 +1,22 @@
+#ifndef MEADOW_T0
+#define MEADOW_T0 0
+#endif
+#ifndef MEADOW_TREE_FADE
+#define MEADOW_TREE_FADE 0
+#endif
+#ifndef MEADOW_TREE_WOOD
+#define MEADOW_TREE_WOOD 0
+#endif
+#ifndef MEADOW_TREE_PROP
+#define MEADOW_TREE_PROP 0
+#endif
 in vec3 vRel;
 in vec3 vN;
 in vec2 vK;
 in vec3 vLoc;
 in vec4 vB;
 out vec4 oCol;
+#if MEADOW_TREE_FADE
 uniform float uHide;
 bool chunkHidden(){
   if (uHide == 0.0) return false;
@@ -12,6 +25,8 @@ bool chunkHidden(){
   float b = (float(((x ^ y) & 1) * 8 + (y & 1) * 4 + ((x ^ y) & 2) + ((y >> 1) & 1)) + 0.5) / 16.0;
   return uHide > 0.0 ? b < uHide : 1.0 - b < -uHide;
 }
+#endif
+#if !MEADOW_T0 && !MEADOW_TREE_WOOD
 float mcirc(vec2 p, float R, float lw, float rot){
   float r = length(p);
   float v = 1.0 - smoothstep(lw * 0.5, lw, abs(r - R));
@@ -27,23 +42,87 @@ float mcirc(vec2 p, float R, float lw, float rot){
   }
   return v;
 }
+#endif
 void main(){
-  if (chunkHidden() || sideHidden(vRel.xz + uCamMod, vRel.y + uCamY)) discard;
+#if MEADOW_T0
   vec3 z3 = zw(vRel.z);
   vec3 n = normalize(vN);
   int kind = int(vK.x + 0.5);
   vec4 bk = P(12, z3), bd = P(13, z3);
   float ch = bk.a;
-  vec2 w = vRel.xz + uCamMod;
-  float dist = length(vRel);
-  float pxm = dist * uPxAng;
-  float grain = clamp(1.6 - pxm * 8.0, 0.0, 1.0);
-  float r = mix(0.5, h2(vec2(vLoc.y * 9.0, atan(n.z, n.x) * 3.0 + vLoc.x * 7.0)), grain);
-  vec3 alb = mix(bd.rgb, bk.rgb, 0.4 + 0.5 * r);
+  vec3 alb = mix(bd.rgb, bk.rgb, 0.65);
   float emis = 0.0;
   vec4 em = P(16, z3);
   if (kind == 1){
-    float mark = step(0.82, h2(vec2(vLoc.y * 7.0, atan(n.z, n.x) * 2.0)));
+    alb = mix(vec3(0.84, 0.83, 0.78), alb, ch);
+  } else if (kind == 2){
+    alb = mix(P(8, z3).rgb, P(9, z3).rgb, 0.5 + 0.25 * n.y);
+    alb = mix(alb, bd.rgb * 0.6, ch * 0.8);
+  } else if (kind == 3){
+    alb = mix(alb, vec3(0.06, 0.05, 0.05), 0.6);
+  } else if (kind == 4){
+    alb = mix(alb, vec3(0.08, 0.06, 0.16), 0.7);
+  } else if (kind == 5){
+    alb = mix(P(22, z3).rgb, P(23, z3).rgb, clamp(0.5 + 0.25 * n.y, 0.0, 1.0));
+  } else if (kind == 6){
+    alb = vec3(0.68, 0.64, 0.8);
+  } else if (kind == 7){
+    alb = mix(P(4, z3).rgb, P(5, z3).rgb, clamp(0.45 + 0.3 * n.y, 0.0, 1.0));
+  } else if (kind == 8){
+    alb = mix(P(10, z3).rgb, P(11, z3).rgb, clamp(0.45 + 0.3 * n.y, 0.0, 1.0));
+    emis = 0.35 + 0.5 * uBeat.x;
+  } else if (kind == 9){
+    alb = mix(vec3(0.05, 0.14, 0.04), vec3(0.17, 0.3, 0.08), clamp(0.55 + 0.2 * n.y, 0.0, 1.0));
+  } else if (kind == 10){
+    float sk = fract(vB.w * 0.37);
+    vec3 top = sk < 0.4 ? vec3(0.78, 0.12, 0.08) : sk < 0.75 ? vec3(0.52, 0.32, 0.18) : vec3(0.74, 0.6, 0.42);
+    alb = top * (0.8 + 0.25 * n.y);
+  } else if (kind == 11){
+    alb = vec3(0.84, 0.81, 0.72);
+  } else if (kind == 12){
+    alb = mix(vec3(0.82, 0.78, 0.66), P(23, z3).rgb, 0.3);
+  }
+  float snow = clamp(P(2, z3).a + uWx.y, 0.0, 1.0);
+  float sm = smoothstep(0.35, 0.75, n.y) * snow;
+  alb = mix(alb, vec3(0.88, 0.92, 1.0), sm);
+  alb *= 1.0 - 0.3 * uWx.x * (1.0 - sm);
+  float d = floor(max(dot(n, uSunDir), 0.0) * 4.0 + 0.5) / 4.0;
+  vec3 amb = mix(uAmbGnd, uAmbSky, n.y * 0.5 + 0.5);
+  vec3 c = alb * (amb + uSunCol * d * 0.95);
+  if (emis > 0.0) c += alb * emis * 0.8;
+  if (em.a > 0.02 && kind != 2 && kind < 5){
+    float e = em.a * smoothstep(0.55, 1.0, vK.y) * (0.6 + 1.2 * uBeat.x);
+    c += em.rgb * e; emis = max(emis, e);
+  }
+  c = fogit(c, vRel);
+  oCol = outc(c, emis);
+#else
+#if MEADOW_TREE_FADE
+  if (chunkHidden() || sideHidden(vRel.xz + uCamMod, vRel.y + uCamY)) discard;
+#endif
+  vec3 z3 = zw(vRel.z);
+  vec3 n = normalize(vN);
+  int kind = int(vK.x + 0.5);
+  vec4 bk = P(12, z3), bd = P(13, z3);
+  float ch = bk.a;
+#if !MEADOW_TREE_WOOD
+  vec2 w = vRel.xz + uCamMod;
+#endif
+  float dist = length(vRel);
+  float pxm = dist * uPxAng;
+  float grain = clamp(1.6 - pxm * 8.0, 0.0, 1.0);
+  float ang = 0.0;
+  float r = 0.5;
+  if (grain > 0.0){
+    ang = atan(n.z, n.x);
+    r = mix(0.5, h2(vec2(vLoc.y * 9.0, ang * 3.0 + vLoc.x * 7.0)), grain);
+  }
+  vec3 alb = mix(bd.rgb, bk.rgb, 0.4 + 0.5 * r);
+  float emis = 0.0;
+  vec4 em = P(16, z3);
+#if !MEADOW_TREE_PROP
+  if (kind == 1){
+    float mark = grain > 0.0 ? step(0.82, h2(vec2(vLoc.y * 7.0, ang * 2.0))) : 0.0;
     vec3 b = mix(vec3(0.86, 0.85, 0.8), vec3(0.12, 0.1, 0.1), mark * grain);
     alb = mix(b, alb, ch);
   } else if (kind == 2){
@@ -55,6 +134,8 @@ void main(){
   } else if (kind == 4){
     alb = mix(alb, vec3(0.08, 0.06, 0.16), 0.7);
   }
+#endif
+#if !MEADOW_TREE_WOOD
   vec3 kc = vec3(0.0);
   float ke = 0.0;
   float wy = vRel.y + uCamY;
@@ -134,28 +215,35 @@ void main(){
       alb = mix(vec3(0.72, 0.58, 0.4), vec3(0.5, 0.38, 0.24), ring) * (0.9 + 0.15 * r);
     }
   }
+#endif
   float snow = clamp(P(2, z3).a + uWx.y, 0.0, 1.0);
   float sm = smoothstep(0.35, 0.75, n.y) * snow;
+#if !MEADOW_TREE_PROP
   if (kind == 2) sm = smoothstep(0.1, 0.5, n.y + (r - 0.5) * 0.4) * snow;
+#endif
   alb = mix(alb, vec3(0.88, 0.92, 1.0), sm);
   alb *= 1.0 - 0.3 * uWx.x * (1.0 - sm);
   float d = max(dot(n, uSunDir), 0.0);
   d = floor(d * 4.0 + 0.5) / 4.0;
   vec3 amb = mix(uAmbGnd, uAmbSky, n.y * 0.5 + 0.5);
   vec3 c = alb * (amb + uSunCol * d * 0.95);
+#if !MEADOW_TREE_WOOD
   c += kc; emis = max(emis, ke);
+#endif
+#if !MEADOW_TREE_PROP
   if (em.a > 0.02 && kind != 2 && kind < 5){
     float tipE = smoothstep(0.55, 1.0, vK.y) * (0.6 + 0.4 * sin(uTime * 3.0 + vLoc.y * 4.0));
     float e = em.a * tipE * (0.6 + 1.2 * uBeat.x + 0.8 * uBeat.z) * step(0.4, r + 0.3 * tipE);
     c += em.rgb * e; emis = max(emis, e);
   }
-  vec4 ex = P(18, z3);
-  if (kind == 4){
-    float v = smoothstep(0.92, 1.0, sin(vLoc.y * 5.0 + atan(n.z, n.x) * 2.0 - uTime * 1.5) * 0.5 + 0.5);
-    float e = v * (0.5 + uBeat.x) * (kind == 4 ? 1.0 : ex.z) * grain;
+  if (kind == 4 && grain > 0.0){
+    float v = smoothstep(0.92, 1.0, sin(vLoc.y * 5.0 + ang * 2.0 - uTime * 1.5) * 0.5 + 0.5);
+    float e = v * (0.5 + uBeat.x) * grain;
     c += em.rgb * e; emis = max(emis, e);
   }
+#endif
   c = fogit(c, vRel);
   glowEdge(c, emis);
   oCol = outc(c, emis);
+#endif
 }

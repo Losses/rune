@@ -41,9 +41,13 @@ impl Signal for SfxPlayRequest {
         _session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
-        let player = sfx_player.lock().await;
-        if let Some(seq_id) = dart_signal.seq_id {
-            let mut clock_rx = player.subscribe_clock();
+        let clock_rx = {
+            let player = sfx_player.lock().await;
+            let rx = dart_signal.seq_id.map(|_| player.subscribe_clock());
+            player.load_with_seq_id(dart_signal.path.clone().into(), dart_signal.seq_id);
+            rx
+        };
+        if let (Some(seq_id), Some(mut clock_rx)) = (dart_signal.seq_id, clock_rx) {
             tokio::spawn(async move {
                 loop {
                     match clock_rx.recv().await {
@@ -69,7 +73,6 @@ impl Signal for SfxPlayRequest {
                 }
             });
         }
-        player.load_with_seq_id(dart_signal.path.clone().into(), dart_signal.seq_id);
         Ok(Some(()))
     }
 }

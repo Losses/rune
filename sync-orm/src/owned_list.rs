@@ -105,7 +105,14 @@ impl<E: EntityTrait> OwnedListPlan<E> {
                     .filter(self.predicate.clone())
                     .filter(self.key_column.eq(key));
                 for column in fields {
-                    update = update.col_expr(column, Expr::value(active.get(column).unwrap()));
+                    let value = match active.get(column) {
+                        sea_orm::ActiveValue::Set(value)
+                        | sea_orm::ActiveValue::Unchanged(value) => value,
+                        sea_orm::ActiveValue::NotSet => {
+                            return Err(DbErr::Custom("missing owned-list field value".into()));
+                        }
+                    };
+                    update = update.col_expr(column, Expr::value(value));
                 }
                 if update.exec(tx).await?.rows_affected != 1 {
                     return Err(DbErr::Custom(

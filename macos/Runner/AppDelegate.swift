@@ -32,7 +32,7 @@ class AppDelegate: FlutterAppDelegate {
     if assistantMode {
       return true
     }
-    NSApp.windows.first?.makeKeyAndOrderFront(nil)
+    NSApp.windows.first(where: { $0 is MainFlutterWindow })?.makeKeyAndOrderFront(nil)
     return true
   }
 }

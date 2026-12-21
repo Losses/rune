@@ -1,6 +1,6 @@
 # Visualizer engine
 
-The `visualizer` crate drives Rune's eight built-in music visualizers (`Armillary`, `Bellamy`, `CRT Wall`, `Emoji Tunnel`, `Growth`, `Neon Street`, `Paperclip`, `Torii Sea`) using a pure-CPU analysis, choreography, and camera director pipeline. All GPU shading runs directly inside Flutter via cross-platform `FragmentProgram` shaders (`lib/shaders/visualizer/`).
+The `visualizer` crate drives Rune's eleven built-in music visualizers (`Aquarium`, `Armillary`, `Bellamy`, `City Craft`, `CRT Wall`, `Emoji Tunnel`, `Endless Subway`, `Growth`, `Neon Street`, `Paperclip`, `Torii Sea`) using a pure-CPU analysis, choreography, and camera director pipeline. All GPU shading runs directly inside Flutter via cross-platform `FragmentProgram` shaders (`lib/shaders/visualizer/`).
 
 ## Architecture
 
@@ -19,7 +19,7 @@ The `visualizer` crate drives Rune's eight built-in music visualizers (`Armillar
 
 ## Scene presets and switching
 
-- The built-in presets live under `visualizer/scenes/<kebab-name>/scene.toml`; static image textures (`plastic.png`, `emoji.png`, `crests.png`, `surface.png`, `glyphs.png`) live under `assets/visualizer/`.
+- The built-in presets live under `visualizer/scenes/<kebab-name>/scene.toml`; static image textures (`plastic.png`, `emoji.webp`, `emoji_sdf.webp`, `crests.png`, `surface.png`, `glyphs.png`; the emoji atlas is Fluent Emoji (3D) under the MIT licence, see `assets/NOTICE`) live under `assets/visualizer/`.
 - `Location::CoverWall` (`app:cover-wall`) keeps the Flutter cover wall visible with shader rendering paused; built-in scenes use `builtin:<name>`.
 - Switching scenes triggers short fade/cut transitions or Lab-requested transitions (`LabCommand::NextScene`). When the visualizer reopens, it resumes the last selected scene (`Visualizer::resume_from`).
 

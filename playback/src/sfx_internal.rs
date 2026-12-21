@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -17,8 +17,12 @@ use crate::decoder::RuneDecoder;
 
 // Poll interval while waiting for the audio device callback to pull the first sample.
 const START_POLL_INTERVAL: Duration = Duration::from_millis(10);
+// Maximum time to wait for the audio device callback to pull the first sample before aborting.
+const START_TIMEOUT: Duration = Duration::from_secs(5);
 // Clock tick cadence while an SFX is actively playing.
 const CLOCK_TICK_INTERVAL: Duration = Duration::from_millis(80);
+// Maximum number of pre-decoded SFX buffers retained in memory.
+const MAX_DECODED_CACHE_ENTRIES: usize = 32;
 
 /// Lifecycle state reported by [`SfxClockEvent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,14 +193,20 @@ where
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let sample = self.inner.next()?;
+        let Some(sample) = self.inner.next() else {
+            self.played_samples
+                .store(self.local_played, Ordering::Relaxed);
+            return None;
+        };
         if !self.started_local {
             self.started_local = true;
             self.started.store(true, Ordering::Release);
         }
         self.local_played += 1;
-        self.played_samples
-            .store(self.local_played, Ordering::Relaxed);
+        if self.local_played & 0xFF == 0 {
+            self.played_samples
+                .store(self.local_played, Ordering::Relaxed);
+        }
         Some(sample)
     }
 }
@@ -241,6 +251,7 @@ struct ActiveSfxPlayback {
     seq_id: Option<u64>,
     clock: ClockedSourceHandle,
     started_emitted: bool,
+    loaded_at: Instant,
     next_poll: Instant,
 }
 
@@ -249,6 +260,7 @@ pub(crate) struct SfxPlayerInternal {
     clock_sender: broadcast::Sender<SfxClockEvent>,
     current_track_path: Option<PathBuf>,
     decoded_cache: HashMap<PathBuf, DecodedSfx>,
+    decoded_cache_order: VecDeque<PathBuf>,
     sink: Option<Player>,
     _stream: Option<MixerDeviceSink>,
     active: Option<ActiveSfxPlayback>,
@@ -268,6 +280,7 @@ impl SfxPlayerInternal {
             clock_sender,
             current_track_path: None,
             decoded_cache: HashMap::new(),
+            decoded_cache_order: VecDeque::new(),
             sink: None,
             _stream: None,
             active: None,
@@ -340,27 +353,52 @@ impl SfxPlayerInternal {
         });
     }
 
+    fn get_cached_sfx(&mut self, path: &Path) -> Option<DecodedSfx> {
+        let cached = self.decoded_cache.get(path)?.clone();
+        if let Some(pos) = self.decoded_cache_order.iter().position(|p| p == path) {
+            self.decoded_cache_order.remove(pos);
+        }
+        self.decoded_cache_order.push_back(path.to_path_buf());
+        Some(cached)
+    }
+
+    fn insert_cached_sfx(&mut self, path: PathBuf, decoded: DecodedSfx) {
+        if self.decoded_cache.contains_key(&path) {
+            if let Some(pos) = self.decoded_cache_order.iter().position(|p| p == &path) {
+                self.decoded_cache_order.remove(pos);
+            }
+        } else {
+            while self.decoded_cache.len() >= MAX_DECODED_CACHE_ENTRIES {
+                if let Some(oldest) = self.decoded_cache_order.pop_front() {
+                    self.decoded_cache.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.decoded_cache_order.push_back(path.clone());
+        self.decoded_cache.insert(path, decoded);
+    }
+
     #[cfg(test)]
     pub(crate) fn get_or_decode(&mut self, path: &Path) -> Result<DecodedSfx> {
-        if let Some(cached) = self.decoded_cache.get(path) {
-            return Ok(cached.clone());
+        if let Some(cached) = self.get_cached_sfx(path) {
+            return Ok(cached);
         }
         let decoded = decode_sfx_file(path)?;
-        self.decoded_cache
-            .insert(path.to_path_buf(), decoded.clone());
+        self.insert_cached_sfx(path.to_path_buf(), decoded.clone());
         Ok(decoded)
     }
 
     async fn get_or_decode_async(&mut self, path: &Path) -> Result<DecodedSfx> {
-        if let Some(cached) = self.decoded_cache.get(path) {
-            return Ok(cached.clone());
+        if let Some(cached) = self.get_cached_sfx(path) {
+            return Ok(cached);
         }
         let path_owned = path.to_path_buf();
         let decoded = tokio::task::spawn_blocking(move || decode_sfx_file(&path_owned))
             .await
             .context("SFX decode task panicked")??;
-        self.decoded_cache
-            .insert(path.to_path_buf(), decoded.clone());
+        self.insert_cached_sfx(path.to_path_buf(), decoded.clone());
         Ok(decoded)
     }
 
@@ -398,11 +436,13 @@ impl SfxPlayerInternal {
         self._stream = Some(stream);
         self.current_track_path = Some(path.clone());
         self.state = InternalSfxPlaybackState::Playing;
+        let now = Instant::now();
         self.active = Some(ActiveSfxPlayback {
             seq_id,
             clock: clock_handle,
             started_emitted: false,
-            next_poll: Instant::now() + START_POLL_INTERVAL,
+            loaded_at: now,
+            next_poll: now + START_POLL_INTERVAL,
         });
         info!("SFX track loaded and playing: {path:?}");
         Ok(())
@@ -458,12 +498,27 @@ impl SfxPlayerInternal {
                 });
             }
             active.next_poll = Instant::now() + CLOCK_TICK_INTERVAL;
+        } else if active.loaded_at.elapsed() >= START_TIMEOUT {
+            let failed_seq_id = active.seq_id;
+            self.active = None;
+            self.sink = None;
+            self._stream = None;
+            self.state = InternalSfxPlaybackState::Empty;
+            if let Some(id) = failed_seq_id {
+                self.emit_clock(id, SfxClockState::Error, 0);
+            }
+            error!("SFX playback timed out waiting for audio output to start");
         } else {
             active.next_poll = Instant::now() + START_POLL_INTERVAL;
         }
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<()> {
+        if !volume.is_finite() {
+            log::warn!("Ignoring non-finite SFX volume: {volume}");
+            return Ok(());
+        }
+        let volume = volume.max(0.0);
         self.volume = volume;
         if let Some(sink) = &self.sink {
             sink.set_volume(volume);
@@ -563,20 +618,26 @@ mod tests {
         assert_eq!(handle.played_samples(), 0);
         assert_eq!(handle.position_ms(), 0);
 
-        // Pulling the first sample flips `started`.
+        // Pulling the first sample flips `started`; played_samples is batched every 256 samples.
         assert_eq!(clocked.next(), Some(0.25));
         assert!(handle.is_started());
-        assert_eq!(handle.played_samples(), 1);
+        assert_eq!(handle.played_samples(), 0);
         assert_eq!(handle.position_ms(), 0);
 
-        // Pull up to 50ms (4800 samples total).
-        for _ in 1..4_800 {
+        // Pulling to 256 samples publishes the first batch.
+        for _ in 1..256 {
             assert!(clocked.next().is_some());
         }
-        assert_eq!(handle.played_samples(), 4_800);
-        assert_eq!(handle.position_ms(), 50);
+        assert_eq!(handle.played_samples(), 256);
 
-        // Drain the rest (100ms total).
+        // Pull up to 50ms (4800 samples total); last published batch is 4608 (18 * 256).
+        for _ in 256..4_800 {
+            assert!(clocked.next().is_some());
+        }
+        assert_eq!(handle.played_samples(), 4_608);
+        assert_eq!(handle.position_ms(), 48);
+
+        // Drain the rest (100ms total); EOF flushes the exact final count.
         while clocked.next().is_some() {}
         assert_eq!(handle.played_samples(), 9_600);
         assert_eq!(handle.position_ms(), 100);
@@ -642,11 +703,13 @@ mod tests {
         sink.append(clocked);
         internal.sink = Some(sink);
         internal.state = InternalSfxPlaybackState::Playing;
+        let now = Instant::now();
         internal.active = Some(ActiveSfxPlayback {
             seq_id: Some(42),
             clock: handle,
             started_emitted: false,
-            next_poll: Instant::now() + START_POLL_INTERVAL,
+            loaded_at: now,
+            next_poll: now + START_POLL_INTERVAL,
         });
 
         // Before the audio thread pulls any sample, no Started event is emitted.
@@ -687,5 +750,84 @@ mod tests {
         assert!(internal.sink.is_none());
         assert!(internal.active.is_none());
         assert_eq!(internal.state, InternalSfxPlaybackState::Empty);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_sfx_times_out_and_emits_error() {
+        let (mut internal, commands_sender, mut clock_rx) = make_internal();
+        let (sink, _queue) = Player::new();
+        let source = SineWave::new(440.0).take_duration(Duration::from_millis(200));
+        let (clocked, handle) = ClockedSource::new(source);
+        sink.append(clocked);
+        let now = Instant::now();
+        internal.sink = Some(sink);
+        internal.state = InternalSfxPlaybackState::Playing;
+        internal.active = Some(ActiveSfxPlayback {
+            seq_id: Some(99),
+            clock: handle,
+            started_emitted: false,
+            loaded_at: now,
+            next_poll: now + START_POLL_INTERVAL,
+        });
+
+        // Advance past START_TIMEOUT without pulling any samples from the audio queue.
+        run_for_steps(
+            &mut internal,
+            &commands_sender,
+            2,
+            START_TIMEOUT + START_POLL_INTERVAL,
+        )
+        .await;
+
+        assert_eq!(
+            clock_rx.try_recv().unwrap(),
+            SfxClockEvent {
+                seq_id: 99,
+                state: SfxClockState::Error,
+                position_ms: 0,
+            }
+        );
+        assert!(internal.sink.is_none());
+        assert!(internal.active.is_none());
+        assert_eq!(internal.state, InternalSfxPlaybackState::Empty);
+    }
+
+    #[test]
+    fn decoded_cache_evicts_oldest_entries_beyond_capacity() {
+        let (mut internal, _, _) = make_internal();
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..=MAX_DECODED_CACHE_ENTRIES {
+            let wav_path = dir.path().join(format!("sfx_{i}.wav"));
+            write_minimal_wav(&wav_path, 48_000, 16);
+            internal.get_or_decode(&wav_path).unwrap();
+            paths.push(wav_path);
+        }
+        assert_eq!(internal.decoded_cache.len(), MAX_DECODED_CACHE_ENTRIES);
+        assert!(!internal.decoded_cache.contains_key(&paths[0]));
+        assert!(
+            internal
+                .decoded_cache
+                .contains_key(&paths[MAX_DECODED_CACHE_ENTRIES])
+        );
+    }
+
+    #[test]
+    fn set_volume_ignores_non_finite_and_clamps_negative() {
+        let (mut internal, _, _) = make_internal();
+        internal.set_volume(0.6).unwrap();
+        assert_eq!(internal.volume, 0.6);
+
+        internal.set_volume(f32::NAN).unwrap();
+        assert_eq!(internal.volume, 0.6);
+
+        internal.set_volume(f32::INFINITY).unwrap();
+        assert_eq!(internal.volume, 0.6);
+
+        internal.set_volume(f32::NEG_INFINITY).unwrap();
+        assert_eq!(internal.volume, 0.6);
+
+        internal.set_volume(-0.4).unwrap();
+        assert_eq!(internal.volume, 0.0);
     }
 }

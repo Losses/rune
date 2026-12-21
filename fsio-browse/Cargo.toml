@@ -12,7 +12,7 @@ fsio = { version = "0.1.0", path = "../fsio" }
 anyhow = "1.0.98"
 thiserror = "1.0"
 log = "0.4.27"
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 image = "0.25.5"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]

@@ -646,6 +646,7 @@ mod tests {
         let followed = |mut m: MusicValues| {
             m.locked = 1.0;
             m.tempo = 60.0;
+            m.beat_tempo = 60.0;
             m
         };
         let label_for = |looks: &Looks| {
@@ -670,6 +671,7 @@ mod tests {
         let label = label_for(&looks);
         let music = MusicValues {
             tempo: 60.0,
+            beat_tempo: 60.0,
             ..section(label, 1.0)
         };
         assert!(looks.tick(0.0, &music, 7));

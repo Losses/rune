@@ -167,10 +167,11 @@ pub async fn download_audio_pass(
     progress: &mut DownloadProgress,
 ) -> Result<DownloadAudioPass> {
     release_obsolete_reservations(&db).await?;
-    let (revision, rules) = {
+    let revision = {
         let state = context.rules.lock().await;
-        (state.revision, enabled_download_rules(&db).await?)
+        state.revision
     };
+    let rules = enabled_download_rules(&db).await?;
     let mut unselected = pending_download_reservations(&db).await?;
     if rules != progress.rules {
         *progress = DownloadProgress {

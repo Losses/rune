@@ -14,13 +14,19 @@ type CachedCpuFftResources = (Arc<dyn RealToComplex<f32>>, Arc<[f32]>);
 fn cached_cpu_fft_resources(window_size: usize) -> CachedCpuFftResources {
     static CACHE: OnceLock<RwLock<HashMap<usize, CachedCpuFftResources>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some((fft, win)) = cache.read().unwrap().get(&window_size) {
+    if let Some((fft, win)) = cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&window_size)
+    {
         return (Arc::clone(fft), Arc::clone(win));
     }
     let mut planner = RealFftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(window_size);
     let win: Arc<[f32]> = build_hanning_window(window_size).into();
-    let mut guard = cache.write().unwrap();
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let entry = guard.entry(window_size).or_insert((fft, win));
     (Arc::clone(&entry.0), Arc::clone(&entry.1))
 }

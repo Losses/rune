@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
@@ -44,6 +43,8 @@ class CoverArtDiskState extends State<CoverArtDisk>
   final _contextAttachKey = GlobalKey();
 
   late final Ticker _ticker;
+  final ValueNotifier<({double rotation, double offsetX, double offsetY})>
+  _motion = ValueNotifier((rotation: 0.0, offsetX: 0.0, offsetY: 0.0));
 
   // Current actual rotation angle
   double _currentRotation = 0.0;
@@ -63,7 +64,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
   bool _isFocused = false;
 
   String? _currentPath;
+  String? _pendingPath;
   bool _isSwitching = false;
+  bool _pathSwitchScheduled = false;
 
   static const Duration switchDuration = Duration(milliseconds: 300);
 
@@ -84,7 +87,6 @@ class CoverArtDiskState extends State<CoverArtDisk>
     super.initState();
 
     _ticker = createTicker(_onTick);
-    _ticker.start();
   }
 
   // Interpolate between two angles
@@ -142,45 +144,50 @@ class CoverArtDiskState extends State<CoverArtDisk>
       if (_atRest(playing)) {
         // The ticker restarts from build, which every change that moves the
         // disk goes through.
-        setState(() {
-          _currentRotation = _targetRotation;
-          _finalOffsetX = 0 - _baseOffsetX + _targetDragOffsetX;
-          _finalOffsetY = 0 - _baseOffsetY + _targetDragOffsetY;
-        });
+        _currentRotation = _targetRotation;
+        _finalOffsetX = 0 - _baseOffsetX + _targetDragOffsetX;
+        _finalOffsetY = 0 - _baseOffsetY + _targetDragOffsetY;
+        _motion.value = (
+          rotation: _currentRotation,
+          offsetX: _finalOffsetX,
+          offsetY: _finalOffsetY,
+        );
         _ticker.stop();
         _lastUpdateTime = null;
         return;
       }
 
-      setState(() {
-        // Use lerp to smoothly transition to the target angle and offset
-        _currentRotation = _lerpAngle(
-          _currentRotation,
-          _targetRotation,
-          lerpFactor,
-        );
+      // Use lerp to smoothly transition to the target angle and offset
+      _currentRotation = _lerpAngle(
+        _currentRotation,
+        _targetRotation,
+        lerpFactor,
+      );
 
-        _finalOffsetX = _lerpDouble(
-          _finalOffsetX,
-          0 - _baseOffsetX + _targetDragOffsetX,
-          dragLerpFactor,
-        );
-        _finalOffsetY = _lerpDouble(
-          _finalOffsetY,
-          0 - _baseOffsetY + _targetDragOffsetY,
-          dragLerpFactor,
-        );
-      });
+      _finalOffsetX = _lerpDouble(
+        _finalOffsetX,
+        0 - _baseOffsetX + _targetDragOffsetX,
+        dragLerpFactor,
+      );
+      _finalOffsetY = _lerpDouble(
+        _finalOffsetY,
+        0 - _baseOffsetY + _targetDragOffsetY,
+        dragLerpFactor,
+      );
+      _motion.value = (
+        rotation: _currentRotation,
+        offsetX: _finalOffsetX,
+        offsetY: _finalOffsetY,
+      );
     }
     _lastUpdateTime = now;
   }
 
   Future<void> _handlePathChange(
     String? newPath,
-    double size,
-    bool isCar,
     Duration duration,
   ) async {
+    _pathSwitchScheduled = false;
     if (_currentPath == newPath || _isSwitching) return;
 
     if (!mounted) return;
@@ -209,6 +216,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
   @override
   void dispose() {
     _ticker.dispose();
+    _motion.dispose();
     _focusNode.dispose();
     _contextController.dispose();
     super.dispose();
@@ -245,6 +253,11 @@ class CoverArtDiskState extends State<CoverArtDisk>
       _targetDragOffsetY = 0;
       _finalOffsetX = 0;
       _finalOffsetY = 0;
+      _motion.value = (
+        rotation: _currentRotation,
+        offsetX: _finalOffsetX,
+        offsetY: _finalOffsetY,
+      );
     }
     _viewportSize = size;
     _pixelRatio = ratio;
@@ -368,9 +381,29 @@ class CoverArtDiskState extends State<CoverArtDisk>
 
   @override
   Widget build(BuildContext context) {
-    final statusProvider = Provider.of<PlaybackStatusProvider>(context);
-    final status = statusProvider.playbackStatus;
-    final notReady = statusProvider.notReady;
+    final statusData = context
+        .select<
+          PlaybackStatusProvider,
+          ({
+            String? coverArtPath,
+            bool notReady,
+            bool playing,
+            String album,
+            String artist,
+            double duration,
+          })
+        >((provider) {
+          final status = provider.playbackStatus;
+          return (
+            coverArtPath: status.coverArtPath,
+            notReady: provider.notReady,
+            playing: status.state == PlaybackState.playing,
+            album: status.album ?? "",
+            artist: status.artist ?? "",
+            duration: status.duration,
+          );
+        });
+    final notReady = statusData.notReady;
     final r = Provider.of<ResponsiveProvider>(context);
     final screen = Provider.of<ScreenSizeProvider>(context).screenSize;
 
@@ -380,16 +413,26 @@ class CoverArtDiskState extends State<CoverArtDisk>
     final isCar = r.smallerOrEqualTo(DeviceType.car, false);
     final isWatch = smallerThanWatch(screen);
 
-    if (_currentPath != status.coverArtPath) {
-      _handlePathChange(
-        status.coverArtPath,
-        size,
-        isCar,
-        theme.fastAnimationDuration,
-      );
+    if (_currentPath != statusData.coverArtPath &&
+        !_isSwitching &&
+        (!_pathSwitchScheduled || _pendingPath != statusData.coverArtPath)) {
+      final nextPath = statusData.coverArtPath;
+      final duration = theme.fastAnimationDuration;
+      _pendingPath = nextPath;
+      _pathSwitchScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _handlePathChange(_pendingPath, duration);
+      });
     }
 
-    if (isWatch) return Container();
+    if (isWatch) {
+      if (_ticker.isTicking) {
+        _ticker.stop();
+        _lastUpdateTime = null;
+      }
+      return Container();
+    }
 
     _baseOffsetY = isCar
         ? 0.0
@@ -403,8 +446,13 @@ class CoverArtDiskState extends State<CoverArtDisk>
         ? screen.height / 2 + size * 1.2
         : (screen.height / 2) + screen.height / 6;
 
-    if (!_ticker.isTicking && !_atRest(status.state == PlaybackState.playing)) {
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    final shouldTick = tickerEnabled && (!_atRest(statusData.playing) || _isSwitching);
+    if (shouldTick && !_ticker.isTicking) {
       _ticker.start();
+    } else if (!shouldTick && _ticker.isTicking) {
+      _ticker.stop();
+      _lastUpdateTime = null;
     }
 
     const radius = 512;
@@ -428,80 +476,78 @@ class CoverArtDiskState extends State<CoverArtDisk>
     }
 
     final keptClear = context.keptClear;
-    return Positioned(
-      // In the car layouts the disk peeks in from the right edge, clear of a
-      // notch there. Elsewhere it rises from the bottom edge, clear of
-      // Android's navigation bar there.
-      right: isCar ? _finalOffsetX + keptClear.right : _finalOffsetX,
-      bottom: isCar ? _finalOffsetY : _finalOffsetY + keptClear.bottom,
-      child: Transform(
-        transform: Matrix4.identity()
-          ..scaleByDouble(0.9, 0.9, 0.9, 1.0)
-          ..rotateZ(_currentRotation),
-        alignment: Alignment.center,
-        child: Listener(
-          onPointerDown: _handlePointerDown,
-          onPointerMove: _handlePointerMove,
-          onPointerUp: _handlePointerUp,
-          onPointerCancel: (_) {
-            _startPosition = null;
-            _startLocalPosition = null;
-            setState(() {
-              _isDragging = false;
-              _targetDragOffsetX = 0;
-              _targetDragOffsetY = 0;
-            });
-          },
-          child: FlyoutTarget(
-            key: _contextAttachKey,
-            controller: _contextController.controller,
-            child: FocusableActionDetector(
-              focusNode: _focusNode,
-              onShowFocusHighlight: _handleFocusHighlight,
-              onShowHoverHighlight: _handleHoverHighlight,
-              actions: {
-                ActivateIntent: ActivateLinkAction(context, _onPressed),
-              },
-              child: Container(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(512),
-                  boxShadow: axShadow(10),
-                ),
-                child: SizedBox(
-                  width: size,
-                  height: size,
-                  child: AspectRatio(
-                    aspectRatio: 1,
-                    child: AxPressure(
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(512),
-                        child: BackdropFilter(
-                          filter: ImageFilter.blur(sigmaX: 5.0, sigmaY: 5.0),
-                          child: AnimatedContainer(
-                            duration: theme.fastAnimationDuration,
-                            width: double.infinity,
-                            height: double.infinity,
+    final animatedBorder = AnimatedContainer(
+      duration: theme.fastAnimationDuration,
+      width: double.infinity,
+      height: double.infinity,
+      decoration: BoxDecoration(
+        border: Border.all(color: borderColor, width: 5),
+        borderRadius: BorderRadius.circular(512),
+        boxShadow: _isFocused ? boxShadow : null,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius - 1),
+        child: CoverArt(
+          size: size,
+          path: _currentPath,
+          hint: (
+            statusData.album,
+            statusData.artist,
+            'Total Time ${formatTime(statusData.duration)}',
+          ),
+        ),
+      ),
+    );
+
+    final diskChild = Listener(
+      onPointerDown: _handlePointerDown,
+      onPointerMove: _handlePointerMove,
+      onPointerUp: _handlePointerUp,
+      onPointerCancel: (_) {
+        _startPosition = null;
+        _startLocalPosition = null;
+        setState(() {
+          _isDragging = false;
+          _targetDragOffsetX = 0;
+          _targetDragOffsetY = 0;
+        });
+      },
+      child: FlyoutTarget(
+        key: _contextAttachKey,
+        controller: _contextController.controller,
+        child: FocusableActionDetector(
+          focusNode: _focusNode,
+          onShowFocusHighlight: _handleFocusHighlight,
+          onShowHoverHighlight: _handleHoverHighlight,
+          actions: {ActivateIntent: ActivateLinkAction(context, _onPressed)},
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(512),
+              boxShadow: axShadow(10),
+            ),
+            child: SizedBox(
+              width: size,
+              height: size,
+              child: AspectRatio(
+                aspectRatio: 1,
+                child: AxPressure(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(512),
+                    child: _currentPath == null
+                        ? DecoratedBox(
                             decoration: BoxDecoration(
-                              border: Border.all(color: borderColor, width: 5),
-                              borderRadius: BorderRadius.circular(512),
-                              boxShadow: _isFocused ? boxShadow : null,
-                            ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(radius - 1),
-                              child: CoverArt(
-                                size: size,
-                                path: _currentPath,
-                                hint: (
-                                  status.album ?? "",
-                                  status.artist ?? "",
-                                  'Total Time ${formatTime(status.duration)}',
-                                ),
+                              gradient: RadialGradient(
+                                colors: [
+                                  theme.resources.controlFillColorDefault
+                                      .withValues(alpha: 0.35),
+                                  theme.resources.controlFillColorSecondary
+                                      .withValues(alpha: 0.15),
+                                ],
                               ),
                             ),
-                          ),
-                        ),
-                      ),
-                    ),
+                            child: animatedBorder,
+                          )
+                        : animatedBorder,
                   ),
                 ),
               ),
@@ -509,6 +555,29 @@ class CoverArtDiskState extends State<CoverArtDisk>
           ),
         ),
       ),
+    );
+
+    return ValueListenableBuilder<
+      ({double rotation, double offsetX, double offsetY})
+    >(
+      valueListenable: _motion,
+      child: diskChild,
+      builder: (context, motion, child) {
+        return Positioned(
+          // In the car layouts the disk peeks in from the right edge, clear of a
+          // notch there. Elsewhere it rises from the bottom edge, clear of
+          // Android's navigation bar there.
+          right: isCar ? motion.offsetX + keptClear.right : motion.offsetX,
+          bottom: isCar ? motion.offsetY : motion.offsetY + keptClear.bottom,
+          child: Transform(
+            transform: Matrix4.identity()
+              ..scaleByDouble(0.9, 0.9, 0.9, 1.0)
+              ..rotateZ(motion.rotation),
+            alignment: Alignment.center,
+            child: child,
+          ),
+        );
+      },
     );
   }
 }

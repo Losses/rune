@@ -18,12 +18,13 @@ mod decider;
 mod director;
 #[cfg(test)]
 pub(crate) mod fixtures;
-mod inputs;
+pub(crate) mod inputs;
 mod lens;
+mod live;
 mod looks;
 mod manifest;
 pub mod rv;
-mod signals;
+pub(crate) mod signals;
 mod stepper;
 
 use crate::bind::{Bindings, Frame};
@@ -38,6 +39,7 @@ pub(crate) use inputs::Levels;
 pub use inputs::MusicValues;
 use inputs::{EventCounter, WallClock};
 pub use lens::LensView;
+pub use live::{LiveFrame, LiveReplay};
 pub use looks::LooksView;
 pub use manifest::SceneInputs;
 pub use manifest::ShotSize;
@@ -45,6 +47,7 @@ pub use manifest::{Bind, Effects, FallbackDecl, InputDecl, Pace, Param, ParamKin
 pub use manifest::{MANIFEST, argb_to_linear};
 use manifest::{Manifest, ShotMove, Value};
 pub use rv::DeviceTier;
+pub use signals::{CUE_GAP, DYNAMICS_UNKNOWN, LRA_HALF};
 pub use stepper::{SongChart, song_seed};
 use stepper::{Stepped, Stepper};
 
@@ -112,6 +115,35 @@ impl Source {
     pub fn scene_name(&self) -> Result<String> {
         let (_, text) = self.read_text(MANIFEST)?;
         Ok(Manifest::parse(&text).context(MANIFEST)?.name)
+    }
+
+    /// A fresh decider of the scene, and what a lab shows of it, for a tool that plans songs in
+    /// it (see `crate::plan::plan_builtin`).
+    pub(crate) fn plan_parts(&self) -> Result<(Decider, crate::lab::LabScene)> {
+        let (_, text) = self.read_text(MANIFEST)?;
+        let manifest = Manifest::parse(&text).context(MANIFEST)?;
+        let decider = Decider::new(&manifest);
+        let scene = crate::lab::LabScene {
+            shots: decider
+                .shots()
+                .into_iter()
+                .map(|(name, size, _)| (name, size.name()))
+                .collect(),
+            looks: decider.look_names(),
+            inputs: manifest.inputs.clone(),
+            params: manifest.params.clone(),
+            binds: manifest.binds.clone(),
+            param_values: manifest
+                .params
+                .iter()
+                .map(|p| match p.value() {
+                    Ok(Value::Float(v)) => v,
+                    Ok(Value::Int(v)) => v as f32,
+                    _ => 0.0,
+                })
+                .collect(),
+        };
+        Ok((decider, scene))
     }
 
     /// The declared inputs of this scene, read from its manifest.
@@ -480,6 +512,11 @@ impl Scene {
         self.decider.lens().view()
     }
 
+    /// While `held`, the moments of the scene start no lens effect (see [`lens::Lens::set_held`]).
+    pub fn set_moments_held(&mut self, held: bool) {
+        self.decider.lens_mut().set_held(held);
+    }
+
     pub fn start_flare(&mut self) {
         self.stepper.taint();
         self.decider.lens_mut().start_flare(1.0);
@@ -730,14 +767,7 @@ impl Scene {
         };
         let inputs = self
             .bindings
-            .tick_with_chart(
-                dt,
-                &music,
-                &bind_params,
-                seed,
-                self.bound,
-                input.song_chart.map(|song| song.chart.as_ref()),
-            )
+            .tick_frame(dt, &music, &bind_params, seed, self.bound)
             .to_vec();
 
         let shot = self.shot_floats(since_step);

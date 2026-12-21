@@ -31,7 +31,7 @@ use crate::entities::{
 };
 use crate::sync::SeaOrmSyncStore;
 use crate::sync::model::{Collection, ObjectKey};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use metadata::describe::FileDescription;
 use rust_decimal::prelude::ToPrimitive;
 use sea_orm::entity::prelude::*;
@@ -291,7 +291,7 @@ pub async fn get_duration_by_file_id(db: &DatabaseConnection, file_id: i32) -> R
         .await?;
 
     if let Some(entry) = analysis_entry {
-        Ok(entry.duration.to_f64().unwrap())
+        entry.duration.to_f64().context("invalid track duration")
     } else {
         Err(ExpectedError::NotFound {
             what: "analysis record",
@@ -306,6 +306,15 @@ pub async fn get_media_files_count(db: &DatabaseConnection) -> Result<u64, sea_o
 
 /// Remove a locally hosted track and its scanner-owned catalog records.
 pub async fn remove_track(
+    tx: &DatabaseTransaction,
+    store: &SeaOrmSyncStore,
+    file_id: i32,
+) -> Result<()> {
+    remove_track_without_reconcile(tx, store, file_id).await?;
+    super::resolved_metadata::reconcile_recordings(tx).await
+}
+
+pub(crate) async fn remove_track_without_reconcile(
     tx: &DatabaseTransaction,
     store: &SeaOrmSyncStore,
     file_id: i32,
@@ -356,7 +365,6 @@ pub async fn remove_track(
         .exec(tx)
         .await?;
     media_files::Entity::delete_by_id(file_id).exec(tx).await?;
-    super::resolved_metadata::reconcile_recordings(tx).await?;
     remove_term(tx, CollectionQueryType::Track, file_id).await?;
     author_removal(tx, store, Collection::Tracks, track).await
 }

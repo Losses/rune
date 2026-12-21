@@ -2087,6 +2087,8 @@
     "description": "Switch beside Sync Now of an Apple Music library: whether a sync adds the catalog songs of Rune mixes to a Rune Mixes playlist on Apple Music."
   },
   "appleMusicSyncMixesDescription": "同期時、Rune 調和構成再生目録曲、Apple Music 上「Rune Mixes」再生一覧表追加。",
+  "appleMusicSyncConfirmDescription": "Rune、Apple Music 許容範囲、お気に入・再生一覧表、貴殿 Apple Music 口座双方向同期。同期中、Rune 継続使用可。",
+  "appleMusicSyncStart": "同期開始",
   "@appleMusicSyncMixesDescription": {
     "description": "Tooltip of the Sync Mixes to Apple Music switch."
   },

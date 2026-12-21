@@ -87,10 +87,15 @@ impl Thumbnailer {
                 task::spawn_blocking(move || thumbnailer.file(&path, size)).await?
             }
             Root::DocumentTree { .. } => {
-                let Some(uri) = fs.content_uri(&location.path)? else {
-                    return Ok(None);
-                };
-                task::spawn_blocking(move || document_thumbnail(&uri, size)).await?
+                let fs = fs.clone();
+                let path = location.path.clone();
+                task::spawn_blocking(move || {
+                    let Some(uri) = fs.content_uri(&path)? else {
+                        return Ok(None);
+                    };
+                    document_thumbnail(&uri, size)
+                })
+                .await?
             }
         }
     }

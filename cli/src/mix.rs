@@ -114,12 +114,7 @@ pub async fn display_mixes_in_table(main_db: &MainDbConnection, files: &[media_f
                     summary
                         .track_number
                         .map_or_else(String::new, |number| number.to_string()),
-                    format_time(
-                        summary
-                            .duration
-                            .to_f64()
-                            .expect("Failed to convert duration")
-                    ),
+                    format_time(summary.duration.to_f64().unwrap_or(0.0)),
                     summary.cover_art_id.unwrap_or_default()
                 ]);
             }

@@ -131,7 +131,7 @@ jobs:
           $dest = "$env:USERPROFILE\.nova-nix"
           $zip = "$dest\nova-nix.zip"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/Novavero-AI/nova-nix/releases/download/v0.7.0.0/nova-nix-windows-x64.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/Novavero-AI/nova-nix/releases/download/v0.16.0.0/nova-nix-windows-x64.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           Remove-Item $zip
           $novaBin = "$dest\nova-nix-windows-x64\bin"
@@ -139,14 +139,30 @@ jobs:
           Write-Host "nova-nix installed successfully to $novaBin"
 
       # 2. Nix Store Cache (C:\nix\store)
-      - name: Cache Nix Store
-        uses: actions/cache@v4
+      - name: Restore Nix Store Cache
+        id: nix-store-cache
+        uses: actions/cache/restore@v4
         with:
           path: C:\nix\store
           key: nova-nix-store-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('nix/platforms/windows/**', 'windows.nix') }}
-          restore-keys: |
-            nova-nix-store-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-
-            nova-nix-store-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Harden restored Nix Store ACLs
+        if: steps.nix-store-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          # actions/cache/restore recreates C:\nix and C:\nix\store inheriting
+          # C:\'s default DACL (which grants Authenticated Users / S-1-5-11
+          # Modify). nova-nix rejects any store whose parent or root is writable
+          # by non-trusted principals, so mirror nova-nix's own protected DACL.
+          $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          if (Test-Path -LiteralPath "C:\nix") {
+            & icacls "C:\nix" /inheritance:r /grant:r "*${userSid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed on C:\nix (exit $LASTEXITCODE)" }
+          }
+          if (Test-Path -LiteralPath "C:\nix\store") {
+            & icacls "C:\nix\store" /inheritance:r /grant:r "*${userSid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed on C:\nix\store (exit $LASTEXITCODE)" }
+          }
 
       # 3. Flutter Pub Dependencies Cache
       - name: Cache Flutter Pub dependencies
@@ -177,7 +193,7 @@ jobs:
           # On failure, prints the FULL nova-nix output before throwing.
           function Get-NixStorePath {
             param([string]$AttrFile, [string]$Label)
-            $out = nova-nix build $AttrFile 2>&1
+            $out = nova-nix build --no-out-link $AttrFile 2>&1
             $path = $out | Where-Object { $_ -match '^C:\\nix\\store\\' } | Select-Object -Last 1
             if (-not $path) {
               Write-Host "=== nova-nix build $AttrFile ($Label) FULL OUTPUT ==="
@@ -265,6 +281,16 @@ jobs:
           Write-Host "Inno Setup installed to: $innoOut"
           Add-Content $env:GITHUB_PATH "$innoOut"
 
+          # Record the realized runtime store outputs so Prune Nix Store can
+          # pin only their closures before caching C:\nix\store.
+          @(
+            "NIX_OUT_CMAKE=$($cmakeOut.Trim())"
+            "NIX_OUT_NINJA=$($ninjaOut.Trim())"
+            "NIX_OUT_FLUTTER=$($flutterOut.Trim())"
+            "NIX_OUT_RUST=$($rustOut.Trim())"
+            "NIX_OUT_INNOSETUP=$($innoExe.Trim())"
+          ) | Add-Content $env:GITHUB_ENV
+
       # 6. Cache compiled Rust build artifacts (target/), keyed per
       #    architecture since x64 and arm64 both build under
       #    target/<rust_target>/release. This is on top of (not a
@@ -280,6 +306,7 @@ jobs:
           key: ${{ matrix.arch }}
           cache-targets: "true"
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # 7. Build rinf CLI from Nix store (source-build via hash-verified .crate)
       #    Replaces the previous `cargo install rinf_cli` so the binary is
@@ -289,7 +316,7 @@ jobs:
         shell: pwsh
         run: |
           Set-Content -Path ".\rinf-attr.nix" -Value "(import ./nix/platforms/windows/default.nix { system = `"x86_64-windows`"; }).rinf.package"
-          $out = nova-nix build .\rinf-attr.nix 2>&1
+          $out = nova-nix build --no-out-link .\rinf-attr.nix 2>&1
           $rinfPath = $out | Where-Object { $_ -match '^C:\\nix\\store\\' } | Select-Object -Last 1
           if (-not $rinfPath) {
             Write-Host "=== nova-nix build rinf FULL OUTPUT ==="
@@ -298,6 +325,71 @@ jobs:
           }
           Write-Host "Rinf in Nix store: $rinfPath"
           Add-Content $env:GITHUB_PATH "$rinfPath\bin"
+          "NIX_OUT_RINF=$($rinfPath.Trim())" | Add-Content $env:GITHUB_ENV
+
+      - name: Prune Nix Store
+        if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
+        shell: pwsh
+        run: |
+          function Get-DirSizeMB {
+            param([string]$Path)
+            if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+            $bytes = (Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            if (-not $bytes) { $bytes = 0 }
+            return [math]::Round($bytes / 1MB, 2)
+          }
+
+          $beforeMB = Get-DirSizeMB -Path "C:\nix\store"
+          Write-Host "Nix store size before GC: $beforeMB MiB"
+
+          if (Test-Path -LiteralPath ".\result") {
+            Remove-Item -LiteralPath ".\result" -Force -Recurse
+          }
+
+          $gcRoots = "C:\nix\store\.nova-nix\gcroots"
+          if (Test-Path -LiteralPath $gcRoots) {
+            Get-ChildItem -LiteralPath $gcRoots -Force | Remove-Item -Force -Recurse
+          }
+          New-Item -ItemType Directory -Force -Path $gcRoots | Out-Null
+
+          $runtimeOutputs = @(
+            $env:NIX_OUT_CMAKE,
+            $env:NIX_OUT_NINJA,
+            $env:NIX_OUT_FLUTTER,
+            $env:NIX_OUT_RUST,
+            $env:NIX_OUT_INNOSETUP,
+            $env:NIX_OUT_RINF
+          )
+          foreach ($storePath in $runtimeOutputs) {
+            if ([string]::IsNullOrWhiteSpace($storePath)) {
+              throw "Missing required Nix runtime output path before GC"
+            }
+            $leaf = Split-Path -Leaf $storePath.Trim()
+            if ([string]::IsNullOrWhiteSpace($leaf)) {
+              throw "Could not extract store leaf basename from '$storePath'"
+            }
+            New-Item -ItemType File -Force -Path (Join-Path $gcRoots $leaf) | Out-Null
+            Write-Host "Pinned GC root: $leaf"
+          }
+
+          nova-nix store gc --store C:\nix\store
+          if ($LASTEXITCODE -ne 0) {
+            throw "nova-nix store gc failed (exit $LASTEXITCODE)"
+          }
+
+          $afterMB = Get-DirSizeMB -Path "C:\nix\store"
+          $freedMB = [math]::Round($beforeMB - $afterMB, 2)
+          Write-Host "Nix store size after GC: $afterMB MiB (freed $freedMB MiB)"
+
+      - name: Save Nix Store Cache
+        # Only master saves: a cache saved on a tag or another branch can be
+        # restored by that ref alone, while tags and pull requests all
+        # restore master's.
+        if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\nix\store
+          key: ${{ steps.nix-store-cache.outputs.cache-primary-key }}
 
       # 8. Run One-Click Windows Build (MSVC + CargoKit Shim + Runner + Inno Setup)
       - name: Run Windows One-Click Build
@@ -439,6 +531,7 @@ jobs:
         with:
           key: linux-${{ matrix.arch }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -571,6 +664,7 @@ jobs:
           # A failed build must still save what it compiled; otherwise every
           # retry starts cold and re-exhausts the runner that killed the last one.
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -593,12 +687,79 @@ jobs:
           sudo swapon /swapfile
           free -h
 
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-
+
       - name: Build APK (${{ matrix.abi }})
         # Cap cargo parallelism so the cold cross-compile leaves headroom for
-        # the Gradle and Kotlin daemons on the 15 GiB runner.
+        # the Gradle and Kotlin daemons on the 15 GiB runner. Stagger startup
+        # per ABI and retry transient Maven Central 429 / network failures with
+        # backoff and per-ABI jitter.
         env:
           CARGO_BUILD_JOBS: "2"
-        run: bash ./android/build.sh --target-platform ${{ matrix.flutter_platform }}
+        run: |
+          case "${{ matrix.abi }}" in
+            armeabi-v7a) stagger=0; jitter=0 ;;
+            arm64-v8a) stagger=30; jitter=10 ;;
+            x86_64) stagger=60; jitter=20 ;;
+            *) stagger=0; jitter=0 ;;
+          esac
+          if [ "$stagger" -gt 0 ]; then
+            echo "Staggering ${{ matrix.abi }} build start by ${stagger}s..."
+            sleep "$stagger"
+          fi
+
+          attempt=1
+          max_attempts=5
+          while true; do
+            set +e
+            bash ./android/build.sh --target-platform ${{ matrix.flutter_platform }}
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "Android build (${{ matrix.abi }}) failed after ${max_attempts} attempts (exit $rc)."
+              exit "$rc"
+            fi
+            case "$attempt" in
+              1) base_delay=30 ;;
+              2) base_delay=60 ;;
+              3) base_delay=120 ;;
+              *) base_delay=180 ;;
+            esac
+            delay=$((base_delay + jitter))
+            echo "Android build (${{ matrix.abi }}) attempt ${attempt}/${max_attempts} failed (exit $rc); retrying in ${delay}s..."
+            sleep "$delay"
+            attempt=$((attempt + 1))
+          done
+
+      - name: Clean Gradle cache lock files
+        if: steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master' && matrix.abi == 'arm64-v8a'
+        run: |
+          rm -f ~/.gradle/caches/modules-2/modules-2.lock || true
+          rm -rf ~/.gradle/caches/*/plugin-resolution/ || true
+
+      - name: Save Gradle cache
+        # Save only from one ABI to avoid parallel matrix jobs racing to
+        # commit the same shared cache key.
+        if: steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master' && matrix.abi == 'arm64-v8a'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Verify permissions in release APK
         run: bash android/tests/release-permissions.sh "build/app/outputs/flutter-apk/app-${{ matrix.abi }}-release.apk"
@@ -689,10 +850,10 @@ jobs:
     name: Build Embedded Linux (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'embedded-linux'
     runs-on: ${{ matrix.runner }}
-    # Debian 12 links the bundle against glibc 2.36, so it runs on Raspberry
-    # Pi OS, DietPi and other bookworm systems; the Ubuntu runners' glibc would
-    # rule them out.
-    container: debian:bookworm
+    # Debian 12 links arm64/armhf against glibc 2.36 so they run on Raspberry
+    # Pi OS, DietPi and other bookworm systems. riscv64 uses Debian 13 (trixie)
+    # where the riscv64 cross-toolchain and dev packages are available.
+    container: ${{ matrix.container }}
     permissions:
       contents: write
     strategy:
@@ -701,16 +862,25 @@ jobs:
         include:
           - arch: arm64
             runner: ubuntu-24.04-arm
+            container: debian:bookworm
             rust_target: aarch64-unknown-linux-gnu
             flutter_arch: arm64
             release_suffix: arm64
             deb_arch: arm64
           - arch: armhf
             runner: ubuntu-24.04
+            container: debian:bookworm
             rust_target: armv7-unknown-linux-gnueabihf
             flutter_arch: armhf
             release_suffix: armhf
             deb_arch: armhf
+          - arch: riscv64
+            runner: ubuntu-24.04
+            container: debian:trixie
+            rust_target: riscv64gc-unknown-linux-gnu
+            flutter_arch: riscv64
+            release_suffix: riscv64
+            deb_arch: riscv64
     steps:
       - name: Install system dependencies
         env:
@@ -719,6 +889,9 @@ jobs:
           if [ "$DEB_ARCH" = armhf ]; then
             dpkg --add-architecture armhf
             CROSS="crossbuild-essential-armhf"
+          elif [ "$DEB_ARCH" = riscv64 ]; then
+            dpkg --add-architecture riscv64
+            CROSS="gcc-riscv64-linux-gnu g++-riscv64-linux-gnu"
           else
             CROSS=""
           fi
@@ -753,8 +926,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.rust_target }}-bookworm
+          key: ${{ matrix.rust_target }}-${{ matrix.container == 'debian:trixie' && 'trixie' || 'bookworm' }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build Embedded Package
         run: |
@@ -873,6 +1047,7 @@ jobs:
         with:
           key: steam-rt4-${{ matrix.arch }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -968,6 +1143,7 @@ jobs:
           # Both macOS jobs build the same targets; one cache serves both.
           shared-key: macos-darwin
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
@@ -1128,6 +1304,7 @@ jobs:
           # Both macOS jobs build the same targets; one cache serves both.
           shared-key: macos-darwin
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
@@ -1240,6 +1417,7 @@ jobs:
           # Both iOS jobs build the same targets; one cache serves both.
           shared-key: ios
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install certificates
         env:
@@ -1339,6 +1517,7 @@ jobs:
           # Both iOS jobs build the same targets; one cache serves both.
           shared-key: ios
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha

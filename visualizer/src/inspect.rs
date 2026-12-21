@@ -142,7 +142,7 @@ pub struct InspectMusic {
     pub meter: f32,
     /// Whether the beat is followed (so that the tempo can be used for durations).
     pub locked: bool,
-    /// The beat in the bar, from 1, or 0 in a chart passage without a bar.
+    /// The beat in the bar, from 1.
     pub beat_in_bar: u32,
     /// The bars since the first one, from 0.
     pub bar: u32,
@@ -533,20 +533,18 @@ pub(crate) fn label_name(label: f64) -> String {
 
 impl InspectMusic {
     pub(crate) fn of(music: &MusicValues) -> Self {
-        let beat_in_bar = if music.has_meter() {
-            music.beat_in_bar() + 1
-        } else if music.has_chart != 0 && music.beats_per_bar == 0.0 {
-            0
-        } else {
-            (music.bar.max(0.0).fract() * music.meter.max(1.0)) as u32 + 1
-        };
+        // The bar and the beat in it on the meter's grid. `bar` is an `f32`, which falls short of
+        // a beat by a hair at the exact one (1 + 2/7 reads as 1.2857143, a hair under): a
+        // thousandth of a beat is added, which no beat of a song is as short as.
+        let grid = music.grid_meter().max(1.0);
+        let beats = (f64::from(music.bar.max(0.0)) * f64::from(grid) + 1e-3).floor();
         Self {
             time: music.song_time,
             tempo: music.tempo,
-            meter: music.meter,
+            meter: grid,
             locked: music.locked > FOLLOWED,
-            beat_in_bar,
-            bar: music.bar.max(0.0) as u32,
+            beat_in_bar: (beats % f64::from(grid)) as u32 + 1,
+            bar: (beats / f64::from(grid)).floor() as u32,
             drive: music.drive,
             section: music.section.max(0.0) as u32,
             section_label: label_name(f64::from(music.section_label)),
@@ -632,9 +630,43 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_and_beat_are_exact_at_a_beat_of_the_grid_in_seven_eight() {
+        // 7 beats to the bar of 3.5 quarter notes. `bar` is an `f32`: 1 + 2/7 is a hair under.
+        for bar in [0u32, 1, 12, 300, 1000] {
+            for pos in 0..7u32 {
+                let at = f64::from(bar) + f64::from(pos) / 7.0;
+                let music = MusicValues {
+                    bar: at as f32,
+                    beats_per_bar: 7.0,
+                    meter: 3.5,
+                    ..MusicValues::default()
+                };
+                let read = InspectMusic::of(&music);
+                assert_eq!(
+                    (read.bar, read.beat_in_bar, read.meter),
+                    (bar, pos + 1, 7.0)
+                );
+                // A hair before the beat it is still the beat before.
+                let before = MusicValues {
+                    bar: (at - 0.01 / 7.0) as f32,
+                    ..music
+                };
+                let read = InspectMusic::of(&before);
+                let (want_bar, want_pos) = match (bar, pos) {
+                    (0, 0) => (0, 1),
+                    (b, 0) => (b - 1, 7),
+                    (b, p) => (b, p),
+                };
+                assert_eq!((read.bar, read.beat_in_bar), (want_bar, want_pos), "{at}");
+            }
+        }
+    }
+
+    #[test]
     fn every_source_is_read_as_the_bindings_read_it() {
         let music = MusicValues {
             tempo: 120.0,
+            beat_tempo: 120.0,
             hit: 0.75,
             hits: 2,
             has_chart: 0,

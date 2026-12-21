@@ -171,6 +171,7 @@ impl Midas {
 
         let mut indices: Vec<usize> = (0..dataset.nrows).collect();
         let mut epoch_losses = Vec::with_capacity(opts.epochs);
+        let mut forward_scratch = crate::nn::ForwardScratch::default();
 
         for epoch in 0..opts.epochs {
             indices.shuffle(&mut rng);
@@ -220,7 +221,7 @@ impl Midas {
                     opts.input_mask_indicators,
                 );
 
-                let step_loss = model.train_step_weighted(
+                let step_loss = model.train_step_weighted_with_scratch(
                     &enc_input,
                     &x_batch,
                     &m_batch,
@@ -229,6 +230,7 @@ impl Midas {
                     &loss_fn,
                     &mut optimizer,
                     &mut rng,
+                    &mut forward_scratch,
                 )?;
                 epoch_loss += step_loss;
             }

@@ -306,17 +306,26 @@ async fn reconcile_disc(db: &impl ConnectionTrait, disc: Uuid) -> Result<()> {
     }
     super::recording_identity::ensure_batch(db, &deferred_recordings).await?;
     put_tracks(db, &track_rows).await?;
-    for (id, file) in binds {
-        bind_asset(db, id, file, 0, None).await?;
-    }
+    bind_assets_batch(db, &binds).await?;
+
+    let mut moved_by_track: BTreeMap<Uuid, Vec<i32>> = BTreeMap::new();
     for (id, group) in assignments {
         for row in group.into_iter().filter(|row| row.current != Some(id)) {
+            moved_by_track.entry(id).or_default().push(row.file);
+        }
+    }
+    for (id, files) in moved_by_track {
+        let track_id = id.to_string();
+        for chunk in files.chunks(500) {
             db.execute(
                 Query::delete()
                     .from_table(orm_track_assets::Entity)
-                    .and_where(Expr::col(orm_track_assets::Column::FileId).eq(Expr::val(row.file)))
                     .and_where(
-                        Expr::col(orm_track_assets::Column::TrackId).ne(Expr::val(id.to_string())),
+                        Expr::col(orm_track_assets::Column::FileId).is_in(chunk.iter().copied()),
+                    )
+                    .and_where(
+                        Expr::col(orm_track_assets::Column::TrackId)
+                            .ne(Expr::val(track_id.clone())),
                     ),
             )
             .await?;
@@ -530,6 +539,39 @@ async fn put_tracks(db: &impl ConnectionTrait, rows: &[TrackRow]) -> Result<()> 
             ),
         )
         .await?;
+    }
+    Ok(())
+}
+
+async fn bind_assets_batch(db: &impl ConnectionTrait, binds: &[(Uuid, i32)]) -> Result<()> {
+    for chunk in binds.chunks(200) {
+        let mut insert = Query::insert()
+            .into_table(orm_track_assets::Entity)
+            .columns([
+                orm_track_assets::Column::TrackId,
+                orm_track_assets::Column::FileId,
+                orm_track_assets::Column::StartMs,
+                orm_track_assets::Column::EndMs,
+            ])
+            .to_owned();
+        for &(track, file) in chunk {
+            insert.values_panic([
+                Expr::val(track.to_string()),
+                Expr::val(file),
+                Expr::val(0_i64),
+                Expr::val(Option::<i64>::None),
+            ]);
+        }
+        insert.on_conflict(
+            OnConflict::columns([
+                orm_track_assets::Column::TrackId,
+                orm_track_assets::Column::FileId,
+                orm_track_assets::Column::StartMs,
+            ])
+            .update_column(orm_track_assets::Column::EndMs)
+            .to_owned(),
+        );
+        db.execute(&insert).await?;
     }
     Ok(())
 }

@@ -177,7 +177,7 @@ Each is declared as below and explained in the section linked. Their errors are 
 | `[[look]]` | `name`, `tags`, `weight` (1), `opens` (`true`), `tiers`, `at_least_once` | [Looks](music.md#looks) | an unknown key; `weight` below 0 or all 0; all `opens = false`; a bad `tiers` word |
 | `[effects]` | `transitions`, `lens` | [Shared effects](music.md#shared-effects) | any other key; a lens effect under `transitions` or the reverse |
 
-`pace` is `sections`, `calm`, `normal` or `busy`; `dutch_in` is `all` or `bursts`; `move` is `cut` or `glide`; `size` is `wide`, `medium`, `close`, `detail` or `top`; `tiers` takes `quiet`, `normal` and `high`. `transitions` takes `fade`, `dissolve`, `flash`, `glitch` and `mosaic`, which dress a hard cut of the camera; `lens` takes `flare`, `leak`, `blur`, `glitch` and `mosaic` (`blur` is accepted and not drawn yet). An `[effects]` name the runtime does not know (a newer scene on an older runtime) is left out with a warning, not refused. The old top-level `effects = [...]` list is refused with a message that shows the table to write.
+`pace` is `sections`, `calm`, `normal` or `busy`; `dutch_in` is `all` or `bursts`; `move` is `cut` or `glide`; `size` is `wide`, `medium`, `close`, `detail` or `top`; `tiers` takes `quiet`, `normal` and `high`. A `follow` bind's `when` also takes `contrast` (`music.md`, "Composition and parameters"). `transitions` takes `fade`, `dissolve`, `flash`, `glitch` and `mosaic`, which dress a hard cut of the camera; `lens` takes `flare`, `leak`, `blur`, `glitch` and `mosaic` (`blur` is accepted and not drawn yet). An `[effects]` name the runtime does not know (a newer scene on an older runtime) is left out with a warning, not refused. The old top-level `effects = [...]` list is refused with a message that shows the table to write.
 
 ### Typos and the TOML trap
 
@@ -463,7 +463,7 @@ fn shade(px: Pixel) -> vec4f {
 }
 ```
 
-The built-in scenes are the fuller examples. `visualizer/scenes/armillary/` is the one to read first: one pass, with shots, bursts, looks and effects, `common` and a state and an update. `torii-sea/` is the same shape with four looks. `growth/` has two buffers, three passes and an asset. `neon-street/` has four buffers, one of them persistent, and five passes. `crt-wall/` also reads the covers (`covers = true`), and `emoji-tunnel/` has two assets.
+The built-in scenes are the fuller examples. `visualizer/scenes/armillary/` is the one to read first: one pass, with shots, bursts, looks and effects, `common` and a state and an update. `torii-sea/` is the same shape with four looks. `growth/` has two buffers, three passes and an asset. `neon-street/` has four buffers, one of them persistent, and five passes. `crt-wall/` also reads the covers (`covers = true`), and `emoji-tunnel/` has three assets.
 
 To verify built-in scene evaluation and state snapshots in Rust, run `cargo test -p visualizer` (or `cargo run -p visualizer --example engine_check` if available). Shader rendering runs directly inside Flutter via `ShaderGraphRenderer` and `lib/shaders/visualizer/`.
 

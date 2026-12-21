@@ -51,8 +51,10 @@ Future<ui.Image?> renderCoverWall(
   }.toList();
   if (paths.isEmpty) return null;
 
-  final sizeDefinition =
-      BoxConstraints(maxWidth: size.width, maxHeight: size.height);
+  final sizeDefinition = BoxConstraints(
+    maxWidth: size.width,
+    maxHeight: size.height,
+  );
   final gridSize = calculateCoverWallGridSize(sizeDefinition).ceil();
   const gap = 4;
   final grid = generateTilesOfSize(
@@ -62,6 +64,7 @@ Future<ui.Image?> renderCoverWall(
     gridSize.ceil(),
   );
 
+  final sharedEmptyImage = await emptyImage;
   final images = await Future.wait(
     paths
         .asMap()
@@ -69,7 +72,7 @@ Future<ui.Image?> renderCoverWall(
           (i, path) => MapEntry(
             i,
             grid[i].isEmpty
-                ? emptyImage
+                ? Future.value(sharedEmptyImage)
                 : loadAndResizeImage(
                     path,
                     gridSize.ceil() * maxRandomGridConfigSize,
@@ -80,76 +83,81 @@ Future<ui.Image?> renderCoverWall(
         .toList(),
   );
 
-  final recorder = ui.PictureRecorder();
-  final canvas = ui.Canvas(recorder);
-  final backgroundPaint = Paint()
-    ..color = background
-    ..style = PaintingStyle.fill;
-
-  canvas.drawRect(
-    Rect.fromLTWH(0, 0, size.width, size.height),
-    backgroundPaint,
-  );
-
-  final painter = CoverWallBackgroundPainter(
-    grid: grid,
-    gridSize: gridSize,
-    gap: gap,
-    images: images,
-  );
-
-  painter.paint(canvas, size);
-
-  if (frame) {
-    const strokeSize = 16.0;
-    const bottomSize = 100.0;
-
-    final borderPaint = Paint()
+  ui.Image? watermark;
+  try {
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    final backgroundPaint = Paint()
       ..color = background
-      ..style = PaintingStyle.stroke;
+      ..style = PaintingStyle.fill;
 
-    borderPaint.strokeWidth = strokeSize;
-
-    final path = Path();
-
-    path.moveTo(0, strokeSize / 2);
-    path.lineTo(size.width, strokeSize / 2);
-    canvas.drawPath(path, borderPaint);
-
-    path.reset();
-    path.moveTo(size.width - strokeSize / 2, strokeSize);
-    path.lineTo(size.width - strokeSize / 2, size.height - bottomSize / 2);
-    canvas.drawPath(path, borderPaint);
-
-    path.reset();
-    path.moveTo(strokeSize / 2, strokeSize);
-    path.lineTo(strokeSize / 2, size.height - bottomSize / 2);
-    canvas.drawPath(path, borderPaint);
-
-    borderPaint.strokeWidth = bottomSize;
-
-    path.reset();
-    path.moveTo(0, size.height - bottomSize / 2);
-    path.lineTo(size.width, size.height - bottomSize / 2);
-    canvas.drawPath(path, borderPaint);
-
-    final watermarkPaint = Paint()
-      ..colorFilter = ColorFilter.mode(
-        watermarkColor,
-        BlendMode.srcATop,
-      );
-
-    final position = Offset(
-      0,
-      (size.height - 100),
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, size.width, size.height),
+      backgroundPaint,
     );
 
-    final watermark = await loadImageFromAsset('assets/watermark.png');
+    final painter = CoverWallBackgroundPainter(
+      grid: grid,
+      gridSize: gridSize,
+      gap: gap,
+      images: images,
+    );
 
-    canvas.drawImage(watermark, position, watermarkPaint);
+    painter.paint(canvas, size);
+
+    if (frame) {
+      const strokeSize = 16.0;
+      const bottomSize = 100.0;
+
+      final borderPaint = Paint()
+        ..color = background
+        ..style = PaintingStyle.stroke;
+
+      borderPaint.strokeWidth = strokeSize;
+
+      final path = Path();
+
+      path.moveTo(0, strokeSize / 2);
+      path.lineTo(size.width, strokeSize / 2);
+      canvas.drawPath(path, borderPaint);
+
+      path.reset();
+      path.moveTo(size.width - strokeSize / 2, strokeSize);
+      path.lineTo(size.width - strokeSize / 2, size.height - bottomSize / 2);
+      canvas.drawPath(path, borderPaint);
+
+      path.reset();
+      path.moveTo(strokeSize / 2, strokeSize);
+      path.lineTo(strokeSize / 2, size.height - bottomSize / 2);
+      canvas.drawPath(path, borderPaint);
+
+      borderPaint.strokeWidth = bottomSize;
+
+      path.reset();
+      path.moveTo(0, size.height - bottomSize / 2);
+      path.lineTo(size.width, size.height - bottomSize / 2);
+      canvas.drawPath(path, borderPaint);
+
+      final watermarkPaint = Paint()
+        ..colorFilter = ColorFilter.mode(watermarkColor, BlendMode.srcATop);
+
+      final position = Offset(0, (size.height - 100));
+
+      watermark = await loadImageFromAsset('assets/watermark.png');
+
+      canvas.drawImage(watermark, position, watermarkPaint);
+    }
+
+    return await recorder.endRecording().toImage(
+      size.width.floor(),
+      size.height.floor(),
+    );
+  } finally {
+    for (final image in images) {
+      if (!identical(image, sharedEmptyImage)) {
+        image.dispose();
+      }
+    }
+    watermark?.dispose();
   }
-
-  return recorder
-      .endRecording()
-      .toImage(size.width.floor(), size.height.floor());
 }

@@ -32,11 +32,7 @@ class CoverWallLayout extends StatefulWidget {
   CoverWallLayoutState createState() => CoverWallLayoutState();
 }
 
-const gradientParams = GradientParams(
-  multX: 2.0,
-  multY: 2.0,
-  brightness: 1.0,
-);
+const gradientParams = GradientParams(multX: 2.0, multY: 2.0, brightness: 1.0);
 
 const effectParams = EffectParams(
   mouseInfluence: -0.2,
@@ -114,8 +110,9 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
 
     final r = Provider.of<ResponsiveProvider>(context);
     final isMini = r.smallerOrEqualTo(DeviceType.car, false);
-    final showVisualizer = context
-        .select<VisualizerScenesProvider, bool>((p) => p.showVisualizer);
+    final showVisualizer = context.select<VisualizerScenesProvider, bool>(
+      (p) => p.showVisualizer,
+    );
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -146,7 +143,9 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
           alignment: isMini ? Alignment.centerLeft : Alignment.bottomCenter,
           children: [
             Container(
-              color: isDark ? Colors.black : theme.accentColor.lightest.lighten(0.2),
+              color: isDark
+                  ? Colors.black
+                  : theme.accentColor.lightest.lighten(0.2),
             ),
             if (showVisualizer) ...[
               Positioned.fill(
@@ -167,7 +166,8 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                   ]),
                   builder: (context, child) {
                     final path = _visualizer.scenePath.value;
-                    final wall = path == kCoverWallScenePath ||
+                    final wall =
+                        path == kCoverWallScenePath ||
                         (path == null && !_visualizer.waiting.value);
                     return AnimatedSwitcher(
                       duration: const Duration(milliseconds: 300),
@@ -230,8 +230,10 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
             ),
             if (!isMini)
               LabModeBuilder(
-                builder: (context, value, on, child) =>
-                    Opacity(opacity: 1 - value, child: child),
+                builder: (context, value, on, child) => FadeTransition(
+                  opacity: AlwaysStoppedAnimation(1 - value),
+                  child: child,
+                ),
                 child: Container(
                   decoration: BoxDecoration(
                     gradient: fadeGradient(
@@ -250,7 +252,10 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
               child: LabModeBuilder(
                 builder: (context, value, on, child) => IgnorePointer(
                   ignoring: on,
-                  child: Opacity(opacity: 1 - value, child: child),
+                  child: FadeTransition(
+                    opacity: AlwaysStoppedAnimation(1 - value),
+                    child: child,
+                  ),
                 ),
                 child: const BackButton(),
               ),

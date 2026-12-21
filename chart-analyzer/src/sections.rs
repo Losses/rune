@@ -17,42 +17,14 @@ use crate::chart::{Beat, Section};
 use crate::front::{CFPS, EPS, EPS32};
 use crate::ndimage::{maximum_filter1d, uniform_filter1d};
 use crate::np::{median, pairwise_sum, round_half_even, round_to, searchsorted};
+use crate::params::Params;
 
 /// The features of a coarse frame: 12 chroma, 12 timbre coefficients, the loudness.
 pub const FEATURES: usize = 25;
 pub type Feature = [f64; FEATURES];
 
-/// The loudness's weight against the chroma's and timbre's, whose columns are 1 each.
-const LOUD_WEIGHT: f64 = 2.0;
-
-/// The self-similarity is compared this many seconds either side of a point: the kernel's
-/// half-width, in units, is this over the unit's length, at least `MIN_KERNEL`.
-const COMPARE_SECONDS: f64 = 10.0;
-const MIN_KERNEL: usize = 4;
-/// Sections are at least this long (s), at least `MIN_SECTION_UNITS` units.
-const SECTION_SECONDS: f64 = 8.0;
-const MIN_SECTION_UNITS: usize = 2;
-/// A novelty peak counts from this height (the highest peak is 1).
-const SECTION_THRESHOLD: f64 = 0.2;
-/// There are at most this many seconds of song per section.
-const SECONDS_PER_SECTION: f64 = 12.0;
-/// The downbeat snapping needs the meter at least this sure.
-const SNAP_CONFIDENCE: f64 = 0.3;
-/// Without a beat the units are this long (s).
-const HALF_SECOND: f64 = 0.5;
-/// A section is the same as an earlier one from this cosine similarity (the later one is
-/// added to the earlier one's prototype).
-const SAME_SECTION: f64 = 0.75;
 /// How many letters the labels cycle through.
 const LABELS: usize = 26;
-
-/// The phrase starts' units (s), kernel half-width (units), the radius (units) and height of
-/// the peaks, and the loudness (0 to 1) below which a peak is silence.
-const PHRASE_UNIT: f64 = 0.25;
-const PHRASE_KERNEL: usize = 8;
-const PHRASE_RADIUS: usize = 6;
-const PHRASE_THRESHOLD: f64 = 0.3;
-const PHRASE_MIN_LOUDNESS: f64 = 0.05;
 
 /// `zscore(X)` of a `float32` column summed `pairwise` (or in order, as numpy sums down the
 /// columns of a 2-D array): the values minus their mean over their standard deviation plus
@@ -83,7 +55,12 @@ fn zscore_f64(column: &[f64]) -> Vec<f64> {
 
 /// The feature of every coarse frame: `zscore` of the chroma and of the timbre and twice that of
 /// the loudness (`loud01`, 0 to 1), side by side.
-pub fn feature_stack(chroma: &[[f64; 12]], timbre: &[[f64; 12]], loud01: &[f64]) -> Vec<Feature> {
+pub fn feature_stack(
+    chroma: &[[f64; 12]],
+    timbre: &[[f64; 12]],
+    loud01: &[f64],
+    params: &Params,
+) -> Vec<Feature> {
     let mut stack = vec![[0.0; FEATURES]; chroma.len()];
     for c in 0..12 {
         let column: Vec<f32> = chroma.iter().map(|row| row[c] as f32).collect();
@@ -97,7 +74,7 @@ pub fn feature_stack(chroma: &[[f64; 12]], timbre: &[[f64; 12]], loud01: &[f64])
     }
     let column: Vec<f32> = loud01.iter().map(|&v| v as f32).collect();
     for (row, z) in stack.iter_mut().zip(zscore_f32(&column, true)) {
-        row[24] = LOUD_WEIGHT * f64::from(z);
+        row[24] = params.loud_weight * f64::from(z);
     }
     stack
 }
@@ -131,8 +108,8 @@ fn linspace_unit(num: usize) -> Vec<f64> {
 /// `novelty(X, K)`: the Foote novelty of the cosine self-similarity of the rows of `x`, kernel
 /// half-width `k`, as the correlation of a checkerboard kernel (Gaussian-tapered) along the
 /// diagonal of the similarity (edge-padded), clipped at 0 and scaled so that its highest value
-/// is 1. The similarity is never held whole, only the window under the kernel is made at each
-/// point.
+/// is 1. The similarity is held as a band only: the `k`-wide diagonals the kernel can reach, made
+/// once, and each point reads its window from that table.
 pub fn novelty(x: &[Feature], k: usize) -> Vec<f64> {
     let n = x.len();
     if n == 0 {
@@ -214,18 +191,41 @@ pub struct SectionInput<'a> {
     pub duration: f64,
 }
 
+/// The half-width of the novelty kernel and the least length of a section, both in units: the
+/// seconds of `compare_seconds` and `section_seconds` over the length of a unit, and at least
+/// `min_kernel` and `min_section_units` (one each by default: a kernel has a unit either side of
+/// its centre in Foote's definition, and a section is at least a unit, so the seconds decide
+/// wherever a unit is shorter than they are).
+fn kernel_and_minlen(params: &Params, unit: f64) -> (usize, usize) {
+    let k = params
+        .min_kernel
+        .max(round_half_even(params.compare_seconds / unit) as usize);
+    let minlen = params
+        .min_section_units
+        .max(round_half_even(params.section_seconds / unit) as usize);
+    (k, minlen)
+}
+
 /// The sections of the song. The units are the beats (so a section starts on one), or half
 /// seconds when there is no beat; each unit's feature is the mean of its frames', lightly
 /// smoothed. The novelty is compared 10 s either side; the sections are at least 8 s long and
 /// there is at most one per 12 s of song; with a meter that is sure their starts move to the
 /// nearest downbeat.
-pub fn sections(i: &SectionInput) -> Vec<Section> {
+pub fn sections(i: &SectionInput, params: &Params) -> Vec<Section> {
+    sections_smoothed(i, params, None)
+}
+
+/// [`sections`] with the units' features averaged over `window` units (1: not smoothed) in place of
+/// the analysis's own (`None`: `smooth`, each unit with the one before it). Only a tool that
+/// compares smoothing windows passes one.
+#[doc(hidden)]
+pub fn sections_smoothed(i: &SectionInput, params: &Params, window: Option<usize>) -> Vec<Section> {
     let nc = i.stack.len();
     if nc == 0 {
         return vec![];
     }
     let (mut edges, unit_t, unit): (Vec<usize>, Vec<f64>, f64) = if i.beats.is_empty() {
-        let step = (HALF_SECOND * CFPS) as usize;
+        let step = (params.half_second * CFPS) as usize;
         let edges: Vec<usize> = (0..nc).step_by(step).collect();
         let unit_t = edges.iter().map(|&e| i.ctimes[e]).collect();
         (edges, unit_t, step as f64 / CFPS)
@@ -238,28 +238,30 @@ pub fn sections(i: &SectionInput) -> Vec<Section> {
         let gaps: Vec<f64> = i.beats_t.windows(2).map(|w| w[1] - w[0]).collect();
         (edges, i.beats_t.to_vec(), median(&gaps))
     };
-    let k = MIN_KERNEL.max(round_half_even(COMPARE_SECONDS / unit) as usize);
-    let minlen = MIN_SECTION_UNITS.max(round_half_even(SECTION_SECONDS / unit) as usize);
+    let (k, minlen) = kernel_and_minlen(params, unit);
     edges.push(nc);
     let mut u: Vec<Feature> = edges
         .windows(2)
         .map(|w| mean_feature(i.stack, w[0], (w[0] + 1).max(w[1])))
         .collect();
-    smooth(&mut u);
+    match window {
+        None => smooth(&mut u),
+        Some(size) => smooth_by(&mut u, size),
+    }
     let nov = novelty(&u, k);
     let n = u.len();
-    let mut cuts: Vec<usize> = peaks(&nov, minlen, SECTION_THRESHOLD)
+    let mut cuts: Vec<usize> = peaks(&nov, minlen, params.section_threshold)
         .into_iter()
         .filter(|&c| minlen <= c && c + minlen / 2 <= n)
         .collect();
     // The highest first (equal ones in time order), as many as the song's length allows.
     cuts.sort_by(|&a, &b| nov[b].total_cmp(&nov[a]));
-    cuts.truncate(1.max((i.duration / SECONDS_PER_SECTION) as usize));
+    cuts.truncate(1.max((i.duration / params.seconds_per_section) as usize));
     cuts.sort_unstable();
     let down: Vec<usize> = (0..i.beats.len())
         .filter(|&b| i.beats[b].pos == 0)
         .collect();
-    if !i.beats.is_empty() && i.meter_confidence >= SNAP_CONFIDENCE && !down.is_empty() {
+    if !i.beats.is_empty() && i.meter_confidence >= params.snap_confidence && !down.is_empty() {
         let snapped: BTreeSet<usize> = cuts.iter().map(|&c| nearest(&down, c)).collect();
         cuts = snapped.into_iter().collect();
     }
@@ -289,7 +291,7 @@ pub fn sections(i: &SectionInput) -> Vec<Section> {
                 _ => Some(j),
             });
         match j {
-            Some(j) if sims[j] > SAME_SECTION => {
+            Some(j) if sims[j] > params.same_section => {
                 labels.push(j);
                 prototypes[j].iter_mut().zip(&v).for_each(|(p, x)| *p += x);
             }
@@ -330,9 +332,17 @@ fn mean_loudness(values: &[f32]) -> f64 {
 
 /// `uniform_filter1d(U, 2, axis=0)`: each feature averaged with the unit before it.
 fn smooth(u: &mut [Feature]) {
+    smooth_by(u, 2);
+}
+
+/// `uniform_filter1d(U, size, axis=0)`; a `size` of 0 or 1 leaves the features as they are.
+fn smooth_by(u: &mut [Feature], size: usize) {
+    if size <= 1 {
+        return;
+    }
     for c in 0..FEATURES {
         let column: Vec<f64> = u.iter().map(|row| row[c]).collect();
-        for (row, v) in u.iter_mut().zip(uniform_filter1d(&column, 2)) {
+        for (row, v) in u.iter_mut().zip(uniform_filter1d(&column, size)) {
             row[c] = v;
         }
     }
@@ -351,19 +361,24 @@ fn nearest(down: &[usize], to: usize) -> usize {
 }
 
 /// The phrase starts: the novelty (kernel half-width 8) of the features averaged over quarter
-/// seconds, its peaks (6 units either side, from 0.3) where the sound is not silent, as
-/// `[t, strength]`.
-pub fn phrase_starts(stack: &[Feature], ctimes: &[f64], loud01: &[f64]) -> Vec<[f64; 2]> {
-    let step = 1.max((PHRASE_UNIT * CFPS) as usize);
+/// seconds, its peaks (6 units either side, from 0.3) where there is sound (`voiced` is 1 at a coarse
+/// frame over the Tech 3342 gate, 0 under it), as `[t, strength]`.
+pub fn phrase_starts(
+    stack: &[Feature],
+    ctimes: &[f64],
+    loud01: &[f64],
+    params: &Params,
+) -> Vec<[f64; 2]> {
+    let step = 1.max((params.phrase_unit * CFPS) as usize);
     let starts: Vec<usize> = (0..stack.len()).step_by(step).collect();
     let units: Vec<Feature> = starts
         .iter()
         .map(|&a| mean_feature(stack, a, (a + step).min(stack.len())))
         .collect();
-    let nov = novelty(&units, PHRASE_KERNEL);
-    peaks(&nov, PHRASE_RADIUS, PHRASE_THRESHOLD)
+    let nov = novelty(&units, params.phrase_kernel);
+    peaks(&nov, params.phrase_radius, params.phrase_threshold)
         .into_iter()
-        .filter(|&p| loud01[starts[p]] > PHRASE_MIN_LOUDNESS)
+        .filter(|&p| loud01[starts[p]] > 0.0)
         .map(|p| [round_to(ctimes[starts[p]], 3), round_to(nov[p], 2)])
         .collect()
 }
@@ -372,6 +387,75 @@ pub fn phrase_starts(stack: &[Feature], ctimes: &[f64], loud01: &[f64]) -> Vec<[
 mod tests {
     use super::*;
     use std::array;
+
+    /// `Params::min_kernel` and `Params::min_section_units` are the least a kernel and a section
+    /// can be: one unit (Foote's kernel has a unit either side of its centre; a section is a unit
+    /// at least). Their defaults are those, `validate` refuses less, and the seconds decide
+    /// wherever a unit is shorter than they are (a beat of 1 s or less, the half seconds).
+    #[test]
+    fn a_kernel_and_a_section_are_at_least_one_unit() {
+        let p = Params::default();
+        assert_eq!((p.min_kernel, p.min_section_units), (1, 1));
+        assert!(
+            Params {
+                min_kernel: 0,
+                ..Params::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Params {
+                min_section_units: 0,
+                ..Params::default()
+            }
+            .validate()
+            .is_err()
+        );
+        // Half seconds: 10 s and 8 s are 20 and 16 units; a beat of 1 s: 10 and 8.
+        assert_eq!(kernel_and_minlen(&p, 0.5), (20, 16));
+        assert_eq!(kernel_and_minlen(&p, 1.0), (10, 8));
+        // A unit longer than the seconds (an extreme tempo) is a kernel of one unit.
+        assert_eq!(kernel_and_minlen(&p, 30.0), (1, 1));
+        assert_eq!(kernel_and_minlen(&p, 12.0), (1, 1));
+    }
+
+    /// The smoothing is a window of two units (the unit and the one before it); a window of one
+    /// leaves the features as they are, and `sections` is `sections_smoothed` with the default
+    /// (the smoothing is kept: a window of one scored lower in the evaluation).
+    #[test]
+    fn the_smoothing_is_a_window_of_two_units_and_one_is_none() {
+        let rows: Vec<Feature> = (0..6)
+            .map(|i| [if i == 3 { 4.0 } else { 0.0 }; FEATURES])
+            .collect();
+        let mut one = rows.clone();
+        smooth_by(&mut one, 1);
+        assert_eq!(one, rows);
+        let mut two = rows.clone();
+        smooth(&mut two);
+        // Each unit is the mean of itself and the one before it (the first reflects).
+        assert_eq!(two[3][0], 2.0);
+        assert_eq!(two[4][0], 2.0);
+        assert_eq!(two[2][0], 0.0);
+        let stack: Vec<Feature> = (0..80)
+            .map(|i| {
+                array::from_fn(|j| ((i / 20) as f64 + 0.3 * j as f64).sin() + (i % 3) as f64 * 0.1)
+            })
+            .collect();
+        let ctimes: Vec<f64> = (0..80).map(|i| i as f64 * 0.5).collect();
+        let loud01 = vec![0.5; 80];
+        let input = SectionInput {
+            stack: &stack,
+            ctimes: &ctimes,
+            loud01: &loud01,
+            beats_t: &[],
+            beats: &[],
+            meter_confidence: 0.0,
+            duration: 40.0,
+        };
+        let p = Params::default();
+        assert_eq!(sections(&input, &p), sections_smoothed(&input, &p, Some(2)));
+    }
 
     #[test]
     fn linspace_has_exact_ends() {

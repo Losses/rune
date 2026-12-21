@@ -293,28 +293,33 @@ impl AppleMusicClient {
         ids: &[String],
         include: &[&str],
     ) -> Result<Vec<LibrarySong>> {
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(LIBRARY_SONGS_BATCH) {
-            let mut q = vec![("ids", chunk.join(","))];
-            if !include.is_empty() {
-                q.push(("include", include.join(",")));
-            }
-            let page: Result<Page<LibrarySong>> = self
-                .execute_json(
-                    Method::GET,
-                    &target("/v1/me/library/songs", &q),
-                    None,
-                    Auth::User,
-                )
-                .await;
-            match page {
-                Ok(page) => out.extend(page.data),
-                // Apple answers 404 for a batch when it holds none of its ids.
-                Err(Error::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(out)
+        let include_joined = (!include.is_empty()).then(|| include.join(","));
+        let targets: Vec<String> = ids
+            .chunks(LIBRARY_SONGS_BATCH)
+            .map(|chunk| {
+                let mut q = vec![("ids", chunk.join(","))];
+                if let Some(include_val) = &include_joined {
+                    q.push(("include", include_val.clone()));
+                }
+                target("/v1/me/library/songs", &q)
+            })
+            .collect();
+        let pages: Vec<Vec<LibrarySong>> = stream::iter(targets)
+            .map(|target| async move {
+                let page: Result<Page<LibrarySong>> = self
+                    .execute_json(Method::GET, &target, None, Auth::User)
+                    .await;
+                match page {
+                    Ok(page) => Ok(page.data),
+                    // Apple answers 404 for a batch when it holds none of its ids.
+                    Err(Error::NotFound(_)) => Ok(Vec::new()),
+                    Err(error) => Err(error),
+                }
+            })
+            .buffered(CATALOG_SONG_READS)
+            .try_collect()
+            .await?;
+        Ok(pages.into_iter().flatten().collect())
     }
 
     /// The pages of the library's albums, in order, read `parallel` at a time
@@ -522,15 +527,22 @@ impl AppleMusicClient {
     pub async fn catalog_songs(&self, ids: &[String]) -> Result<Vec<Song>> {
         let storefront = self.storefront().await?;
         let path = format!("/v1/catalog/{}/songs", segment(&storefront));
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(CATALOG_SONGS_BATCH) {
-            let q = [("ids", chunk.join(","))];
-            let page: Page<Song> = self
-                .execute_json(Method::GET, &target(&path, &q), None, Auth::Developer)
-                .await?;
-            out.extend(page.data);
-        }
-        Ok(out)
+        let targets: Vec<String> = ids
+            .chunks(CATALOG_SONGS_BATCH)
+            .map(|chunk| {
+                let q = [("ids", chunk.join(","))];
+                target(&path, &q)
+            })
+            .collect();
+        let pages: Vec<Page<Song>> = stream::iter(targets)
+            .map(|target| async move {
+                self.execute_json(Method::GET, &target, None, Auth::Developer)
+                    .await
+            })
+            .buffered(CATALOG_SONG_READS)
+            .try_collect()
+            .await?;
+        Ok(pages.into_iter().flat_map(|page| page.data).collect())
     }
 
     /// `GET /v1/catalog/{storefront}/songs?ids={id}&include=albums,artists`: one catalog song
@@ -600,20 +612,27 @@ impl AppleMusicClient {
     }
 
     /// `GET /v1/catalog/{storefront}/albums?ids=...&include=artists`: catalog albums by id with
-    /// their catalog artists, in batches of [`CATALOG_ALBUMS_BATCH`], one after the other. Ids
-    /// the catalog does not know are absent from the result.
+    /// their catalog artists, in batches of [`CATALOG_ALBUMS_BATCH`], read [`CATALOG_SONG_READS`]
+    /// at a time and joined in order. Ids the catalog does not know are absent from the result.
     pub async fn catalog_albums_with_artists(&self, ids: &[String]) -> Result<Vec<Album>> {
         let storefront = self.storefront().await?;
         let path = format!("/v1/catalog/{}/albums", segment(&storefront));
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(CATALOG_ALBUMS_BATCH) {
-            let q = [("ids", chunk.join(",")), ("include", "artists".to_owned())];
-            let page: Page<Album> = self
-                .execute_json(Method::GET, &target(&path, &q), None, Auth::Developer)
-                .await?;
-            out.extend(page.data);
-        }
-        Ok(out)
+        let targets: Vec<String> = ids
+            .chunks(CATALOG_ALBUMS_BATCH)
+            .map(|chunk| {
+                let q = [("ids", chunk.join(",")), ("include", "artists".to_owned())];
+                target(&path, &q)
+            })
+            .collect();
+        let pages: Vec<Page<Album>> = stream::iter(targets)
+            .map(|target| async move {
+                self.execute_json(Method::GET, &target, None, Auth::Developer)
+                    .await
+            })
+            .buffered(CATALOG_SONG_READS)
+            .try_collect()
+            .await?;
+        Ok(pages.into_iter().flat_map(|page| page.data).collect())
     }
 
     /// `GET /v1/catalog/{storefront}/albums?ids=...&include=artists,tracks`: catalog albums by id
@@ -849,20 +868,29 @@ impl AppleMusicClient {
     // Ratings --------------------------------------------------------------
 
     async fn ratings(&self, path: &str, ids: &[String]) -> Result<Vec<Rating>> {
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(ID_BATCH) {
-            let q = [("ids", chunk.join(","))];
-            let page: Result<Page<Rating>> = self
-                .execute_json(Method::GET, &target(path, &q), None, Auth::User)
-                .await;
-            match page {
-                Ok(page) => out.extend(page.data),
-                // Apple answers 404 for a batch when it holds a rating for none of its ids.
-                Err(Error::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(out)
+        let targets: Vec<String> = ids
+            .chunks(ID_BATCH)
+            .map(|chunk| {
+                let q = [("ids", chunk.join(","))];
+                target(path, &q)
+            })
+            .collect();
+        let pages: Vec<Vec<Rating>> = stream::iter(targets)
+            .map(|target| async move {
+                let page: Result<Page<Rating>> = self
+                    .execute_json(Method::GET, &target, None, Auth::User)
+                    .await;
+                match page {
+                    Ok(page) => Ok(page.data),
+                    // Apple answers 404 for a batch when it holds a rating for none of its ids.
+                    Err(Error::NotFound(_)) => Ok(Vec::new()),
+                    Err(error) => Err(error),
+                }
+            })
+            .buffered(CATALOG_SONG_READS)
+            .try_collect()
+            .await?;
+        Ok(pages.into_iter().flatten().collect())
     }
 
     /// `GET /v1/me/ratings/library-songs?ids=...`: ratings of library songs.

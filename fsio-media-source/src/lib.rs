@@ -19,9 +19,12 @@ pub struct FsioMediaSource {
 impl FsioMediaSource {
     // Constructor to get the file size
     pub fn new(mut stream: Box<dyn FileStream>) -> Self {
-        let size = stream.seek(SeekFrom::End(0)).ok();
-        // Important: seek back to the beginning
-        let _ = stream.seek(SeekFrom::Start(0));
+        let size = stream.len().or_else(|| {
+            let size = stream.seek(SeekFrom::End(0)).ok();
+            // Important: seek back to the beginning
+            let _ = stream.seek(SeekFrom::Start(0));
+            size
+        });
         Self { stream, size }
     }
 }
@@ -50,11 +53,16 @@ impl MediaSource for FsioMediaSource {
 
 pub struct ReadSeekSource<T: Read + Seek + Send + Sync> {
     inner: T,
+    len: Option<u64>,
 }
 
 impl<T: Read + Seek + Send + Sync> ReadSeekSource<T> {
     pub fn new(inner: T) -> Self {
-        Self { inner }
+        Self { inner, len: None }
+    }
+
+    pub fn with_len(inner: T, len: Option<u64>) -> Self {
+        Self { inner, len }
     }
 
     pub fn into_inner(self) -> T {
@@ -76,7 +84,7 @@ impl<T: Read + Seek + Send + Sync> MediaSource for ReadSeekSource<T> {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        None
+        self.len
     }
 }
 
@@ -288,5 +296,59 @@ mod tests {
 
         assert!(total_frames > 0, "Decoded zero frames from aac file!");
         println!("Successfully decoded {} frames of AAC audio", total_frames);
+    }
+
+    #[test]
+    fn read_seek_source_with_len_reports_length() {
+        let cursor = std::io::Cursor::new(vec![1u8, 2, 3, 4, 5]);
+        let without_len = ReadSeekSource::new(cursor.clone());
+        assert_eq!(without_len.byte_len(), None);
+
+        let with_len = ReadSeekSource::with_len(cursor, Some(5));
+        assert_eq!(with_len.byte_len(), Some(5));
+    }
+
+    #[test]
+    fn fsio_media_source_uses_stream_len_without_seeking() {
+        struct LenStream {
+            inner: std::io::Cursor<Vec<u8>>,
+            seeks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Read for LenStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for LenStream {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.seeks
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.inner.seek(pos)
+            }
+        }
+        impl std::io::Write for LenStream {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl FileStream for LenStream {
+            fn sync_all(&mut self) -> Result<(), fsio::FileIoError> {
+                Ok(())
+            }
+            fn len(&self) -> Option<u64> {
+                Some(self.inner.get_ref().len() as u64)
+            }
+        }
+
+        let seeks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = FsioMediaSource::new(Box::new(LenStream {
+            inner: std::io::Cursor::new(vec![0u8; 42]),
+            seeks: seeks.clone(),
+        }));
+        assert_eq!(source.byte_len(), Some(42));
+        assert_eq!(seeks.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

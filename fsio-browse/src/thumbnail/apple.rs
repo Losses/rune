@@ -67,7 +67,9 @@ fn image_pixels(image: &CGImage) -> Option<(u32, u32, Vec<u8>)> {
     if width == 0 || height == 0 {
         return None;
     }
-    let mut pixels = vec![0u8; width * height * 4];
+    let bytes_per_row = width.checked_mul(4)?;
+    let len = bytes_per_row.checked_mul(height)?;
+    let mut pixels = vec![0u8; len];
     let space = CGColorSpace::new_device_rgb()?;
     // SAFETY: the buffer holds `height` rows of `width * 4` bytes and lives
     // until the context is released at the end of this function.
@@ -77,7 +79,7 @@ fn image_pixels(image: &CGImage) -> Option<(u32, u32, Vec<u8>)> {
             width,
             height,
             8,
-            width * 4,
+            bytes_per_row,
             Some(&space),
             CGImageAlphaInfo::PremultipliedLast.0,
         )

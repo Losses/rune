@@ -48,8 +48,38 @@ scale = 0.75
 
 [[asset]]
 id = "emoji"
-file = "assets/emoji.png"
-source = "Twemoji 17.0.3 (the jdecked fork), graphics by Twitter, Inc and other contributors, licensed under CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/ (source: https://github.com/jdecked/twemoji). Changed: resized and packed into an atlas."
+file = "assets/emoji.webp"
+source = """Fluent Emoji (3D) by Microsoft Corporation, licensed under the MIT License: https://github.com/microsoft/fluentui-emoji (commit 1ffb34c). Changed: 64 images cropped, resized and packed into an atlas.
+
+    MIT License
+
+    Copyright (c) Microsoft Corporation.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE
+"""
+
+[[asset]]
+id = "emoji_sdf"
+file = "assets/emoji_sdf.webp"
+# Data, not colour: the emoji's distance field, rim normals and dome height, derived from emoji.webp
+# by scripts/visualizer_emoji_atlas.py (credited through `emoji`).
+linear = true
 
 [[asset]]
 id = "crests"
@@ -124,7 +154,7 @@ name = "face on"
 size = "close"
 
 # Across the tunnel, the things sweeping sideways past it; the emoji turned about 60 degrees, so
-# that its cut edge and its face both show.
+# that it is seen at an angle.
 [[burst]]
 name = "from the side"
 size = "close"
@@ -158,7 +188,9 @@ saturation = 1.3
 # ---- What the music drives ----
 # Everything the scene hears comes in through these (see "Bindings" in the runtime's docs/music.md).
 
-# Every followed beat counts. Onsets without a followed beat are limited to one per half beat.
+# A heard hit (at level A each beat followed): the scene counts them itself, at most one in half a
+# beat and only while something is heard (see update.wgsl), since at levels B and C a hit is every
+# onset and can be dense.
 [[input]]
 id = "hit"
 label = "A hit, or a beat where one is followed"
@@ -192,17 +224,21 @@ id = "crowd_by_energy"
 label = "How many emoji the section's energy calls for, a quarter to all"
 range = [0.25, 1.0]
 
-# The tempo and the beats to the bar stay as they are: the shaders need the length of a bar in
-# seconds, `meter * 60 / tempo`, and a bind cannot divide by a source.
+# The beat's tempo and the beats to the bar stay as they are: the shaders need the length of a bar in
+# seconds, `meter * 60 / beat_tempo` (a bar is on the grid, not at the motion's speed), and a bind cannot divide by a source.
 [[input]]
 id = "tempo"
-label = "The tempo, in beats a minute"
+label = "The length of a beat, in beats a minute (`beat_tempo`)"
 range = [0.0, 1000.0]
 
 [[input]]
 id = "meter"
 label = "Beats to the bar"
 range = [0.0, 64.0]
+
+[[input]]
+id = "build"
+label = "How strongly the next section is announced"
 
 
 [[bind]]
@@ -225,7 +261,7 @@ when = { release = 0.0 }
 
 [[bind]]
 target = "tempo"
-source = "tempo"
+source = "beat_tempo"
 how = "follow"
 when = { clamp = false, to = [0.0, 1.0] }
 
@@ -251,7 +287,7 @@ when = { smooth = 0.5, per = "second" }
 target = "energy"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85], smooth = 1.0, per = "second" }
+when = { from = [0.2, 0.85], smooth = 1.0, per = "second", contrast = "dynamics" }
 
 # The flight, per_beat metres a beat of the tempo (60 beats a minute is per_beat metres a second),
 # times how much is heard: the slowing with a fade, and nothing in silence, are said here.
@@ -268,6 +304,13 @@ target = "crowd_by_energy"
 source = "drive"
 how = "follow"
 when = { to = [0.25, 1.0] }
+
+[[bind]]
+target = "build"
+source = "build"
+how = "follow"
+when = { smooth = 0.5 }
+fallback = "rest"
 
 
 # ---- Beat ----

@@ -20,6 +20,26 @@ pub(crate) trait GuiRequest: TypedRequest<Response: ResponseCallId> + RequestCal
     );
 }
 
+/// Spawn one sequential GUI listener in its own stack frame so `listen_local_gui`
+/// does not accumulate every request future's debug stack slot at once.
+#[inline(never)]
+pub(crate) fn spawn_gui_listener<R>(params: Arc<GlobalParams>, cancel: CancellationToken)
+where
+    R: GuiRequest
+        + TargetRequest
+        + Signal<Response = <R as TypedRequest>::Response, Params = <R as ParamsExtractor>::Params>
+        + ParamsExtractor
+        + DartSignal
+        + Serialize
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    <R as TypedRequest>::Response: DeserializeOwned + Send + 'static,
+{
+    tokio::spawn(listen_gui::<R>(params, cancel));
+}
+
 /// Listen sequentially for one request type; other types have their own tasks.
 pub(crate) async fn listen_gui<R>(params: Arc<GlobalParams>, cancel: CancellationToken)
 where

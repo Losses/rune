@@ -8,7 +8,6 @@ use std::cmp;
 use std::collections::{BTreeMap, BTreeSet};
 use sync::causal;
 use sync::causal::{Context, Dot};
-use sync::protocol;
 use sync::protocol::SyncError;
 use uuid::Uuid;
 
@@ -110,38 +109,76 @@ pub async fn insert_on(
     budget: &mut u64,
 ) -> Result<bool> {
     ensure!(state >= 0, "invalid observed state");
-    let mut changed = false;
-    for (writer, first, last) in context.intervals() {
+    let intervals: Vec<(Uuid, u64, u64)> = context.intervals().collect();
+    if intervals.is_empty() {
+        return Ok(false);
+    }
+
+    const QUERY_CHUNK: usize = 64;
+    let ns_bytes = ns.as_bytes().to_vec();
+    let tag_bytes = tag.to_vec();
+
+    // Batch-fetch all existing rows that overlap or touch any incoming interval.
+    let mut by_writer: BTreeMap<Uuid, Vec<(u64, u64, i64)>> = BTreeMap::new();
+    for chunk in intervals.chunks(QUERY_CHUNK) {
+        let mut any_interval = Condition::any();
+        for &(writer, first, last) in chunk {
+            let hi = i64::try_from(cmp::min(last.saturating_add(1), causal::MAX_DOT_COUNTER))?;
+            let lo = i64::try_from(first.saturating_sub(1))?;
+            any_interval = any_interval.add(
+                Condition::all()
+                    .add(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
+                    .add(Expr::col(Alias::new("first")).lte(hi))
+                    .add(Expr::col(Alias::new("last")).gte(lo)),
+            );
+        }
         let q = Query::select()
-            .columns(["first", "last", "added_seq"].map(Alias::new))
+            .columns(["writer", "first", "last", "added_seq"].map(Alias::new))
             .from(Alias::new("sync_observed"))
             .cond_where(current(ns, tag))
-            .and_where(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
-            .and_where(Expr::col(Alias::new("first")).lte(i64::try_from(cmp::min(
-                last.saturating_add(1),
-                causal::MAX_DOT_COUNTER,
-            ))?))
-            .and_where(Expr::col(Alias::new("last")).gte(i64::try_from(first.saturating_sub(1))?))
-            .order_by(Alias::new("first"), Order::Desc)
-            .limit(cmp::min(*budget, protocol::MAX_MUTATIONS).saturating_add(1))
+            .cond_where(any_interval)
             .to_owned();
-        let mut overlapping = Vec::new();
-        let mut a = first;
-        let mut b = last;
         for row in tx.query_all(&q).await? {
-            let left = u64::try_from(row.try_get_by_index::<i64>(0)?)?;
-            let right = u64::try_from(row.try_get_by_index::<i64>(1)?)?;
-            let added: i64 = row.try_get_by_index(2)?;
+            let writer = Uuid::from_slice(&row.try_get_by_index::<Vec<u8>>(0)?)?;
+            let left = u64::try_from(row.try_get_by_index::<i64>(1)?)?;
+            let right = u64::try_from(row.try_get_by_index::<i64>(2)?)?;
+            let added: i64 = row.try_get_by_index(3)?;
             ensure!(
                 left > 0 && right >= left && added <= state,
                 "invalid observed interval"
             );
-            if right < first.saturating_sub(1) {
-                break;
+            by_writer
+                .entry(writer)
+                .or_default()
+                .push((left, right, added));
+        }
+    }
+    for rows in by_writer.values_mut() {
+        rows.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        rows.dedup();
+    }
+
+    let mut changed = false;
+    let mut to_delete: Vec<(Uuid, u64, i64)> = Vec::new();
+    let mut to_update: Vec<(Uuid, u64, i64)> = Vec::new();
+    let mut pending_inserts: BTreeMap<(Uuid, u64), u64> = BTreeMap::new();
+
+    for (writer, first, last) in intervals {
+        let hi = cmp::min(last.saturating_add(1), causal::MAX_DOT_COUNTER);
+        let lo = first.saturating_sub(1);
+        let rows = by_writer.entry(writer).or_default();
+        let mut overlapping = Vec::new();
+        let mut remaining = Vec::with_capacity(rows.len());
+        let mut a = first;
+        let mut b = last;
+        for &(left, right, added) in rows.iter() {
+            if left <= hi && right >= lo {
+                a = cmp::min(a, left);
+                b = cmp::max(b, right);
+                overlapping.push((left, right, added));
+            } else {
+                remaining.push((left, right, added));
             }
-            a = cmp::min(a, left);
-            b = cmp::max(b, right);
-            overlapping.push((left, right, added));
         }
         if overlapping.len() == 1 && overlapping[0].0 <= first && overlapping[0].1 >= last {
             continue;
@@ -149,57 +186,88 @@ pub async fn insert_on(
         let charge = overlapping.len() as u64 + 1;
         *budget = budget.checked_sub(charge).ok_or(SyncError::WorkLimit)?;
         for (left, _, added) in overlapping {
-            let key = Condition::all()
-                .add(current(ns, tag))
-                .add(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
-                .add(Expr::col(Alias::new("first")).eq(i64::try_from(left)?))
-                .add(Expr::col(Alias::new("added_seq")).eq(added));
             if added == state {
-                tx.execute(
-                    &Query::delete()
-                        .from_table(Alias::new("sync_observed"))
-                        .cond_where(key)
-                        .to_owned(),
-                )
-                .await?;
+                if pending_inserts.remove(&(writer, left)).is_none() {
+                    to_delete.push((writer, left, added));
+                }
             } else {
-                tx.execute(
-                    &Query::update()
-                        .table(Alias::new("sync_observed"))
-                        .value(Alias::new("removed_seq"), state)
-                        .cond_where(key)
-                        .to_owned(),
-                )
-                .await?;
+                to_update.push((writer, left, added));
             }
         }
+        remaining.push((a, b, state));
+        *rows = remaining;
+        pending_inserts.insert((writer, a), b);
+        changed = true;
+    }
+
+    for batch in to_delete.chunks(QUERY_CHUNK) {
+        let mut matches = Condition::any();
+        for &(writer, left, added) in batch {
+            matches = matches.add(
+                Condition::all()
+                    .add(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
+                    .add(Expr::col(Alias::new("first")).eq(i64::try_from(left)?))
+                    .add(Expr::col(Alias::new("added_seq")).eq(added)),
+            );
+        }
         tx.execute(
-            &Query::insert()
-                .into_table(Alias::new("sync_observed"))
-                .columns(
-                    [
-                        "namespace",
-                        "collection",
-                        "writer",
-                        "first",
-                        "last",
-                        "added_seq",
-                    ]
-                    .map(Alias::new),
-                )
-                .values_panic([
-                    ns.as_bytes().to_vec().into(),
-                    tag.to_vec().into(),
-                    writer.as_bytes().to_vec().into(),
-                    i64::try_from(a)?.into(),
-                    i64::try_from(b)?.into(),
-                    state.into(),
-                ])
+            &Query::delete()
+                .from_table(Alias::new("sync_observed"))
+                .cond_where(current(ns, tag))
+                .cond_where(matches)
                 .to_owned(),
         )
         .await?;
-        changed = true;
     }
+
+    for batch in to_update.chunks(QUERY_CHUNK) {
+        let mut matches = Condition::any();
+        for &(writer, left, added) in batch {
+            matches = matches.add(
+                Condition::all()
+                    .add(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
+                    .add(Expr::col(Alias::new("first")).eq(i64::try_from(left)?))
+                    .add(Expr::col(Alias::new("added_seq")).eq(added)),
+            );
+        }
+        tx.execute(
+            &Query::update()
+                .table(Alias::new("sync_observed"))
+                .value(Alias::new("removed_seq"), state)
+                .cond_where(current(ns, tag))
+                .cond_where(matches)
+                .to_owned(),
+        )
+        .await?;
+    }
+
+    let inserts: Vec<((Uuid, u64), u64)> = pending_inserts.into_iter().collect();
+    for batch in inserts.chunks(QUERY_CHUNK) {
+        let mut insert = Query::insert();
+        insert.into_table(Alias::new("sync_observed")).columns(
+            [
+                "namespace",
+                "collection",
+                "writer",
+                "first",
+                "last",
+                "added_seq",
+            ]
+            .map(Alias::new),
+        );
+        for &((writer, a), b) in batch {
+            insert.values_panic([
+                ns_bytes.clone().into(),
+                tag_bytes.clone().into(),
+                writer.as_bytes().to_vec().into(),
+                i64::try_from(a)?.into(),
+                i64::try_from(b)?.into(),
+                state.into(),
+            ]);
+        }
+        tx.execute(&insert.to_owned()).await?;
+    }
+
     Ok(changed)
 }
 
@@ -285,6 +353,75 @@ pub async fn unobserved_on(
     }
     if next <= b {
         gaps.push((next, b));
+    }
+    Ok(gaps)
+}
+
+/// Return current context gaps across a batch of inclusive intervals.
+pub async fn unobserved_batch_on(
+    tx: &DatabaseTransaction,
+    ns: Uuid,
+    tag: &[u8],
+    intervals: &[(Uuid, u64, u64)],
+) -> Result<Vec<(Uuid, u64, u64)>> {
+    if intervals.is_empty() {
+        return Ok(Vec::new());
+    }
+    for &(_, a, b) in intervals {
+        ensure!(a > 0 && a <= b, "invalid observed bounds");
+    }
+
+    const QUERY_CHUNK: usize = 64;
+    let mut by_writer: BTreeMap<Uuid, BTreeSet<(u64, u64)>> = BTreeMap::new();
+    for chunk in intervals.chunks(QUERY_CHUNK) {
+        let mut any_interval = Condition::any();
+        for &(writer, a, b) in chunk {
+            any_interval = any_interval.add(
+                Condition::all()
+                    .add(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
+                    .add(Expr::col(Alias::new("first")).lte(i64::try_from(b)?))
+                    .add(Expr::col(Alias::new("last")).gte(i64::try_from(a)?)),
+            );
+        }
+        let q = Query::select()
+            .columns(["writer", "first", "last"].map(Alias::new))
+            .from(Alias::new("sync_observed"))
+            .cond_where(current(ns, tag))
+            .cond_where(any_interval)
+            .order_by(Alias::new("writer"), Order::Asc)
+            .order_by(Alias::new("first"), Order::Asc)
+            .to_owned();
+        for row in tx.query_all(&q).await? {
+            let writer = Uuid::from_slice(&row.try_get_by_index::<Vec<u8>>(0)?)?;
+            let first = u64::try_from(row.try_get_by_index::<i64>(1)?)?;
+            let last = u64::try_from(row.try_get_by_index::<i64>(2)?)?;
+            by_writer.entry(writer).or_default().insert((first, last));
+        }
+    }
+
+    let mut gaps = Vec::new();
+    for &(writer, a, b) in intervals {
+        let mut next = a;
+        if let Some(rows) = by_writer.get(&writer) {
+            for &(first, last) in rows {
+                if first > b {
+                    break;
+                }
+                if last < a {
+                    continue;
+                }
+                if first > next {
+                    gaps.push((writer, next, first - 1));
+                }
+                next = cmp::max(next, last.saturating_add(1));
+                if next > b {
+                    break;
+                }
+            }
+        }
+        if next <= b {
+            gaps.push((writer, next, b));
+        }
     }
     Ok(gaps)
 }

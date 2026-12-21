@@ -78,6 +78,18 @@ impl ShaderSourceProvider for MemoryShaderProvider {
 pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
     match normalize_rel_path(relative_path).as_str() {
         "prelude.glsl" => Some(include_str!("../../lib/shaders/visualizer/prelude.glsl")),
+        "prelude_vert.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/prelude_vert.glsl"
+        )),
+        "prelude_min.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/prelude_min.glsl"
+        )),
+        "state_uniforms.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/state_uniforms.glsl"
+        )),
+        "state_finish.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/state_finish.glsl"
+        )),
         "state_helpers.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/state_helpers.glsl"
         )),
@@ -89,7 +101,70 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "armillary_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/armillary_body.glsl"
         )),
+        "armillary/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/rast_common.glsl"
+        )),
+        "armillary/planet.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/planet.vert"
+        )),
+        "armillary/planet.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/planet.frag"
+        )),
+        "armillary/sky.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/sky.vert"
+        )),
+        "armillary/sky.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/sky.frag"
+        )),
+        "armillary/mark.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/mark.vert"
+        )),
+        "armillary/mark.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/mark.frag"
+        )),
+        "armillary/ring_line.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ring_line.vert"
+        )),
+        "armillary/ring_line_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ring_line_frag_body.glsl"
+        )),
+        "armillary/ring_line.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ring_line.frag"
+        )),
+        "armillary/ring_line_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ring_line_lite.frag"
+        )),
+        "armillary/shape.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/shape.vert"
+        )),
+        "armillary/shape_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/shape_frag_body.glsl"
+        )),
+        "armillary/shape.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/shape.frag"
+        )),
+        "armillary/shape_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/shape_lite.frag"
+        )),
+        "armillary/ascii_planet.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ascii_planet.vert"
+        )),
+        "armillary/ascii_planet.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ascii_planet.frag"
+        )),
+        "armillary/resolve_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/resolve_body.glsl"
+        )),
+        "armillary/resolve.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/resolve.frag"
+        )),
+        "armillary/resolve_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/resolve_lite.frag"
+        )),
         "bellamy.frag" => Some(include_str!("../../lib/shaders/visualizer/bellamy.frag")),
+        "bellamy_backdrop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/bellamy_backdrop.frag"
+        )),
         "bellamy_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/bellamy_body.glsl"
         )),
@@ -135,14 +210,185 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "crt_wall_view_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall_view_body.glsl"
         )),
+        "crt_wall/vert_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/vert_common.glsl"
+        )),
+        "crt_wall/lit_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/lit_common.glsl"
+        )),
+        "crt_wall/back_lite_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back_lite_body.glsl"
+        )),
+        "crt_wall/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/rast_common.glsl"
+        )),
+        "crt_wall/cabinet_skin.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/cabinet_skin.glsl"
+        )),
+        "crt_wall/screen_vert_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_vert_body.glsl"
+        )),
+        "crt_wall/screen_lite.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_lite.vert"
+        )),
+        "crt_wall/screen.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen.vert"
+        )),
+        "crt_wall/front_vert_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_vert_body.glsl"
+        )),
+        "crt_wall/front_lite.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_lite.vert"
+        )),
+        "crt_wall/front.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front.vert"
+        )),
+        "crt_wall/sides_vert_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_vert_body.glsl"
+        )),
+        "crt_wall/sides_lite.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_lite.vert"
+        )),
+        "crt_wall/sides.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides.vert"
+        )),
+        "crt_wall/back.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back.vert"
+        )),
+        "crt_wall/screen_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_frag_body.glsl"
+        )),
+        "crt_wall/screen_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_t0.frag"
+        )),
+        "crt_wall/screen_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_lite.frag"
+        )),
+        "crt_wall/screen.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen.frag"
+        )),
+        "crt_wall/front_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_frag_body.glsl"
+        )),
+        "crt_wall/front_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_t0.frag"
+        )),
+        "crt_wall/front_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_lite.frag"
+        )),
+        "crt_wall/front.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front.frag"
+        )),
+        "crt_wall/sides_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_frag_body.glsl"
+        )),
+        "crt_wall/sides_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_t0.frag"
+        )),
+        "crt_wall/sides_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_lite.frag"
+        )),
+        "crt_wall/sides.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides.frag"
+        )),
+        "crt_wall/back_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back_frag_body.glsl"
+        )),
+        "crt_wall/back_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back_t0.frag"
+        )),
+        "crt_wall/back_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back_lite.frag"
+        )),
+        "crt_wall/back.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back.frag"
+        )),
+        "crt_wall/scope_decay.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/scope_decay.frag"
+        )),
+        "crt_wall/scope_line.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/scope_line.vert"
+        )),
+        "crt_wall/scope_line.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/scope_line.frag"
+        )),
         "emoji_tunnel.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel.frag"
         )),
         "emoji_tunnel_lite.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel_lite.frag"
         )),
+        "emoji_tunnel_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel_t0.frag"
+        )),
+        "emoji_tunnel_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel_t1.frag"
+        )),
         "emoji_tunnel_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel_body.glsl"
+        )),
+        "emoji_tunnel/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/rast_common.glsl"
+        )),
+        "emoji_tunnel/material_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/material_common.glsl"
+        )),
+        "emoji_tunnel/badge.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/badge.vert"
+        )),
+        "emoji_tunnel/badge.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/badge.frag"
+        )),
+        "emoji_tunnel/flake.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/flake.vert"
+        )),
+        "emoji_tunnel/flake.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/flake.frag"
+        )),
+        "emoji_tunnel/backdrop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop.vert"
+        )),
+        "emoji_tunnel/backdrop_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop_body.glsl"
+        )),
+        "emoji_tunnel/backdrop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop.frag"
+        )),
+        "emoji_tunnel/backdrop_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop_lite.frag"
+        )),
+        "emoji_tunnel/backdrop_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop_t0.frag"
+        )),
+        "emoji_tunnel/fx.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/fx.vert"
+        )),
+        "emoji_tunnel/fx.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/fx.frag"
+        )),
+        "emoji_tunnel/emoji.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji.vert"
+        )),
+        "emoji_tunnel/emoji_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji_body.glsl"
+        )),
+        "emoji_tunnel/emoji.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji.frag"
+        )),
+        "emoji_tunnel/emoji_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji_t1.frag"
+        )),
+        "emoji_tunnel/emoji_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji_t0.frag"
+        )),
+        "emoji_tunnel/resolve_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/resolve_body.glsl"
+        )),
+        "emoji_tunnel/resolve.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/resolve.frag"
+        )),
+        "emoji_tunnel/resolve_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/resolve_lite.frag"
         )),
         "growth_common.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/growth_common.glsl"
@@ -156,10 +402,62 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "growth_view_lite.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/growth_view_lite.frag"
         )),
+        "growth_geom_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_geom_lite.frag"
+        )),
+        "growth_shade_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_shade_lite.frag"
+        )),
         "growth_depth.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/growth_depth.frag"
         )),
         "growth_dof.frag" => Some(include_str!("../../lib/shaders/visualizer/growth_dof.frag")),
+        "growth/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/rast_common.glsl"
+        )),
+        "growth/shadow.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/shadow.vert"
+        )),
+        "growth/shadow.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/shadow.frag"
+        )),
+        "growth/plate.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate.vert"
+        )),
+        "growth/plate_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate_frag_body.glsl"
+        )),
+        "growth/plate.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate.frag"
+        )),
+        "growth/plate_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate_lite.frag"
+        )),
+        "growth/plate_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate_t0.frag"
+        )),
+        "growth/rod.vert" => Some(include_str!("../../lib/shaders/visualizer/growth/rod.vert")),
+        "growth/rod_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/rod_frag_body.glsl"
+        )),
+        "growth/rod.frag" => Some(include_str!("../../lib/shaders/visualizer/growth/rod.frag")),
+        "growth/rod_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/rod_lite.frag"
+        )),
+        "growth/rod_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/rod_t0.frag"
+        )),
+        "growth/sky.vert" => Some(include_str!("../../lib/shaders/visualizer/growth/sky.vert")),
+        "growth/sky_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/sky_frag_body.glsl"
+        )),
+        "growth/sky.frag" => Some(include_str!("../../lib/shaders/visualizer/growth/sky.frag")),
+        "growth/sky_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/sky_lite.frag"
+        )),
+        "growth/sky_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/sky_t0.frag"
+        )),
         "neon_street_ground.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_ground.frag"
         )),
@@ -193,6 +491,201 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street_grade.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_grade.frag"
         )),
+        "neon_street_grade_p0_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_p0_body.glsl"
+        )),
+        "neon_street_grade_p0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_p0.frag"
+        )),
+        "neon_street_grade_p0_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_p0_lite.frag"
+        )),
+        "neon_street_grade_ink_p0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_ink_p0.frag"
+        )),
+        "neon_street_grade_ink_p0_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_ink_p0_lite.frag"
+        )),
+        "neon_street/vert_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/vert_common.glsl"
+        )),
+        "neon_street/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/rast_common.glsl"
+        )),
+        "neon_street/glyphs.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyphs.glsl"
+        )),
+        "neon_street/facade_shop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop.vert"
+        )),
+        "neon_street/facade_shop_lower_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_lower_frag_body.glsl"
+        )),
+        "neon_street/facade_shop_lower.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_lower.frag"
+        )),
+        "neon_street/facade_shop_lower_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_lower_t0.frag"
+        )),
+        "neon_street/facade_shop_fascia_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_fascia_frag_body.glsl"
+        )),
+        "neon_street/facade_shop_fascia.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_fascia.frag"
+        )),
+        "neon_street/facade_shop_fascia_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_fascia_t0.frag"
+        )),
+        "neon_street/facade_upper.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper.vert"
+        )),
+        "neon_street/facade_upper_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper_frag_body.glsl"
+        )),
+        "neon_street/facade_upper.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper.frag"
+        )),
+        "neon_street/facade_upper_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper_t0.frag"
+        )),
+        "neon_street/facade_upper_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper_t1.frag"
+        )),
+        "neon_street/wall_sign.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wall_sign.vert"
+        )),
+        "neon_street/wall_sign_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wall_sign_frag_body.glsl"
+        )),
+        "neon_street/wall_sign.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wall_sign.frag"
+        )),
+        "neon_street/wall_sign_alpha.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wall_sign_alpha.frag"
+        )),
+        "neon_street/city.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city.vert"
+        )),
+        "neon_street/city_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city_frag_body.glsl"
+        )),
+        "neon_street/city.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city.frag"
+        )),
+        "neon_street/city_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city_t0.frag"
+        )),
+        "neon_street/city_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city_t1.frag"
+        )),
+        "neon_street/billboard.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/billboard.vert"
+        )),
+        "neon_street/billboard_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/billboard_frag_body.glsl"
+        )),
+        "neon_street/billboard.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/billboard.frag"
+        )),
+        "neon_street/billboard_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/billboard_t0.frag"
+        )),
+        "neon_street/sign.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/sign.vert"
+        )),
+        "neon_street/sign_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/sign_frag_body.glsl"
+        )),
+        "neon_street/sign.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/sign.frag"
+        )),
+        "neon_street/sign_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/sign_t0.frag"
+        )),
+        "neon_street/solid_prop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop.vert"
+        )),
+        "neon_street/solid_prop_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop_frag_body.glsl"
+        )),
+        "neon_street/solid_prop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop.frag"
+        )),
+        "neon_street/solid_prop_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop_lite.frag"
+        )),
+        "neon_street/solid_prop_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop_t0.frag"
+        )),
+        "neon_street/glyph_prop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop.vert"
+        )),
+        "neon_street/glyph_prop_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop_frag_body.glsl"
+        )),
+        "neon_street/glyph_prop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop.frag"
+        )),
+        "neon_street/glyph_prop_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop_lite.frag"
+        )),
+        "neon_street/glyph_prop_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop_t0.frag"
+        )),
+        "neon_street/cutout_prop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop.vert"
+        )),
+        "neon_street/cutout_prop_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop_frag_body.glsl"
+        )),
+        "neon_street/cutout_prop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop.frag"
+        )),
+        "neon_street/cutout_prop_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop_t0.frag"
+        )),
+        "neon_street/cutout_prop_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop_t1.frag"
+        )),
+        "neon_street/ground.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground.vert"
+        )),
+        "neon_street/ground_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_frag_body.glsl"
+        )),
+        "neon_street/ground.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground.frag"
+        )),
+        "neon_street/ground_nomrt.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_nomrt.frag"
+        )),
+        "neon_street/ground_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_t1.frag"
+        )),
+        "neon_street/ground_t1_nomrt.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_t1_nomrt.frag"
+        )),
+        "neon_street/ground_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_t0.frag"
+        )),
+        "neon_street/strings.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/strings.vert"
+        )),
+        "neon_street/strings.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/strings.frag"
+        )),
+        "neon_street/wires.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wires.vert"
+        )),
+        "neon_street/wires.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wires.frag"
+        )),
+        "neon_street/wires_lite.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wires_lite.vert"
+        )),
+        "neon_street/wires_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wires_lite.frag"
+        )),
         "paperclip_view.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/paperclip_view.frag"
         )),
@@ -208,6 +701,129 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         )),
         "torii_sea_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/torii_sea_body.glsl"
+        )),
+        "torii_sea/vert_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/vert_common.glsl"
+        )),
+        "torii_sea/light_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/light_common.glsl"
+        )),
+        "torii_sea/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/rast_common.glsl"
+        )),
+        "torii_sea/torii_box.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_box.vert"
+        )),
+        "torii_sea/pillar.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/pillar.vert"
+        )),
+        "torii_sea/torii_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_frag_body.glsl"
+        )),
+        "torii_sea/torii_marks_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_marks_lite.frag"
+        )),
+        "torii_sea/torii_marks_lite_clip.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_marks_lite_clip.frag"
+        )),
+        "torii_sea/torii_faceted_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_faceted_lite.frag"
+        )),
+        "torii_sea/torii_faceted_lite_clip.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_faceted_lite_clip.frag"
+        )),
+        "torii_sea/torii_marks.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_marks.frag"
+        )),
+        "torii_sea/torii_marks_clip.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_marks_clip.frag"
+        )),
+        "torii_sea/torii_faceted.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_faceted.frag"
+        )),
+        "torii_sea/torii_faceted_clip.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_faceted_clip.frag"
+        )),
+        "torii_sea/lantern.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/lantern.vert"
+        )),
+        "torii_sea/lantern_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/lantern_frag_body.glsl"
+        )),
+        "torii_sea/lantern_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/lantern_lite.frag"
+        )),
+        "torii_sea/lantern.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/lantern.frag"
+        )),
+        "torii_sea/sea.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea.vert"
+        )),
+        "torii_sea/horizon.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/horizon.vert"
+        )),
+        "torii_sea/sky_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sky_frag_body.glsl"
+        )),
+        "torii_sea/sky_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sky_t0.frag"
+        )),
+        "torii_sea/sky_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sky_lite.frag"
+        )),
+        "torii_sea/sky.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sky.frag"
+        )),
+        "torii_sea/sea_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_frag_body.glsl"
+        )),
+        "torii_sea/sea_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_t0.frag"
+        )),
+        "torii_sea/sea_marks_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_marks_lite.frag"
+        )),
+        "torii_sea/sea_faceted_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_faceted_lite.frag"
+        )),
+        "torii_sea/sea_marks.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_marks.frag"
+        )),
+        "torii_sea/sea_faceted.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_faceted.frag"
+        )),
+        "torii_sea/sea_mesh.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_mesh.vert"
+        )),
+        "torii_sea/sea_mesh_faceted.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_mesh_faceted.frag"
+        )),
+        "torii_sea/sea_mesh_faceted_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_mesh_faceted_lite.frag"
+        )),
+        "torii_sea/spirit_ribbon.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_ribbon.vert"
+        )),
+        "torii_sea/spirit_ribbon_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_ribbon_frag_body.glsl"
+        )),
+        "torii_sea/spirit_ribbon_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_ribbon_lite.frag"
+        )),
+        "torii_sea/spirit_ribbon.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_ribbon.frag"
+        )),
+        "torii_sea/spirit_flake.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_flake.vert"
+        )),
+        "torii_sea/spirit_flake_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_flake_frag_body.glsl"
+        )),
+        "torii_sea/spirit_flake_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_flake_lite.frag"
+        )),
+        "torii_sea/spirit_flake.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_flake.frag"
         )),
         "bloom_pass.frag" => Some(include_str!("../../lib/shaders/visualizer/bloom_pass.frag")),
         "bloom_up.frag" => Some(include_str!("../../lib/shaders/visualizer/bloom_up.frag")),
@@ -310,7 +926,13 @@ pub fn fullscreen_vertex_shader(dialect: GlslDialect) -> &'static str {
 /// `#version 330 core` and standalone `precision ...;` lines are stripped.
 pub fn preprocess_raw_glsl_es300(source: &str, dialect: GlslDialect) -> String {
     match dialect {
-        GlslDialect::Es300 => source.to_string(),
+        GlslDialect::Es300 => {
+            if source.contains('\r') {
+                source.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                source.to_string()
+            }
+        }
         GlslDialect::Core330 => {
             let mut out = String::with_capacity(source.len());
             for line in source.lines() {
@@ -365,6 +987,26 @@ pub fn compile_program_pair(
     fs_source: &str,
     attrib_zero_name: Option<&str>,
 ) -> Result<glow::Program> {
+    compile_program_pair_with_tf(
+        gl,
+        dialect,
+        name,
+        vs_source,
+        fs_source,
+        attrib_zero_name,
+        &[],
+    )
+}
+
+pub fn compile_program_pair_with_tf(
+    gl: &glow::Context,
+    dialect: GlslDialect,
+    name: &str,
+    vs_source: &str,
+    fs_source: &str,
+    attrib_zero_name: Option<&str>,
+    tf_varyings: &[&str],
+) -> Result<glow::Program> {
     let vs_src = preprocess_raw_glsl_es300(vs_source, dialect);
     let fs_src = preprocess_raw_glsl_es300(fs_source, dialect);
 
@@ -395,6 +1037,9 @@ pub fn compile_program_pair(
         gl.attach_shader(program, fs);
         if let Some(attr_name) = attrib_zero_name {
             gl.bind_attrib_location(program, 0, attr_name);
+        }
+        if !tf_varyings.is_empty() {
+            gl.transform_feedback_varyings(program, tf_varyings, glow::INTERLEAVED_ATTRIBS);
         }
         gl.link_program(program);
         gl.detach_shader(program, vs);
@@ -671,6 +1316,56 @@ pub fn preprocess_fragment_shader(
     preprocess_fragment_shader_with_deps(provider, entry_path, dialect).map(|p| p.source)
 }
 
+/// Preprocess a vertex shader with `#include` expansion into standard GLES 3.00
+/// (`highp` float/int/sampler2D) or GL 3.30 Core, skipping fragment-only shims.
+pub fn preprocess_vertex_shader_with_deps(
+    provider: &impl ShaderSourceProvider,
+    entry_path: &str,
+    dialect: GlslDialect,
+) -> Result<PreprocessedShader> {
+    let mut stack = Vec::new();
+    let mut dependencies = Vec::new();
+    // Mark frag-coord shim already handled so vertex shaders never receive
+    // `FlutterFragCoord()` (which references `gl_FragCoord`).
+    let mut skip_frag_coord = true;
+    let body = expand_file(
+        provider,
+        entry_path,
+        &mut stack,
+        &mut dependencies,
+        &mut skip_frag_coord,
+    )?;
+
+    let mut out = String::with_capacity(body.len() + 256);
+    match dialect {
+        GlslDialect::Es300 => {
+            out.push_str("#version 300 es\n");
+            out.push_str("precision highp float;\n");
+            out.push_str("precision highp int;\n");
+            out.push_str("precision highp sampler2D;\n");
+        }
+        GlslDialect::Core330 => {
+            out.push_str("#version 330 core\n");
+            out.push_str("#define noise2 rv_noise2_fn\n");
+        }
+    }
+
+    out.push_str(&body);
+    Ok(PreprocessedShader {
+        source: out,
+        dependencies,
+    })
+}
+
+/// Preprocess a vertex shader into standard GLES 3.00 or GL 3.30 Core.
+pub fn preprocess_vertex_shader(
+    provider: &impl ShaderSourceProvider,
+    entry_path: &str,
+    dialect: GlslDialect,
+) -> Result<String> {
+    preprocess_vertex_shader_with_deps(provider, entry_path, dialect).map(|p| p.source)
+}
+
 fn expand_file(
     provider: &impl ShaderSourceProvider,
     current_path: &str,
@@ -827,6 +1522,7 @@ mod tests {
         "armillary.frag",
         "armillary_lite.frag",
         "bellamy.frag",
+        "bellamy_backdrop.frag",
         "crt_wall_geom.frag",
         "crt_wall_geom_t0.frag",
         "crt_wall_scope.frag",
@@ -837,8 +1533,12 @@ mod tests {
         "crt_wall_screen_t0.frag",
         "emoji_tunnel.frag",
         "emoji_tunnel_lite.frag",
+        "emoji_tunnel_t0.frag",
+        "emoji_tunnel_t1.frag",
         "growth_view.frag",
         "growth_view_lite.frag",
+        "growth_geom_lite.frag",
+        "growth_shade_lite.frag",
         "growth_depth.frag",
         "growth_dof.frag",
         "neon_street_ground.frag",
@@ -850,6 +1550,10 @@ mod tests {
         "neon_street_props_t0.frag",
         "neon_street_compose.frag",
         "neon_street_grade.frag",
+        "neon_street_grade_p0.frag",
+        "neon_street_grade_p0_lite.frag",
+        "neon_street_grade_ink_p0.frag",
+        "neon_street_grade_ink_p0_lite.frag",
         "paperclip_view.frag",
         "paperclip_pixel.frag",
         "torii_sea.frag",
@@ -1153,6 +1857,17 @@ void main() {
         assert!(!core_out.contains("precision highp sampler2D;"));
         assert!(core_out.contains("in vec3 aPos;"));
         assert!(core_out.contains("fragColor = vec4(aPos, 1.0);"));
+
+        let crlf_raw = raw.replace('\n', "\r\n");
+        let crlf_es = preprocess_raw_glsl_es300(&crlf_raw, GlslDialect::Es300);
+        assert_eq!(crlf_es, raw);
+        assert!(crlf_es.starts_with("#version 300 es\n"));
+        assert!(!crlf_es.contains('\r'));
+
+        let crlf_core = preprocess_raw_glsl_es300(&crlf_raw, GlslDialect::Core330);
+        assert_eq!(crlf_core, core_out);
+        assert!(crlf_core.starts_with("#version 330 core\n"));
+        assert!(!crlf_core.contains('\r'));
     }
 
     #[test]
@@ -1267,5 +1982,197 @@ void main() {
                 );
             }
         }
+    }
+
+    /// The words of `src` that are exactly `word` (so `uint` does not match `uintBitsToFloat`).
+    fn count_word(src: &str, word: &str) -> usize {
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        src.match_indices(word)
+            .filter(|(at, _)| {
+                let before = src[..*at].chars().next_back();
+                let after = src[at + word.len()..].chars().next();
+                !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+            })
+            .count()
+    }
+
+    /// Counts calls of `name`: the whole identifier, then optional ASCII whitespace, then `(`.
+    fn count_call(src: &str, name: &str) -> usize {
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        src.match_indices(name)
+            .filter(|(at, _)| {
+                !src[..*at].ends_with(is_ident)
+                    && src[at + name.len()..]
+                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                        .starts_with('(')
+            })
+            .count()
+    }
+
+    #[test]
+    fn count_call_sees_calls_with_a_space_before_the_bracket() {
+        assert_eq!(count_call("texture (uEmoji, uv)", "texture"), 1);
+        assert_eq!(count_call("textureLod (uEmoji, uv, 0.0)", "texture"), 0);
+        assert_eq!(count_call("round (x)", "round"), 1);
+        assert_eq!(count_call("x.round(y)", "round"), 1);
+        assert_eq!(count_call("myround(x)", "round"), 0);
+    }
+
+    fn et_shader(rel: &str) -> String {
+        fs::read_to_string(workspace_shader_dir().join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"))
+    }
+
+    /// `src` as a compiler with `defines` set would see it: comments dropped, inactive
+    /// `#ifdef` / `#ifndef` blocks removed. Only `#ifdef`, `#ifndef`, `#else`, `#endif` and
+    /// `#define` are understood; `#if` and `#elif` panic, which keeps the shaders testable.
+    fn active_lines(src: &str, defines: &[&str]) -> String {
+        let mut set: Vec<String> = defines.iter().map(|d| d.to_string()).collect();
+        // (this block is active, its parent is active, a branch was already taken)
+        let mut stack: Vec<(bool, bool)> = Vec::new();
+        let mut out = String::new();
+        for raw in src.lines() {
+            let line = raw.split("//").next().unwrap_or("");
+            let t = line.trim();
+            let active = stack.iter().all(|(on, _)| *on);
+            if let Some(name) = t.strip_prefix("#ifdef ") {
+                stack.push((set.iter().any(|d| d == name.trim()), active));
+            } else if let Some(name) = t.strip_prefix("#ifndef ") {
+                stack.push((!set.iter().any(|d| d == name.trim()), active));
+            } else if t == "#else" {
+                let top = stack.last_mut().expect("#else without #ifdef");
+                top.0 = !top.0;
+            } else if t == "#endif" {
+                stack.pop().expect("#endif without #ifdef");
+            } else if t.starts_with("#if ") || t.starts_with("#elif") {
+                panic!("`{t}`: only #ifdef / #ifndef / #else / #endif are allowed");
+            } else if active {
+                if let Some(name) = t
+                    .strip_prefix("#define ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                {
+                    set.push(name.to_string());
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        assert!(stack.is_empty(), "unbalanced #ifdef");
+        out
+    }
+
+    #[test]
+    fn active_lines_follows_ifdef_and_define() {
+        let src = "#ifdef A\none\n#else\ntwo\n#endif\n#ifndef A\nthree\n#endif\n#define B 1\n#ifdef B\nfour\n#endif\n";
+        assert_eq!(active_lines(src, &["A"]), "one\n#define B 1\nfour\n");
+        assert_eq!(active_lines(src, &[]), "two\nthree\n#define B 1\nfour\n");
+    }
+
+    #[test]
+    fn emoji_t0_samples_the_atlas_once() {
+        let src = active_lines(&et_shader("emoji_tunnel/emoji_body.glsl"), &["RV_T0"]);
+        assert_eq!(count_call(&src, "textureLod"), 1);
+        for banned in ["uEmojiSdf", "etEmojiDof", "x16"] {
+            assert_eq!(count_word(&src, banned), 0, "{banned} in the T0 shader");
+        }
+        assert_eq!(count_call(&src, "rv_srgb_to_linear"), 0);
+    }
+
+    #[test]
+    fn emoji_t1_samples_atlas_and_sdf_once_each() {
+        let src = active_lines(&et_shader("emoji_tunnel/emoji_body.glsl"), &["RV_T1"]);
+        assert_eq!(count_call(&src, "textureLod"), 2);
+        assert!(src.contains("uniform sampler2D uEmojiSdf;"));
+        for banned in ["etEmojiDof", "x16"] {
+            assert_eq!(count_word(&src, banned), 0, "{banned} in the T1 shader");
+        }
+        assert_eq!(count_call(&src, "rv_srgb_to_linear"), 0);
+    }
+
+    #[test]
+    fn emoji_full_keeps_focus_at_two_taps_and_guards_the_blur() {
+        let src = active_lines(&et_shader("emoji_tunnel/emoji_body.glsl"), &[]);
+        assert_eq!(count_call(&src, "textureLod"), 2);
+        assert_eq!(src.matches("textureLod(uEmoji,").count(), 1);
+        assert_eq!(src.matches("textureLod(uEmojiSdf,").count(), 1);
+        assert!(src.contains("if (vTexB.z > 0.0) {"));
+        assert!(src.contains("n < 8"));
+        assert!(src.contains("outer = !outer;"));
+    }
+
+    #[test]
+    fn emoji_tunnel_hw_shaders_keep_the_gl_dialect() {
+        for rel in [
+            "emoji_tunnel/emoji.vert",
+            "emoji_tunnel/emoji_body.glsl",
+            "emoji_tunnel/backdrop_body.glsl",
+            "emoji_tunnel/fx.vert",
+            "emoji_tunnel/fx.frag",
+            "emoji_tunnel/rast_common.glsl",
+        ] {
+            let src = active_lines(&et_shader(rel), &[]);
+            let no_logic = src.replace("&&", "").replace("||", "");
+            assert!(!no_logic.contains('&'), "{rel}: single &");
+            assert!(!no_logic.contains('|'), "{rel}: single |");
+            assert_eq!(count_word(&src, "uint"), 0, "{rel}: uint");
+            assert_eq!(count_call(&src, "round"), 0, "{rel}: round()");
+            assert_eq!(count_call(&src, "texture"), 0, "{rel}: texture()");
+            assert_eq!(count_word(&src, "192"), 0, "{rel}: hero index literal");
+            for line in src.lines().filter(|l| l.contains("sampler2D")) {
+                assert!(line.trim_start().starts_with("uniform "), "{rel}: {line}");
+            }
+        }
+        let vert = et_shader("emoji_tunnel/emoji.vert");
+        assert!(vert.contains("aInstRy.w >= 1.5"));
+        assert!(vert.contains("const float ET_HERO_FLAG = 2.0;"));
+        assert!(vert.contains("const float ET_MAX_LOD = 3.0;"));
+        let common = et_shader("emoji_tunnel/rast_common.glsl");
+        for slot in [
+            "#define ET_RING_Z uHead[1].w",
+            "#define ET_FOCUS_ZC uHead[2].w",
+            "#define ET_RING_S uHead[3].w",
+        ] {
+            assert!(common.contains(slot), "missing {slot}");
+        }
+    }
+
+    #[test]
+    fn emoji_atlas_constants_match_the_shader() {
+        let vert = et_shader("emoji_tunnel/emoji.vert");
+        use crate::scenes::emoji_tunnel::EMOJI_ATLAS_MAX_LOD;
+        assert!(vert.contains(&format!(
+            "const float ET_MAX_LOD = {EMOJI_ATLAS_MAX_LOD}.0;"
+        )));
+    }
+
+    #[test]
+    fn backdrop_wall_pulse_is_uniform_gated_and_tiered() {
+        let src = et_shader("emoji_tunnel/backdrop_body.glsl");
+        assert!(src.contains("if (ringE > 0.004) {"));
+        let t0 = active_lines(&src, &["RV_LITE", "RV_T0"]);
+        assert!(t0.contains("0.5 * rvLiteNoise(wispP)"));
+        assert!(!t0.contains("rvLiteFbm(wispP"));
+        for defines in [&["RV_LITE"][..], &[][..]] {
+            assert!(active_lines(&src, defines).contains("rvLiteFbm(wispP, 2)"));
+        }
+        let live = active_lines(&src, &[]);
+        for line in live
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("uniform "))
+        {
+            assert!(
+                !line.contains("uBeat"),
+                "the wall pulse reads no beat: {line}"
+            );
+        }
+        assert!(!live.contains("rvReadInput(0"));
+        assert!(!live.contains("rvReadInput(2"));
+    }
+
+    #[test]
+    fn fx_light_branch_is_unchanged() {
+        let src = et_shader("emoji_tunnel/fx.frag");
+        let light = "float d = sqrt(r2);\n    float core = 1.0 - smoothstep(0.14, 0.22, d);\n    float glow = exp(-r2 * 9.0);\n    col = vTintScale * (core * LIGHT_CORE + glow * LIGHT_GLOW);";
+        assert!(src.contains(light));
     }
 }

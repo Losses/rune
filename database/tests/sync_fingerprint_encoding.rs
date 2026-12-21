@@ -69,7 +69,7 @@ fn fingerprint_canonical_json_uses_stable_base64_bytes() -> Result<()> {
     let actual = String::from_utf8(p::canonical_candidate(&candidate(fingerprint_payload(
         vec![0xfb, 0xff],
     )))?)?;
-    let expected = r#"{"dot":{"counter":1,"writer_incarnation":"00000000-0000-0000-0000-000000000003"},"key":{"collection":"fingerprints","id":"8bd90792-2ce2-5180-b663-edee773c25c1"},"model":{"model":"rune.library","schema":"2"},"namespace":"00000000-0000-0000-0000-00000000000a","payload":{"collection":"Fingerprint","value":{"algorithm":null,"bytes":"+/8=","configuration":null,"file_id":"00000000-0000-0000-0000-000000000001","format_version":null,"is_duplicated":0,"source_hash":null,"source_size":null}},"revision":{"actor":"00000000-0000-0000-0000-000000000004","counter":1}}"#;
+    let expected = r#"{"dot":{"counter":1,"writer_incarnation":"00000000-0000-0000-0000-000000000003"},"key":{"collection":"fingerprints","id":"8bd90792-2ce2-5180-b663-edee773c25c1"},"model":{"model":"rune.library","schema":"3"},"namespace":"00000000-0000-0000-0000-00000000000a","payload":{"collection":"Fingerprint","value":{"algorithm":null,"bytes":"+/8=","configuration":null,"file_id":"00000000-0000-0000-0000-000000000001","format_version":null,"is_duplicated":0,"source_hash":null,"source_size":null}},"revision":{"actor":"00000000-0000-0000-0000-000000000004","counter":1}}"#;
     assert_eq!(actual, expected);
     let decoded = p::decode_candidate::<RuneModel>(actual.as_bytes())?;
     assert_eq!(decoded.payload, fingerprint_payload(vec![0xfb, 0xff]));
@@ -638,5 +638,305 @@ async fn schema_1_upgrade_batches_many_remote_statistics_and_preserves_owner_upd
         .unwrap();
     assert_eq!(a_first_b.played_through, 2);
 
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Schema2Model;
+
+impl SyncModel for Schema2Model {
+    type Collection = Collection;
+    type Payload = Payload;
+
+    fn model_id() -> &'static str {
+        RuneModel::model_id()
+    }
+
+    fn schema_id() -> &'static str {
+        "2"
+    }
+
+    fn collections() -> Vec<Collection> {
+        RuneModel::collections()
+    }
+
+    fn collection_tag(collection: &Collection) -> &'static str {
+        RuneModel::collection_tag(collection)
+    }
+
+    fn collection_from_tag(tag: &str) -> Option<Collection> {
+        RuneModel::collection_from_tag(tag)
+    }
+
+    fn validate(key: &p::ObjectKey<Self>, value: &Option<Payload>) -> p::Result<()> {
+        RuneModel::validate(
+            &ObjectKey {
+                collection: key.collection,
+                id: key.id,
+            },
+            value,
+        )
+    }
+
+    fn validate_revision(
+        key: &p::ObjectKey<Self>,
+        value: &Option<Payload>,
+        revision: &Revision,
+    ) -> p::Result<()> {
+        RuneModel::validate_revision(
+            &ObjectKey {
+                collection: key.collection,
+                id: key.id,
+            },
+            value,
+            revision,
+        )
+    }
+}
+
+struct Schema2Projection;
+
+#[async_trait]
+impl TransactionProjection<Schema2Model> for Schema2Projection {
+    fn mutation_ceiling(&self, changes: &p::ProjectionBatch<Schema2Model>) -> Result<u64> {
+        Ok((changes.changes.len() as u64).saturating_mul(16))
+    }
+
+    async fn apply(
+        &self,
+        tx: &DatabaseTransaction,
+        changes: &p::ProjectionBatch<Schema2Model>,
+    ) -> Result<()> {
+        for change in &changes.changes {
+            let key = ObjectKey {
+                collection: change.key.collection,
+                id: change.key.id,
+            };
+            RuneModel::project_on(
+                tx,
+                &key,
+                change.after.as_ref().map(|candidate| &candidate.payload),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+struct Schema2Library {
+    db: DatabaseConnection,
+    endpoint: CausalEndpoint<Schema2Model>,
+}
+
+impl Schema2Library {
+    async fn new(namespace: Uuid, actor: Uuid) -> Result<Self> {
+        let db = support::fixtures::memory_database(actor).await?;
+        let replica =
+            CausalReplica::<Schema2Model>::create_empty(db.clone(), namespace, actor).await?;
+        let endpoint = CausalEndpoint::with_projection(replica, Arc::new(Schema2Projection));
+        Ok(Self { db, endpoint })
+    }
+
+    async fn exchange_to(&self, target: &Self) -> Result<()> {
+        let scope = p::Scope::<Schema2Model> {
+            collections: Schema2Model::collections().into_iter().collect(),
+        };
+        let remote = p::StorePeer(Arc::new(self.endpoint.clone()));
+        let mut coordinator = p::Coordinator::new(scope, support::limits())?;
+        for _ in 0..20000 {
+            match coordinator
+                .advance(
+                    &target.endpoint,
+                    &target.endpoint,
+                    &target.endpoint,
+                    &remote,
+                    &self.endpoint,
+                )
+                .await?
+            {
+                p::SessionAdvance::Complete(_) => return Ok(()),
+                p::SessionAdvance::BudgetExhausted => coordinator.start_pass(),
+                p::SessionAdvance::Incomplete => (),
+                p::SessionAdvance::Cancelled => anyhow::bail!("unexpected cancellation"),
+            }
+        }
+        anyhow::bail!("schema 2 exchange did not complete")
+    }
+}
+
+fn schema2_key(collection: Collection, id: Uuid) -> p::ObjectKey<Schema2Model> {
+    p::ObjectKey { collection, id }
+}
+
+#[tokio::test]
+async fn schema_2_upgrade_preserves_remote_accepted_statistics_and_forwards_them_to_new_device()
+-> Result<()> {
+    let namespace = Uuid::new_v4();
+    let actor_a = Uuid::new_v4();
+    let actor_b = Uuid::new_v4();
+    let actor_c = Uuid::new_v4();
+    let track_id = Uuid::new_v4();
+
+    let a = Schema2Library::new(namespace, actor_a).await?;
+    let b = Schema2Library::new(namespace, actor_b).await?;
+
+    a.endpoint
+        .write_local(
+            schema2_key(Collection::Tracks, track_id),
+            Some(support::track()),
+        )
+        .await?;
+    let a_stats = PlaybackStatistics {
+        track_id,
+        device_id: actor_a,
+        skipped: 2,
+        played_through: 4,
+        updated_at: "2026-12-01T00:00:00Z".into(),
+    };
+    let a_stats_key = statistics_key(track_id, actor_a);
+    let a_written = a
+        .endpoint
+        .write_local(
+            schema2_key(Collection::PlaybackStatistics, a_stats_key.id),
+            Some(Payload::PlaybackStatistics(a_stats.clone())),
+        )
+        .await?;
+
+    a.exchange_to(&b).await?;
+
+    let b_stats = PlaybackStatistics {
+        track_id,
+        device_id: actor_b,
+        skipped: 5,
+        played_through: 9,
+        updated_at: "2026-12-02T00:00:00Z".into(),
+    };
+    let b_stats_key = statistics_key(track_id, actor_b);
+    b.endpoint
+        .write_local(
+            schema2_key(Collection::PlaybackStatistics, b_stats_key.id),
+            Some(Payload::PlaybackStatistics(b_stats.clone())),
+        )
+        .await?;
+    b.exchange_to(&a).await?;
+
+    assert_eq!(
+        namespace_model_on(&a.db, namespace)
+            .await?
+            .map(|model| model.schema),
+        Some("2".to_owned())
+    );
+    drop(b);
+
+    let upgraded_a = LibrarySyncStore::open(a.db.clone(), actor_a, Some(namespace)).await?;
+    assert_eq!(
+        namespace_model_on(&a.db, namespace)
+            .await?
+            .map(|model| model.schema),
+        Some("3".to_owned())
+    );
+
+    let accepted_b = upgraded_a
+        .get(&b_stats_key)
+        .await?
+        .expect("B's accepted statistics must survive schema 2 -> 3 upgrade");
+    assert_eq!(accepted_b.revision.actor, actor_b);
+    assert_eq!(
+        accepted_b.value,
+        Some(Payload::PlaybackStatistics(b_stats.clone()))
+    );
+
+    let c = support::SqlLibrary::new(namespace, actor_c).await?;
+    let a_peer: support::Peer = Arc::new(upgraded_a.endpoint());
+    support::exchange(&a_peer, &c.peer).await?;
+
+    let c_accepted_b = c
+        .peer
+        .get(&b_stats_key)
+        .await?
+        .expect("C must receive B's accepted statistics from upgraded A");
+    assert_eq!(c_accepted_b.revision.actor, actor_b);
+    assert_eq!(
+        c_accepted_b.value,
+        Some(Payload::PlaybackStatistics(b_stats))
+    );
+
+    let track_local_id = media_files::Entity::find()
+        .filter(media_files::Column::SourceUuid.eq(track_id.to_string()))
+        .one(&a.db)
+        .await?
+        .unwrap()
+        .id;
+    increase_played_through(&a.db, &upgraded_a.record_store(), track_local_id, actor_a).await?;
+    let updated_a = upgraded_a.get(&a_stats_key).await?.unwrap();
+    assert!(updated_a.revision.counter > a_written.revision.counter);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_2_upgrade_imports_preexisting_local_history_events_and_syncs_to_peer() -> Result<()>
+{
+    use database::entities::playback_history_events;
+    use sea_orm::Set;
+
+    let namespace = Uuid::new_v4();
+    let actor_a = Uuid::new_v4();
+    let actor_c = Uuid::new_v4();
+
+    let a = Schema2Library::new(namespace, actor_a).await?;
+    let event_uuid = Uuid::new_v4();
+    let track_id = Uuid::new_v4();
+
+    playback_history_events::Entity::insert(playback_history_events::ActiveModel {
+        event_uuid: Set(event_uuid.to_string()),
+        media_source_kind: Set("local_file".into()),
+        track_key: Set(track_id.to_string()),
+        content_hash: Set(None),
+        device_id: Set(actor_a.to_string()),
+        started_at: Set("2026-12-10T10:00:00Z".into()),
+        ended_at: Set("2026-12-10T10:03:00Z".into()),
+        local_tz_offset_min: Set(-300),
+        local_date: Set("2026-12-10".into()),
+        local_hour: Set(5),
+        listened_ms: Set(180_000),
+        track_duration_ms: Set(180_000),
+        outcome: Set("played_through".into()),
+        source_context: Set("album".into()),
+        source_entity_uuid: Set(None),
+        session_id: Set(Uuid::new_v4().to_string()),
+        snap_title: Set("Pre-Upgrade Track".into()),
+        snap_artist: Set("Pre-Upgrade Artist".into()),
+        snap_album: Set("Pre-Upgrade Album".into()),
+        ext_json: Set(None),
+        ..Default::default()
+    })
+    .exec_without_returning(&a.db)
+    .await?;
+
+    let upgraded_a = LibrarySyncStore::open(a.db.clone(), actor_a, Some(namespace)).await?;
+    assert_eq!(
+        namespace_model_on(&a.db, namespace)
+            .await?
+            .map(|model| model.schema),
+        Some("3".to_owned())
+    );
+
+    let history_key = support::key(Collection::PlaybackHistoryEvents, event_uuid);
+    let authored = upgraded_a.get(&history_key).await?.expect(
+        "pre-existing playback_history_events row must be imported on schema 2 -> 3 rebuild",
+    );
+    assert_eq!(authored.revision.actor, actor_a);
+
+    let c = support::SqlLibrary::new(namespace, actor_c).await?;
+    let a_peer: support::Peer = Arc::new(upgraded_a.endpoint());
+    support::exchange(&a_peer, &c.peer).await?;
+
+    let c_row = playback_history_events::Entity::find()
+        .filter(playback_history_events::Column::EventUuid.eq(event_uuid.to_string()))
+        .one(&c.db)
+        .await?
+        .expect("peer C must receive pre-existing history event after A's schema 2 -> 3 rebuild");
+    assert_eq!(c_row.snap_title, "Pre-Upgrade Track");
     Ok(())
 }

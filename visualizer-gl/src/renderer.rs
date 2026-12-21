@@ -23,16 +23,22 @@ use crate::cache::{ProgramBinaryState, ProgramCache};
 use crate::covers::CoverAtlasGpu;
 use crate::fbo::{
     FboPool, TextureFormat, TextureSampling, invalidate_color_attachments,
-    supports_invalidate_framebuffer,
+    invalidate_depth_attachment, supports_invalidate_framebuffer,
 };
 use crate::glsl::{
     DirShaderProvider, FallbackShaderProvider, GlslDialect, MemoryShaderProvider, ShaderWatch,
     fullscreen_vertex_shader, preprocess_fragment_shader_with_deps,
+    preprocess_vertex_shader_with_deps,
 };
 use crate::scenes;
 pub use crate::scenes::ActiveScene;
 use crate::state::{
     PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot_into,
+};
+use crate::upscale::{UpscaleAlgorithm, UpscalerPipeline, halfres_policy_for_scene};
+use crate::warmup::{
+    CompileProgressEstimator, WARMUP_RENDER_SIZE, WarmupBackend, WarmupManifest,
+    WarmupManifestCheck, WarmupProgress, WarmupStep, build_warmup_plan,
 };
 
 const SAVED_TEXTURE_UNITS: usize = 9;
@@ -453,6 +459,8 @@ impl CommonUniforms {
 
 struct LoadedProgram {
     key: String,
+    vert_key: Option<String>,
+    frag_key: String,
     program: Program,
     watch: Option<ShaderWatch>,
     common_uniforms: CommonUniforms,
@@ -464,6 +472,7 @@ struct LoadedProgram {
 struct GlResources {
     dialect: GlslDialect,
     supports_invalidate: bool,
+    parallel_shader_compile_supported: bool,
     cache: ProgramCache,
     empty_vao: VertexArray,
     fallback_tex: Texture,
@@ -478,6 +487,15 @@ struct GlResources {
     vao_bound: Cell<bool>,
     assets: HashMap<String, Texture>,
     meadow: Option<scenes::meadow::MeadowScene>,
+    crt_wall: Option<scenes::crt_wall::CrtWallMeshes>,
+    neon_street: Option<scenes::neon_street::NeonStreetMeshes>,
+    torii_sea: Option<scenes::torii_sea::ToriiSeaMeshes>,
+    armillary: Option<scenes::armillary::ArmillaryMeshes>,
+    growth: Option<scenes::growth::GrowthMeshes>,
+    emoji_tunnel: Option<scenes::emoji_tunnel::EmojiTunnelMeshes>,
+    /// Set after a failed emoji atlas load or upload; no retry before this instant.
+    emoji_atlas_retry_after: Option<Instant>,
+    bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
 impl GlResources {
@@ -570,6 +588,43 @@ impl<'a> GlOps<'a> {
         unsafe { invalidate_color_attachments(self.gl, attachment_count) };
     }
 
+    /// Invalidate `GL_DEPTH_ATTACHMENT` on the currently bound depth-buffered
+    /// FBO so TBDR GPUs skip depth tile write-back to DRAM.
+    pub(crate) fn invalidate_current_depth(&self) {
+        if !self.supports_invalidate {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { invalidate_depth_attachment(self.gl) };
+    }
+
+    /// Mark the fullscreen `empty_vao` binding cache dirty after custom mesh
+    /// VAO draws so subsequent fullscreen passes re-bind `empty_vao`.
+    pub(crate) fn mark_vao_dirty(&self) {
+        self.vao_bound.set(false);
+    }
+
+    /// Trigger post-draw program binary cache refresh for the currently bound
+    /// program after custom geometry draws.
+    pub(crate) fn refresh_active_program_binary(&self) {
+        if let Some(program_id) = self.active_program.get() {
+            self.maybe_refresh_program_binary(program_id);
+        }
+    }
+
+    pub(crate) fn mesh_ctx(&self) -> crate::mesh::GlMeshCtx<'a> {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { crate::mesh::GlMeshCtx::from_active(self.gl) }
+    }
+
+    /// Starts a depth-buffered 3D rasterization pass with RAII state restoration.
+    pub(crate) fn begin_3d_pass(
+        &self,
+        mrt_color_attachments: usize,
+    ) -> crate::mesh::RenderPass3d<'a> {
+        crate::mesh::RenderPass3d::begin(*self, mrt_color_attachments)
+    }
+
     /// Bind and invalidate `attachment_count` color attachments on a transient
     /// FBO after its final consumer pass finishes reading it (no-op when
     /// unsupported so we avoid redundant FBO binds on macOS GL 4.1 Core).
@@ -581,6 +636,19 @@ impl<'a> GlOps<'a> {
         unsafe {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             invalidate_color_attachments(self.gl, attachment_count);
+        }
+    }
+
+    /// Bind and invalidate `GL_DEPTH_ATTACHMENT` on a transient depth-only FBO
+    /// (e.g. shadow map) after its consumer pass finishes sampling it.
+    pub(crate) fn invalidate_fbo_depth(&self, fbo: Framebuffer) {
+        if !self.supports_invalidate {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            invalidate_depth_attachment(self.gl);
         }
     }
 
@@ -797,6 +865,8 @@ impl<'a> GlOps<'a> {
 pub(crate) struct ScenePassContext<'a> {
     renderer: &'a mut GlVisualizerRenderer,
     gl: &'a glow::Context,
+    target_width: u32,
+    target_height: u32,
 }
 
 impl<'a> ScenePassContext<'a> {
@@ -804,8 +874,18 @@ impl<'a> ScenePassContext<'a> {
     /// Caller must guarantee that `gl` is bound to a valid, current OpenGL /
     /// OpenGL ES context, `GlStateGuard` is held, and `renderer.gl_res` is
     /// initialized for the lifetime `'a`.
-    unsafe fn new(renderer: &'a mut GlVisualizerRenderer, gl: &'a glow::Context) -> Self {
-        Self { renderer, gl }
+    unsafe fn new(
+        renderer: &'a mut GlVisualizerRenderer,
+        gl: &'a glow::Context,
+        target_width: u32,
+        target_height: u32,
+    ) -> Self {
+        Self {
+            renderer,
+            gl,
+            target_width,
+            target_height,
+        }
     }
 
     pub(crate) fn ops(&self) -> GlOps<'_> {
@@ -822,6 +902,10 @@ impl<'a> ScenePassContext<'a> {
     #[allow(dead_code)]
     pub(crate) fn dialect(&self) -> GlslDialect {
         self.renderer.gl_res.as_ref().expect("gl_res").dialect
+    }
+
+    pub(crate) fn program_cache(&self) -> &ProgramCache {
+        &self.renderer.gl_res.as_ref().expect("gl_res").cache
     }
 
     #[allow(dead_code)]
@@ -851,8 +935,13 @@ impl<'a> ScenePassContext<'a> {
     ) -> SceneFramePrep {
         // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
         unsafe {
-            self.renderer
-                .prepare_scene_frame(self.gl, width, height, scene_display_name)
+            self.renderer.prepare_scene_frame(
+                self.gl,
+                width,
+                height,
+                self.target_width,
+                scene_display_name,
+            )
         }
     }
 
@@ -864,9 +953,250 @@ impl<'a> ScenePassContext<'a> {
         self.renderer.gl_handles()
     }
 
+    pub(crate) fn cover_slot_avg_linear(&self) -> &[[f32; 3]; 64] {
+        self.renderer
+            .gl_res
+            .as_ref()
+            .expect("gl_res")
+            .covers
+            .slot_avg_linear()
+    }
+
+    pub(crate) fn covers_playing(&self) -> bool {
+        self.renderer
+            .gl_res
+            .as_ref()
+            .expect("gl_res")
+            .covers
+            .covers_playing()
+    }
+
     pub(crate) fn get_or_compile_program(&mut self, key: &str) -> Result<ProgramId> {
         // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
         unsafe { self.renderer.get_or_compile_program(self.gl, key, None) }
+    }
+
+    pub(crate) fn get_or_compile_program_pair(
+        &mut self,
+        vert_key: &str,
+        frag_key: &str,
+    ) -> Result<ProgramId> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .get_or_compile_program_pair(self.gl, vert_key, frag_key)
+        }
+    }
+
+    pub(crate) fn ensure_depth_scene_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_scene_target(self.gl, key, width, height)
+        }
+    }
+
+    pub(crate) fn ensure_depth_scene_target_with_format(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: crate::fbo::TextureFormat,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_scene_target_with_format(self.gl, key, width, height, format)
+        }
+    }
+
+    pub(crate) fn ensure_depth_mrt_scene_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_mrt_scene_target(self.gl, key, width, height)
+        }
+    }
+
+    pub(crate) fn ensure_depth_mrt_scene_target_with_formats(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        color_format: crate::fbo::TextureFormat,
+        aux_format: crate::fbo::TextureFormat,
+    ) -> Result<(Framebuffer, Texture, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool.ensure_depth_mrt_scene_target_with_formats(
+                self.gl,
+                key,
+                width,
+                height,
+                color_format,
+                aux_format,
+            )
+        }
+    }
+
+    pub(crate) fn ensure_depth_only_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_only_target(self.gl, key, width, height)
+        }
+    }
+
+    pub(crate) fn mesh_ctx(&self) -> crate::mesh::GlMeshCtx<'_> {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed by `ScenePassContext`.
+        unsafe { crate::mesh::GlMeshCtx::from_active(self.gl) }
+    }
+
+    pub(crate) fn take_or_init_neon_street_meshes(
+        &mut self,
+    ) -> Result<scenes::neon_street::NeonStreetMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .neon_street
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::neon_street::NeonStreetMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_neon_street_meshes(&mut self, meshes: scenes::neon_street::NeonStreetMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.neon_street = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_crt_wall_meshes(
+        &mut self,
+    ) -> Result<scenes::crt_wall::CrtWallMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .crt_wall
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::crt_wall::CrtWallMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_crt_wall_meshes(&mut self, meshes: scenes::crt_wall::CrtWallMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.crt_wall = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_torii_sea_meshes(
+        &mut self,
+    ) -> Result<scenes::torii_sea::ToriiSeaMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .torii_sea
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::torii_sea::ToriiSeaMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_torii_sea_meshes(&mut self, meshes: scenes::torii_sea::ToriiSeaMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.torii_sea = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_armillary_meshes(
+        &mut self,
+    ) -> Result<scenes::armillary::ArmillaryMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .armillary
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::armillary::ArmillaryMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_armillary_meshes(&mut self, meshes: scenes::armillary::ArmillaryMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.armillary = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_emoji_tunnel_meshes(
+        &mut self,
+    ) -> Result<scenes::emoji_tunnel::EmojiTunnelMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .emoji_tunnel
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::emoji_tunnel::EmojiTunnelMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_emoji_tunnel_meshes(
+        &mut self,
+        meshes: scenes::emoji_tunnel::EmojiTunnelMeshes,
+    ) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.emoji_tunnel = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_growth_meshes(&mut self) -> Result<scenes::growth::GrowthMeshes> {
+        let existing = self.renderer.gl_res.as_mut().expect("gl_res").growth.take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::growth::GrowthMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_growth_meshes(&mut self, meshes: scenes::growth::GrowthMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.growth = Some(meshes);
+        }
     }
 
     pub(crate) fn ensure_target(
@@ -908,6 +1238,7 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ensure_mrt_target(
         &mut self,
         key: &str,
@@ -924,6 +1255,7 @@ impl<'a> ScenePassContext<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) fn ensure_mrt_target_with_formats(
         &mut self,
         key: &str,
@@ -979,6 +1311,22 @@ impl<'a> ScenePassContext<'a> {
         self.renderer.swap_ping_pong(key);
     }
 
+    pub(crate) fn bellamy_backdrop_key(&self) -> Option<(u32, u32, [u32; 4])> {
+        self.renderer
+            .gl_res
+            .as_ref()
+            .expect("gl_res")
+            .bellamy_backdrop_key
+    }
+
+    pub(crate) fn set_bellamy_backdrop_key(&mut self, key: Option<(u32, u32, [u32; 4])>) {
+        self.renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .bellamy_backdrop_key = key;
+    }
+
     pub(crate) fn get_or_load_asset_texture(
         &mut self,
         rel_path: &str,
@@ -991,6 +1339,12 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    /// (emoji, sdf) atlas textures of Emoji Tunnel; they load together or not at all.
+    pub(crate) fn get_or_load_emoji_atlas_pair(&mut self) -> (Texture, Texture) {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe { self.renderer.get_or_load_emoji_atlas_pair(self.gl) }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_hdr_post(
         &mut self,
@@ -1000,8 +1354,8 @@ impl<'a> ScenePassContext<'a> {
         out_tex: Texture,
         out_w: u32,
         out_h: u32,
-        width: u32,
-        height: u32,
+        _width: u32,
+        _height: u32,
         bloom_scale: f32,
         destination: RenderDestination,
     ) -> Result<u32> {
@@ -1015,8 +1369,8 @@ impl<'a> ScenePassContext<'a> {
                 out_tex,
                 out_w,
                 out_h,
-                width,
-                height,
+                self.target_width,
+                self.target_height,
                 bloom_scale,
                 false,
                 false,
@@ -1034,8 +1388,8 @@ impl<'a> ScenePassContext<'a> {
         out_tex: Texture,
         out_w: u32,
         out_h: u32,
-        width: u32,
-        height: u32,
+        _width: u32,
+        _height: u32,
         nearest_blit: bool,
         destination: RenderDestination,
     ) -> Result<u32> {
@@ -1049,8 +1403,8 @@ impl<'a> ScenePassContext<'a> {
                 out_tex,
                 out_w,
                 out_h,
-                width,
-                height,
+                self.target_width,
+                self.target_height,
                 0.0,
                 true,
                 nearest_blit,
@@ -1083,7 +1437,7 @@ impl TierRenderProfile {
                 tier,
                 tier_number: 0.0,
                 max_raymarch_steps: 16.0,
-                render_scale: 0.35,
+                render_scale: 0.50,
                 frame_quality: 0.15,
                 enable_hdr: false,
                 bloom_levels: 0,
@@ -1095,7 +1449,7 @@ impl TierRenderProfile {
                 tier,
                 tier_number: 1.0,
                 max_raymarch_steps: 28.0,
-                render_scale: 0.55,
+                render_scale: 0.50,
                 frame_quality: 0.45,
                 enable_hdr: false,
                 bloom_levels: 0,
@@ -1189,13 +1543,178 @@ pub enum RenderDestination {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderDestinationKind {
+    InternalTexture,
+    BoundSurface,
+    ExternalFbo,
+}
+
+impl RenderDestination {
+    fn kind(self) -> RenderDestinationKind {
+        match self {
+            Self::InternalTexture => RenderDestinationKind::InternalTexture,
+            Self::BoundSurface { .. } => RenderDestinationKind::BoundSurface,
+            Self::ExternalFbo { .. } => RenderDestinationKind::ExternalFbo,
+        }
+    }
+
+    fn flip_y(self) -> bool {
+        match self {
+            Self::InternalTexture => false,
+            Self::BoundSurface { flip_y } | Self::ExternalFbo { flip_y, .. } => flip_y,
+        }
+    }
+}
+
+/// Outcome of a single [`GlVisualizerRenderer`] render tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderFrameOutcome {
+    /// Full frame completed and written to the target texture/surface/FBO;
+    /// host should present / swap (`markTextureFrameAvailable`).
+    Presented { texture_id: u32 },
+    /// T0 AB-frame Phase A completed: low-res scene rendered into the
+    /// offscreen scene FBO and flushed, deferring upscale/post/present to
+    /// Phase B on the next VSync. Host must NOT present or swap.
+    DeferredPhaseA,
+}
+
+/// Cached offscreen scene state prepared during T0 AB-frame Phase A and
+/// consumed by `finish_post_now` during Phase B on the following VSync.
+#[derive(Clone, Debug)]
+struct PendingAbFrame {
+    scene: ActiveScene,
+    tier: DeviceTier,
+    width: u32,
+    height: u32,
+    destination_kind: RenderDestinationKind,
+    flip_y: bool,
+    out_fbo: Framebuffer,
+    out_tex: Texture,
+    out_w: u32,
+    out_h: u32,
+    snapshot: Arc<FrameSnapshot>,
+    profile: TierRenderProfile,
+    normalized_post: [f32; 16],
+    bloom_scale: f32,
+    bypass_tone_map: bool,
+    nearest_blit: bool,
+}
+
+impl PendingAbFrame {
+    fn matches(
+        &self,
+        scene: ActiveScene,
+        tier: DeviceTier,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> bool {
+        self.scene == scene
+            && self.tier == tier
+            && self.width == width
+            && self.height == height
+            && self.destination_kind == destination.kind()
+            && self.flip_y == destination.flip_y()
+    }
+}
+
+/// Compute the internal offscreen scene dimensions for `(scene, tier)`.
+///
+/// On `T0` and `T1`, non-pixel-art continuous 3D scenes render internally at
+/// `0.5x` (`(width / 2).max(2) x (height / 2).max(2)`) so `finish_post`
+/// upscales 2x via `SceneCnn` (and activates T0 AB-frame time-slicing).
+/// Pixel-art scenes (`Paperclip`, `Meadow`) keep their own internal grids.
+pub(crate) fn internal_scene_dimensions(
+    scene: ActiveScene,
+    tier: DeviceTier,
+    width: u32,
+    height: u32,
+    halfres_enabled: bool,
+) -> (u32, u32) {
+    if halfres_enabled
+        && matches!(tier, DeviceTier::T0 | DeviceTier::T1)
+        && !matches!(
+            scene,
+            ActiveScene::Paperclip | ActiveScene::Meadow | ActiveScene::Validation
+        )
+    {
+        ((width / 2).max(2), (height / 2).max(2))
+    } else {
+        (width, height)
+    }
+}
+
+/// Compute the effective internal render scale uploaded in `uTierInfo.z` and
+/// packed into `uFrame`, reflecting whether the current pass actually renders
+/// at half-res (`< 0.75`) or native `1.0x`.
+pub(crate) fn effective_render_scale(
+    scene_w: u32,
+    target_width: u32,
+    internal_halfres_enabled: bool,
+    render_scale_override: Option<f32>,
+) -> f32 {
+    if let Some(scale) = render_scale_override.filter(|s| s.is_finite()) {
+        scale.clamp(0.0, 1.0)
+    } else if !internal_halfres_enabled {
+        1.0
+    } else {
+        (scene_w as f32 / target_width.max(1) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Returns whether `RenderDestination::InternalTexture` may return `<scene>:out`
+/// directly when `out_w == width && out_h == height` and `composite.frag` is
+/// bypassed.
+///
+/// Any scene that can resize `<scene>:out` on a same-resolution tier switch
+/// (every scene other than `ActiveScene::Meadow`, such as `ActiveScene::Bellamy`
+/// switching T2/T3 -> T0) must present via `"final"` instead so `"final"` is
+/// never destroyed or recycled by Phase A at unchanged output dimensions.
+pub(crate) fn can_present_scene_out_directly_in_internal_texture(scene: ActiveScene) -> bool {
+    matches!(scene, ActiveScene::Meadow)
+}
+
+/// Returns whether a render tick should defer upscale/post/present to Phase B
+/// of T0 AB-frame offscreen time-slicing.
+///
+/// Only activates on `DeviceTier::T0` when AB-slicing is enabled and the scene
+/// rendered into a downscaled offscreen FBO (`out_w < width || out_h < height`).
+/// T1/T2/T3 and full-resolution passes always run the single-tick path.
+pub(crate) fn should_defer_ab_phase_a(
+    tier: DeviceTier,
+    out_w: u32,
+    out_h: u32,
+    width: u32,
+    height: u32,
+    ab_slicing_enabled: bool,
+) -> bool {
+    ab_slicing_enabled && tier == DeviceTier::T0 && (out_w < width || out_h < height)
+}
+
+fn should_enable_hot_reload_for_env(is_debug: bool, env_val: Option<&str>) -> bool {
+    if is_debug {
+        env_val != Some("0")
+    } else {
+        env_val == Some("1")
+    }
+}
+
 fn should_enable_hot_reload(shader_dir: &Path) -> bool {
     if shader_dir.as_os_str().is_empty() || !shader_dir.is_dir() {
         return false;
     }
-    std::env::var("RUNE_GL_HOT_RELOAD")
-        .map(|v| v != "0")
-        .unwrap_or(true)
+    should_enable_hot_reload_for_env(
+        cfg!(debug_assertions),
+        std::env::var("RUNE_GL_HOT_RELOAD").ok().as_deref(),
+    )
+}
+
+struct WarmupSession {
+    tier: DeviceTier,
+    steps: Vec<WarmupStep>,
+    next_step: usize,
+    estimator: CompileProgressEstimator,
 }
 
 /// Multi-pass native OpenGL visualizer renderer.
@@ -1207,11 +1726,18 @@ pub struct GlVisualizerRenderer {
     last_hot_reload_check: Instant,
     active_scene: ActiveScene,
     tier_override: Option<DeviceTier>,
+    ab_slicing_enabled: bool,
+    internal_halfres_enabled: bool,
+    render_scale_override: Option<f32>,
+    pending_ab_frame: Option<PendingAbFrame>,
     pending_ping_pong_clear: bool,
     start_instant: Instant,
-    cached_packed_key: Option<(u64, u32, u32, DeviceTier)>,
+    cached_packed_key: Option<(u64, u32, u32, DeviceTier, u32)>,
     packed_scratch: PackedFrameData,
     current_snapshot: Option<Arc<FrameSnapshot>>,
+    warmup_snapshot_override: Option<Arc<FrameSnapshot>>,
+    warmup_session: Option<WarmupSession>,
+    upscaler: UpscalerPipeline,
     gl_res: Option<GlResources>,
 }
 
@@ -1227,13 +1753,215 @@ impl GlVisualizerRenderer {
             last_hot_reload_check: now,
             active_scene: ActiveScene::Growth,
             tier_override: None,
+            ab_slicing_enabled: true,
+            internal_halfres_enabled: true,
+            render_scale_override: None,
+            pending_ab_frame: None,
             pending_ping_pong_clear: false,
             start_instant: now,
             cached_packed_key: None,
             packed_scratch: PackedFrameData::default(),
             current_snapshot: None,
+            warmup_snapshot_override: None,
+            warmup_session: None,
+            upscaler: UpscalerPipeline::new(),
             gl_res: None,
         }
+    }
+
+    /// Enable or disable T0 AB-frame offscreen time-slicing. Disabling clears
+    /// any pending Phase A frame so the next tick renders a full frame.
+    pub fn set_ab_slicing_enabled(&mut self, enabled: bool) {
+        self.ab_slicing_enabled = enabled;
+        if !enabled {
+            self.pending_ab_frame = None;
+        }
+    }
+
+    /// Returns whether T0 AB-frame offscreen time-slicing is enabled.
+    pub fn ab_slicing_enabled(&self) -> bool {
+        self.ab_slicing_enabled
+    }
+
+    /// Enable or disable GL-side `0.5x` internal rendering for continuous 3D
+    /// scenes on T0 and T1. Disabling renders scenes directly at target
+    /// dimensions (used by offline dataset capture).
+    pub fn set_internal_halfres_enabled(&mut self, enabled: bool) {
+        self.internal_halfres_enabled = enabled;
+        self.pending_ab_frame = None;
+        self.cached_packed_key = None;
+    }
+
+    /// Returns whether GL-side `0.5x` internal rendering is enabled on T0/T1.
+    pub fn internal_halfres_enabled(&self) -> bool {
+        self.internal_halfres_enabled
+    }
+
+    /// Override the effective render scale uploaded in `uTierInfo.z` and
+    /// packed into `uFrame`. When `Some(s)`, `effective_render_scale` uses
+    /// `s.clamp(0.0, 1.0)` instead of `1.0` (used by offline LR capture so
+    /// scenes like `torii-sea` match runtime `0.5x` half-res rendering).
+    pub fn set_render_scale_override(&mut self, scale: Option<f32>) {
+        if self.render_scale_override.map(f32::to_bits) != scale.map(f32::to_bits) {
+            self.render_scale_override = scale;
+            self.cached_packed_key = None;
+            self.pending_ab_frame = None;
+        }
+    }
+
+    /// Returns `true` when Phase A has rendered a low-res scene into the
+    /// offscreen FBO and Phase B is pending on the next VSync.
+    pub fn has_pending_ab_frame(&self) -> bool {
+        self.pending_ab_frame.is_some()
+    }
+
+    /// Returns whether the active GL context advertises
+    /// `GL_KHR_parallel_shader_compile` or `GL_ARB_parallel_shader_compile`.
+    pub fn parallel_shader_compile_supported(&self) -> bool {
+        self.gl_res
+            .as_ref()
+            .is_some_and(|res| res.parallel_shader_compile_supported)
+    }
+
+    /// Begin a stepped foreground shader warmup session covering all 9 GPU
+    /// scenes for `tier`.
+    pub fn begin_warmup(&mut self, tier: DeviceTier) -> WarmupProgress {
+        let backend = self
+            .gl_res
+            .as_ref()
+            .map(|res| {
+                WarmupBackend::detect(
+                    res.cache.gl_vendor(),
+                    res.cache.gl_renderer(),
+                    res.cache.gl_version(),
+                )
+            })
+            .unwrap_or(WarmupBackend::MesaGles);
+        let steps = build_warmup_plan(tier);
+        let estimator = CompileProgressEstimator::from_plan(&steps, backend);
+        let progress = estimator.snapshot();
+        self.warmup_session = Some(WarmupSession {
+            tier,
+            steps,
+            next_step: 0,
+            estimator,
+        });
+        progress
+    }
+
+    /// Execute one foreground warmup step at `32x32` into an offscreen FBO so
+    /// real FBO formats, VAO layouts, transform-feedback varyings, and
+    /// post-draw `ProgramBinaryState` refreshes all run identically to live
+    /// rendering.
+    ///
+    /// Updates [`CompileProgressEstimator`] and persists
+    /// `<cache_dir>/warmup_manifest.json` upon completing the final step.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn step_warmup(&mut self, gl: &glow::Context) -> Result<WarmupProgress> {
+        unsafe { self.ensure_gl_initialized(gl) }?;
+
+        // Reconcile the weight backend if `begin_warmup` was called before GL
+        // initialization completed.
+        if let (Some(res), Some(session)) = (self.gl_res.as_ref(), self.warmup_session.as_mut()) {
+            let detected = WarmupBackend::detect(
+                res.cache.gl_vendor(),
+                res.cache.gl_renderer(),
+                res.cache.gl_version(),
+            );
+            session
+                .estimator
+                .reconfigure_backend(&session.steps, detected);
+        }
+
+        let (tier, scene, snapshot) = {
+            let Some(session) = self.warmup_session.as_ref() else {
+                bail!("Warmup session has not been started; call begin_warmup first");
+            };
+            if session.next_step >= session.steps.len() {
+                return Ok(session.estimator.snapshot());
+            }
+            let step = &session.steps[session.next_step];
+            (session.tier, step.scene, Arc::new(step.snapshot.clone()))
+        };
+
+        let prev_scene = self.active_scene;
+        let prev_tier_override = self.tier_override;
+        let prev_snapshot = self.current_snapshot.take();
+
+        self.active_scene = scene;
+        self.tier_override = Some(tier);
+        self.warmup_snapshot_override = Some(snapshot);
+        self.pending_ab_frame = None;
+        self.pending_ping_pong_clear = true;
+        self.cached_packed_key = None;
+
+        let started = Instant::now();
+        let render_result = unsafe {
+            self.render_with_destination_outcome(
+                gl,
+                WARMUP_RENDER_SIZE,
+                WARMUP_RENDER_SIZE,
+                RenderDestination::InternalTexture,
+            )
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        self.warmup_snapshot_override = None;
+        self.active_scene = prev_scene;
+        self.tier_override = prev_tier_override;
+        self.current_snapshot = prev_snapshot;
+        self.pending_ab_frame = None;
+        self.pending_ping_pong_clear = true;
+        self.cached_packed_key = None;
+
+        render_result?;
+
+        let (progress, finished_tier) = {
+            let session = self
+                .warmup_session
+                .as_mut()
+                .expect("warmup_session active during step");
+            session.next_step += 1;
+            let progress = session.estimator.record_step(elapsed_ms);
+            (progress, progress.is_complete.then_some(session.tier))
+        };
+
+        if let (Some(done_tier), Some(cache_dir), Some(res)) = (
+            finished_tier,
+            self.cache_dir.as_deref(),
+            self.gl_res.as_ref(),
+        ) {
+            let manifest = WarmupManifest::new(
+                res.cache.gl_vendor(),
+                res.cache.gl_renderer(),
+                res.cache.gl_version(),
+                res.dialect,
+                done_tier,
+            );
+            if let Err(err) = manifest.write_atomic(cache_dir) {
+                warn!("Failed to persist warmup manifest: {err:#}");
+            }
+        }
+
+        Ok(progress)
+    }
+
+    /// Return the current foreground warmup progress snapshot, if a warmup
+    /// session has been started.
+    pub fn warmup_progress(&self) -> Option<WarmupProgress> {
+        self.warmup_session
+            .as_ref()
+            .map(|session| session.estimator.snapshot())
+    }
+
+    /// Dump measured normalized warmup weights as JSON for `--dump-weights`,
+    /// if a warmup session has been started.
+    pub fn warmup_weights_json(&self) -> Option<String> {
+        self.warmup_session
+            .as_ref()
+            .map(|session| session.estimator.dump_weights_json())
     }
 
     /// Override the device tier used for shader routing and post-processing
@@ -1241,6 +1969,7 @@ impl GlVisualizerRenderer {
     pub fn set_tier_override(&mut self, tier: Option<DeviceTier>) {
         if self.tier_override != tier {
             self.tier_override = tier;
+            self.pending_ab_frame = None;
             self.cached_packed_key = None;
         }
     }
@@ -1265,26 +1994,37 @@ impl GlVisualizerRenderer {
         }
         let is_core_gl = unsafe { self.is_core_gl(gl) };
         let _guard = unsafe { GlStateGuard::capture(gl, is_core_gl) };
-        unsafe { self.reload_shaders_locked(gl) }
+        let reloaded = unsafe { self.reload_shaders_locked(gl) };
+        if reloaded > 0 {
+            self.pending_ab_frame = None;
+        }
+        reloaded
     }
 
     unsafe fn reload_shaders_locked(&mut self, gl: &glow::Context) -> usize {
         let Some(res) = self.gl_res.as_mut() else {
             return 0;
         };
-        let changed_indices: Vec<(ProgramId, String)> = res
+        let changed_indices: Vec<(ProgramId, String, Option<String>, String)> = res
             .programs
             .iter()
             .enumerate()
             .filter(|(_, loaded)| loaded.watch.as_ref().is_some_and(ShaderWatch::has_changed))
-            .map(|(idx, loaded)| (ProgramId(idx), loaded.key.clone()))
+            .map(|(idx, loaded)| {
+                (
+                    ProgramId(idx),
+                    loaded.key.clone(),
+                    loaded.vert_key.clone(),
+                    loaded.frag_key.clone(),
+                )
+            })
             .collect();
         if changed_indices.is_empty() {
             return 0;
         }
 
         let dialect = res.dialect;
-        let vert = fullscreen_vertex_shader(dialect);
+        let fullscreen_vert = fullscreen_vertex_shader(dialect);
         // Use DirShaderProvider (not FallbackShaderProvider) so a transiently
         // missing/empty file during an editor's atomic save fails cleanly and
         // keeps the previous working program alive instead of silently
@@ -1292,17 +2032,27 @@ impl GlVisualizerRenderer {
         let provider = DirShaderProvider::new(&self.shader_dir);
         let mut reloaded = 0_usize;
 
-        for (prog_id, key) in changed_indices {
-            let result = preprocess_fragment_shader_with_deps(&provider, &key, dialect).and_then(
-                |preprocessed| {
-                    let (prog, binary_state) = unsafe {
-                        res.cache
-                            .compile_or_load_program_with_state(gl, vert, &preprocessed.source)
+        for (prog_id, key, vert_key, frag_key) in changed_indices {
+            let result = (|| -> Result<_> {
+                let (vert_src, mut deps) = if let Some(vk) = vert_key.as_deref() {
+                    let vp = preprocess_vertex_shader_with_deps(&provider, vk, dialect)?;
+                    (vp.source, vp.dependencies)
+                } else {
+                    (fullscreen_vert.to_string(), Vec::new())
+                };
+                let fp = preprocess_fragment_shader_with_deps(&provider, &frag_key, dialect)?;
+                for d in fp.dependencies {
+                    if !deps.contains(&d) {
+                        deps.push(d);
                     }
-                    .with_context(|| format!("Failed to compile hot-reloaded shader '{key}'"))?;
-                    Ok((prog, binary_state, preprocessed.dependencies))
-                },
-            );
+                }
+                let (prog, binary_state) = unsafe {
+                    res.cache
+                        .compile_or_load_program_with_state(gl, &vert_src, &fp.source)
+                }
+                .with_context(|| format!("Failed to compile hot-reloaded shader '{key}'"))?;
+                Ok((prog, binary_state, deps))
+            })();
 
             match result {
                 Ok((new_prog, new_binary_state, deps)) => {
@@ -1316,6 +2066,9 @@ impl GlVisualizerRenderer {
                     *loaded.binary_state.borrow_mut() = new_binary_state;
                     if res.active_program.get() == Some(prog_id) {
                         res.active_program.set(None);
+                    }
+                    if key == "bellamy_backdrop.frag" {
+                        res.bellamy_backdrop_key = None;
                     }
                     unsafe { gl.delete_program(old_prog) };
                     reloaded += 1;
@@ -1352,19 +2105,43 @@ impl GlVisualizerRenderer {
         };
         if self.active_scene != scene {
             self.active_scene = scene;
+            self.pending_ab_frame = None;
             self.pending_ping_pong_clear = true;
             self.cached_packed_key = None;
         }
         Ok(())
     }
 
-    /// Render the active scene at `width x height` and return the final GL `TEXTURE_2D` ID.
+    /// Render the active scene at `width x height` and return the final GL `TEXTURE_2D` ID
+    /// (`0` if T0 AB-frame Phase A deferred presentation to the next VSync).
     ///
     /// # Safety
     /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context.
     pub unsafe fn render(&mut self, gl: &glow::Context, width: u32, height: u32) -> Result<u32> {
+        match unsafe { self.render_outcome(gl, width, height) }? {
+            RenderFrameOutcome::Presented { texture_id } => Ok(texture_id),
+            RenderFrameOutcome::DeferredPhaseA => Ok(0),
+        }
+    }
+
+    /// Render the active scene at `width x height` into an internal texture,
+    /// returning whether the frame was presented or deferred as T0 Phase A.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn render_outcome(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderFrameOutcome> {
         unsafe {
-            self.render_with_destination(gl, width, height, RenderDestination::InternalTexture)
+            self.render_with_destination_outcome(
+                gl,
+                width,
+                height,
+                RenderDestination::InternalTexture,
+            )
         }
     }
 
@@ -1385,15 +2162,32 @@ impl GlVisualizerRenderer {
         height: u32,
         flip_y: bool,
     ) -> Result<()> {
+        let _ = unsafe { self.render_to_surface_outcome(gl, width, height, flip_y) }?;
+        Ok(())
+    }
+
+    /// Render the active scene at `width x height` directly into the currently
+    /// bound default framebuffer (`FBO 0`), returning whether the frame was
+    /// presented or deferred as T0 Phase A.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a bound target surface on `FBO 0`.
+    pub unsafe fn render_to_surface_outcome(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<RenderFrameOutcome> {
         unsafe {
-            self.render_with_destination(
+            self.render_with_destination_outcome(
                 gl,
                 width,
                 height,
                 RenderDestination::BoundSurface { flip_y },
-            )?;
+            )
         }
-        Ok(())
     }
 
     /// Render the active scene at `width x height` directly into a caller-owned
@@ -1410,16 +2204,63 @@ impl GlVisualizerRenderer {
         height: u32,
         flip_y: bool,
     ) -> Result<()> {
+        let _ = unsafe { self.render_to_fbo_outcome(gl, fbo_id, width, height, flip_y) }?;
+        Ok(())
+    }
+
+    /// Render the active scene at `width x height` directly into a caller-owned
+    /// framebuffer object (`fbo_id`, where `0` targets the default framebuffer),
+    /// returning whether the frame was presented or deferred as T0 Phase A.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a complete framebuffer object `fbo_id` (or `0` for the default FBO).
+    pub unsafe fn render_to_fbo_outcome(
+        &mut self,
+        gl: &glow::Context,
+        fbo_id: u32,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<RenderFrameOutcome> {
         let fbo = NonZeroU32::new(fbo_id).map(NativeFramebuffer);
         unsafe {
-            self.render_with_destination(
+            self.render_with_destination_outcome(
                 gl,
                 width,
                 height,
                 RenderDestination::ExternalFbo { fbo, flip_y },
-            )?;
+            )
         }
-        Ok(())
+    }
+
+    /// Render an explicit [`FrameSnapshot`] directly into a caller-owned
+    /// framebuffer object (`fbo_id`) at `width x height` using `tier`, without
+    /// touching global snapshot state.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a complete framebuffer object `fbo_id` (or `0` for the default FBO).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_snapshot_to_fbo(
+        &mut self,
+        gl: &glow::Context,
+        snapshot: Arc<FrameSnapshot>,
+        tier: DeviceTier,
+        fbo_id: u32,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<()> {
+        let prev_snapshot = self.warmup_snapshot_override.replace(snapshot);
+        let prev_tier = self.tier_override;
+        self.pending_ab_frame = None;
+        self.set_tier_override(Some(tier));
+        let res = unsafe { self.render_to_fbo(gl, fbo_id, width, height, flip_y) };
+        self.warmup_snapshot_override = prev_snapshot;
+        self.pending_ab_frame = None;
+        self.set_tier_override(prev_tier);
+        res
     }
 
     unsafe fn is_core_gl(&self, gl: &glow::Context) -> bool {
@@ -1430,13 +2271,13 @@ impl GlVisualizerRenderer {
         !version.starts_with("OpenGL ES")
     }
 
-    unsafe fn render_with_destination(
+    unsafe fn render_with_destination_outcome(
         &mut self,
         gl: &glow::Context,
         width: u32,
         height: u32,
         destination: RenderDestination,
-    ) -> Result<u32> {
+    ) -> Result<RenderFrameOutcome> {
         let width = width.max(2);
         let height = height.max(2);
 
@@ -1446,7 +2287,9 @@ impl GlVisualizerRenderer {
 
         if self.hot_reload_enabled && self.last_hot_reload_check.elapsed() >= HOT_RELOAD_INTERVAL {
             self.last_hot_reload_check = Instant::now();
-            let _ = unsafe { self.reload_shaders_locked(gl) };
+            if unsafe { self.reload_shaders_locked(gl) } > 0 {
+                self.pending_ab_frame = None;
+            }
         }
 
         if self.pending_ping_pong_clear {
@@ -1454,35 +2297,99 @@ impl GlVisualizerRenderer {
                 unsafe { res.fbo_pool.clear_all_ping_pong(gl) };
             }
             self.pending_ping_pong_clear = false;
+            self.pending_ab_frame = None;
         }
 
         self.gl_res.as_ref().expect("gl_res").reset_frame_state();
-        self.current_snapshot = latest_snapshot().map(|p| p.snapshot);
+        self.current_snapshot = self
+            .warmup_snapshot_override
+            .clone()
+            .or_else(|| latest_snapshot().map(|p| p.snapshot));
 
-        match self.active_scene {
+        let effective_tier = self.tier_override.unwrap_or_else(|| {
+            self.current_snapshot
+                .as_ref()
+                .map(|s| s.tier)
+                .unwrap_or(DeviceTier::T2)
+        });
+
+        // T0 AB-frame Phase B: if Phase A prepared a matching offscreen scene
+        // FBO on the previous VSync, skip scene rendering and finish upscale /
+        // post / present directly from the cached offscreen FBO.
+        if let Some(pending) = self.pending_ab_frame.take() {
+            if self.ab_slicing_enabled
+                && self.warmup_snapshot_override.is_none()
+                && pending.matches(
+                    self.active_scene,
+                    effective_tier,
+                    width,
+                    height,
+                    destination,
+                )
+            {
+                self.packed_scratch.normalized_post = pending.normalized_post;
+                let texture_id = unsafe {
+                    self.finish_post_now(
+                        gl,
+                        &pending.snapshot,
+                        pending.profile,
+                        pending.out_fbo,
+                        pending.out_tex,
+                        pending.out_w,
+                        pending.out_h,
+                        pending.width,
+                        pending.height,
+                        pending.bloom_scale,
+                        pending.bypass_tone_map,
+                        pending.nearest_blit,
+                        destination,
+                    )
+                }?;
+                return Ok(RenderFrameOutcome::Presented { texture_id });
+            }
+
+            // State changed (resize, scene switch, tier change, flip_y change,
+            // or AB-slicing disabled) before Phase B ran: discard the stale
+            // offscreen scene FBO cleanly and fall through to a fresh render.
+            if self.gl_res.as_ref().is_some_and(|r| r.supports_invalidate) {
+                unsafe {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pending.out_fbo));
+                    invalidate_color_attachments(gl, 1);
+                }
+            }
+        }
+
+        let texture_id = match self.active_scene {
             ActiveScene::Validation => unsafe {
                 self.render_validation(gl, width, height, destination)
             },
             scene => {
+                let (scene_w, scene_h) = internal_scene_dimensions(
+                    scene,
+                    effective_tier,
+                    width,
+                    height,
+                    self.internal_halfres_enabled,
+                );
                 // SAFETY: `gl` is current, `_guard` is active for this scope,
                 // and `ensure_gl_initialized` succeeded above.
-                let mut ctx = unsafe { ScenePassContext::new(self, gl) };
+                let mut ctx = unsafe { ScenePassContext::new(self, gl, width, height) };
                 match scene {
                     ActiveScene::Validation => unreachable!(),
                     ActiveScene::Growth => {
-                        scenes::growth::render(&mut ctx, width, height, destination)
+                        scenes::growth::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::Armillary => {
-                        scenes::armillary::render(&mut ctx, width, height, destination)
+                        scenes::armillary::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::Bellamy => {
-                        scenes::bellamy::render(&mut ctx, width, height, destination)
+                        scenes::bellamy::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::CrtWall => {
-                        scenes::crt_wall::render(&mut ctx, width, height, destination)
+                        scenes::crt_wall::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::EmojiTunnel => {
-                        scenes::emoji_tunnel::render(&mut ctx, width, height, destination)
+                        scenes::emoji_tunnel::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::Meadow => {
                         let mut meadow =
@@ -1493,23 +2400,29 @@ impl GlVisualizerRenderer {
                                     scenes::meadow::MeadowScene::new(&ctx, seed)?
                                 }
                             };
-                        let res = meadow.render(&mut ctx, width, height, destination);
+                        let res = meadow.render(&mut ctx, scene_w, scene_h, destination);
                         if let Some(gl_res) = ctx.renderer.gl_res.as_mut() {
                             gl_res.meadow = Some(meadow);
                         }
                         res
                     }
                     ActiveScene::NeonStreet => {
-                        scenes::neon_street::render(&mut ctx, width, height, destination)
+                        scenes::neon_street::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::Paperclip => {
-                        scenes::paperclip::render(&mut ctx, width, height, destination)
+                        scenes::paperclip::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::ToriiSea => {
-                        scenes::torii_sea::render(&mut ctx, width, height, destination)
+                        scenes::torii_sea::render(&mut ctx, scene_w, scene_h, destination)
                     }
                 }
             }
+        }?;
+
+        if self.pending_ab_frame.is_some() {
+            Ok(RenderFrameOutcome::DeferredPhaseA)
+        } else {
+            Ok(RenderFrameOutcome::Presented { texture_id })
         }
     }
 
@@ -1518,6 +2431,7 @@ impl GlVisualizerRenderer {
     /// # Safety
     /// Must be called on a thread with the owning GL context current.
     pub unsafe fn destroy(&mut self, gl: &glow::Context) {
+        self.pending_ab_frame = None;
         let Some(mut res) = self.gl_res.take() else {
             return;
         };
@@ -1526,6 +2440,26 @@ impl GlVisualizerRenderer {
             if let Some(mut meadow) = res.meadow.take() {
                 meadow.destroy(gl);
             }
+            let mesh_ctx = crate::mesh::GlMeshCtx::from_active(gl);
+            if let Some(mut crt_wall) = res.crt_wall.take() {
+                crt_wall.destroy(mesh_ctx);
+            }
+            if let Some(mut neon_street) = res.neon_street.take() {
+                neon_street.destroy(mesh_ctx);
+            }
+            if let Some(mut torii_sea) = res.torii_sea.take() {
+                torii_sea.destroy(mesh_ctx);
+            }
+            if let Some(mut armillary) = res.armillary.take() {
+                armillary.destroy(mesh_ctx);
+            }
+            if let Some(mut growth) = res.growth.take() {
+                growth.destroy(mesh_ctx);
+            }
+            if let Some(mut emoji_tunnel) = res.emoji_tunnel.take() {
+                emoji_tunnel.destroy(mesh_ctx);
+            }
+            self.upscaler.destroy(gl);
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -1552,11 +2486,59 @@ impl GlVisualizerRenderer {
             GlslDialect::Core330
         };
         let supports_invalidate = supports_invalidate_framebuffer(gl);
+        let exts = gl.supported_extensions();
+        let parallel_shader_compile_supported = exts.contains("GL_KHR_parallel_shader_compile")
+            || exts.contains("GL_ARB_parallel_shader_compile");
+        if parallel_shader_compile_supported {
+            unsafe { gl.max_shader_compiler_threads(0xFFFF_FFFF) };
+            debug!(
+                "Enabled parallel GL shader compilation (max_shader_compiler_threads = 0xFFFFFFFF)"
+            );
+        }
         debug!(
-            "Initialized visualizer-gl with dialect={dialect:?} invalidate_fbo={supports_invalidate} (GL version: {version})"
+            "Initialized visualizer-gl with dialect={dialect:?} invalidate_fbo={supports_invalidate} parallel_compile={parallel_shader_compile_supported} (GL version: {version})"
         );
 
         let cache = unsafe { ProgramCache::from_gl(gl, self.cache_dir.clone()) };
+        if let Some(ref cache_dir) = self.cache_dir {
+            match WarmupManifest::verify_against(
+                cache_dir,
+                cache.gl_vendor(),
+                cache.gl_renderer(),
+                cache.gl_version(),
+                dialect,
+            ) {
+                WarmupManifestCheck::Matched(manifest) => {
+                    debug!(
+                        "Warmup manifest matched active GL context (tier={}, completed_at={})",
+                        manifest.tier, manifest.completed_at_unix_secs
+                    );
+                }
+                WarmupManifestCheck::Missing => {
+                    debug!(
+                        "No warmup manifest found in {} (cold or un-warmed cache)",
+                        cache_dir.display()
+                    );
+                }
+                WarmupManifestCheck::Mismatch { mismatches, .. } => {
+                    let details = mismatches
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    warn!(
+                        "Warmup manifest in {} drifted from active GL context: {details}",
+                        cache_dir.display()
+                    );
+                }
+                WarmupManifestCheck::Corrupt(err) => {
+                    warn!(
+                        "Warmup manifest in {} is unreadable or corrupt: {err}",
+                        cache_dir.display()
+                    );
+                }
+            }
+        }
         let empty_vao = unsafe { gl.create_vertex_array() }
             .map_err(|e| anyhow::anyhow!("glCreateVertexArray failed: {e}"))?;
         let fallback_tex = unsafe { create_1x1_solid_texture(gl, [0, 0, 0, 255]) }?;
@@ -1566,6 +2548,7 @@ impl GlVisualizerRenderer {
         self.gl_res = Some(GlResources {
             dialect,
             supports_invalidate,
+            parallel_shader_compile_supported,
             cache,
             empty_vao,
             fallback_tex,
@@ -1580,6 +2563,14 @@ impl GlVisualizerRenderer {
             vao_bound: Cell::new(false),
             assets: HashMap::new(),
             meadow: None,
+            crt_wall: None,
+            neon_street: None,
+            torii_sea: None,
+            armillary: None,
+            growth: None,
+            emoji_tunnel: None,
+            emoji_atlas_retry_after: None,
+            bellamy_backdrop_key: None,
         });
         Ok(())
     }
@@ -1589,34 +2580,47 @@ impl GlVisualizerRenderer {
         gl: &glow::Context,
         width: u32,
         height: u32,
+        target_width: u32,
         scene_display_name: &str,
     ) -> SceneFramePrep {
-        let published = latest_snapshot();
-        let (generation, snapshot) = match published {
-            Some(p) => (p.generation, p.snapshot),
-            None => (
-                0,
-                Arc::new(default_scene_snapshot(
-                    scene_display_name,
-                    self.start_instant.elapsed().as_secs_f32(),
-                )),
-            ),
-        };
+        let (generation, snapshot) =
+            if let Some(override_snap) = self.warmup_snapshot_override.as_ref() {
+                (0, Arc::clone(override_snap))
+            } else {
+                match latest_snapshot() {
+                    Some(p) => (p.generation, p.snapshot),
+                    None => (
+                        0,
+                        Arc::new(default_scene_snapshot(
+                            scene_display_name,
+                            self.start_instant.elapsed().as_secs_f32(),
+                        )),
+                    ),
+                }
+            };
 
         let effective_tier = self.tier_override.unwrap_or(snapshot.tier);
-        let profile = TierRenderProfile::from_tier(effective_tier);
+        let mut profile = TierRenderProfile::from_tier(effective_tier);
+        profile.render_scale = effective_render_scale(
+            width,
+            target_width,
+            self.internal_halfres_enabled,
+            self.render_scale_override,
+        );
         let snapshot = effective_frame_snapshot(snapshot, self.tier_override, profile);
         self.current_snapshot = Some(Arc::clone(&snapshot));
         let aspect = width as f32 / height.max(1) as f32;
+        let scale_bits = profile.render_scale.to_bits();
 
         let need_repack = !matches!(
             self.cached_packed_key,
-            Some((cached_gen, cached_w, cached_h, cached_tier))
+            Some((cached_gen, cached_w, cached_h, cached_tier, cached_scale_bits))
                 if generation != 0
                     && cached_gen == generation
                     && cached_w == width
                     && cached_h == height
                     && cached_tier == effective_tier
+                    && cached_scale_bits == scale_bits
         );
         if need_repack {
             pack_frame_snapshot_into(
@@ -1627,7 +2631,7 @@ impl GlVisualizerRenderer {
                 aspect,
                 &mut self.packed_scratch,
             );
-            self.cached_packed_key = Some((generation, width, height, effective_tier));
+            self.cached_packed_key = Some((generation, width, height, effective_tier, scale_bits));
         }
 
         let state_height = {
@@ -1700,6 +2704,8 @@ impl GlVisualizerRenderer {
         let prog_id = ProgramId(res.programs.len());
         res.programs.push(LoadedProgram {
             key: key.to_string(),
+            vert_key: None,
+            frag_key: key.to_string(),
             program: prog,
             watch,
             common_uniforms,
@@ -1708,6 +2714,54 @@ impl GlVisualizerRenderer {
             binary_state: RefCell::new(binary_state),
         });
         res.program_indices.insert(key.to_string(), prog_id);
+        Ok(prog_id)
+    }
+
+    pub(crate) unsafe fn get_or_compile_program_pair(
+        &mut self,
+        gl: &glow::Context,
+        vert_key: &str,
+        frag_key: &str,
+    ) -> Result<ProgramId> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        let combined_key = format!("{vert_key}+{frag_key}");
+        if let Some(&prog_id) = res.program_indices.get(&combined_key) {
+            return Ok(prog_id);
+        }
+        let dialect = res.dialect;
+        let provider = FallbackShaderProvider::new(&self.shader_dir);
+        let vert_pre = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)?;
+        let frag_pre = preprocess_fragment_shader_with_deps(&provider, frag_key, dialect)?;
+        let watch = if self.hot_reload_enabled {
+            let mut deps = vert_pre.dependencies;
+            for d in frag_pre.dependencies {
+                if !deps.contains(&d) {
+                    deps.push(d);
+                }
+            }
+            Some(ShaderWatch::capture(&self.shader_dir, &deps))
+        } else {
+            None
+        };
+        let (prog, binary_state) = unsafe {
+            res.cache
+                .compile_or_load_program_with_state(gl, &vert_pre.source, &frag_pre.source)
+        }
+        .with_context(|| format!("Failed to build program pair '{combined_key}'"))?;
+        let common_uniforms = unsafe { CommonUniforms::query(gl, prog) };
+        let prog_id = ProgramId(res.programs.len());
+        res.programs.push(LoadedProgram {
+            key: combined_key.clone(),
+            vert_key: Some(vert_key.to_string()),
+            frag_key: frag_key.to_string(),
+            program: prog,
+            watch,
+            common_uniforms,
+            uniform_locations: RefCell::new(HashMap::new()),
+            sampler_units: RefCell::new(Vec::new()),
+            binary_state: RefCell::new(binary_state),
+        });
+        res.program_indices.insert(combined_key, prog_id);
         Ok(prog_id)
     }
 
@@ -1753,6 +2807,7 @@ impl GlVisualizerRenderer {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) unsafe fn ensure_mrt_target(
         &mut self,
         gl: &glow::Context,
@@ -1770,6 +2825,7 @@ impl GlVisualizerRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) unsafe fn ensure_mrt_target_with_formats(
         &mut self,
         gl: &glow::Context,
@@ -1886,12 +2942,153 @@ impl GlVisualizerRenderer {
         res.fallback_tex
     }
 
+    /// (emoji, sdf). Cached under both relative paths, inserted together or not at all.
+    pub(crate) unsafe fn get_or_load_emoji_atlas_pair(
+        &mut self,
+        gl: &glow::Context,
+    ) -> (Texture, Texture) {
+        {
+            let res = self.gl_res.as_ref().expect("gl_res initialized");
+            let emoji = res.assets.get(EMOJI_ATLAS_REL).copied();
+            let sdf = res.assets.get(EMOJI_SDF_REL).copied();
+            debug_assert_eq!(emoji.is_some(), sdf.is_some(), "atlas pair cached halfway");
+            if let (Some(emoji), Some(sdf)) = (emoji, sdf) {
+                return (emoji, sdf);
+            }
+        }
+        let (transparent, retry_after) = {
+            let res = self.gl_res.as_ref().expect("gl_res initialized");
+            (res.transparent_fallback_tex, res.emoji_atlas_retry_after)
+        };
+        if !should_retry_after(retry_after, Instant::now()) {
+            return (transparent, transparent);
+        }
+        let backoff = Instant::now() + EMOJI_ATLAS_RETRY_COOLDOWN;
+        let pair = match load_emoji_atlas_pair(&self.asset_dir) {
+            Ok((pair, _source)) => pair,
+            Err(err) => {
+                warn!("Could not load the Emoji Tunnel atlas pair: {err:#}");
+                self.gl_res
+                    .as_mut()
+                    .expect("gl_res initialized")
+                    .emoji_atlas_retry_after = Some(backoff);
+                return (transparent, transparent);
+            }
+        };
+        let emoji_sampling =
+            TextureSampling::linear_mipmap_clamp(scenes::emoji_tunnel::EMOJI_ATLAS_MAX_LOD);
+        let emoji = match unsafe { upload_rgba_texture(gl, &pair.emoji, emoji_sampling) } {
+            Ok(tex) => tex,
+            Err(err) => {
+                warn!("Could not upload the emoji atlas: {err:#}");
+                self.gl_res
+                    .as_mut()
+                    .expect("gl_res initialized")
+                    .emoji_atlas_retry_after = Some(backoff);
+                return (transparent, transparent);
+            }
+        };
+        let sdf =
+            match unsafe { upload_rgba_texture(gl, &pair.sdf, TextureSampling::linear_clamp()) } {
+                Ok(tex) => tex,
+                Err(err) => {
+                    warn!("Could not upload the emoji distance-field atlas: {err:#}");
+                    unsafe { gl.delete_texture(emoji) };
+                    self.gl_res
+                        .as_mut()
+                        .expect("gl_res initialized")
+                        .emoji_atlas_retry_after = Some(backoff);
+                    // Transparent, not the opaque black `fallback_tex`: the cards vanish instead of
+                    // turning into black squares. Not cached: `destroy` deletes every cached texture
+                    // and the fallback is shared.
+                    return (transparent, transparent);
+                }
+            };
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        res.assets.insert(EMOJI_ATLAS_REL.to_string(), emoji);
+        res.assets.insert(EMOJI_SDF_REL.to_string(), sdf);
+        res.emoji_atlas_retry_after = None;
+        (emoji, sdf)
+    }
+
     /// Shared post-processing pipeline: optional Dual Kawase Bloom (0 levels on
     /// T0/T1, 2 levels on T2, 3 levels on T3) + `composite.frag` final pass,
     /// with a zero-shader SDR bypass when the scene already output display sRGB
     /// and no transition is active.
+    ///
+    /// On T0 with an offscreen downscale (`out_w < width || out_h < height`),
+    /// Phase A caches the rendered offscreen scene FBO, calls `gl.flush()`,
+    /// and defers [`Self::finish_post_now`] to Phase B on the following VSync.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn finish_post(
+        &mut self,
+        gl: &glow::Context,
+        snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        out_fbo: Framebuffer,
+        out_tex: Texture,
+        out_w: u32,
+        out_h: u32,
+        width: u32,
+        height: u32,
+        bloom_scale: f32,
+        bypass_tone_map: bool,
+        nearest_blit: bool,
+        destination: RenderDestination,
+    ) -> Result<u32> {
+        let allow_ab_defer = self.ab_slicing_enabled && self.warmup_snapshot_override.is_none();
+        if should_defer_ab_phase_a(profile.tier, out_w, out_h, width, height, allow_ab_defer) {
+            let snapshot_arc = self
+                .current_snapshot
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(snapshot.clone()));
+            self.pending_ab_frame = Some(PendingAbFrame {
+                scene: self.active_scene,
+                tier: profile.tier,
+                width,
+                height,
+                destination_kind: destination.kind(),
+                flip_y: destination.flip_y(),
+                out_fbo,
+                out_tex,
+                out_w,
+                out_h,
+                snapshot: snapshot_arc,
+                profile,
+                normalized_post: self.packed_scratch.normalized_post,
+                bloom_scale,
+                bypass_tone_map,
+                nearest_blit,
+            });
+            // Flush the low-res scene pass to the GPU command queue so tile
+            // work completes during VSync A while upscale/post/present runs on
+            // VSync B. Skip `invalidate_fbo(out_fbo)` so Phase B can sample it.
+            unsafe { gl.flush() };
+            return Ok(0);
+        }
+
+        unsafe {
+            self.finish_post_now(
+                gl,
+                snapshot,
+                profile,
+                out_fbo,
+                out_tex,
+                out_w,
+                out_h,
+                width,
+                height,
+                bloom_scale,
+                bypass_tone_map,
+                nearest_blit,
+                destination,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn finish_post_now(
         &mut self,
         gl: &glow::Context,
         snapshot: &FrameSnapshot,
@@ -1916,33 +3113,79 @@ impl GlVisualizerRenderer {
                 glow::LINEAR
             };
             let supports_invalidate = self.gl_res.as_ref().expect("gl_res").supports_invalidate;
+            let upscale_policy = if !nearest_blit && (out_w < width || out_h < height) {
+                let policy = halfres_policy_for_scene(self.active_scene.slug(), profile.tier);
+                (policy.algorithm != UpscaleAlgorithm::Bilinear).then_some(policy)
+            } else {
+                None
+            };
             return match destination {
                 RenderDestination::InternalTexture => {
-                    if out_w == width && out_h == height {
+                    if out_w == width
+                        && out_h == height
+                        && can_present_scene_out_directly_in_internal_texture(self.active_scene)
+                    {
                         // `out_tex` is returned directly as the final output texture; never invalidate.
                         Ok(out_tex.0.get())
                     } else {
                         let (final_fbo, final_tex) =
                             unsafe { self.ensure_target(gl, "final", width, height) }?;
-                        unsafe {
-                            if supports_invalidate {
+                        if supports_invalidate {
+                            unsafe {
                                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(final_fbo));
                                 invalidate_color_attachments(gl, 1);
                             }
-                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
-                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(final_fbo));
-                            gl.blit_framebuffer(
-                                0,
-                                0,
-                                out_w as i32,
-                                out_h as i32,
-                                0,
-                                0,
-                                width as i32,
-                                height as i32,
-                                glow::COLOR_BUFFER_BIT,
-                                filter,
-                            );
+                        }
+                        let upscaled = if let Some(policy) = upscale_policy {
+                            let program_cache = self.gl_res.as_ref().map(|r| &r.cache);
+                            let res = unsafe {
+                                self.upscaler.draw_for_scene_with_cache(
+                                    gl,
+                                    program_cache,
+                                    policy.algorithm,
+                                    self.active_scene.slug(),
+                                    profile.tier,
+                                    out_tex,
+                                    (out_w, out_h),
+                                    (width, height),
+                                    Some(final_fbo),
+                                    false,
+                                    policy.sharpness,
+                                )
+                            };
+                            if let Some(gl_res) = self.gl_res.as_ref() {
+                                gl_res.reset_frame_state();
+                            }
+                            if let Err(err) = res {
+                                warn!(
+                                    "Upscaler {:?} failed for scene '{}'; falling back to blit: {err}",
+                                    policy.algorithm,
+                                    self.active_scene.slug()
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        unsafe {
+                            if !upscaled {
+                                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(final_fbo));
+                                gl.blit_framebuffer(
+                                    0,
+                                    0,
+                                    out_w as i32,
+                                    out_h as i32,
+                                    0,
+                                    0,
+                                    width as i32,
+                                    height as i32,
+                                    glow::COLOR_BUFFER_BIT,
+                                    filter,
+                                );
+                            }
                             if supports_invalidate {
                                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
                                 invalidate_color_attachments(gl, 1);
@@ -1952,26 +3195,61 @@ impl GlVisualizerRenderer {
                     }
                 }
                 RenderDestination::BoundSurface { flip_y } => {
+                    let upscaled = if let Some(policy) = upscale_policy {
+                        let program_cache = self.gl_res.as_ref().map(|r| &r.cache);
+                        let res = unsafe {
+                            self.upscaler.draw_for_scene_with_cache(
+                                gl,
+                                program_cache,
+                                policy.algorithm,
+                                self.active_scene.slug(),
+                                profile.tier,
+                                out_tex,
+                                (out_w, out_h),
+                                (width, height),
+                                None,
+                                flip_y,
+                                policy.sharpness,
+                            )
+                        };
+                        if let Some(gl_res) = self.gl_res.as_ref() {
+                            gl_res.reset_frame_state();
+                        }
+                        if let Err(err) = res {
+                            warn!(
+                                "Upscaler {:?} failed for scene '{}'; falling back to blit: {err}",
+                                policy.algorithm,
+                                self.active_scene.slug()
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
                     let (dst_y0, dst_y1) = if flip_y {
                         (height as i32, 0)
                     } else {
                         (0, height as i32)
                     };
                     unsafe {
-                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
-                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
-                        gl.blit_framebuffer(
-                            0,
-                            0,
-                            out_w as i32,
-                            out_h as i32,
-                            0,
-                            dst_y0,
-                            width as i32,
-                            dst_y1,
-                            glow::COLOR_BUFFER_BIT,
-                            filter,
-                        );
+                        if !upscaled {
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                            gl.blit_framebuffer(
+                                0,
+                                0,
+                                out_w as i32,
+                                out_h as i32,
+                                0,
+                                dst_y0,
+                                width as i32,
+                                dst_y1,
+                                glow::COLOR_BUFFER_BIT,
+                                filter,
+                            );
+                        }
                         if supports_invalidate {
                             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
                             invalidate_color_attachments(gl, 1);
@@ -1980,26 +3258,61 @@ impl GlVisualizerRenderer {
                     Ok(0)
                 }
                 RenderDestination::ExternalFbo { fbo, flip_y } => {
+                    let upscaled = if let Some(policy) = upscale_policy {
+                        let program_cache = self.gl_res.as_ref().map(|r| &r.cache);
+                        let res = unsafe {
+                            self.upscaler.draw_for_scene_with_cache(
+                                gl,
+                                program_cache,
+                                policy.algorithm,
+                                self.active_scene.slug(),
+                                profile.tier,
+                                out_tex,
+                                (out_w, out_h),
+                                (width, height),
+                                fbo,
+                                flip_y,
+                                policy.sharpness,
+                            )
+                        };
+                        if let Some(gl_res) = self.gl_res.as_ref() {
+                            gl_res.reset_frame_state();
+                        }
+                        if let Err(err) = res {
+                            warn!(
+                                "Upscaler {:?} failed for scene '{}'; falling back to blit: {err}",
+                                policy.algorithm,
+                                self.active_scene.slug()
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
                     let (dst_y0, dst_y1) = if flip_y {
                         (height as i32, 0)
                     } else {
                         (0, height as i32)
                     };
                     unsafe {
-                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
-                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, fbo);
-                        gl.blit_framebuffer(
-                            0,
-                            0,
-                            out_w as i32,
-                            out_h as i32,
-                            0,
-                            dst_y0,
-                            width as i32,
-                            dst_y1,
-                            glow::COLOR_BUFFER_BIT,
-                            filter,
-                        );
+                        if !upscaled {
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, fbo);
+                            gl.blit_framebuffer(
+                                0,
+                                0,
+                                out_w as i32,
+                                out_h as i32,
+                                0,
+                                dst_y0,
+                                width as i32,
+                                dst_y1,
+                                glow::COLOR_BUFFER_BIT,
+                                filter,
+                            );
+                        }
                         if supports_invalidate {
                             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
                             invalidate_color_attachments(gl, 1);
@@ -2372,6 +3685,75 @@ unsafe fn create_1x1_solid_texture(gl: &glow::Context, pixel: [u8; 4]) -> Result
     Ok(texture)
 }
 
+/// Emoji Tunnel's picture atlas and its distance-field atlas. They are made together by
+/// `scripts/visualizer_emoji_atlas.py`, so they load, validate and fall back together.
+pub(crate) const EMOJI_ATLAS_REL: &str = "emoji_tunnel/emoji.webp";
+pub(crate) const EMOJI_SDF_REL: &str = "emoji_tunnel/emoji_sdf.webp";
+pub(crate) const EMOJI_ATLAS_DIM: u32 = 2048;
+pub(crate) const EMOJI_SDF_DIM: u32 = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmojiAtlasSource {
+    Disk,
+    Embedded,
+}
+
+pub(crate) struct EmojiAtlasPair {
+    pub emoji: image::RgbaImage,
+    pub sdf: image::RgbaImage,
+}
+
+fn decode_emoji_atlas(name: &str, bytes: &[u8], dim: u32) -> Result<image::RgbaImage> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
+        .with_context(|| format!("{name}: not a decodable WebP image"))?
+        .to_rgba8();
+    if img.dimensions() != (dim, dim) {
+        bail!(
+            "{name}: expected {dim}x{dim} pixels, got {}x{}",
+            img.width(),
+            img.height()
+        );
+    }
+    Ok(img)
+}
+
+/// Decodes both WebP images and checks their sizes; any failure fails the whole pair.
+pub(crate) fn decode_emoji_atlas_pair(emoji: &[u8], sdf: &[u8]) -> Result<EmojiAtlasPair> {
+    Ok(EmojiAtlasPair {
+        emoji: decode_emoji_atlas(EMOJI_ATLAS_REL, emoji, EMOJI_ATLAS_DIM)?,
+        sdf: decode_emoji_atlas(EMOJI_SDF_REL, sdf, EMOJI_SDF_DIM)?,
+    })
+}
+
+/// The pair compiled into the binary.
+pub(crate) fn embedded_emoji_atlas_pair() -> Result<EmojiAtlasPair> {
+    let emoji = embedded_asset_bytes(EMOJI_ATLAS_REL)
+        .context("the emoji atlas is not embedded in the binary")?;
+    let sdf = embedded_asset_bytes(EMOJI_SDF_REL)
+        .context("the emoji distance-field atlas is not embedded in the binary")?;
+    decode_emoji_atlas_pair(emoji, sdf)
+}
+
+/// Both files from `asset_dir` when both read and decode, else both embedded.
+pub(crate) fn load_emoji_atlas_pair(
+    asset_dir: &Path,
+) -> Result<(EmojiAtlasPair, EmojiAtlasSource)> {
+    if !asset_dir.as_os_str().is_empty() {
+        let read = |rel: &str| {
+            let path = asset_dir.join(rel);
+            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))
+        };
+        let disk = read(EMOJI_ATLAS_REL)
+            .and_then(|emoji| Ok((emoji, read(EMOJI_SDF_REL)?)))
+            .and_then(|(emoji, sdf)| decode_emoji_atlas_pair(&emoji, &sdf));
+        match disk {
+            Ok(pair) => return Ok((pair, EmojiAtlasSource::Disk)),
+            Err(err) => warn!("Using the embedded Emoji Tunnel atlas pair: {err:#}"),
+        }
+    }
+    Ok((embedded_emoji_atlas_pair()?, EmojiAtlasSource::Embedded))
+}
+
 pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
     let normalized = rel_path.replace('\\', "/");
     match normalized.trim_start_matches('/') {
@@ -2385,8 +3767,11 @@ pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
         "crt_wall/plastic_tone.png" => Some(include_bytes!(
             "../../assets/visualizer/crt_wall/plastic_tone.png"
         )),
-        "emoji_tunnel/emoji.png" => Some(include_bytes!(
-            "../../assets/visualizer/emoji_tunnel/emoji.png"
+        "emoji_tunnel/emoji.webp" => Some(include_bytes!(
+            "../../assets/visualizer/emoji_tunnel/emoji.webp"
+        )),
+        "emoji_tunnel/emoji_sdf.webp" => Some(include_bytes!(
+            "../../assets/visualizer/emoji_tunnel/emoji_sdf.webp"
         )),
         "emoji_tunnel/crests.png" => Some(include_bytes!(
             "../../assets/visualizer/emoji_tunnel/crests.png"
@@ -2402,6 +3787,14 @@ pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// How long a failed emoji atlas load or upload blocks the next attempt.
+const EMOJI_ATLAS_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// True when no cooldown is active at `now`.
+fn should_retry_after(retry_after: Option<Instant>, now: Instant) -> bool {
+    retry_after.is_none_or(|until| now >= until)
+}
+
 unsafe fn upload_rgba_texture(
     gl: &glow::Context,
     img: &image::RgbaImage,
@@ -2411,6 +3804,12 @@ unsafe fn upload_rgba_texture(
     let texture = unsafe { gl.create_texture() }
         .map_err(|e| anyhow::anyhow!("glCreateTexture (PNG) failed: {e}"))?;
     unsafe {
+        // Drain stale errors (bounded: a lost context can report one forever).
+        for _ in 0..16 {
+            if gl.get_error() == glow::NO_ERROR {
+                break;
+            }
+        }
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         gl.tex_parameter_i32(
             glow::TEXTURE_2D,
@@ -2443,6 +3842,18 @@ unsafe fn upload_rgba_texture(
             glow::UNSIGNED_BYTE,
             PixelUnpackData::Slice(Some(img.as_raw())),
         );
+        if let Some(max_level) = sampling.max_mipmap_level {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max_level);
+            gl.generate_mipmap(glow::TEXTURE_2D);
+        }
+        let err = gl.get_error();
+        if err != glow::NO_ERROR {
+            gl.delete_texture(texture);
+            return Err(anyhow::anyhow!(
+                "texture upload failed ({w}x{h}) (GL error 0x{err:x})"
+            ));
+        }
     }
     Ok(texture)
 }
@@ -2491,6 +3902,18 @@ mod tests {
     use std::process::Command;
 
     #[test]
+    fn emoji_atlas_retry_respects_cooldown() {
+        let now = Instant::now();
+        assert!(should_retry_after(None, now));
+        assert!(!should_retry_after(
+            Some(now + EMOJI_ATLAS_RETRY_COOLDOWN),
+            now
+        ));
+        assert!(should_retry_after(Some(now), now));
+        assert!(should_retry_after(Some(now), now + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn glslang_validates_all_production_validation_and_vertex_shaders() {
         let has_glslang = Command::new("glslangValidator")
             .arg("--version")
@@ -2511,10 +3934,14 @@ mod tests {
         let prod_shaders = [
             "armillary.frag",
             "armillary_lite.frag",
+            "armillary/resolve.frag",
+            "armillary/resolve_lite.frag",
             "bellamy.frag",
+            "bellamy_backdrop.frag",
             "crt_wall_geom.frag",
             "crt_wall_geom_t0.frag",
             "crt_wall_scope.frag",
+            "crt_wall/scope_decay.frag",
             "crt_wall_view.frag",
             "crt_wall_view_lite.frag",
             "crt_wall_sides_t0.frag",
@@ -2522,8 +3949,14 @@ mod tests {
             "crt_wall_screen_t0.frag",
             "emoji_tunnel.frag",
             "emoji_tunnel_lite.frag",
+            "emoji_tunnel_t0.frag",
+            "emoji_tunnel_t1.frag",
+            "emoji_tunnel/resolve.frag",
+            "emoji_tunnel/resolve_lite.frag",
             "growth_view.frag",
             "growth_view_lite.frag",
+            "growth_geom_lite.frag",
+            "growth_shade_lite.frag",
             "growth_depth.frag",
             "growth_dof.frag",
             "neon_street_ground.frag",
@@ -2535,6 +3968,10 @@ mod tests {
             "neon_street_props_t0.frag",
             "neon_street_compose.frag",
             "neon_street_grade.frag",
+            "neon_street_grade_p0.frag",
+            "neon_street_grade_p0_lite.frag",
+            "neon_street_grade_ink_p0.frag",
+            "neon_street_grade_ink_p0_lite.frag",
             "paperclip_view.frag",
             "paperclip_pixel.frag",
             "torii_sea.frag",
@@ -2584,7 +4021,8 @@ mod tests {
             for shader in prod_shaders {
                 let src = preprocess_fragment_shader(&provider, shader, dialect)
                     .unwrap_or_else(|e| panic!("preprocess {shader} ({tag}): {e}"));
-                let frag_path = tmp_dir.join(format!("{tag}_{shader}"));
+                let safe_name = shader.replace('/', "_");
+                let frag_path = tmp_dir.join(format!("{tag}_{safe_name}"));
                 fs::write(&frag_path, src).expect("write prod frag");
                 let out = Command::new("glslangValidator")
                     .arg(&frag_path)
@@ -2593,6 +4031,220 @@ mod tests {
                 assert!(
                     out.status.success(),
                     "glslangValidator failed for {shader} ({tag}):\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+
+            let crt_wall_rast_pairs = [
+                ("crt_wall/screen_lite.vert", "crt_wall/screen_t0.frag"),
+                ("crt_wall/screen_lite.vert", "crt_wall/screen_lite.frag"),
+                ("crt_wall/screen.vert", "crt_wall/screen.frag"),
+                ("crt_wall/front_lite.vert", "crt_wall/front_t0.frag"),
+                ("crt_wall/front_lite.vert", "crt_wall/front_lite.frag"),
+                ("crt_wall/front.vert", "crt_wall/front.frag"),
+                ("crt_wall/sides_lite.vert", "crt_wall/sides_t0.frag"),
+                ("crt_wall/sides_lite.vert", "crt_wall/sides_lite.frag"),
+                ("crt_wall/sides.vert", "crt_wall/sides.frag"),
+                ("crt_wall/back.vert", "crt_wall/back_t0.frag"),
+                ("crt_wall/back.vert", "crt_wall/back_lite.frag"),
+                ("crt_wall/back.vert", "crt_wall/back.frag"),
+                ("crt_wall/scope_line.vert", "crt_wall/scope_line.frag"),
+                (
+                    "neon_street/facade_shop.vert",
+                    "neon_street/facade_shop_lower_t0.frag",
+                ),
+                (
+                    "neon_street/facade_shop.vert",
+                    "neon_street/facade_shop_lower.frag",
+                ),
+                (
+                    "neon_street/facade_shop.vert",
+                    "neon_street/facade_shop_fascia_t0.frag",
+                ),
+                (
+                    "neon_street/facade_shop.vert",
+                    "neon_street/facade_shop_fascia.frag",
+                ),
+                (
+                    "neon_street/facade_upper.vert",
+                    "neon_street/facade_upper_t0.frag",
+                ),
+                (
+                    "neon_street/facade_upper.vert",
+                    "neon_street/facade_upper.frag",
+                ),
+                (
+                    "neon_street/facade_upper.vert",
+                    "neon_street/facade_upper_t1.frag",
+                ),
+                ("neon_street/wall_sign.vert", "neon_street/wall_sign.frag"),
+                (
+                    "neon_street/wall_sign.vert",
+                    "neon_street/wall_sign_alpha.frag",
+                ),
+                ("neon_street/city.vert", "neon_street/city_t0.frag"),
+                ("neon_street/city.vert", "neon_street/city.frag"),
+                ("neon_street/city.vert", "neon_street/city_t1.frag"),
+                (
+                    "neon_street/billboard.vert",
+                    "neon_street/billboard_t0.frag",
+                ),
+                ("neon_street/billboard.vert", "neon_street/billboard.frag"),
+                ("neon_street/sign.vert", "neon_street/sign_t0.frag"),
+                ("neon_street/sign.vert", "neon_street/sign.frag"),
+                (
+                    "neon_street/solid_prop.vert",
+                    "neon_street/solid_prop_t0.frag",
+                ),
+                (
+                    "neon_street/solid_prop.vert",
+                    "neon_street/solid_prop_lite.frag",
+                ),
+                ("neon_street/solid_prop.vert", "neon_street/solid_prop.frag"),
+                (
+                    "neon_street/glyph_prop.vert",
+                    "neon_street/glyph_prop_t0.frag",
+                ),
+                (
+                    "neon_street/glyph_prop.vert",
+                    "neon_street/glyph_prop_lite.frag",
+                ),
+                ("neon_street/glyph_prop.vert", "neon_street/glyph_prop.frag"),
+                (
+                    "neon_street/cutout_prop.vert",
+                    "neon_street/cutout_prop_t0.frag",
+                ),
+                (
+                    "neon_street/cutout_prop.vert",
+                    "neon_street/cutout_prop.frag",
+                ),
+                (
+                    "neon_street/cutout_prop.vert",
+                    "neon_street/cutout_prop_t1.frag",
+                ),
+                ("neon_street/ground.vert", "neon_street/ground_t0.frag"),
+                ("neon_street/ground.vert", "neon_street/ground_t1.frag"),
+                (
+                    "neon_street/ground.vert",
+                    "neon_street/ground_t1_nomrt.frag",
+                ),
+                ("neon_street/ground.vert", "neon_street/ground.frag"),
+                ("neon_street/ground.vert", "neon_street/ground_nomrt.frag"),
+                ("neon_street/strings.vert", "neon_street/strings.frag"),
+                ("neon_street/wires.vert", "neon_street/wires.frag"),
+                ("neon_street/wires_lite.vert", "neon_street/wires_lite.frag"),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_marks_lite.frag",
+                ),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_marks_lite_clip.frag",
+                ),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_faceted_lite.frag",
+                ),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_faceted_lite_clip.frag",
+                ),
+                ("torii_sea/torii_box.vert", "torii_sea/torii_marks.frag"),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_marks_clip.frag",
+                ),
+                ("torii_sea/torii_box.vert", "torii_sea/torii_faceted.frag"),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_faceted_clip.frag",
+                ),
+                ("torii_sea/pillar.vert", "torii_sea/torii_marks.frag"),
+                ("torii_sea/pillar.vert", "torii_sea/torii_marks_clip.frag"),
+                ("torii_sea/pillar.vert", "torii_sea/torii_faceted.frag"),
+                ("torii_sea/pillar.vert", "torii_sea/torii_faceted_clip.frag"),
+                ("torii_sea/lantern.vert", "torii_sea/lantern_lite.frag"),
+                ("torii_sea/lantern.vert", "torii_sea/lantern.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sky_t0.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sky_lite.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sky.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_t0.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_marks_lite.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_faceted_lite.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_marks.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_faceted.frag"),
+                (
+                    "torii_sea/sea_mesh.vert",
+                    "torii_sea/sea_mesh_faceted_lite.frag",
+                ),
+                ("torii_sea/sea_mesh.vert", "torii_sea/sea_mesh_faceted.frag"),
+                (
+                    "torii_sea/spirit_ribbon.vert",
+                    "torii_sea/spirit_ribbon_lite.frag",
+                ),
+                (
+                    "torii_sea/spirit_ribbon.vert",
+                    "torii_sea/spirit_ribbon.frag",
+                ),
+                (
+                    "torii_sea/spirit_flake.vert",
+                    "torii_sea/spirit_flake_lite.frag",
+                ),
+                ("torii_sea/spirit_flake.vert", "torii_sea/spirit_flake.frag"),
+                ("armillary/planet.vert", "armillary/planet.frag"),
+                ("armillary/sky.vert", "armillary/sky.frag"),
+                ("armillary/mark.vert", "armillary/mark.frag"),
+                ("armillary/ring_line.vert", "armillary/ring_line_lite.frag"),
+                ("armillary/ring_line.vert", "armillary/ring_line.frag"),
+                ("armillary/shape.vert", "armillary/shape_lite.frag"),
+                ("armillary/shape.vert", "armillary/shape.frag"),
+                ("armillary/ascii_planet.vert", "armillary/ascii_planet.frag"),
+                ("growth/shadow.vert", "growth/shadow.frag"),
+                ("growth/plate.vert", "growth/plate_t0.frag"),
+                ("growth/plate.vert", "growth/plate_lite.frag"),
+                ("growth/plate.vert", "growth/plate.frag"),
+                ("growth/rod.vert", "growth/rod_t0.frag"),
+                ("growth/rod.vert", "growth/rod_lite.frag"),
+                ("growth/rod.vert", "growth/rod.frag"),
+                ("growth/sky.vert", "growth/sky_t0.frag"),
+                ("growth/sky.vert", "growth/sky_lite.frag"),
+                ("growth/sky.vert", "growth/sky.frag"),
+                ("emoji_tunnel/badge.vert", "emoji_tunnel/badge.frag"),
+                ("emoji_tunnel/flake.vert", "emoji_tunnel/flake.frag"),
+                ("emoji_tunnel/backdrop.vert", "emoji_tunnel/backdrop.frag"),
+                (
+                    "emoji_tunnel/backdrop.vert",
+                    "emoji_tunnel/backdrop_lite.frag",
+                ),
+                (
+                    "emoji_tunnel/backdrop.vert",
+                    "emoji_tunnel/backdrop_t0.frag",
+                ),
+                ("emoji_tunnel/emoji.vert", "emoji_tunnel/emoji.frag"),
+                ("emoji_tunnel/emoji.vert", "emoji_tunnel/emoji_t1.frag"),
+                ("emoji_tunnel/emoji.vert", "emoji_tunnel/emoji_t0.frag"),
+                ("emoji_tunnel/fx.vert", "emoji_tunnel/fx.frag"),
+            ];
+            for (idx, (vert_key, frag_key)) in crt_wall_rast_pairs.iter().enumerate() {
+                let vert_src = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {vert_key} ({tag}): {e}"))
+                    .source;
+                let frag_src = preprocess_fragment_shader(&provider, frag_key, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {frag_key} ({tag}): {e}"));
+                let vp = tmp_dir.join(format!("{tag}_cw_{idx}.vert"));
+                let fp = tmp_dir.join(format!("{tag}_cw_{idx}.frag"));
+                fs::write(&vp, vert_src).expect("write cw vert");
+                fs::write(&fp, frag_src).expect("write cw frag");
+                let out = Command::new("glslangValidator")
+                    .arg("-l")
+                    .arg(&vp)
+                    .arg(&fp)
+                    .output()
+                    .expect("run glslangValidator on crt_wall rast pair");
+                assert!(
+                    out.status.success(),
+                    "glslangValidator link failed for ({vert_key}, {frag_key}) ({tag}):\nstdout: {}\nstderr: {}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );
@@ -2609,7 +4261,8 @@ mod tests {
             "growth/surface_tone.png",
             "crt_wall/plastic.png",
             "crt_wall/plastic_tone.png",
-            "emoji_tunnel/emoji.png",
+            "emoji_tunnel/emoji.webp",
+            "emoji_tunnel/emoji_sdf.webp",
             "emoji_tunnel/crests.png",
             "neon_street/glyphs.png",
             "neon_street/glyphs_a.png",
@@ -2622,6 +4275,195 @@ mod tests {
                 .to_rgba8();
             assert!(img.width() > 0 && img.height() > 0);
         }
+    }
+
+    #[test]
+    fn emoji_atlases_match_their_contract() {
+        let atlas_bytes = embedded_asset_bytes(EMOJI_ATLAS_REL).unwrap();
+        let sdf_bytes = embedded_asset_bytes(EMOJI_SDF_REL).unwrap();
+        assert!(
+            atlas_bytes.len() <= 524_288,
+            "emoji.webp {}",
+            atlas_bytes.len()
+        );
+        assert!(
+            sdf_bytes.len() <= 131_072,
+            "emoji_sdf.webp {}",
+            sdf_bytes.len()
+        );
+        assert!(
+            atlas_bytes.len() + sdf_bytes.len() <= 662_862,
+            "the pair is larger than the PNG atlas it replaced"
+        );
+        let pair = decode_emoji_atlas_pair(atlas_bytes, sdf_bytes).unwrap();
+        let (atlas, sdf) = (pair.emoji, pair.sdf);
+        assert_eq!(atlas.dimensions(), (2048, 2048));
+        assert_eq!(sdf.dimensions(), (256, 256));
+        let px = |x: usize, y: usize| atlas.get_pixel(x as u32, y as u32).0;
+
+        // Where the dome height is zero the rim normal stays neutral (~128, 128); a premultiplied
+        // resize or a WebP encoder that rewrites the colour under a = 0 would turn it into 0, 0.
+        let flat: Vec<_> = sdf.pixels().filter(|p| p.0[3] == 0).collect();
+        assert!(!flat.is_empty());
+        let neutral = flat
+            .iter()
+            .filter(|p| (110..=146).contains(&p.0[0]) && (110..=146).contains(&p.0[1]))
+            .count();
+        assert!(
+            neutral * 100 >= flat.len() * 95,
+            "only {neutral} of {} zero-height texels keep a neutral normal",
+            flat.len()
+        );
+
+        // Every picture sits inside its cell with at least 16 px of padding. The threshold is
+        // 8, not 0, to tolerate the faint noise of lossy alpha.
+        for k in 0..64usize {
+            let (ox, oy) = ((k % 8) * 256, (k / 8) * 256);
+            let (mut x0, mut y0, mut x1, mut y1) = (256, 256, 0, 0);
+            for y in 0..256 {
+                for x in 0..256 {
+                    if px(ox + x, oy + y)[3] > 8 {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+            assert!(x0 <= x1, "cell {k} is empty");
+            assert!(
+                x0 >= 16 && y0 >= 16 && x1 < 240 && y1 < 240,
+                "cell {k} box ({x0},{y0})-({x1},{y1}) leaves no padding"
+            );
+        }
+
+        // The colour under transparent texels next to the picture is bled from it.
+        let solid: Vec<bool> = atlas.pixels().map(|p| p.0[3] > 128).collect();
+        let (mut near, mut bled) = (0usize, 0usize);
+        for y in 2..2046usize {
+            for x in 2..2046usize {
+                let p = px(x, y);
+                if p[3] > 2 {
+                    continue;
+                }
+                let mut close = false;
+                'scan: for dy in 0..5 {
+                    for dx in 0..5 {
+                        if solid[(y + dy - 2) * 2048 + x + dx - 2] {
+                            close = true;
+                            break 'scan;
+                        }
+                    }
+                }
+                if close {
+                    near += 1;
+                    bled += (p[0].max(p[1]).max(p[2]) > 0) as usize;
+                }
+            }
+        }
+        assert!(near > 1000, "{near}");
+        assert!(bled * 100 >= near * 95, "bled {bled} of {near}");
+
+        // The alpha is straight: where it is partial the colour is stronger than it.
+        let (mut partial, mut straight) = (0usize, 0usize);
+        for p in atlas.pixels() {
+            let a = p.0[3];
+            if a > 0 && a < 255 {
+                partial += 1;
+                straight += (p.0[0].max(p.0[1]).max(p.0[2]) > a) as usize;
+            }
+        }
+        assert!(partial > 10_000);
+        assert!(straight * 2 >= partial, "straight {straight} of {partial}");
+
+        // The distance field's edge (B = 0.5) agrees with the picture's alpha, per 8x8 block.
+        let (mut checked, mut agree) = (0usize, 0usize);
+        for sy in 0..256usize {
+            for sx in 0..256usize {
+                let mut sum = 0u32;
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        sum += px(sx * 8 + dx, sy * 8 + dy)[3] as u32;
+                    }
+                }
+                let a = sum as f32 / (64.0 * 255.0);
+                let b = sdf.get_pixel(sx as u32, sy as u32).0[2] as f32 / 255.0;
+                if a > 0.75 {
+                    checked += 1;
+                    agree += (b >= 0.5) as usize;
+                } else if a < 0.25 {
+                    checked += 1;
+                    agree += (b < 0.5) as usize;
+                }
+            }
+        }
+        assert!(agree * 100 >= checked * 97, "agree {agree} of {checked}");
+    }
+
+    #[test]
+    fn emoji_atlas_pair_embedded_decodes() {
+        let pair = embedded_emoji_atlas_pair().unwrap();
+        assert_eq!(pair.emoji.dimensions(), (EMOJI_ATLAS_DIM, EMOJI_ATLAS_DIM));
+        assert_eq!(pair.sdf.dimensions(), (EMOJI_SDF_DIM, EMOJI_SDF_DIM));
+    }
+
+    #[test]
+    fn emoji_atlas_pair_rejects_bad_inputs() {
+        let emoji = embedded_asset_bytes(EMOJI_ATLAS_REL).unwrap();
+        let sdf = embedded_asset_bytes(EMOJI_SDF_REL).unwrap();
+        let crests = embedded_asset_bytes("emoji_tunnel/crests.png").unwrap();
+        assert!(decode_emoji_atlas_pair(emoji, sdf).is_ok());
+        assert!(decode_emoji_atlas_pair(&emoji[..emoji.len() / 2], sdf).is_err());
+        assert!(decode_emoji_atlas_pair(sdf, emoji).is_err());
+        assert!(decode_emoji_atlas_pair(crests, sdf).is_err());
+        assert!(decode_emoji_atlas_pair(&[], sdf).is_err());
+        assert!(decode_emoji_atlas_pair(emoji, &[]).is_err());
+    }
+
+    fn write_atlas_file(dir: &Path, rel: &str, bytes: &[u8]) {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn emoji_atlas_pair_falls_back_together_when_one_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_atlas_file(
+            dir.path(),
+            EMOJI_ATLAS_REL,
+            embedded_asset_bytes(EMOJI_ATLAS_REL).unwrap(),
+        );
+        let (_, source) = load_emoji_atlas_pair(dir.path()).unwrap();
+        assert_eq!(source, EmojiAtlasSource::Embedded);
+    }
+
+    #[test]
+    fn emoji_atlas_pair_falls_back_together_when_one_file_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        write_atlas_file(
+            dir.path(),
+            EMOJI_ATLAS_REL,
+            embedded_asset_bytes(EMOJI_ATLAS_REL).unwrap(),
+        );
+        write_atlas_file(dir.path(), EMOJI_SDF_REL, &[0xA5; 16]);
+        let (pair, source) = load_emoji_atlas_pair(dir.path()).unwrap();
+        assert_eq!(source, EmojiAtlasSource::Embedded);
+        let embedded = embedded_emoji_atlas_pair().unwrap();
+        assert_eq!(pair.emoji.as_raw(), embedded.emoji.as_raw());
+        assert_eq!(pair.sdf.as_raw(), embedded.sdf.as_raw());
+    }
+
+    #[test]
+    fn emoji_atlas_pair_loads_from_disk_when_both_are_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        for rel in [EMOJI_ATLAS_REL, EMOJI_SDF_REL] {
+            write_atlas_file(dir.path(), rel, embedded_asset_bytes(rel).unwrap());
+        }
+        let (_, source) = load_emoji_atlas_pair(dir.path()).unwrap();
+        assert_eq!(source, EmojiAtlasSource::Disk);
+        let (_, source) = load_emoji_atlas_pair(Path::new("")).unwrap();
+        assert_eq!(source, EmojiAtlasSource::Embedded);
     }
 
     #[test]
@@ -2659,7 +4501,7 @@ mod tests {
         let t0 = TierRenderProfile::from_tier(DeviceTier::T0);
         assert_eq!(t0.tier_number, 0.0);
         assert_eq!(t0.max_raymarch_steps, 16.0);
-        assert_eq!(t0.render_scale, 0.35);
+        assert_eq!(t0.render_scale, 0.50);
         assert_eq!(t0.frame_quality, 0.15);
         assert!(!t0.enable_hdr);
         assert_eq!(t0.bloom_levels, 0);
@@ -2670,7 +4512,7 @@ mod tests {
         let t1 = TierRenderProfile::from_tier(DeviceTier::T1);
         assert_eq!(t1.tier_number, 1.0);
         assert_eq!(t1.max_raymarch_steps, 28.0);
-        assert_eq!(t1.render_scale, 0.55);
+        assert_eq!(t1.render_scale, 0.50);
         assert_eq!(t1.frame_quality, 0.45);
         assert!(!t1.enable_hdr);
         assert_eq!(t1.bloom_levels, 0);
@@ -2699,6 +4541,152 @@ mod tests {
         assert_eq!(t3.rcas_strength, 0.0);
         assert!(t3.enable_dof);
         assert!(t3.enable_trail_passes);
+    }
+
+    #[test]
+    fn internal_scene_dimensions_halves_t0_t1_continuous_scenes() {
+        for scene in [
+            ActiveScene::Armillary,
+            ActiveScene::Bellamy,
+            ActiveScene::CrtWall,
+            ActiveScene::EmojiTunnel,
+            ActiveScene::Growth,
+            ActiveScene::NeonStreet,
+            ActiveScene::ToriiSea,
+        ] {
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T0, 1024, 768, true),
+                (512, 384)
+            );
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T1, 1024, 768, true),
+                (512, 384)
+            );
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T2, 1024, 768, true),
+                (1024, 768)
+            );
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T3, 1024, 768, true),
+                (1024, 768)
+            );
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T0, 512, 384, false),
+                (512, 384)
+            );
+        }
+
+        for pixel_art in [
+            ActiveScene::Paperclip,
+            ActiveScene::Meadow,
+            ActiveScene::Validation,
+        ] {
+            assert_eq!(
+                internal_scene_dimensions(pixel_art, DeviceTier::T0, 1024, 768, true),
+                (1024, 768)
+            );
+            assert_eq!(
+                internal_scene_dimensions(pixel_art, DeviceTier::T1, 1024, 768, true),
+                (1024, 768)
+            );
+        }
+    }
+
+    #[test]
+    fn effective_render_scale_distinguishes_halfres_from_native() {
+        let (t0_w, _) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T0, 1024, 768, true);
+        assert!((effective_render_scale(t0_w, 1024, true, None) - 0.5).abs() < 1e-6);
+
+        let (t1_w, _) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T1, 1920, 1080, true);
+        assert!((effective_render_scale(t1_w, 1920, true, None) - 0.5).abs() < 1e-6);
+
+        let (t2_w, _) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T2, 1600, 900, true);
+        assert!((effective_render_scale(t2_w, 1600, true, None) - 1.0).abs() < 1e-6);
+
+        let (t3_w, _) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T3, 1920, 1080, true);
+        assert!((effective_render_scale(t3_w, 1920, true, None) - 1.0).abs() < 1e-6);
+
+        // Native 1.0x capture on T0/T1 (internal_halfres_enabled == false) reports 1.0.
+        assert!((effective_render_scale(512, 1024, false, None) - 1.0).abs() < 1e-6);
+        assert!((effective_render_scale(1024, 1024, false, None) - 1.0).abs() < 1e-6);
+
+        // Pixel-art scenes render 1:1 even when internal_halfres_enabled == true.
+        let (meadow_w, _) =
+            internal_scene_dimensions(ActiveScene::Meadow, DeviceTier::T0, 1024, 768, true);
+        assert!((effective_render_scale(meadow_w, 1024, true, None) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn render_scale_override_takes_precedence_and_clears_packed_cache() {
+        assert!((effective_render_scale(512, 512, false, Some(0.5)) - 0.5).abs() < 1e-6);
+        assert!((effective_render_scale(1024, 1024, true, Some(0.5)) - 0.5).abs() < 1e-6);
+        assert!((effective_render_scale(512, 512, false, Some(1.5)) - 1.0).abs() < 1e-6);
+        assert!((effective_render_scale(512, 512, false, Some(-0.25)) - 0.0).abs() < 1e-6);
+        // Non-finite overrides are ignored and fall back to computed render scale.
+        assert!((effective_render_scale(512, 1024, true, Some(f32::NAN)) - 0.5).abs() < 1e-6);
+        assert!((effective_render_scale(512, 1024, true, Some(f32::INFINITY)) - 0.5).abs() < 1e-6);
+        assert!(
+            (effective_render_scale(512, 1024, false, Some(f32::NEG_INFINITY)) - 1.0).abs() < 1e-6
+        );
+
+        let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+        assert_eq!(renderer.render_scale_override, None);
+
+        renderer.cached_packed_key = Some((1, 512, 384, DeviceTier::T0, 1.0f32.to_bits()));
+        renderer.pending_ab_frame = Some(make_test_pending_ab_frame(
+            ActiveScene::ToriiSea,
+            DeviceTier::T0,
+            1024,
+            768,
+            RenderDestination::InternalTexture,
+        ));
+        // Setting the same value (None) preserves cached_packed_key and pending_ab_frame.
+        renderer.set_render_scale_override(None);
+        assert!(renderer.cached_packed_key.is_some());
+        assert!(renderer.has_pending_ab_frame());
+
+        // Changing to Some(0.5) updates the override and clears cached_packed_key + pending_ab_frame.
+        renderer.set_render_scale_override(Some(0.5));
+        assert_eq!(renderer.render_scale_override, Some(0.5));
+        assert_eq!(renderer.cached_packed_key, None);
+        assert!(!renderer.has_pending_ab_frame());
+
+        renderer.cached_packed_key = Some((1, 512, 384, DeviceTier::T0, 0.5f32.to_bits()));
+        // Setting the same Some(0.5) preserves cached_packed_key.
+        renderer.set_render_scale_override(Some(0.5));
+        assert!(renderer.cached_packed_key.is_some());
+
+        // Clearing back to None invalidates cached_packed_key.
+        renderer.set_render_scale_override(None);
+        assert_eq!(renderer.render_scale_override, None);
+        assert_eq!(renderer.cached_packed_key, None);
+    }
+
+    #[test]
+    fn can_present_scene_out_directly_only_for_meadow() {
+        assert!(can_present_scene_out_directly_in_internal_texture(
+            ActiveScene::Meadow
+        ));
+        for scene in [
+            ActiveScene::Armillary,
+            ActiveScene::Bellamy,
+            ActiveScene::CrtWall,
+            ActiveScene::EmojiTunnel,
+            ActiveScene::Growth,
+            ActiveScene::NeonStreet,
+            ActiveScene::Paperclip,
+            ActiveScene::ToriiSea,
+            ActiveScene::Validation,
+        ] {
+            assert!(
+                !can_present_scene_out_directly_in_internal_texture(scene),
+                "{scene:?} must present via final in InternalTexture mode"
+            );
+        }
     }
 
     #[test]
@@ -2765,5 +4753,293 @@ mod tests {
         assert_eq!(renderer.tier_override(), Some(DeviceTier::T0));
         renderer.set_tier_override(None);
         assert_eq!(renderer.tier_override(), None);
+    }
+
+    #[test]
+    fn hot_reload_defaults_off_in_release_and_respects_env_override() {
+        // Empty or non-existent directories never enable hot reload.
+        assert!(!should_enable_hot_reload(Path::new("")));
+        assert!(!should_enable_hot_reload(Path::new(
+            "/nonexistent/rune_shader_dir_test"
+        )));
+
+        // Debug builds enable hot reload unless RUNE_GL_HOT_RELOAD=0.
+        assert!(should_enable_hot_reload_for_env(true, None));
+        assert!(should_enable_hot_reload_for_env(true, Some("1")));
+        assert!(should_enable_hot_reload_for_env(true, Some("true")));
+        assert!(!should_enable_hot_reload_for_env(true, Some("0")));
+
+        // Release builds disable hot reload unless RUNE_GL_HOT_RELOAD=1.
+        assert!(!should_enable_hot_reload_for_env(false, None));
+        assert!(!should_enable_hot_reload_for_env(false, Some("0")));
+        assert!(!should_enable_hot_reload_for_env(false, Some("true")));
+        assert!(should_enable_hot_reload_for_env(false, Some("1")));
+    }
+
+    fn make_test_pending_ab_frame(
+        scene: ActiveScene,
+        tier: DeviceTier,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> PendingAbFrame {
+        PendingAbFrame {
+            scene,
+            tier,
+            width,
+            height,
+            destination_kind: destination.kind(),
+            flip_y: destination.flip_y(),
+            out_fbo: NativeFramebuffer(NonZeroU32::new(7).unwrap()),
+            out_tex: NativeTexture(NonZeroU32::new(9).unwrap()),
+            out_w: width / 4,
+            out_h: height / 4,
+            snapshot: Arc::new(default_scene_snapshot("Paperclip", 1.0)),
+            profile: TierRenderProfile::from_tier(tier),
+            normalized_post: [0.0; 16],
+            bloom_scale: 0.0,
+            bypass_tone_map: true,
+            nearest_blit: true,
+        }
+    }
+
+    #[test]
+    fn ab_slicing_activates_only_on_t0_with_offscreen_downscale() {
+        // T0 with downscaled offscreen FBO activates Phase A deferral.
+        assert!(should_defer_ab_phase_a(
+            DeviceTier::T0,
+            320,
+            180,
+            1280,
+            720,
+            true
+        ));
+        // Width-only or height-only downscale also activates on T0.
+        assert!(should_defer_ab_phase_a(
+            DeviceTier::T0,
+            640,
+            720,
+            1280,
+            720,
+            true
+        ));
+        assert!(should_defer_ab_phase_a(
+            DeviceTier::T0,
+            1280,
+            360,
+            1280,
+            720,
+            true
+        ));
+
+        // No offscreen downscale (1:1 render) bypasses AB-slicing even on T0.
+        assert!(!should_defer_ab_phase_a(
+            DeviceTier::T0,
+            640,
+            360,
+            640,
+            360,
+            true
+        ));
+        // Explicitly disabled bypasses AB-slicing on T0.
+        assert!(!should_defer_ab_phase_a(
+            DeviceTier::T0,
+            320,
+            180,
+            1280,
+            720,
+            false
+        ));
+
+        // T1, T2, and T3 always bypass AB-slicing even when downscaled.
+        for tier in [DeviceTier::T1, DeviceTier::T2, DeviceTier::T3] {
+            assert!(!should_defer_ab_phase_a(tier, 320, 180, 1280, 720, true));
+        }
+    }
+
+    #[test]
+    fn pending_ab_frame_invalidates_on_resize_scene_tier_flip_or_destination_change() {
+        let dest_internal = RenderDestination::InternalTexture;
+        let pending = make_test_pending_ab_frame(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            dest_internal,
+        );
+
+        // Exact match succeeds.
+        assert!(pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            dest_internal
+        ));
+
+        // Resize invalidates.
+        assert!(!pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1024,
+            720,
+            dest_internal
+        ));
+        assert!(!pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            600,
+            dest_internal
+        ));
+
+        // Scene change invalidates.
+        assert!(!pending.matches(
+            ActiveScene::Growth,
+            DeviceTier::T0,
+            1280,
+            720,
+            dest_internal
+        ));
+
+        // Tier change invalidates.
+        assert!(!pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T1,
+            1280,
+            720,
+            dest_internal
+        ));
+
+        // Destination kind change invalidates.
+        assert!(!pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            RenderDestination::BoundSurface { flip_y: false }
+        ));
+
+        // ExternalFbo matches across double-buffered host FBO handles if flip_y matches,
+        // and invalidates when flip_y changes.
+        let ext_a = RenderDestination::ExternalFbo {
+            fbo: NonZeroU32::new(1).map(NativeFramebuffer),
+            flip_y: false,
+        };
+        let ext_b = RenderDestination::ExternalFbo {
+            fbo: NonZeroU32::new(2).map(NativeFramebuffer),
+            flip_y: false,
+        };
+        let ext_flipped = RenderDestination::ExternalFbo {
+            fbo: NonZeroU32::new(2).map(NativeFramebuffer),
+            flip_y: true,
+        };
+        let pending_ext =
+            make_test_pending_ab_frame(ActiveScene::Paperclip, DeviceTier::T0, 1280, 720, ext_a);
+        assert!(pending_ext.matches(ActiveScene::Paperclip, DeviceTier::T0, 1280, 720, ext_b));
+        assert!(!pending_ext.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            ext_flipped
+        ));
+    }
+
+    #[test]
+    fn renderer_clears_pending_ab_frame_on_scene_tier_and_toggle_changes() {
+        let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+        assert!(renderer.ab_slicing_enabled());
+        assert!(!renderer.has_pending_ab_frame());
+
+        renderer.set_scene("paperclip").unwrap();
+        renderer.pending_ab_frame = Some(make_test_pending_ab_frame(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            RenderDestination::InternalTexture,
+        ));
+        assert!(renderer.has_pending_ab_frame());
+
+        // Switching to the same scene keeps pending state; switching to another scene clears it.
+        renderer.set_scene("paperclip").unwrap();
+        assert!(renderer.has_pending_ab_frame());
+        renderer.set_scene("growth").unwrap();
+        assert!(!renderer.has_pending_ab_frame());
+
+        // Changing tier override clears pending state.
+        renderer.pending_ab_frame = Some(make_test_pending_ab_frame(
+            ActiveScene::Growth,
+            DeviceTier::T0,
+            1280,
+            720,
+            RenderDestination::InternalTexture,
+        ));
+        renderer.set_tier_override(Some(DeviceTier::T1));
+        assert!(!renderer.has_pending_ab_frame());
+
+        // Disabling AB-slicing clears pending state.
+        renderer.pending_ab_frame = Some(make_test_pending_ab_frame(
+            ActiveScene::Growth,
+            DeviceTier::T0,
+            1280,
+            720,
+            RenderDestination::InternalTexture,
+        ));
+        renderer.set_ab_slicing_enabled(false);
+        assert!(!renderer.ab_slicing_enabled());
+        assert!(!renderer.has_pending_ab_frame());
+    }
+
+    #[test]
+    fn odd_dimension_ab_frame_defers_and_routes_scene_cnn_to_fallback() {
+        let (out_w, out_h) = (641u32, 481u32);
+        let (in_w, in_h) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T0, out_w, out_h, true);
+        assert_eq!((in_w, in_h), (320, 240));
+        assert!(should_defer_ab_phase_a(
+            DeviceTier::T0,
+            in_w,
+            in_h,
+            out_w,
+            out_h,
+            true
+        ));
+
+        let pending = make_test_pending_ab_frame(
+            ActiveScene::ToriiSea,
+            DeviceTier::T0,
+            out_w,
+            out_h,
+            RenderDestination::InternalTexture,
+        );
+        assert!(pending.matches(
+            ActiveScene::ToriiSea,
+            DeviceTier::T0,
+            out_w,
+            out_h,
+            RenderDestination::InternalTexture
+        ));
+
+        // 320x240 -> 641x481 is not exact 2x, so SceneCnn must route to fallback_policy_for_scene.
+        assert!(!crate::upscale::is_exact_2x((in_w, in_h), (out_w, out_h)));
+        let policy = halfres_policy_for_scene(ActiveScene::ToriiSea.slug(), DeviceTier::T0);
+        assert_eq!(policy.algorithm, UpscaleAlgorithm::SceneCnn);
+        let resolved = crate::upscale::resolve_scene_policy_for_capabilities(
+            policy.algorithm,
+            ActiveScene::ToriiSea.slug(),
+            DeviceTier::T0,
+            (in_w, in_h),
+            (out_w, out_h),
+            policy.sharpness,
+            true,
+            true,
+        );
+        assert_eq!(
+            resolved,
+            crate::upscale::fallback_policy_for_scene(ActiveScene::ToriiSea.slug(), DeviceTier::T0)
+        );
+        assert_eq!(resolved.algorithm, UpscaleAlgorithm::Sgsr1);
     }
 }

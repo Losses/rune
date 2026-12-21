@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -9,6 +10,19 @@ use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
 use super::fingerprint::encode_fingerprint;
+
+static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn http_client() -> &'static Client {
+    HTTP_CLIENT.get_or_init(|| {
+        Client::builder()
+            .gzip(true)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("failed to build MusicBrainz reqwest client")
+    })
+}
 
 #[derive(Serialize, Debug)]
 pub struct AcoustIdRequest<'a> {
@@ -87,7 +101,7 @@ async fn identify_implementation(
     config: &Configuration,
     duration: u32,
 ) -> Result<Vec<AcoustIdResult>> {
-    let client = Client::builder().gzip(true).build()?;
+    let client = http_client();
 
     let encoded_fingerprint = encode_fingerprint(fingerprint, config, false, true);
 

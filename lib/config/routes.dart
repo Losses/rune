@@ -19,6 +19,18 @@ import '../routes/collections.dart' as collections;
 import '../routes/query_tracks.dart' as query_tracks;
 import '../routes/library_home.dart' as library_home;
 
+import '../screens/history/history_activity.dart';
+import '../screens/history/history_calendar.dart';
+import '../screens/history/history_clock.dart';
+import '../screens/history/history_cosmos.dart';
+import '../screens/history/history_entity.dart';
+import '../screens/history/history_habits.dart';
+import '../screens/history/history_home.dart';
+import '../screens/history/history_taste.dart';
+import '../screens/history/history_timeline.dart';
+import '../screens/history/history_top_charts.dart';
+import 'route_paths.dart';
+
 import '../bindings/bindings.dart';
 import '../utils/router/router_transition_parameter.dart';
 
@@ -159,4 +171,14 @@ final Map<String, WidgetBuilder> routes = {
   '/search': (context) => const search.SearchPage(),
   '/cover_wall': (context) => const cover_wall.CoverWallPage(),
   '/lyrics': (context) => const lyrics.LyricsPage(),
+  historyRoute: (context) => const HistoryHomePage(),
+  historyActivityRoute: (context) => const HistoryActivityPage(),
+  historyTopChartsRoute: (context) => const HistoryTopChartsPage(),
+  historyCalendarRoute: (context) => const HistoryCalendarPage(),
+  historyClockRoute: (context) => const HistoryClockPage(),
+  historyTasteRoute: (context) => const HistoryTastePage(),
+  historyHabitsRoute: (context) => const HistoryHabitsPage(),
+  historyCosmosRoute: (context) => const HistoryCosmosPage(),
+  historyTimelineRoute: (context) => const HistoryTimelinePage(),
+  historyEntityRoute: (context) => const HistoryEntityPage(),
 };

@@ -73,6 +73,8 @@ import 'widgets/dismiss_keyboard_on_tap.dart';
 import 'widgets/router/discovery_frame.dart';
 import 'widgets/router/no_effect_page_route.dart';
 import 'widgets/title_bar/window_frame.dart';
+import 'widgets/title_bar/modal_route_observer.dart';
+import 'widgets/title_bar/modal_window_drag_layer.dart';
 import 'widgets/shortcuts/router_actions_manager.dart';
 import 'widgets/ax_reveal/widgets/reveal_effect_context.dart';
 import 'widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
@@ -96,6 +98,7 @@ import 'providers/playlist.dart';
 import 'providers/scrobble.dart';
 import 'providers/broadcast.dart';
 import 'providers/full_screen.dart';
+import 'providers/history_scope.dart';
 import 'providers/router_path.dart';
 import 'providers/library_open_state.dart';
 import 'providers/library_registry.dart';
@@ -562,6 +565,24 @@ void mainLoop(
           ..attachGpu(scenes.gpu),
       ),
       ChangeNotifierProvider(create: (_) => LibraryHomeProvider()),
+      ChangeNotifierProxyProvider<
+        LibraryOpenStateProvider,
+        HistoryScopeProvider
+      >(
+        lazy: false,
+        create: (context) => HistoryScopeProvider(
+          initialLibraryRecordId: context
+              .read<LibraryOpenStateProvider>()
+              .openRecord
+              ?.recordId,
+          historyChanges: HistoryChanged.rustSignalStream.map(
+            (signal) => signal.message.recordId,
+          ),
+        ),
+        update: (_, libraryOpenState, previous) =>
+            previous!
+              ..syncLibraryRecordId(libraryOpenState.openRecord?.recordId),
+      ),
       // Eager, so the peer metadata sync statuses are tracked from startup
       // and not only once a page reads the provider.
       ChangeNotifierProvider(
@@ -670,6 +691,9 @@ class _RuneState extends State<Rune> {
   /// Hands the menus shown on the app's own navigator their routes.
   final _flyoutRoutes = FlyoutRouteObserver();
 
+  /// Tracks open dialogs so the window stays draggable above their barrier.
+  final _modalRoutes = ModalRouteObserver();
+
   // Resolve system locales separately since Flutter also calls the locale
   // callback for an explicit app locale.
   final _systemLocaleResolver = LocalizationsResolver(
@@ -690,6 +714,7 @@ class _RuneState extends State<Rune> {
   @override
   void dispose() {
     _systemLocaleResolver.dispose();
+    _modalRoutes.dispose();
     super.dispose();
   }
 
@@ -708,7 +733,7 @@ class _RuneState extends State<Rune> {
               ? '/cover_wall'
               : "/library",
           navigatorKey: rootNavigatorKey,
-          navigatorObservers: [_flyoutRoutes],
+          navigatorObservers: [_flyoutRoutes, _modalRoutes],
           onGenerateRoute: (settings) {
             final routeName = settings.name!;
 
@@ -763,7 +788,14 @@ class _RuneState extends State<Rune> {
                   shortcuts: shortcuts,
                   child: DismissKeyboardOnTap(
                     child: NavigationShortcutManager(
-                      RuneLifecycle(RevealEffectContext(child: child!)),
+                      RuneLifecycle(
+                        RevealEffectContext(
+                          child: ModalWindowDragLayer(
+                            hasOpenPopup: _modalRoutes.hasOpenPopup,
+                            child: child!,
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -792,6 +824,9 @@ class RuneLifecycleState extends State<RuneLifecycle>
     with WidgetsBindingObserver {
   late PlaybackStatusProvider status;
   late LicenseProvider license;
+  PlaybackStatusProvider? _status;
+  LicenseProvider? _license;
+  bool _globalListenersAttached = false;
   Timer? _throttleTimer;
   bool _shouldCallUpdate = false;
   late final RemoteConnectionLossHandler _remoteLoss;
@@ -1074,13 +1109,27 @@ class RuneLifecycleState extends State<RuneLifecycle>
       _updateSyncForeground();
     }
 
-    status = Provider.of<PlaybackStatusProvider>(context, listen: false);
-    license = Provider.of<LicenseProvider>(context, listen: false);
+    final nextStatus = Provider.of<PlaybackStatusProvider>(context, listen: false);
+    if (!identical(_status, nextStatus)) {
+      _status?.removeListener(_throttleUpdateTray);
+      _status = nextStatus;
+      status = nextStatus;
+      nextStatus.addListener(_throttleUpdateTray);
+    }
 
-    license.addListener(_updateLicense);
-    status.addListener(_throttleUpdateTray);
-    $router.addListener(_throttleUpdateTray);
-    appTheme.addListener(_throttleUpdateTray);
+    final nextLicense = Provider.of<LicenseProvider>(context, listen: false);
+    if (!identical(_license, nextLicense)) {
+      _license?.removeListener(_updateLicense);
+      _license = nextLicense;
+      license = nextLicense;
+      nextLicense.addListener(_updateLicense);
+    }
+
+    if (!_globalListenersAttached) {
+      _globalListenersAttached = true;
+      $router.addListener(_throttleUpdateTray);
+      appTheme.addListener(_throttleUpdateTray);
+    }
     _throttleUpdateTray();
 
     _updateLicense();
@@ -1111,10 +1160,13 @@ class RuneLifecycleState extends State<RuneLifecycle>
     _libraryState?.removeListener(_libraryChanged);
     _libraryManager?.removeListener(_updateSyncForeground);
     _remoteReconnect.dispose();
-    license.removeListener(_updateLicense);
-    status.removeListener(_throttleUpdateTray);
-    $router.removeListener(_throttleUpdateTray);
-    appTheme.removeListener(_throttleUpdateTray);
+    _license?.removeListener(_updateLicense);
+    _status?.removeListener(_throttleUpdateTray);
+    if (_globalListenersAttached) {
+      _globalListenersAttached = false;
+      $router.removeListener(_throttleUpdateTray);
+      appTheme.removeListener(_throttleUpdateTray);
+    }
     _throttleTimer?.cancel();
   }
 

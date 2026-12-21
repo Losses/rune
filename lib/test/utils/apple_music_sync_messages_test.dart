@@ -26,6 +26,8 @@ AppleMusicSyncSummary _summary({
   List<String> mismatchedPlaylists = const [],
   List<String> waitingFolders = const [],
   bool waitingMixesPlaylist = false,
+  List<String> failedItemDetails = const [],
+  int failedItemDetailsOmitted = 0,
 }) => AppleMusicSyncSummary(
   likesPushed: changed,
   unlikesPushed: changed,
@@ -41,6 +43,8 @@ AppleMusicSyncSummary _summary({
   holdingTracksPushed: changed,
   unsyncedTracks: unsyncedTracks,
   failedItems: failedItems,
+  failedItemDetails: failedItemDetails,
+  failedItemDetailsOmitted: failedItemDetailsOmitted,
   localOnlyRemovals: localOnlyRemovals,
   localOnlyReorders: localOnlyReorders,
   localOnlyRenames: localOnlyRenames,
@@ -175,33 +179,36 @@ void main() {
       );
     });
 
-    test('tells the playlists asked for whose name Apple holds other songs', () {
-      expect(
-        appleMusicSyncReport(_en, _summary(mismatchedPlaylists: ['Gym'])),
-        "Apple Music has a playlist with the same name, but Rune can't "
-        'confirm its tracks match: Gym. Rename or move it in Rune to create '
-        'a new copy.',
-      );
-      expect(
-        appleMusicSyncReport(
-          _en,
-          _summary(mismatchedPlaylists: ['Road Trip', 'Gym']),
-        ),
-        "Apple Music has playlists with the same names, but Rune can't "
-        'confirm their tracks match: Road Trip, Gym. Rename or move them in '
-        'Rune to create new copies.',
-      );
-      final zhHans = lookupAppLocalizations(
-        const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
-      );
-      expect(
-        appleMusicSyncReport(zhHans, _summary(mismatchedPlaylists: ['健身'])),
-        'Apple Music 上已有与以下播放列表同名的播放列表，但 Rune 无法确认其中的歌曲与'
-        '请求创建的完全一致，因此暂未同步：健身。Apple Music 显示出歌曲完全一致的同名'
-        '播放列表后即会同步。如不想再等，可在 Rune 中给播放列表改名或移到其他分组，'
-        'Rune 会重新创建，Apple Music 上的那张会作为单独的播放列表导入。',
-      );
-    });
+    test(
+      'tells the playlists asked for whose name Apple holds other songs',
+      () {
+        expect(
+          appleMusicSyncReport(_en, _summary(mismatchedPlaylists: ['Gym'])),
+          "Apple Music has a playlist with the same name, but Rune can't "
+          'confirm its tracks match: Gym. Rename or move it in Rune to create '
+          'a new copy.',
+        );
+        expect(
+          appleMusicSyncReport(
+            _en,
+            _summary(mismatchedPlaylists: ['Road Trip', 'Gym']),
+          ),
+          "Apple Music has playlists with the same names, but Rune can't "
+          'confirm their tracks match: Road Trip, Gym. Rename or move them in '
+          'Rune to create new copies.',
+        );
+        final zhHans = lookupAppLocalizations(
+          const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
+        );
+        expect(
+          appleMusicSyncReport(zhHans, _summary(mismatchedPlaylists: ['健身'])),
+          'Apple Music 上已有与以下播放列表同名的播放列表，但 Rune 无法确认其中的歌曲与'
+          '请求创建的完全一致，因此暂未同步：健身。Apple Music 显示出歌曲完全一致的同名'
+          '播放列表后即会同步。如不想再等，可在 Rune 中给播放列表改名或移到其他分组，'
+          'Rune 会重新创建，Apple Music 上的那张会作为单独的播放列表导入。',
+        );
+      },
+    );
 
     test('names the folders asked of Apple that it does not show yet', () {
       expect(
@@ -278,6 +285,49 @@ void main() {
         '\n'
         '您在 Rune 中从播放列表移除的 1 首歌曲仍在 Apple Music 中。',
       );
+    });
+  });
+
+  group('the technical details of an Apple Music sync', () {
+    SyncAppleMusicLibraryResponse response({
+      String? failureDetail,
+      List<String> items = const [],
+      int omitted = 0,
+    }) => SyncAppleMusicLibraryResponse(
+      failure: failureDetail == null ? null : AppleMusicSyncFailure.unavailable,
+      failureDetail: failureDetail,
+      summary: _summary(
+        failedItems: items.length + omitted,
+        failedItemDetails: items,
+        failedItemDetailsOmitted: omitted,
+      ),
+    );
+
+    test('are null when the hub tells none', () {
+      expect(appleMusicSyncDetails(response()), isNull);
+      expect(appleMusicSyncDetails(response(failureDetail: '')), isNull);
+    });
+
+    test('put the failure first, then each item, one to a line', () {
+      expect(
+        appleMusicSyncDetails(
+          response(
+            failureDetail: 'Apple Music is unavailable: status 503',
+            items: ['could not like a song: status 500', 'second item'],
+          ),
+        ),
+        'Apple Music is unavailable: status 503\n'
+        'could not like a song: status 500\n'
+        'second item',
+      );
+    });
+
+    test('count the items left out last', () {
+      expect(
+        appleMusicSyncDetails(response(items: ['an item'], omitted: 5)),
+        'an item\n… +5',
+      );
+      expect(appleMusicSyncDetails(response(omitted: 3)), '… +3');
     });
   });
 

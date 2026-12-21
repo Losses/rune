@@ -6,11 +6,16 @@ use std::ops::Range;
 use crate::front::{EPS, FPS};
 use crate::ndimage::reflect;
 use crate::np::{argmax, mean, median, round_to};
-use crate::tempo::{FEEL_FAST, MAX_BPM, MIN_BPM};
 use realfft::RealFftPlanner;
 use serde::Serialize;
 
 use super::Pulse;
+
+/// Mirrors of `Params::default().{min_bpm, max_bpm, feel_fast}`; the test
+/// `mirrors_match_params` holds them equal.
+const MIN_BPM: f64 = 50.0;
+const MAX_BPM: f64 = 220.0;
+const FEEL_FAST: f64 = 5.8;
 
 const HOP: usize = (0.5 * FPS) as usize;
 const FIRST: usize = (60.0 * FPS / MAX_BPM) as usize;
@@ -40,13 +45,13 @@ fn autocorrelation(width: usize) -> impl FnMut(&[f64]) -> ([f64; LAGS], f64) {
         data[width..].fill(0.0);
         forward
             .process_with_scratch(&mut data, &mut spectrum, &mut scratch)
-            .unwrap();
+            .unwrap_or_default();
         for bin in &mut spectrum {
             *bin = bin.norm_sqr().into();
         }
         inverse
             .process_with_scratch(&mut spectrum, &mut data, &mut scratch)
-            .unwrap();
+            .unwrap_or_default();
 
         // The inverse transform is unscaled. Only the first half is nonnegative lags.
         let energy = data[0] / n as f64;
@@ -453,4 +458,18 @@ fn short_changes_of_pulse_survive_tempo_smoothing() {
         regions,
         [("steady", 120.0), ("unpulsed", 0.0), ("steady", 120.0)]
     );
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+    use crate::params::Params;
+
+    #[test]
+    fn mirrors_match_params() {
+        let p = Params::default();
+        assert_eq!(MIN_BPM, p.min_bpm);
+        assert_eq!(MAX_BPM, p.max_bpm);
+        assert_eq!(FEEL_FAST, p.feel_fast);
+    }
 }

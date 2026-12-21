@@ -125,7 +125,11 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
       ).widthIn(context);
     }
 
-    _scrollController.scrollTo(scrollPosition);
+    // A jump may have just loaded more groups. Wait until the list has
+    // laid them out so the glide doesn't stop at the old end of the list.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scrollController.scrollTo(scrollPosition);
+    });
   }
 
   Future<void> _fetchData({bool retry = false}) async {

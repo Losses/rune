@@ -263,11 +263,20 @@ macro_rules! collection_query {
             async fn get_by_ids(main_db: &MainDbConnection, ids: &[i32]) -> Result<Vec<Self>> {
                 use anyhow::Context;
 
-                <$item_entity::Entity>::find()
-                    .filter(<$item_entity::Column>::Id.is_in(ids.to_vec()))
-                    .all(main_db)
-                    .await
-                    .with_context(|| "Failed to get collection item by ids")
+                let mut unique_ids = ids.to_vec();
+                unique_ids.sort_unstable();
+                unique_ids.dedup();
+
+                let mut items = Vec::with_capacity(unique_ids.len());
+                for chunk in unique_ids.chunks(500) {
+                    let mut rows = <$item_entity::Entity>::find()
+                        .filter(<$item_entity::Column>::Id.is_in(chunk.iter().copied()))
+                        .all(main_db)
+                        .await
+                        .with_context(|| "Failed to get collection item by ids")?;
+                    items.append(&mut rows);
+                }
+                Ok(items)
             }
 
             async fn list(

@@ -170,7 +170,12 @@ class _SpeechBox extends StatelessWidget {
     return CustomPaint(
       painter: _BubblePainter(tailX: tailX),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12 + kAssistantTailLength),
+        padding: const EdgeInsets.fromLTRB(
+          14,
+          12,
+          14,
+          12 + kAssistantTailLength,
+        ),
         child: child,
       ),
     );
@@ -180,21 +185,33 @@ class _SpeechBox extends StatelessWidget {
 class _BubblePainter extends CustomPainter {
   final double tailX;
 
+  static final Paint _fillPaint = Paint()..color = _paper;
+  static final Paint _strokePaint = Paint()
+    ..color = _ink
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.6
+    ..strokeJoin = StrokeJoin.round;
+
+  static Size? _cachedSize;
+  static double? _cachedTailX;
+  static Path? _cachedPath;
+
   _BubblePainter({required this.tailX});
 
   @override
   void paint(Canvas canvas, Size size) {
-    final boxHeight = size.height - kAssistantTailLength;
-    final path = _bubblePath(size.width, boxHeight, tailX);
-    canvas.drawPath(path, Paint()..color = _paper);
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = _ink
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6
-        ..strokeJoin = StrokeJoin.round,
-    );
+    if (_cachedPath == null || _cachedSize != size || _cachedTailX != tailX) {
+      _cachedSize = size;
+      _cachedTailX = tailX;
+      _cachedPath = _bubblePath(
+        size.width,
+        size.height - kAssistantTailLength,
+        tailX,
+      );
+    }
+    final path = _cachedPath!;
+    canvas.drawPath(path, _fillPaint);
+    canvas.drawPath(path, _strokePaint);
   }
 
   @override
@@ -222,7 +239,10 @@ Path _bubblePath(double width, double height, double tailX) {
     ..lineTo(tailX, height + kAssistantTailLength)
     ..lineTo(mouthLeft, height)
     ..lineTo(radius, height)
-    ..arcToPoint(Offset(0, height - radius), radius: const Radius.circular(radius))
+    ..arcToPoint(
+      Offset(0, height - radius),
+      radius: const Radius.circular(radius),
+    )
     ..close();
 }
 
@@ -250,11 +270,7 @@ class _Options extends StatelessWidget {
   final List<AssistantOption> options;
   final VoidCallback? onDismiss;
 
-  const _Options({
-    required this.prompt,
-    required this.options,
-    this.onDismiss,
-  });
+  const _Options({required this.prompt, required this.options, this.onDismiss});
 
   @override
   Widget build(BuildContext context) {
@@ -466,7 +482,11 @@ class _CrystalBallMarkerState extends State<_CrystalBallMarker> {
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(3),
                           gradient: RadialGradient(
-                            colors: [catchCore, catchEdge, const Color(0x0033CCCC)],
+                            colors: [
+                              catchCore,
+                              catchEdge,
+                              const Color(0x0033CCCC),
+                            ],
                             stops: const [0.0, 0.5, 1.0],
                           ),
                         ),
@@ -511,9 +531,7 @@ class _SquareMarker extends StatelessWidget {
         border: Border.all(color: _ink, width: 1.2),
         borderRadius: BorderRadius.circular(2),
       ),
-      child: checked
-          ? const Icon(Symbols.check, size: 11, color: _ink)
-          : null,
+      child: checked ? const Icon(Symbols.check, size: 11, color: _ink) : null,
     );
   }
 }
@@ -607,10 +625,20 @@ class _Cover extends StatelessWidget {
     if (path == null || path.isEmpty) {
       return const ColoredBox(color: Color(0xFFE4DFD2));
     }
-    return Image.file(
-      File(path),
-      fit: BoxFit.cover,
-      errorBuilder: (_, _, _) => const ColoredBox(color: Color(0xFFE4DFD2)),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final dpr = MediaQuery.devicePixelRatioOf(context);
+        final logicalHeight = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : 108.0;
+        final cacheHeight = (logicalHeight * dpr).round().clamp(1, 2048);
+        return Image.file(
+          File(path),
+          fit: BoxFit.cover,
+          cacheHeight: cacheHeight,
+          errorBuilder: (_, _, _) => const ColoredBox(color: Color(0xFFE4DFD2)),
+        );
+      },
     );
   }
 }

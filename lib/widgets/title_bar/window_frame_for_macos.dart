@@ -13,6 +13,7 @@ import '../router/rune_stack.dart';
 import '../visualizer/lab/lab_mode_builder.dart';
 
 import 'drag_move_window_area.dart';
+import 'title_bar_metrics.dart';
 
 class WindowFrameForMacOS extends StatefulWidget {
   final Widget child;
@@ -110,7 +111,7 @@ class _WindowFrameForMacOSState extends State<WindowFrameForMacOS> {
             final titleRow = Column(
               children: [
                 SizedBox(
-                  height: 40,
+                  height: macOSTitleBarHeight,
                   child: Row(
                     children: [
                       SizedBox(
@@ -122,7 +123,7 @@ class _WindowFrameForMacOSState extends State<WindowFrameForMacOS> {
                   ),
                 ),
                 SizedBox(
-                  height: 40,
+                  height: macOSTitleBarHeight,
                   child: Row(
                     children: [
                       Expanded(

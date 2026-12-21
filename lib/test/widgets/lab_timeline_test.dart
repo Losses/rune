@@ -324,6 +324,32 @@ void main() {
       expect(LabRowSelection.fromJson(null).planOn('shot'), isTrue);
     });
 
+    test('a pointer or a view that is not finite has no label', () {
+      final data = _song();
+      final layout = LabRowsLayout.build(
+        data.columns,
+        LabRowSelection.all(data.columns),
+      );
+      final g = LabGeometry(
+        width: 1000,
+        height: 600,
+        view: LabView.whole(_length),
+        scrollY: 0,
+        length: _length,
+      );
+      for (final (x, y) in [
+        (double.nan, 100.0),
+        (300.0, double.nan),
+        (double.infinity, 100.0),
+      ]) {
+        expect(
+          labTipAt(data: data, layout: layout, geometry: g, x: x, y: y),
+          isNull,
+          reason: '$x, $y',
+        );
+      }
+    });
+
     test('rows of unavailable strips are left out', () {
       final data = _song();
       final layout = LabRowsLayout.build(
@@ -503,6 +529,49 @@ void main() {
           (method, args) => method != #drawRect || args.first != bar,
         ),
       );
+    });
+
+    group('kick rolls on the sections row', () {
+      LabTimelineData withRolls(List<LabKickRollSpan> rolls) => LabTimelineData(
+        length: _length,
+        columns: _song().columns.where((c) => c.id == 'sections').toList(),
+        sections: _song().sections,
+        kickRolls: rolls,
+      );
+
+      LabGeometry geometry() => LabGeometry(
+        width: 1000,
+        height: 600,
+        view: LabView.whole(_length),
+        scrollY: 0,
+        length: _length,
+      );
+
+      test('the tip over a roll reads that roll; elsewhere in the section, '
+          'the section\'s', () {
+        final data = withRolls(const [
+          LabKickRollSpan(start: 30, end: 40, k: 8, measuredBpm: 1234),
+        ]);
+        final layout = LabRowsLayout.build(
+          data.columns,
+          LabRowSelection.all(data.columns),
+        );
+        final g = geometry();
+        final row = layout.rows.firstWhere(
+          (r) => r.type == LabRowType.sections,
+        );
+        LabTip? tipAt(double time) => labTipAt(
+          data: data,
+          layout: layout,
+          geometry: g,
+          x: g.xOf(time),
+          y: LabGeometry.ruler + row.y + row.height / 2,
+        );
+        final lines = tipAt(35)!.lines;
+        expect(lines.first.bold, isTrue);
+        expect(lines.firstWhere((l) => l.key == 'Roll').text, '×8 · 1234/min');
+        expect(tipAt(50)!.lines.where((l) => l.key == 'Roll'), isEmpty);
+      });
     });
 
     test('the rows draw no scroll bar of their own', () {

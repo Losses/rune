@@ -480,6 +480,8 @@ impl Candidate {
     }
 }
 
+const RECONCILE_BATCH_SIZE: u64 = 32;
+
 /// Finish each changed directory from its complete set of committed evidence.
 pub(super) async fn reconcile(
     db: &DatabaseConnection,
@@ -493,22 +495,38 @@ pub(super) async fn reconcile(
         // Lock before reading evidence so a newer scan cannot race the reassignment.
         let tx = db.begin().await?;
         store.lock(&tx).await?;
-        let Some(directory) = tx
-            .query_one(
+        let directories = tx
+            .query_all(
                 Query::select()
                     .column(orm_dirty_directories::Column::DirectoryScope)
                     .from(orm_dirty_directories::Entity)
                     .order_by(orm_dirty_directories::Column::DirectoryScope, Order::Asc)
-                    .limit(1),
+                    .limit(RECONCILE_BATCH_SIZE),
             )
-            .await?
-        else {
+            .await?;
+        if directories.is_empty() {
             tx.rollback().await?;
             return Ok(());
-        };
-        let directory: String = directory.try_get("", "directory_scope")?;
-        refresh_scope(&tx, &directory).await?;
-        tx.commit().await?;
+        }
+        let mut processed = 0usize;
+        let mut cancelled = false;
+        for row in directories {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                cancelled = true;
+                break;
+            }
+            let directory: String = row.try_get("", "directory_scope")?;
+            refresh_scope(&tx, &directory).await?;
+            processed += 1;
+        }
+        if processed > 0 {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        if cancelled {
+            return Ok(());
+        }
     }
 }
 

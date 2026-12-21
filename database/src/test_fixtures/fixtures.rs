@@ -143,7 +143,8 @@ pub async fn initialized_memory(actor: Uuid) -> Result<DatabaseConnection> {
 
 /// Writes a FLAC file `seconds` long with the Vorbis comments `tags`, given as `(key, value)`.
 /// It holds no audio frames: its length is the one its stream information gives, which the
-/// scanner reads as it reads any FLAC file's.
+/// scanner reads as it reads any FLAC file's. A padding block keeps it longer than the 128 bytes
+/// TagLib seeks back from the end to look for an ID3v1 tag, which fails on shorter files.
 pub fn write_tagged_flac(path: &Path, seconds: u32, tags: &[(&str, &str)]) -> Result<()> {
     const SAMPLE_RATE: u64 = 44_100;
     fn block(output: &mut Vec<u8>, kind: u8, last: bool, body: &[u8]) -> Result<()> {
@@ -180,7 +181,8 @@ pub fn write_tagged_flac(path: &Path, seconds: u32, tags: &[(&str, &str)]) -> Re
 
     let mut file = b"fLaC".to_vec();
     block(&mut file, 0, false, &info)?;
-    block(&mut file, 4, true, &comments)?;
+    block(&mut file, 4, false, &comments)?;
+    block(&mut file, 1, true, &[0; 128])?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

@@ -3,9 +3,13 @@
 //! it draws thumbnails into the shared cache on request.
 
 use std::collections::HashSet;
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use zbus::blocking::fdo::DBusProxy;
 use zbus::blocking::{Connection, Proxy};
+use zbus::export::futures_core::Stream;
 use zbus::names::OwnedBusName;
 
 const NAME: &str = "org.freedesktop.thumbnails.Thumbnailer1";
@@ -64,14 +68,102 @@ impl ThumbnailService {
             .map(|flavor| (*flavor).to_owned())
     }
 
-    /// Ask for a thumbnail of `uri` in the `flavor` cache folder. The service
-    /// writes it there when done.
-    pub(super) fn queue(&self, uri: &str, mime: &str, flavor: &str) -> bool {
-        self.proxy
-            .call::<_, _, u32>(
-                "Queue",
-                &(vec![uri], vec![mime], flavor, "foreground", 0u32),
-            )
-            .is_ok()
+    /// Ask the service to render `uri` in the `flavor` cache folder and wait
+    /// for its D-Bus completion signal (`Ready`, `Error`, or `Finished`) up to
+    /// `deadline`.
+    ///
+    /// Returns `Some(true)` when `Ready` was emitted for `uri`, `Some(false)`
+    /// when `Error` or `Finished` ended the job without `Ready`, and `None`
+    /// on timeout or D-Bus errors.
+    pub(super) fn render(
+        &self,
+        uri: &str,
+        mime: &str,
+        flavor: &str,
+        deadline: Duration,
+    ) -> Option<bool> {
+        let end = Instant::now() + deadline;
+        let future = async {
+            // Subscribe before calling `Queue` so fast completions cannot be missed.
+            let mut signals = self.proxy.inner().receive_all_signals().await.ok()?;
+            let job: u32 = self
+                .proxy
+                .inner()
+                .call(
+                    "Queue",
+                    &(vec![uri], vec![mime], flavor, "foreground", 0u32),
+                )
+                .await
+                .ok()?;
+
+            loop {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let next = tokio::time::timeout(
+                    remaining,
+                    poll_fn(|cx| Pin::new(&mut signals).poll_next(cx)),
+                )
+                .await
+                .ok()?;
+                let msg = next?;
+                let Some(member) = msg.member() else {
+                    continue;
+                };
+                match member.as_str() {
+                    "Ready" => {
+                        if let Ok((handle, uris)) = msg.body::<(u32, Vec<String>)>()
+                            && handle == job
+                            && uris.iter().any(|ready_uri| ready_uri == uri)
+                        {
+                            return Some(true);
+                        }
+                    }
+                    "Error" => {
+                        if let Ok((handle, _uris, _code, _message)) =
+                            msg.body::<(u32, Vec<String>, i32, String)>()
+                            && handle == job
+                        {
+                            return Some(false);
+                        }
+                    }
+                    "Finished" => {
+                        if let Ok(handle) = msg.body::<u32>()
+                            && handle == job
+                        {
+                            return Some(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(future))
+            } else {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(move || {
+                            let runtime = tokio::runtime::Builder::new_current_thread()
+                                .enable_time()
+                                .build()
+                                .ok()?;
+                            runtime.block_on(future)
+                        })
+                        .join()
+                        .ok()
+                        .flatten()
+                })
+            }
+        } else {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .ok()?;
+            runtime.block_on(future)
+        }
     }
 }

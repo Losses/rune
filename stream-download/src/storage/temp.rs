@@ -5,13 +5,13 @@
 use std::ffi::OsString;
 use std::fmt::Debug;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use educe::Educe;
 pub use tempfile;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 use super::StorageProvider;
 use crate::WrapIoResult;
@@ -102,7 +102,7 @@ impl TempStorageProvider {
 
 impl StorageProvider for TempStorageProvider {
     type Reader = TempStorageReader;
-    type Writer = File;
+    type Writer = TempStorageWriter;
 
     fn into_reader_writer(
         self,
@@ -123,13 +123,19 @@ impl StorageProvider for TempStorageProvider {
         }
         .wrap_err("error creating temp file")?;
 
-        let handle = tempfile.reopen().wrap_err("error reopening temp file")?;
+        let writer_file = tempfile.reopen().wrap_err("error reopening temp file")?;
+        let (reader_file, temp_path) = tempfile.into_parts();
+        let temp_path = Arc::new(temp_path);
         let reader = TempStorageReader {
-            reader: BufReader::new(tempfile),
+            reader: BufReader::with_capacity(64 * 1024, reader_file),
+            position: 0,
+            _temp_path: temp_path.clone(),
         };
-        let writer = handle
-            .try_clone()
-            .wrap_err("error cloning temporary file")?;
+        let writer = TempStorageWriter {
+            writer: BufWriter::with_capacity(64 * 1024, writer_file),
+            position: 0,
+            _temp_path: temp_path,
+        };
         Ok((reader, writer))
     }
 }
@@ -137,17 +143,143 @@ impl StorageProvider for TempStorageProvider {
 /// Reader created by a [`TempStorageProvider`]. Reads from a temporary file.
 #[derive(Debug)]
 pub struct TempStorageReader {
-    reader: BufReader<NamedTempFile>,
+    reader: BufReader<File>,
+    position: u64,
+    _temp_path: Arc<TempPath>,
+}
+
+/// Writer created by a [`TempStorageProvider`]. Writes to a temporary file.
+#[derive(Debug)]
+pub struct TempStorageWriter {
+    writer: BufWriter<File>,
+    position: u64,
+    _temp_path: Arc<TempPath>,
+}
+
+impl Write for TempStorageWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.writer.write(buf)?;
+        self.position += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl Seek for TempStorageWriter {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        if position == io::SeekFrom::Current(0) {
+            return Ok(self.position);
+        }
+        let new_pos = self.writer.seek(position)?;
+        self.position = new_pos;
+        Ok(new_pos)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.position)
+    }
 }
 
 impl Read for TempStorageReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(buf)
+        let bytes_read = self.reader.read(buf)?;
+        self.position += bytes_read as u64;
+        Ok(bytes_read)
     }
 }
 
 impl Seek for TempStorageReader {
     fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
-        self.reader.seek(position)
+        if position == io::SeekFrom::Current(0) {
+            return Ok(self.position);
+        }
+        let new_pos = self.reader.seek(position)?;
+        self.position = new_pos;
+        Ok(new_pos)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    use super::TempStorageProvider;
+    use crate::storage::StorageProvider;
+
+    #[test]
+    #[expect(clippy::seek_from_current)]
+    fn temp_storage_reader_tracks_stream_position_across_reads_and_seeks() {
+        let (mut reader, mut writer) = TempStorageProvider::new()
+            .into_reader_writer(None)
+            .expect("create temp storage");
+        let payload: Vec<u8> = (0u8..=199).collect();
+        writer.write_all(&payload).expect("write payload");
+        writer.flush().expect("flush payload");
+
+        assert_eq!(reader.stream_position().expect("initial position"), 0);
+
+        let mut buf = [0u8; 32];
+        reader.read_exact(&mut buf).expect("read first chunk");
+        assert_eq!(&buf, &payload[0..32]);
+        assert_eq!(reader.stream_position().expect("after read"), 32);
+
+        assert_eq!(reader.seek(SeekFrom::Start(100)).expect("seek start"), 100);
+        assert_eq!(reader.stream_position().expect("after seek start"), 100);
+        reader.read_exact(&mut buf[..10]).expect("read at 100");
+        assert_eq!(&buf[..10], &payload[100..110]);
+        assert_eq!(reader.stream_position().expect("after read at 100"), 110);
+
+        assert_eq!(
+            reader.seek(SeekFrom::Current(-20)).expect("seek current"),
+            90
+        );
+        assert_eq!(reader.stream_position().expect("after seek current"), 90);
+        assert_eq!(
+            reader.seek(SeekFrom::Current(0)).expect("seek current 0"),
+            90
+        );
+        reader.read_exact(&mut buf[..10]).expect("read at 90");
+        assert_eq!(&buf[..10], &payload[90..100]);
+        assert_eq!(reader.stream_position().expect("after read at 90"), 100);
+
+        assert_eq!(reader.seek(SeekFrom::End(-15)).expect("seek end"), 185);
+        assert_eq!(reader.stream_position().expect("after seek end"), 185);
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).expect("read tail");
+        assert_eq!(tail, payload[185..]);
+        assert_eq!(reader.stream_position().expect("after eof"), 200);
+    }
+
+    #[test]
+    #[expect(clippy::seek_from_current)]
+    fn temp_storage_writer_tracks_position_across_buffered_writes_and_seeks() {
+        let (mut reader, mut writer) = TempStorageProvider::new()
+            .into_reader_writer(None)
+            .expect("create temp storage");
+
+        assert_eq!(writer.stream_position().expect("initial position"), 0);
+        writer.write_all(b"abcdef").expect("write initial");
+        assert_eq!(writer.stream_position().expect("after write"), 6);
+        assert_eq!(
+            writer.seek(SeekFrom::Current(0)).expect("seek current 0"),
+            6
+        );
+
+        assert_eq!(writer.seek(SeekFrom::Start(2)).expect("seek start 2"), 2);
+        assert_eq!(writer.stream_position().expect("after seek start"), 2);
+        writer.write_all(b"XY").expect("overwrite");
+        assert_eq!(writer.stream_position().expect("after overwrite"), 4);
+        writer.flush().expect("flush");
+
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).expect("read back");
+        assert_eq!(&out, b"abXYef");
     }
 }

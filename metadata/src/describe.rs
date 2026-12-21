@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     fmt,
-    io::{BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -13,7 +13,13 @@ use media_compute::checksum::MediaCrc;
 
 fn to_unix_path_string(path_buf: PathBuf) -> Option<String> {
     let path = path_buf.as_path();
-    path.to_str().map(|path_str| path_str.replace("\\", "/"))
+    path.to_str().map(|path_str| {
+        if cfg!(windows) || path_str.contains('\\') {
+            path_str.replace('\\', "/")
+        } else {
+            path_str.to_owned()
+        }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -44,9 +50,8 @@ impl FileDescription {
         fsio: &FsIo,
         mut on_chunk: impl FnMut(&[u8]),
     ) -> Result<u64> {
-        let file = fsio.open(&self.raw_node.path, OpenMode::Read)?;
-        let mut reader = BufReader::new(file);
-        let mut buffer = vec![0; CHUNK_SIZE];
+        let mut reader = fsio.open(&self.raw_node.path, OpenMode::Read)?;
+        let mut buffer = [0u8; READ_BUFFER_SIZE];
         let mut crc = MediaCrc::new();
         let mut total_bytes: u64 = 0;
 
@@ -72,9 +77,8 @@ impl FileDescription {
         };
 
         if self.file_hash.is_none() {
-            let file = fsio.open(&full_path, OpenMode::Read)?;
-            let mut reader = BufReader::new(file);
-            let mut buffer = vec![0; CHUNK_SIZE];
+            let mut reader = fsio.open(&full_path, OpenMode::Read)?;
+            let mut buffer = [0u8; READ_BUFFER_SIZE];
             let mut crc = MediaCrc::new();
 
             loop {
@@ -121,7 +125,7 @@ pub fn get_codec_information_from_node(fsio: &FsIo, fs_node: &FsNode) -> Result<
     ))
 }
 
-const CHUNK_SIZE: usize = 1024 * 400;
+const READ_BUFFER_SIZE: usize = 64 * 1024;
 
 pub fn describe_file(
     fsio: &FsIo,
@@ -205,7 +209,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("sample.flac");
-        let payload: Vec<u8> = (0..(CHUNK_SIZE + 12_345))
+        let payload: Vec<u8> = (0..(READ_BUFFER_SIZE * 3 + 12_345))
             .map(|i| ((i.wrapping_mul(31)) ^ (i >> 3)) as u8)
             .collect();
         fs::write(&path, &payload).expect("write sample");
@@ -233,5 +237,18 @@ mod tests {
         assert_eq!(total as usize, payload.len());
         assert_eq!(single_pass.file_hash.as_deref(), Some(legacy_crc.as_str()));
         assert_eq!(streamed, payload);
+    }
+
+    #[test]
+    fn to_unix_path_string_normalizes_backslashes_only_when_present() {
+        assert_eq!(
+            to_unix_path_string(PathBuf::from("Artist/Album/Track.flac")).as_deref(),
+            Some("Artist/Album/Track.flac")
+        );
+        assert_eq!(
+            to_unix_path_string(PathBuf::from(r"Artist\Album\Track.flac")).as_deref(),
+            Some("Artist/Album/Track.flac")
+        );
+        assert_eq!(to_unix_path_string(PathBuf::from("")).as_deref(), Some(""));
     }
 }

@@ -281,55 +281,73 @@ class _LyricsPageState extends State<LyricsPage>
       builder: (context, snapshot) {
         if (_lyric == null || snapshot.data == null) return Container();
 
-        return Selector<PlaybackStatusProvider, (int, int)>(
-          selector: _selectProgress,
-          builder: (context, x, child) {
-            final List<int> activeLines = [];
+        Widget buildDisplay(
+          BuildContext context, {
+          required bool isBandOrDock,
+        }) {
+          return Selector<PlaybackStatusProvider, (int, int)>(
+            selector: _selectProgress,
+            builder: (context, x, child) {
+              final List<int> activeLines = [];
 
-            final currentTimeMilliseconds = x.$1;
-            final trackDuration = x.$2;
+              final currentTimeMilliseconds = x.$1;
+              final trackDuration = x.$2;
 
-            final normalizedLyrics =
-                _getNormalizedLyrics(trackDuration);
+              final normalizedLyrics = _getNormalizedLyrics(trackDuration);
 
-            for (final (index, line) in normalizedLyrics.indexed) {
-              final isActive = currentTimeMilliseconds >= line.startTime &&
-                  (currentTimeMilliseconds < line.endTime ||
-                      // A zero-length line is active at its exact start.
-                      (line.startTime == line.endTime &&
-                          currentTimeMilliseconds == line.startTime));
-              if (isActive) activeLines.add(index);
+              for (final (index, line) in normalizedLyrics.indexed) {
+                final isActive =
+                    currentTimeMilliseconds >= line.startTime &&
+                    (currentTimeMilliseconds < line.endTime ||
+                        // A zero-length line is active at its exact start.
+                        (line.startTime == line.endTime &&
+                            currentTimeMilliseconds == line.startTime));
+                if (isActive) activeLines.add(index);
+              }
+
+              return LyricsLayoutDisplay(
+                item: _cachedPlayingItem,
+                lyrics: normalizedLyrics,
+                currentTimeMilliseconds: currentTimeMilliseconds,
+                activeLines: activeLines,
+                interpolatedTime: _interpolatedTime,
+                rotateForMini: isBandOrDock,
+              );
+            },
+          );
+        }
+
+        return DeviceTypeBuilder(
+          deviceType: const [
+            DeviceType.band,
+            DeviceType.dock,
+            DeviceType.zune,
+            DeviceType.tv,
+          ],
+          builder: (context, activeBreakpoint) {
+            if (activeBreakpoint == DeviceType.dock ||
+                activeBreakpoint == DeviceType.band) {
+              return PageContentFrame(
+                child: BandScreenLyricsView(
+                  item: _cachedPlayingItem,
+                  lyrics: _rawLyrics,
+                  currentTimeMilliseconds: 0,
+                  activeLines: const [],
+                  interpolatedTime: _interpolatedTime,
+                  displayBuilder: (context) =>
+                      buildDisplay(context, isBandOrDock: true),
+                ),
+              );
             }
 
-            return DeviceTypeBuilder(
-              deviceType: const [
-                DeviceType.band,
-                DeviceType.dock,
-                DeviceType.zune,
-                DeviceType.tv
-              ],
-              builder: (context, activeBreakpoint) {
-                if (activeBreakpoint == DeviceType.dock ||
-                    activeBreakpoint == DeviceType.band) {
-                  return PageContentFrame(
-                    child: BandScreenLyricsView(
-                      item: _cachedPlayingItem,
-                      lyrics: normalizedLyrics,
-                      currentTimeMilliseconds: currentTimeMilliseconds,
-                      activeLines: activeLines,
-                      interpolatedTime: _interpolatedTime,
-                    ),
-                  );
-                }
-
-                return LyricsLayout(
-                  item: _cachedPlayingItem,
-                  lyrics: normalizedLyrics,
-                  currentTimeMilliseconds: currentTimeMilliseconds,
-                  activeLines: activeLines,
-                  interpolatedTime: _interpolatedTime,
-                );
-              },
+            return LyricsLayout(
+              item: _cachedPlayingItem,
+              lyrics: _rawLyrics,
+              currentTimeMilliseconds: 0,
+              activeLines: const [],
+              interpolatedTime: _interpolatedTime,
+              displayBuilder: (context) =>
+                  buildDisplay(context, isBandOrDock: false),
             );
           },
         );

@@ -215,12 +215,16 @@ impl Signal for SetDeviceGrantsRequest {
                 .is_some_and(|user| user.status == UserStatus::Approved),
             ExpectedRequestError::invalid_input("Device is not approved")
         );
-        let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
+        let registry = node.library_pool.registry().await?;
         let grants = match &request.grants {
             DeviceGrantsChange::Preset(preset) => preset.grants(),
             DeviceGrantsChange::Set(value) => value.clone().into_grants(&registry)?,
         };
-        node.access_policy.set(&request.fingerprint, grants)?;
+        let policy = Arc::clone(&node.access_policy);
+        let fingerprint = request.fingerprint.clone();
+        tokio::task::spawn_blocking(move || policy.set(&fingerprint, grants))
+            .await
+            .context("device grants update task failed")??;
         Ok(Some(SetDeviceGrantsResponse { call_id: None }))
     }
 }

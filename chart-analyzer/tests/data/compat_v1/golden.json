@@ -1,0 +1,370 @@
+{
+  "clips": [
+    {
+      "bpm": 119.97,
+      "bpm_confidence": 1.0,
+      "coarse_cols": 2049,
+      "coarse_fnv": "74d9938a23e354ad",
+      "coarse_rows": 301,
+      "feel_hz": 5.79,
+      "fields": {
+        "band_high": [
+          9024,
+          1504
+        ],
+        "band_low": [
+          6016,
+          1504
+        ],
+        "band_mid": [
+          7520,
+          1504
+        ],
+        "cent": [
+          19557,
+          301
+        ],
+        "chroma": [
+          12032,
+          3612
+        ],
+        "coarse_row_sumsq": [
+          28882,
+          301
+        ],
+        "energy_h": [
+          21362,
+          1504
+        ],
+        "energy_p": [
+          19858,
+          1504
+        ],
+        "flux": [
+          10528,
+          1504
+        ],
+        "loud": [
+          19256,
+          301
+        ],
+        "onset_strength": [
+          27378,
+          1504
+        ],
+        "raw_harmonic": [
+          4512,
+          1504
+        ],
+        "raw_high": [
+          3008,
+          1504
+        ],
+        "raw_low": [
+          0,
+          1504
+        ],
+        "raw_mid": [
+          1504,
+          1504
+        ],
+        "share_high": [
+          25874,
+          1504
+        ],
+        "share_low": [
+          22866,
+          1504
+        ],
+        "share_mid": [
+          24370,
+          1504
+        ],
+        "timbre": [
+          15644,
+          3612
+        ]
+      },
+      "front_samples": 330750,
+      "name": "a_drums_harmony_120",
+      "nc": 301,
+      "nf": 1504,
+      "samples": 330750
+    },
+    {
+      "bpm": 119.97,
+      "bpm_confidence": 1.0,
+      "coarse_cols": 2049,
+      "coarse_fnv": "1908009640e00d36",
+      "coarse_rows": 401,
+      "feel_hz": 4.22,
+      "fields": {
+        "band_high": [
+          41213,
+          2005
+        ],
+        "band_low": [
+          37203,
+          2005
+        ],
+        "band_mid": [
+          39208,
+          2005
+        ],
+        "cent": [
+          55248,
+          401
+        ],
+        "chroma": [
+          45223,
+          4812
+        ],
+        "coarse_row_sumsq": [
+          67679,
+          401
+        ],
+        "energy_h": [
+          57654,
+          2005
+        ],
+        "energy_p": [
+          55649,
+          2005
+        ],
+        "flux": [
+          43218,
+          2005
+        ],
+        "loud": [
+          54847,
+          401
+        ],
+        "onset_strength": [
+          65674,
+          2005
+        ],
+        "raw_harmonic": [
+          35198,
+          2005
+        ],
+        "raw_high": [
+          33193,
+          2005
+        ],
+        "raw_low": [
+          29183,
+          2005
+        ],
+        "raw_mid": [
+          31188,
+          2005
+        ],
+        "share_high": [
+          63669,
+          2005
+        ],
+        "share_low": [
+          59659,
+          2005
+        ],
+        "share_mid": [
+          61664,
+          2005
+        ],
+        "timbre": [
+          50035,
+          4812
+        ]
+      },
+      "front_samples": 441000,
+      "name": "b_soft_piano_60_slow_grid",
+      "nc": 401,
+      "nf": 2005,
+      "samples": 441000
+    },
+    {
+      "bpm": 0.0,
+      "bpm_confidence": 0.0,
+      "coarse_cols": 2049,
+      "coarse_fnv": "6f809575c57719ef",
+      "coarse_rows": 160,
+      "feel_hz": 0.0,
+      "fields": {
+        "band_high": [
+          72880,
+          800
+        ],
+        "band_low": [
+          71280,
+          800
+        ],
+        "band_mid": [
+          72080,
+          800
+        ],
+        "cent": [
+          78480,
+          160
+        ],
+        "chroma": [
+          74480,
+          1920
+        ],
+        "coarse_row_sumsq": [
+          83440,
+          160
+        ],
+        "energy_h": [
+          79440,
+          800
+        ],
+        "energy_p": [
+          78640,
+          800
+        ],
+        "flux": [
+          73680,
+          800
+        ],
+        "loud": [
+          78320,
+          160
+        ],
+        "onset_strength": [
+          82640,
+          800
+        ],
+        "raw_harmonic": [
+          70480,
+          800
+        ],
+        "raw_high": [
+          69680,
+          800
+        ],
+        "raw_low": [
+          68080,
+          800
+        ],
+        "raw_mid": [
+          68880,
+          800
+        ],
+        "share_high": [
+          81840,
+          800
+        ],
+        "share_low": [
+          80240,
+          800
+        ],
+        "share_mid": [
+          81040,
+          800
+        ],
+        "timbre": [
+          76400,
+          1920
+        ]
+      },
+      "front_samples": 175999,
+      "name": "c_800_frames",
+      "nc": 160,
+      "nf": 800,
+      "samples": 175999
+    },
+    {
+      "bpm": 119.93,
+      "bpm_confidence": 1.0,
+      "coarse_cols": 2049,
+      "coarse_fnv": "ba3b518ccb903898",
+      "coarse_rows": 160,
+      "feel_hz": 5.82,
+      "fields": {
+        "band_high": [
+          88406,
+          801
+        ],
+        "band_low": [
+          86804,
+          801
+        ],
+        "band_mid": [
+          87605,
+          801
+        ],
+        "cent": [
+          94008,
+          160
+        ],
+        "chroma": [
+          90008,
+          1920
+        ],
+        "coarse_row_sumsq": [
+          98974,
+          160
+        ],
+        "energy_h": [
+          94969,
+          801
+        ],
+        "energy_p": [
+          94168,
+          801
+        ],
+        "flux": [
+          89207,
+          801
+        ],
+        "loud": [
+          93848,
+          160
+        ],
+        "onset_strength": [
+          98173,
+          801
+        ],
+        "raw_harmonic": [
+          86003,
+          801
+        ],
+        "raw_high": [
+          85202,
+          801
+        ],
+        "raw_low": [
+          83600,
+          801
+        ],
+        "raw_mid": [
+          84401,
+          801
+        ],
+        "share_high": [
+          97372,
+          801
+        ],
+        "share_low": [
+          95770,
+          801
+        ],
+        "share_mid": [
+          96571,
+          801
+        ],
+        "timbre": [
+          91928,
+          1920
+        ]
+      },
+      "front_samples": 176000,
+      "name": "c_801_frames",
+      "nc": 160,
+      "nf": 801,
+      "samples": 176000
+    }
+  ],
+  "source": "origin/master 2527a29d3",
+  "tempo_window": 801
+}

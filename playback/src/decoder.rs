@@ -1,5 +1,6 @@
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -140,10 +141,19 @@ fn detect_ogg_layout_reader<R: Read + Seek>(reader: &mut R) -> bool {
     result
 }
 
+enum MediaSourceInner<R> {
+    Shared(Arc<Mutex<R>>),
+    Owned(R),
+    Transitioning,
+}
+
 struct SharedSourceMedia<R> {
-    inner: Arc<Mutex<R>>,
+    inner: MediaSourceInner<R>,
     io_error: Arc<Mutex<Option<ErrorKind>>>,
     len: Option<u64>,
+    /// Signaled once probing succeeds and no external `Arc<Mutex<R>>` clone remains, allowing
+    /// `SharedSourceMedia` to unwrap into direct unguarded ownership on the next read or seek.
+    release_shared: Arc<AtomicBool>,
 }
 
 impl<R: Read + Seek> SharedSourceMedia<R> {
@@ -151,20 +161,25 @@ impl<R: Read + Seek> SharedSourceMedia<R> {
         inner: Arc<Mutex<R>>,
         io_error: Arc<Mutex<Option<ErrorKind>>>,
         known_len: Option<u64>,
+        release_shared: Arc<AtomicBool>,
     ) -> Self {
         let len = known_len.or_else(|| {
-            let mut guard = inner.lock().unwrap();
+            let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
             let current = match guard.stream_position() {
                 Ok(position) => Some(position),
                 Err(error) => {
-                    *io_error.lock().unwrap() = Some(error.kind());
+                    if let Ok(mut slot) = io_error.lock() {
+                        *slot = Some(error.kind());
+                    }
                     None
                 }
             };
             let end = match guard.seek(SeekFrom::End(0)) {
                 Ok(position) => Some(position),
                 Err(error) => {
-                    *io_error.lock().unwrap() = Some(error.kind());
+                    if let Ok(mut slot) = io_error.lock() {
+                        *slot = Some(error.kind());
+                    }
                     None
                 }
             };
@@ -174,9 +189,37 @@ impl<R: Read + Seek> SharedSourceMedia<R> {
             end
         });
         Self {
-            inner,
+            inner: MediaSourceInner::Shared(inner),
             io_error,
             len,
+            release_shared,
+        }
+    }
+
+    #[inline]
+    fn try_unwrap_if_released(&mut self) {
+        if let MediaSourceInner::Shared(shared) = &self.inner
+            && self.release_shared.load(Ordering::Acquire)
+            && Arc::strong_count(shared) == 1
+            && let MediaSourceInner::Shared(shared) =
+                std::mem::replace(&mut self.inner, MediaSourceInner::Transitioning)
+        {
+            match Arc::try_unwrap(shared) {
+                Ok(mutex) => {
+                    let reader = mutex.into_inner().unwrap_or_else(PoisonError::into_inner);
+                    self.inner = MediaSourceInner::Owned(reader);
+                }
+                Err(shared) => {
+                    self.inner = MediaSourceInner::Shared(shared);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn record_error(&self, error: &io::Error) {
+        if let Ok(mut slot) = self.io_error.lock() {
+            *slot = Some(error.kind());
         }
     }
 }
@@ -193,9 +236,19 @@ impl<R: Read + Seek + Send + Sync> MediaSource for SharedSourceMedia<R> {
 
 impl<R: Read + Seek + Send + Sync> Read for SharedSourceMedia<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let result = self.inner.lock().unwrap().read(buf);
+        self.try_unwrap_if_released();
+        let result = match &mut self.inner {
+            MediaSourceInner::Owned(reader) => reader.read(buf),
+            MediaSourceInner::Shared(shared) => shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .read(buf),
+            MediaSourceInner::Transitioning => {
+                return Err(io::Error::other("media source in invalid state"));
+            }
+        };
         if let Err(error) = &result {
-            *self.io_error.lock().unwrap() = Some(error.kind());
+            self.record_error(error);
         }
         result
     }
@@ -203,9 +256,19 @@ impl<R: Read + Seek + Send + Sync> Read for SharedSourceMedia<R> {
 
 impl<R: Read + Seek + Send + Sync> Seek for SharedSourceMedia<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let result = self.inner.lock().unwrap().seek(pos);
+        self.try_unwrap_if_released();
+        let result = match &mut self.inner {
+            MediaSourceInner::Owned(reader) => reader.seek(pos),
+            MediaSourceInner::Shared(shared) => shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .seek(pos),
+            MediaSourceInner::Transitioning => {
+                return Err(io::Error::other("media source in invalid state"));
+            }
+        };
         if let Err(error) = &result {
-            *self.io_error.lock().unwrap() = Some(error.kind());
+            self.record_error(error);
         }
         result
     }
@@ -233,6 +296,9 @@ pub struct SymphoniaDecoder {
     /// Optional lazy layout probe invoked at most once if an end-bound seek hits an Ogg stream
     /// boundary before EOF.
     ogg_layout_probe: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// Signaled once `ogg_layout_probe` is dropped so `SharedSourceMedia` can unwrap into direct
+    /// unguarded ownership.
+    release_shared: Option<Arc<AtomicBool>>,
     /// Whether the container has reported ordinary EOF. For Ogg, this confirms that the current
     /// physical stream is the last one, so a seek at its end can be clamped instead of rejected.
     at_end: bool,
@@ -333,6 +399,7 @@ impl SymphoniaDecoder {
             is_ogg,
             single_ogg,
             ogg_layout_probe,
+            release_shared: None,
             at_end: false,
             broken: false,
             buffer,
@@ -482,6 +549,9 @@ impl SymphoniaDecoder {
                             .unwrap_or(false);
                         self.single_ogg = Some(probed);
                         self.ogg_layout_probe = None;
+                        if let Some(release_shared) = self.release_shared.take() {
+                            release_shared.store(true, Ordering::Release);
+                        }
                         probed
                     }
                 };
@@ -728,7 +798,12 @@ impl Source for SymphoniaDecoder {
         // decoder sees packets from the new one.
         self.decoder.reset();
 
-        self.refine_position(seek_res)?;
+        let was_at_end = self.at_end;
+        self.at_end = false;
+        if let Err(err) = self.refine_position(seek_res) {
+            self.at_end = was_at_end;
+            return Err(err);
+        }
         self.current_frame_offset += to_skip;
 
         Ok(())
@@ -740,7 +815,7 @@ impl Iterator for SymphoniaDecoder {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.broken {
+        if self.broken || self.at_end {
             return None;
         }
         if self.current_frame_offset >= self.buffer.len()
@@ -796,36 +871,50 @@ impl<R: Read + Seek + Send + Sync + 'static> RuneDecoder<R> {
     ) -> Result<Self> {
         let shared = Arc::new(Mutex::new(reader));
         let io_error = Arc::new(Mutex::new(None));
-        let media_source = SharedSourceMedia::new(shared.clone(), io_error.clone(), known_len);
+        let release_shared = Arc::new(AtomicBool::new(false));
+        let media_source = SharedSourceMedia::new(
+            shared.clone(),
+            io_error.clone(),
+            known_len,
+            release_shared.clone(),
+        );
         let mss = MediaSourceStream::new(Box::new(media_source), Default::default());
         let ogg_probe: Option<Box<dyn Fn() -> bool + Send + Sync>> = match ogg_layout_mode {
             OggLayoutMode::AssumeChained => None,
             OggLayoutMode::LazyProbe => {
                 let probe_reader = shared.clone();
                 Some(Box::new(move || {
-                    let mut guard = probe_reader.lock().unwrap();
+                    let mut guard = probe_reader.lock().unwrap_or_else(PoisonError::into_inner);
                     detect_ogg_layout_reader(&mut *guard)
                 }))
             }
         };
 
         match SymphoniaDecoder::new_with_ogg_layout(mss, extension, ogg_probe) {
-            Ok(decoder) => Ok(Self {
-                inner: DecoderInner::Symphonia(decoder),
-            }),
+            Ok(mut decoder) => {
+                drop(shared);
+                if decoder.ogg_layout_probe.is_none() {
+                    release_shared.store(true, Ordering::Release);
+                } else {
+                    decoder.release_shared = Some(release_shared);
+                }
+                Ok(Self {
+                    inner: DecoderInner::Symphonia(decoder),
+                })
+            }
             Err(e) => {
                 log::debug!("SymphoniaDecoder failed: {e:?}, falling back to rodio::Decoder");
-                if let Some(kind) = *io_error.lock().unwrap() {
+                if let Some(kind) = *io_error.lock().unwrap_or_else(PoisonError::into_inner) {
                     return Err(e.context(format!("audio source I/O failed: {kind}")));
                 }
                 // Reset seek position
-                let mut guard = shared.lock().unwrap();
+                let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = guard.seek(SeekFrom::Start(0));
                 drop(guard);
 
                 let unwrapped = Arc::try_unwrap(shared)
-                    .map(|mutex| mutex.into_inner().unwrap())
-                    .unwrap_or_else(|_| panic!("Failed to unwrap shared reader"));
+                    .map(|mutex| mutex.into_inner().unwrap_or_else(PoisonError::into_inner))
+                    .map_err(|_| anyhow!("Failed to unwrap shared reader"))?;
                 // The reader can seek. rodio's decoders no longer take that for granted, and
                 // without it Symphonia cannot seek back or read a container whose index is at
                 // the end.
@@ -1818,5 +1907,51 @@ mod tests {
             .try_seek(duration)
             .expect_err("AssumeChained must not scan remote streams on end-bound seek before EOF");
         assert!(matches!(err, SeekError::NotSupported { .. }));
+    }
+
+    #[test]
+    fn shared_source_media_unwraps_to_owned_when_released() {
+        let data = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let shared = Arc::new(Mutex::new(Cursor::new(data)));
+        let io_error = Arc::new(Mutex::new(None));
+        let release_shared = Arc::new(AtomicBool::new(false));
+        let mut media =
+            SharedSourceMedia::new(shared.clone(), io_error, Some(8), release_shared.clone());
+        assert!(matches!(media.inner, MediaSourceInner::Shared(_)));
+
+        let mut buf = [0u8; 2];
+        assert_eq!(media.read(&mut buf).unwrap(), 2);
+        assert_eq!(buf, [1, 2]);
+        assert!(matches!(media.inner, MediaSourceInner::Shared(_)));
+
+        drop(shared);
+        release_shared.store(true, Ordering::Release);
+        assert_eq!(media.read(&mut buf).unwrap(), 2);
+        assert_eq!(buf, [3, 4]);
+        assert!(
+            matches!(media.inner, MediaSourceInner::Owned(_)),
+            "media source should transition to direct unguarded ownership once released"
+        );
+    }
+
+    #[test]
+    fn symphonia_decoder_short_circuits_at_eof_and_resumes_after_seek() {
+        let file = File::open(fixture("tone_440_44100.ogg")).expect("open ogg file");
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut decoder =
+            SymphoniaDecoder::new(mss, Some("ogg")).expect("create symphonia decoder");
+
+        while decoder.next().is_some() {}
+        assert!(decoder.at_end);
+        // Repeated next() calls at EOF short-circuit immediately.
+        assert_eq!(decoder.next(), None);
+        assert_eq!(decoder.next(), None);
+
+        // Seeking back clears at_end and resumes yielding samples.
+        decoder
+            .try_seek(Duration::from_millis(100))
+            .expect("seek after EOF");
+        assert!(!decoder.at_end);
+        assert!(decoder.next().is_some());
     }
 }

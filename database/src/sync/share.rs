@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp;
 use std::fmt;
 use std::result;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
@@ -142,6 +143,11 @@ pub enum OwnContents {
         /// The anchor of the checkpoint at its last event.
         #[serde(with = "digest_serde")]
         last_anchor: Digest,
+        /// Whether any event in the segment adds a candidate (catalog content), which tells a
+        /// tail carrying catalog additions from one carrying only context or removals. `None`
+        /// for a segment recorded before this flag was kept.
+        #[serde(default)]
+        has_candidates: Option<bool>,
         /// The size of the stored segment.
         bytes: u64,
     },
@@ -180,6 +186,7 @@ impl OwnContents {
                 Ok(Self::Segment {
                     prev_anchor: segment.prev_anchor,
                     last_anchor: segment.last_anchor,
+                    has_candidates: Some(segment_has_candidates(&segment)),
                     bytes: bytes.len() as u64,
                 })
             }
@@ -392,6 +399,8 @@ pub struct ShareCapabilities {
 pub enum SharePullError {
     #[error("share binding changed or library.json is missing")]
     ShareChanged,
+    #[error("share schema mismatch: remote is {remote}, local is {local}")]
+    SchemaMismatch { remote: String, local: String },
     #[error("share storage temporarily unavailable: {0}")]
     Transient(String),
     #[error("share object is missing or invalid: {0}")]
@@ -424,6 +433,8 @@ pub enum SharePushError {
     MissingObject,
     #[error("share binding changed")]
     ShareChanged,
+    #[error("share schema mismatch: remote is {remote}, local is {local}")]
+    SchemaMismatch { remote: String, local: String },
     #[error("share push failed: {0}")]
     Failed(String),
 }
@@ -458,6 +469,7 @@ pub struct SharePullRequest<'a, M: SyncModel> {
     pub limits: sync::SessionLimits,
     pub cache_path: PathBuf,
     pub capabilities: ShareCapabilities,
+    pub committed: Option<&'a AtomicBool>,
 }
 
 pub struct BaseCutRequest<'a, M: SyncModel> {
@@ -495,7 +507,15 @@ pub async fn cut_base<M: SyncModel>(request: BaseCutRequest<'_, M>) -> SharePush
     };
     validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true)
         .await
-        .map_err(|error| SharePushError::Failed(error.to_string()))?;
+        .map_err(|error| match error {
+            SharePullError::ShareChanged => SharePushError::ShareChanged,
+            SharePullError::SchemaMismatch { remote, local } => {
+                SharePushError::SchemaMismatch { remote, local }
+            }
+            SharePullError::ReadOnly => SharePushError::ReadOnly,
+            SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
+            other => SharePushError::Failed(other.to_string()),
+        })?;
     let latest = match current_head {
         Some(expected) => {
             let latest = refresh_own_head(store, &prefix).await?;
@@ -846,6 +866,7 @@ pub(crate) async fn collect_own_prefix(
                         prev_anchor,
                         last_anchor,
                         bytes,
+                        ..
                     }) => SegmentRef {
                         level: 0,
                         first,
@@ -1331,11 +1352,14 @@ async fn validate_share_library_inner<M: SyncModel>(
     };
     let library =
         decode_library(&value.bytes).map_err(|error| SharePullError::Invalid(error.to_string()))?;
-    if library.library_id != library_id
-        || library.model != M::model_id()
-        || library.schema != M::schema_id()
-    {
+    if library.library_id != library_id || library.model != M::model_id() {
         return Err(SharePullError::ShareChanged);
+    }
+    if library.schema != M::schema_id() {
+        return Err(SharePullError::SchemaMismatch {
+            remote: library.schema,
+            local: M::schema_id().to_owned(),
+        });
     }
     if record_binding {
         record_library_binding(db, library_id).await?;
@@ -1532,6 +1556,7 @@ pub async fn pull<M: SyncModel>(
         limits,
         cache_path,
         capabilities,
+        committed,
     } = request;
     validate_share_library_inner::<M>(db, &*store, library_id, capabilities, false).await?;
     let local_identity = local
@@ -1656,6 +1681,10 @@ pub async fn pull<M: SyncModel>(
         // skipped for this stream in this pull only: an object can be missing just while the
         // share recovers, so the next pull tries the base again. Each attempt rereads the
         // checkpoint, which a failed attempt may have advanced.
+        let before = local
+            .checkpoint(&checkpoint)
+            .await
+            .map_err(|error| SharePullError::Store(error.to_string()))?;
         let mut unavailable_bases = BTreeSet::new();
         let (done, selected_base) = 'selection: loop {
             let applied = local
@@ -1708,6 +1737,11 @@ pub async fn pull<M: SyncModel>(
                     Ok(SessionAdvance::BudgetExhausted) => coordinator.start_pass(),
                     Ok(SessionAdvance::Incomplete) => (),
                     Ok(SessionAdvance::Cancelled) => {
+                        if let Some(flag) = committed
+                            && local.checkpoint(&checkpoint).await.ok().flatten() != before
+                        {
+                            flag.store(true, AtomicOrdering::Release);
+                        }
                         return Err(SharePullError::Cancelled);
                     }
                     Err(error) => {
@@ -1722,6 +1756,11 @@ pub async fn pull<M: SyncModel>(
                                 .insert((base.owner_prefix.clone(), base.base_id.clone()));
                             continue 'selection;
                         }
+                        if let Some(flag) = committed
+                            && local.checkpoint(&checkpoint).await.ok().flatten() != before
+                        {
+                            flag.store(true, AtomicOrdering::Release);
+                        }
                         return Err(sync_error(error));
                     }
                 }
@@ -1730,7 +1769,16 @@ pub async fn pull<M: SyncModel>(
                 "share coordinator exceeded its work bound".into(),
             ));
         };
-        progress.push(done);
+        let after = local
+            .checkpoint(&checkpoint)
+            .await
+            .map_err(|error| SharePullError::Store(error.to_string()))?;
+        if after != before {
+            if let Some(flag) = committed {
+                flag.store(true, AtomicOrdering::Release);
+            }
+            progress.push(done);
+        }
         if let Some(base) = selected_base {
             adopt_manifest_covers(db, &local_identity, &base.manifest, &scope).await?;
         }
@@ -1793,7 +1841,11 @@ pub async fn publish_journal<M: SyncModel>(
         .await
         .map_err(|error| match error {
             SharePullError::ShareChanged => SharePushError::ShareChanged,
+            SharePullError::SchemaMismatch { remote, local } => {
+                SharePushError::SchemaMismatch { remote, local }
+            }
             SharePullError::ReadOnly => SharePushError::ReadOnly,
+            SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
             other => SharePushError::Failed(other.to_string()),
         })?;
     let own_prefix = DevicePrefix {
@@ -1937,6 +1989,7 @@ pub async fn publish_journal<M: SyncModel>(
             Some(OwnContents::Segment {
                 prev_anchor: group.previous_anchor,
                 last_anchor: group.last_anchor,
+                has_candidates: Some(segment_has_candidates(&segment)),
                 bytes: bytes.len() as u64,
             }),
         )
@@ -2009,6 +2062,7 @@ pub async fn publish_journal<M: SyncModel>(
             Some(OwnContents::Segment {
                 prev_anchor: rollup.previous_anchor,
                 last_anchor: rollup.last_anchor,
+                has_candidates: Some(segment_has_candidates(&rolled)),
                 bytes: bytes.len() as u64,
             }),
         )
@@ -2349,6 +2403,9 @@ async fn own_contents<M: SyncModel>(
                     OwnContents::Manifest {
                         has_candidates: None,
                         ..
+                    } | OwnContents::Segment {
+                        has_candidates: None,
+                        ..
                     }
                 );
                 if resolved {
@@ -2356,8 +2413,8 @@ async fn own_contents<M: SyncModel>(
                 }
             }
             // Confirmed, but nothing is recorded for these bytes, as after an earlier build, or
-            // the recorded manifest does not yet say whether it holds candidates. Read the bytes
-            // so the flag is resolved before anything decides with the contents.
+            // the recorded manifest or segment does not yet say whether it holds candidates. Read
+            // the bytes so the flag is resolved before anything decides with the contents.
             match store.get(key).await {
                 Ok(value) => {
                     state.observe_tag(object.clone(), value.tag.clone(), now_ms);
@@ -2516,6 +2573,62 @@ fn record_base_gzip_sizes(
         *recorded_content = content_gzip_bytes;
         *recorded_manifest = manifest_gzip_bytes;
     }
+}
+
+pub(crate) fn event_has_candidates<M: SyncModel>(event: &Event<M>) -> bool {
+    match event {
+        Event::Key(delta) => !delta.added.is_empty(),
+        Event::Merge(delta) => !delta.added.is_empty(),
+    }
+}
+
+fn segment_has_candidates<M: SyncModel>(segment: &Segment<M>) -> bool {
+    segment
+        .links
+        .iter()
+        .any(|link| event_has_candidates(&link.event))
+}
+
+/// Whether any published segment in the retained tail carries candidate additions. A segment
+/// written by this build records the flag in `state.own_objects`; a segment recorded by an
+/// earlier build is read once via `own_contents` to resolve the flag.
+pub(crate) async fn segments_have_candidates<M: SyncModel>(
+    store: &dyn ObjectStore,
+    state: &mut ShareState,
+    prefix: &DevicePrefix,
+    segments: &[SegmentRef],
+    capabilities: ShareCapabilities,
+    now_ms: i64,
+) -> SharePushResult<bool> {
+    let prefix_text = prefix.to_string();
+    for segment in segments {
+        let object = ObjectKey::Segment {
+            prefix: prefix.clone(),
+            first: segment.first,
+            last: segment.last,
+            hash16: segment.name.clone(),
+        };
+        if let Some(OwnContents::Segment {
+            has_candidates: Some(has_candidates),
+            ..
+        }) = state.recorded(&object)
+        {
+            if *has_candidates {
+                return Ok(true);
+            }
+            continue;
+        }
+        let key = segment_key(&prefix_text, segment.first, segment.last, &segment.name)
+            .map_err(|error| SharePushError::Failed(error.to_string()))?;
+        if let Some(OwnContents::Segment {
+            has_candidates: Some(true),
+            ..
+        }) = own_contents::<M>(store, state, &object, &key, None, capabilities, now_ms).await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct BaseCandidate {
@@ -2945,6 +3058,34 @@ mod tests {
                 .await
                 .unwrap_err(),
             SharePullError::ShareChanged
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schema_mismatch_returns_typed_error_instead_of_share_changed() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let store = MemoryObjectStore::default();
+        let id = Uuid::new_v4();
+        let remote_library = LibraryFile {
+            format: FORMAT_VERSION,
+            library_id: id,
+            model: RuneModel::model_id().to_owned(),
+            schema: "2".to_owned(),
+        };
+        store
+            .put(&library_key(), &serde_json::to_vec(&remote_library)?)
+            .await
+            .unwrap();
+        assert_eq!(
+            validate_share_library::<RuneModel>(&db, &store, id, ShareCapabilities::default())
+                .await
+                .unwrap_err(),
+            SharePullError::SchemaMismatch {
+                remote: "2".to_owned(),
+                local: RuneModel::schema_id().to_owned(),
+            }
         );
         Ok(())
     }

@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../config/route_paths.dart';
 import '../../config/routes.dart';
 import '../../providers/router_path.dart';
 import '../../utils/navigation/utils/navigation_backward.dart';
@@ -42,10 +43,17 @@ class RuneWithNavigationBarAndPlaybackControllorState
     extends State<RuneWithNavigationBarAndPlaybackControllor> {
   /// Hands the menus shown on the library's pages their routes.
   final _flyoutRoutes = FlyoutRouteObserver();
+  final HeroController _heroController = HeroController();
 
   @override
   void initState() {
     super.initState();
+  }
+
+  @override
+  void dispose() {
+    _heroController.dispose();
+    super.dispose();
   }
 
   @override
@@ -73,7 +81,7 @@ class RuneWithNavigationBarAndPlaybackControllorState
             key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
             initialRoute: widget.routeName,
             onGenerateRoute: _onGenerateRoute,
-            observers: [routerAnimationObserver, _flyoutRoutes],
+            observers: [routerAnimationObserver, _flyoutRoutes, _heroController],
           ),
         ),
       ),
@@ -83,16 +91,30 @@ class RuneWithNavigationBarAndPlaybackControllorState
   Route<Widget> _onGenerateRoute(RouteSettings settings) {
     final routeName = settings.name;
     final builder = routes[routeName];
+    final isCosmos = routeName == historyCosmosRoute;
+    final disableAnimations =
+        mounted &&
+        (MediaQuery.maybeDisableAnimationsOf(context) ?? false);
 
-    late final NoEffectPageRoute<Widget> route;
-    route = NoEffectPageRoute(
+    late final RuneContentPageRoute<Widget> route;
+    route = RuneContentPageRoute(
       builder: (context) {
         if (builder == null) {
           return Container();
         }
+        // Cosmos uses its Hero flight as the sole spatial transition.
+        if (isCosmos) {
+          return builder(context);
+        }
         return RouterAnimation(builder(context), route: route);
       },
       settings: settings,
+      transitionDuration: isCosmos && !disableAnimations
+          ? const Duration(milliseconds: 680)
+          : Duration.zero,
+      reverseTransitionDuration: isCosmos && !disableAnimations
+          ? const Duration(milliseconds: 520)
+          : Duration.zero,
     );
     return route;
   }

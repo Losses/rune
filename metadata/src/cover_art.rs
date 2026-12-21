@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageBuffer, ImageFormat, Pixel};
+use image::{DynamicImage, GenericImageView, ImageFormat};
 use palette_extract::{Color, get_palette_rgb};
 
 use ::fsio::FsIo;
@@ -36,20 +36,9 @@ pub struct CoverArt {
 }
 
 fn thumbnail_rgb_16(img: &DynamicImage) -> Vec<u8> {
-    // Resize the image to 16x16 pixels
-    let resized = img.resize_exact(16, 16, FilterType::Triangle);
-
-    // Create a new RGB image buffer
-    let mut rgb_image = ImageBuffer::new(16, 16);
-
-    // Copy the resized image into the RGB buffer
-    for (x, y, pixel) in resized.pixels() {
-        let rgb = pixel.to_rgb();
-        rgb_image.put_pixel(x, y, rgb);
-    }
-
-    // Convert the RGB image into a flat RGB sequence
-    rgb_image.into_raw()
+    img.resize_exact(16, 16, FilterType::Triangle)
+        .to_rgb8()
+        .into_raw()
 }
 
 fn decode_image(image_data: &[u8]) -> Result<Vec<u8>> {
@@ -258,19 +247,29 @@ impl ExternalCoverCache {
     }
 
     pub fn find_in_directory(&self, fsio: &FsIo, directory: &Path) -> Result<Option<PathBuf>> {
-        if let Some(cached) = self.dir_entries.lock().unwrap().get(directory) {
+        if let Some(cached) = self
+            .dir_entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(directory)
+        {
             return Ok(cached.clone());
         }
         let resolved = find_external_cover_via_read_dir(fsio, directory)?;
         self.dir_entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(directory.to_path_buf(), resolved.clone());
         Ok(resolved)
     }
 
     pub fn read_cover(&self, fsio: &FsIo, cover_path: &Path) -> Result<Arc<CoverArt>> {
-        if let Some(cached) = self.decoded_covers.lock().unwrap().get(cover_path) {
+        if let Some(cached) = self
+            .decoded_covers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cover_path)
+        {
             return match cached {
                 Ok(art) => Ok(Arc::clone(art)),
                 Err(message) => Err(anyhow::anyhow!("{message}")),
@@ -283,7 +282,7 @@ impl ExternalCoverCache {
         };
         self.decoded_covers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(cover_path.to_path_buf(), cache_entry);
         result
     }
@@ -404,6 +403,45 @@ pub(crate) fn resembles_external_cover(name: &str) -> bool {
 
 /// Use the backend's case rules and the same order as fallback extraction.
 pub fn find_external_cover_in_directory(fsio: &FsIo, directory: &Path) -> Result<Option<PathBuf>> {
+    if fsio.storage() == ::fsio::StorageLocation::Local {
+        let read_dir = match std::fs::read_dir(directory) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut files = Vec::new();
+        for entry in read_dir {
+            let entry = entry?;
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => {
+                    std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir())
+                }
+                Ok(_) => false,
+                Err(_) => entry.path().is_dir(),
+            };
+            if is_dir {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                files.push((name.to_owned(), entry.path()));
+            }
+        }
+        let matches = |name: &str, expected: &str| {
+            if cfg!(any(target_os = "windows", target_os = "macos")) {
+                name.eq_ignore_ascii_case(expected)
+            } else {
+                name == expected
+            }
+        };
+        for expected in EXTERNAL_COVER_NAMES {
+            if let Some((_, path)) = files.iter().find(|(name, _)| matches(name, expected)) {
+                return Ok(Some(path.clone()));
+            }
+        }
+        return Ok(None);
+    }
+
     for name in EXTERNAL_COVER_NAMES {
         let path = directory.join(name);
         if fsio.exists(&path)? {
@@ -440,8 +478,13 @@ fn select_external_cover_from_entries(entries: &[::fsio::FsNode]) -> Option<Path
 }
 
 fn find_external_cover_via_read_dir(fsio: &FsIo, directory: &Path) -> Result<Option<PathBuf>> {
+    if fsio.storage() == ::fsio::StorageLocation::Local {
+        return find_external_cover_in_directory(fsio, directory);
+    }
     if let Ok(handle) = tokio::runtime::Handle::try_current()
-        && let Ok(entries) = handle.block_on(fsio.read_dir(directory))
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        && let Ok(entries) =
+            tokio::task::block_in_place(|| handle.block_on(fsio.read_dir(directory)))
     {
         return Ok(select_external_cover_from_entries(&entries));
     }
@@ -663,6 +706,56 @@ mod inspection_tests {
         assert_eq!(found_first, found_second);
         assert!(Arc::ptr_eq(&art_first, &art_second));
         assert_eq!(art_first.crc, art_second.crc);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_rgb_16_matches_pixel_conversion() {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_fn(64, 48, |x, y| {
+            Rgba([
+                (x * 4) as u8,
+                (y * 5) as u8,
+                ((x + y) * 2) as u8,
+                if x % 2 == 0 { 255 } else { 180 },
+            ])
+        }));
+        let resized = img.resize_exact(16, 16, FilterType::Triangle);
+        let mut expected = Vec::with_capacity(16 * 16 * 3);
+        for y in 0..16 {
+            for x in 0..16 {
+                let rgb = resized.get_pixel(x, y).0;
+                expected.extend_from_slice(&rgb[..3]);
+            }
+        }
+        assert_eq!(thumbnail_rgb_16(&img), expected);
+    }
+
+    #[test]
+    fn find_external_cover_skips_dir_symlinks_and_respects_case_sensitivity() {
+        let dir =
+            env::temp_dir().join(format!("rune-ext-cover-symlink-case-{}", std_process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sub = dir.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sub, dir.join("cover.png")).unwrap();
+
+        // COVER.PNG is not in EXTERNAL_COVER_NAMES with exact casing.
+        let upper_cover = dir.join("COVER.PNG");
+        std::fs::write(&upper_cover, b"dummy").unwrap();
+        let fallback_jpg = dir.join("cover.jpg");
+        std::fs::write(&fallback_jpg, b"dummy").unwrap();
+
+        let fs = FsIo::new();
+        let found = find_external_cover_in_directory(&fs, &dir).unwrap();
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            assert_eq!(found.as_deref(), Some(upper_cover.as_path()));
+        } else {
+            assert_eq!(found.as_deref(), Some(fallback_jpg.as_path()));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

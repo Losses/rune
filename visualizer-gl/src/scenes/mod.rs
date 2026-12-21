@@ -71,6 +71,21 @@ impl ActiveScene {
             Self::ToriiSea => "Torii Sea",
         }
     }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::Growth => "growth",
+            Self::Armillary => "armillary",
+            Self::Bellamy => "bellamy",
+            Self::CrtWall => "crt-wall",
+            Self::EmojiTunnel => "emoji-tunnel",
+            Self::Meadow => "meadow",
+            Self::NeonStreet => "neon-street",
+            Self::Paperclip => "paperclip",
+            Self::ToriiSea => "torii-sea",
+        }
+    }
 }
 
 /// Compute scaled pass dimensions matching `PassSpec.sizeFor` in `scene_spec.dart`.
@@ -212,113 +227,133 @@ mod tests {
         assert_eq!(armillary::shader_for_tier(DeviceTier::T2), "armillary.frag");
         assert_eq!(armillary::shader_for_tier(DeviceTier::T3), "armillary.frag");
 
+        let cw_t0 = crt_wall::shaders_for_tier(DeviceTier::T0);
         assert_eq!(
-            crt_wall::geom_shader_for_tier(DeviceTier::T0),
-            "crt_wall_geom_t0.frag"
+            cw_t0.screen,
+            ("crt_wall/screen_lite.vert", "crt_wall/screen_t0.frag")
         );
         assert_eq!(
-            crt_wall::geom_shader_for_tier(DeviceTier::T1),
-            "crt_wall_geom.frag"
+            cw_t0.front,
+            ("crt_wall/front_lite.vert", "crt_wall/front_t0.frag")
         );
         assert_eq!(
-            crt_wall::geom_shader_for_tier(DeviceTier::T2),
-            "crt_wall_geom.frag"
+            cw_t0.sides,
+            ("crt_wall/sides_lite.vert", "crt_wall/sides_t0.frag")
         );
-        assert_eq!(
-            crt_wall::geom_shader_for_tier(DeviceTier::T3),
-            "crt_wall_geom.frag"
-        );
+        assert_eq!(cw_t0.back, ("crt_wall/back.vert", "crt_wall/back_t0.frag"));
+        assert_eq!(cw_t0.scale, 1.0);
 
+        let cw_t1 = crt_wall::shaders_for_tier(DeviceTier::T1);
         assert_eq!(
-            crt_wall::view_shaders_and_scale(DeviceTier::T0),
-            (
-                &[
-                    "crt_wall_sides_t0.frag",
-                    "crt_wall_front_t0.frag",
-                    "crt_wall_screen_t0.frag"
-                ][..],
-                0.75
-            )
+            cw_t1.screen,
+            ("crt_wall/screen_lite.vert", "crt_wall/screen_lite.frag")
         );
-        assert_eq!(
-            crt_wall::view_shaders_and_scale(DeviceTier::T1),
-            (&["crt_wall_view_lite.frag"][..], 1.0)
-        );
-        assert_eq!(
-            crt_wall::view_shaders_and_scale(DeviceTier::T2),
-            (&["crt_wall_view.frag"][..], 1.0)
-        );
-        assert_eq!(
-            crt_wall::view_shaders_and_scale(DeviceTier::T3),
-            (&["crt_wall_view.frag"][..], 1.0)
-        );
+        assert_eq!(cw_t1.scale, 1.0);
 
+        let cw_t2 = crt_wall::shaders_for_tier(DeviceTier::T2);
         assert_eq!(
-            emoji_tunnel::shader_and_scale(DeviceTier::T0),
-            ("emoji_tunnel_lite.frag", 0.75)
+            cw_t2.screen,
+            ("crt_wall/screen.vert", "crt_wall/screen.frag")
         );
+        assert_eq!(cw_t2.scale, 1.0);
+
+        let cw_t3 = crt_wall::shaders_for_tier(DeviceTier::T3);
         assert_eq!(
-            emoji_tunnel::shader_and_scale(DeviceTier::T1),
-            ("emoji_tunnel_lite.frag", 1.0)
+            cw_t3.screen,
+            ("crt_wall/screen.vert", "crt_wall/screen.frag")
         );
-        assert_eq!(
-            emoji_tunnel::shader_and_scale(DeviceTier::T2),
-            ("emoji_tunnel.frag", 1.0)
-        );
-        assert_eq!(
-            emoji_tunnel::shader_and_scale(DeviceTier::T3),
-            ("emoji_tunnel.frag", 1.0)
-        );
+        assert_eq!(cw_t3.scale, 1.0);
+
+        let et_t0 = emoji_tunnel::shaders_for_tier(DeviceTier::T0);
+        assert_eq!(et_t0.backdrop.1, "emoji_tunnel/backdrop_t0.frag");
+        assert_eq!(et_t0.emoji.1, "emoji_tunnel/emoji_t0.frag");
+        assert_eq!(et_t0.resolve, "emoji_tunnel/resolve_lite.frag");
+        assert!(!et_t0.uses_sdf);
+        assert_eq!(et_t0.scale, 1.0);
+
+        let et_t1 = emoji_tunnel::shaders_for_tier(DeviceTier::T1);
+        assert_eq!(et_t1.backdrop.1, "emoji_tunnel/backdrop_lite.frag");
+        assert_eq!(et_t1.emoji.1, "emoji_tunnel/emoji_t1.frag");
+        assert_eq!(et_t1.resolve, "emoji_tunnel/resolve_lite.frag");
+        assert!(et_t1.uses_sdf);
+        assert_eq!(et_t1.scale, 1.0);
+
+        let et_t2 = emoji_tunnel::shaders_for_tier(DeviceTier::T2);
+        assert_eq!(et_t2.backdrop.1, "emoji_tunnel/backdrop.frag");
+        assert_eq!(et_t2.emoji.1, "emoji_tunnel/emoji.frag");
+        assert_eq!(et_t2.resolve, "emoji_tunnel/resolve.frag");
+        assert!(et_t2.uses_sdf);
+        assert_eq!(et_t2.scale, 1.0);
+
+        let et_t3 = emoji_tunnel::shaders_for_tier(DeviceTier::T3);
+        assert_eq!(et_t3.backdrop.1, "emoji_tunnel/backdrop.frag");
+        assert_eq!(et_t3.emoji.1, "emoji_tunnel/emoji.frag");
+        assert_eq!(et_t3.resolve, "emoji_tunnel/resolve.frag");
+        assert!(et_t3.uses_sdf);
+        assert_eq!(et_t3.scale, 1.0);
 
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T0),
-            "growth_view_lite.frag"
+            "growth/plate_t0.frag"
         );
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T1),
-            "growth_view_lite.frag"
+            "growth/plate_lite.frag"
         );
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T2),
-            "growth_view.frag"
+            "growth/plate.frag"
         );
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T3),
-            "growth_view.frag"
+            "growth/plate.frag"
         );
 
+        let ns_t0 = neon_street::shaders_for_tier(DeviceTier::T0);
         assert_eq!(
-            neon_street::arch_shader_for_tier(DeviceTier::T0),
-            "neon_street_arch_t0.frag"
+            ns_t0.facade_shop_lower.1,
+            "neon_street/facade_shop_lower_t0.frag"
         );
         assert_eq!(
-            neon_street::arch_shader_for_tier(DeviceTier::T1),
-            "neon_street_arch.frag"
+            ns_t0.facade_shop_fascia.1,
+            "neon_street/facade_shop_fascia_t0.frag"
+        );
+        assert_eq!(ns_t0.facade_upper.1, "neon_street/facade_upper_t0.frag");
+        assert!(ns_t0.wall_sign.is_none());
+        assert_eq!(ns_t0.solid_prop.1, "neon_street/solid_prop_t0.frag");
+        assert_eq!(ns_t0.ground.1, "neon_street/ground_t0.frag");
+        assert!(ns_t0.wires.is_none());
+
+        let ns_t1 = neon_street::shaders_for_tier(DeviceTier::T1);
+        assert_eq!(
+            ns_t1.facade_shop_lower.1,
+            "neon_street/facade_shop_lower.frag"
         );
         assert_eq!(
-            neon_street::street_shader_for_tier(DeviceTier::T0),
-            "neon_street_props_t0.frag"
+            ns_t1.facade_shop_fascia.1,
+            "neon_street/facade_shop_fascia.frag"
         );
+        assert_eq!(ns_t1.facade_upper.1, "neon_street/facade_upper_t1.frag");
+        assert!(ns_t1.wall_sign.is_some());
+        assert!(ns_t1.wall_sign_alpha.is_some());
+        assert_eq!(ns_t1.city.1, "neon_street/city_t1.frag");
+        assert_eq!(ns_t1.solid_prop.1, "neon_street/solid_prop_lite.frag");
+        assert_eq!(ns_t1.cutout_prop.1, "neon_street/cutout_prop_t1.frag");
+        assert_eq!(ns_t1.ground.1, "neon_street/ground_t1.frag");
         assert_eq!(
-            neon_street::street_shader_for_tier(DeviceTier::T1),
-            "neon_street_street_lite.frag"
+            ns_t1.wires,
+            Some(("neon_street/wires_lite.vert", "neon_street/wires_lite.frag"))
         );
-        assert_eq!(
-            neon_street::street_shader_for_tier(DeviceTier::T2),
-            "neon_street_street.frag"
-        );
-        assert_eq!(
-            neon_street::street_shader_for_tier(DeviceTier::T3),
-            "neon_street_street.frag"
-        );
-        assert_eq!(
-            neon_street::ground_shader_for_tier(DeviceTier::T0),
-            "neon_street_ground_t0.frag"
-        );
-        assert_eq!(
-            neon_street::ground_shader_for_tier(DeviceTier::T1),
-            "neon_street_ground.frag"
-        );
+
+        let ns_t2 = neon_street::shaders_for_tier(DeviceTier::T2);
+        assert_eq!(ns_t2.solid_prop.1, "neon_street/solid_prop.frag");
+        assert_eq!(ns_t2.glyph_prop.1, "neon_street/glyph_prop.frag");
+        assert!(ns_t2.wires.is_some());
+
+        let ns_t3 = neon_street::shaders_for_tier(DeviceTier::T3);
+        assert_eq!(ns_t3.solid_prop.1, "neon_street/solid_prop.frag");
+        assert_eq!(ns_t3.glyph_prop.1, "neon_street/glyph_prop.frag");
+        assert!(ns_t3.wires.is_some());
 
         assert_eq!(
             torii_sea::shader_for_tier(DeviceTier::T0),

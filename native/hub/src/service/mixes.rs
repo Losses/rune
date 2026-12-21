@@ -237,17 +237,42 @@ async fn plan_tracks(source: &dyn MixSource, plan: Plan) -> Result<Vec<String>> 
         // A random draw is not a list a resolve can name twice, so it stays refused here.
         Plan::Random(_) => Err(unsupported_query(ResolveMixQueryRequest::wire_name())),
         Plan::Items(items) => {
-            let mut keys = Vec::new();
-            for item in union_order(&items) {
+            use futures::stream::{self, StreamExt, TryStreamExt};
+
+            let ordered: Vec<MixItem> = union_order(&items).collect();
+            let mut by_slot: Vec<Vec<String>> = vec![Vec::new(); ordered.len()];
+            let mut collection_targets = Vec::new();
+            for (idx, item) in ordered.iter().enumerate() {
                 match item {
                     // An id the service never gave names no track, as for a local library.
-                    MixItem::Track(id) => keys.extend(source.track_key(id)?),
+                    MixItem::Track(id) => {
+                        if let Some(key) = source.track_key(*id)? {
+                            by_slot[idx].push(key);
+                        }
+                    }
                     MixItem::Collection(target) => {
-                        keys.extend(source.collection_tracks(target).await?)
+                        collection_targets.push((idx, *target));
                     }
                 }
             }
-            Ok(first_of_each_key(keys, Clone::clone))
+            let fetched: Vec<(usize, Vec<String>)> = stream::iter(
+                collection_targets
+                    .into_iter()
+                    .map(|(idx, target)| async move {
+                        let list = source.collection_tracks(target).await?;
+                        Ok::<_, Error>((idx, list))
+                    }),
+            )
+            .buffer_unordered(4)
+            .try_collect()
+            .await?;
+            for (idx, list) in fetched {
+                by_slot[idx] = list;
+            }
+            Ok(first_of_each_key(
+                by_slot.into_iter().flatten(),
+                Clone::clone,
+            ))
         }
     }
 }

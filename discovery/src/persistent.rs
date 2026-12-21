@@ -4,7 +4,7 @@ use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -67,8 +67,11 @@ pub struct PersistentDataManager<T> {
     data: Arc<RwLock<T>>,
     /// The path to the file used for persistent storage of the data.
     file_path: PathBuf,
-    /// Filesystem watcher for monitoring changes to the persistent data file.
-    watcher: RwLock<Option<RecommendedWatcher>>,
+    /// Filesystem watcher for monitoring changes in the file's parent directory.
+    watcher: Option<RecommendedWatcher>,
+    /// Last serialized content known to this manager (either loaded or saved),
+    /// used to suppress self-write notifications without unwatching.
+    last_known_content: Arc<Mutex<Option<String>>>,
     /// Set during drop so the watcher thread skips queued events instead of
     /// reloading a file nobody owns anymore.
     watcher_shutdown: Arc<AtomicBool>,
@@ -116,7 +119,7 @@ impl<T> Drop for PersistentDataManager<T> {
         // Taking the watcher closes the event channel; joining the thread
         // guarantees no reload touches the file after the manager is gone.
         self.watcher_shutdown.store(true, Ordering::Relaxed);
-        drop(self.watcher.get_mut().take());
+        drop(self.watcher.take());
         if let Some(watcher_thread) = self.watcher_thread.take() {
             let _ = watcher_thread.join();
         }
@@ -153,7 +156,7 @@ where
         let file_path = path.to_path_buf();
 
         // Ensure parent directory exists
-        if let Some(parent) = file_path.parent() {
+        if let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| PersistenceError::Io {
                 source: e,
                 context: format!("creating parent directory {}", parent.display()),
@@ -161,12 +164,12 @@ where
         }
 
         // Initialize data from file or create new
-        let initial_data = if file_path.exists() {
+        let (initial_data, initial_content) = if file_path.exists() {
             let content = fs::read_to_string(&file_path).map_err(|e| PersistenceError::Io {
                 source: e,
                 context: format!("reading file {}", file_path.display()),
             })?;
-            toml::from_str(&content)?
+            (toml::from_str(&content)?, content)
         } else {
             let default_data = T::default();
             let content = toml::to_string(&default_data)?;
@@ -174,10 +177,16 @@ where
                 source: e,
                 context: format!("writing to file {}", file_path.display()),
             })?;
-            default_data
+            (default_data, content)
         };
 
-        // Set up file monitoring
+        // Watch the parent directory (non-recursively) rather than the file
+        // itself so atomic temp-file + rename replacements from other processes
+        // remain observable on inotify and other OS backends.
+        let watch_dir = file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let (fs_tx, fs_rx) = mpsc::channel();
         let mut watcher =
             notify::recommended_watcher(fs_tx).map_err(|e| PersistenceError::Watcher {
@@ -185,10 +194,10 @@ where
                 action: "creating watcher".to_string(),
             })?;
         watcher
-            .watch(&file_path, RecursiveMode::NonRecursive)
+            .watch(watch_dir, RecursiveMode::NonRecursive)
             .map_err(|e| PersistenceError::Watcher {
                 source: e,
-                action: format!("watching file {}", file_path.display()),
+                action: format!("watching directory {}", watch_dir.display()),
             })?;
 
         // Create broadcast channel for change notifications
@@ -198,7 +207,8 @@ where
         let mut manager = Self {
             data: Arc::new(RwLock::new(initial_data)),
             file_path,
-            watcher: RwLock::new(Some(watcher)),
+            watcher: Some(watcher),
+            last_known_content: Arc::new(Mutex::new(Some(initial_content))),
             watcher_shutdown: Arc::new(AtomicBool::new(false)),
             watcher_thread: None,
             change_tx,
@@ -226,6 +236,11 @@ where
     ) -> thread::JoinHandle<()> {
         let data_clone = self.data.clone();
         let path_clone = self.file_path.clone();
+        let target_file_name = self
+            .file_path
+            .file_name()
+            .map(std::ffi::OsStr::to_os_string);
+        let last_known_content = self.last_known_content.clone();
         let tx_clone = self.change_tx.clone();
         let external_tx_clone = self.external_change_tx.clone();
         let shutdown = self.watcher_shutdown.clone();
@@ -236,8 +251,14 @@ where
                     break;
                 }
                 match event {
-                    Ok(event) if matches!(event.kind, EventKind::Modify(_)) => {
-                        if event.paths.iter().any(|p| p == &path_clone) {
+                    Ok(event)
+                        if matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) =>
+                    {
+                        let matches_target = event.paths.iter().any(|p| match &target_file_name {
+                            Some(name) => p.file_name() == Some(name.as_os_str()),
+                            None => p == &path_clone,
+                        });
+                        if matches_target {
                             thread::sleep(Duration::from_millis(100)); // Debounce to avoid reacting to partial saves
                             if shutdown.load(Ordering::Relaxed) {
                                 break;
@@ -260,6 +281,15 @@ where
                             };
                             match fs::read_to_string(&path_clone) {
                                 Ok(content) => {
+                                    {
+                                        let mut known = last_known_content
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if known.as_deref() == Some(content.as_str()) {
+                                            continue;
+                                        }
+                                        *known = Some(content.clone());
+                                    }
                                     if let Ok(new_data) = toml::from_str::<T>(&content) {
                                         *data = new_data.clone();
                                         let _ = tx_clone.send(new_data.clone());
@@ -312,59 +342,70 @@ where
         self.save_internal(&*data).await // Call internal save with dereferenced data
     }
 
-    /// Internal save function that handles the actual saving process with watcher pausing.
+    /// Internal save function that handles atomic serialization and persistence.
     ///
-    /// This asynchronous function performs the core logic of saving data to file, including
-    /// serialization, file writing, and pausing/resuming the filesystem watcher to avoid
-    /// self-induced update loops.
-    ///
-    /// # Arguments
-    /// * `data` - A reference to the data to be saved.
-    ///
-    /// # Returns
-    /// `Result<(), PersistenceError>` - A `Result` indicating success or failure due to a `PersistenceError`.
+    /// Records the saved content in `last_known_content` while the data and file
+    /// locks are held so the parent-directory watcher ignores our own writes
+    /// without ever unwatching.
     async fn save_internal(&self, data: &T) -> Result<(), PersistenceError> {
-        let content = toml::to_string(data)?; // Serialize data to TOML string
+        let content = toml::to_string(data)?;
 
-        // Pause watching to prevent reacting to self-modification
-        self.watcher
-            .write()
-            .await
-            .as_mut()
-            .expect("the watcher is only taken during drop")
-            .unwatch(&self.file_path)
-            .map_err(|e| PersistenceError::Watcher {
-                source: e,
-                action: "unwatching file".to_string(),
-            })?;
-
-        // Write serialized content to file
-        let written = tokio_fs::write(&self.file_path, &content)
-            .await
-            .map_err(|e| PersistenceError::Io {
-                source: e,
+        // Respect read-only target permissions before atomic rename (which on Unix
+        // only checks parent directory permissions).
+        if let Ok(meta) = tokio_fs::metadata(&self.file_path).await
+            && meta.permissions().readonly()
+        {
+            return Err(PersistenceError::Io {
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "target file is read-only",
+                ),
                 context: format!("writing to file {}", self.file_path.display()),
             });
+        }
 
-        // Resume watching even when the write failed, so a later save can pause it again.
-        let rewatched = self
-            .watcher
-            .write()
-            .await
-            .as_mut()
-            .expect("the watcher is only taken during drop")
-            .watch(&self.file_path, RecursiveMode::NonRecursive)
-            .map_err(|e| PersistenceError::Watcher {
-                source: e,
-                action: "rewatching file".to_string(),
-            });
+        // Write serialized content atomically via a sibling temporary file + rename
+        let parent = self
+            .file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = self
+            .file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("persistent");
+        let tmp_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
 
-        match (written, rewatched) {
-            (Err(write_error), Err(watch_error)) => {
-                log::warn!("{watch_error}");
-                Err(write_error)
+        match tokio_fs::write(&tmp_path, &content).await {
+            Ok(()) => match tokio_fs::rename(&tmp_path, &self.file_path).await {
+                Ok(()) => {
+                    let mut known = self
+                        .last_known_content
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *known = Some(content);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = tokio_fs::remove_file(&tmp_path).await;
+                    Err(PersistenceError::Io {
+                        source: e,
+                        context: format!(
+                            "renaming temporary file {} to {}",
+                            tmp_path.display(),
+                            self.file_path.display()
+                        ),
+                    })
+                }
+            },
+            Err(e) => {
+                let _ = tokio_fs::remove_file(&tmp_path).await;
+                Err(PersistenceError::Io {
+                    source: e,
+                    context: format!("writing temporary file {}", tmp_path.display()),
+                })
             }
-            (written, rewatched) => written.and(rewatched),
         }
     }
 
@@ -485,5 +526,94 @@ where
     /// Returns a receiver for changes loaded from the watched file.
     pub fn subscribe_external(&self) -> broadcast::Receiver<T> {
         self.external_change_tx.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    struct TestConfig {
+        value: u64,
+    }
+
+    #[tokio::test]
+    async fn atomic_save_persists_data_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("config.toml");
+        let manager: PersistentDataManager<TestConfig> =
+            PersistentDataManager::new(&file_path).unwrap();
+
+        manager
+            .update(|mut cfg| async move {
+                cfg.value = 42;
+                Ok::<_, anyhow::Error>((cfg, ()))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(manager.read().await.value, 42);
+        let content = tokio_fs::read_to_string(&file_path).await.unwrap();
+        assert!(content.contains("value = 42"));
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.contains(&"config.toml".to_owned()));
+        assert!(!entries.iter().any(|name| name.ends_with(".tmp")));
+    }
+
+    #[tokio::test]
+    async fn atomic_rename_from_another_manager_triggers_reload_and_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("config.toml");
+        let watcher_mgr: PersistentDataManager<TestConfig> =
+            PersistentDataManager::new(&file_path).unwrap();
+        let writer_mgr: PersistentDataManager<TestConfig> =
+            PersistentDataManager::new(&file_path).unwrap();
+
+        let mut rx = watcher_mgr.subscribe();
+        let mut ext_rx = watcher_mgr.subscribe_external();
+
+        writer_mgr
+            .update(|mut cfg| async move {
+                cfg.value = 99;
+                Ok::<_, anyhow::Error>((cfg, ()))
+            })
+            .await
+            .unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for reload notification")
+            .expect("broadcast channel closed");
+        assert_eq!(received.value, 99);
+
+        let received_ext = tokio::time::timeout(Duration::from_secs(5), ext_rx.recv())
+            .await
+            .expect("timed out waiting for external change notification")
+            .expect("external broadcast channel closed");
+        assert_eq!(received_ext.value, 99);
+        assert_eq!(watcher_mgr.read().await.value, 99);
+
+        // Verify a second atomic replacement still triggers after the inode changed.
+        writer_mgr
+            .update(|mut cfg| async move {
+                cfg.value = 123;
+                Ok::<_, anyhow::Error>((cfg, ()))
+            })
+            .await
+            .unwrap();
+
+        let received_second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for second reload notification")
+            .expect("broadcast channel closed");
+        assert_eq!(received_second.value, 123);
+        assert_eq!(watcher_mgr.read().await.value, 123);
     }
 }

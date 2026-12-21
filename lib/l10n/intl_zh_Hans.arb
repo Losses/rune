@@ -2034,6 +2034,8 @@
   },
   "appleMusicSyncMixes": "同步 Mix 到 Apple Music",
   "appleMusicSyncMixesDescription": "同步时，将 Rune Mix 播放的目录歌曲加入 Apple Music 中名为 Rune Mixes 的播放列表。",
+  "appleMusicSyncConfirmDescription": "Rune 会在 Apple Music 允许的范围内，将“喜欢”和播放列表与您的 Apple Music 账号双向同步。同步期间您可以继续使用 Rune。",
+  "appleMusicSyncStart": "开始同步",
   "appleMusicSyncLocalOnlyLikes": "{count, plural, other{有 {count} 首歌曲您在 Rune 中喜欢，但在 Apple Music 中标记为不喜欢，因此喜欢只保留在 Rune 中。}}",
   "@appleMusicSyncLocalOnlyLikes": {
     "placeholders": {
@@ -2153,5 +2155,868 @@
   "libraryHomeSubtitle": "选择主屏幕显示的分区，并拖动调整顺序。",
   "settingsLayoutGroup": "布局",
   "visualizerPreparing": "正在准备可视化...",
-  "visualizerPreparingProgress": "正在准备可视化 ({completed}/{total})..."
+  "visualizerPreparingProgress": "正在准备可视化 ({completed}/{total})...",
+  "previousYear": "上一年",
+  "nextYear": "下一年",
+  "historyElectronic": "电子",
+  "historyOther": "其他",
+  "historyNoSkips": "这段时间没有跳过歌曲",
+  "historyArrowKeys": "调整数值或用方向键浏览，激活或按回车键选择。",
+  "historyAverage": "平均值",
+  "historyTopArtist": "最常听的艺人",
+  "historyTopAlbum": "最常听的专辑",
+  "historyTopTrack": "最常听的曲目",
+  "historyNewArtists": "新听艺人",
+  "historyArtistCredits": "按参与艺人分别计入播放次数",
+  "historyArtists": "艺人",
+  "historyAlbums": "专辑",
+  "historyTracks": "曲目",
+  "historyOpenPeriod": "切换时段",
+  "historyTrackMap": "探索你的听歌地图",
+  "history": "听歌历史",
+  "historyActivity": "收听活动",
+  "historyTopCharts": "排行榜",
+  "historyCalendar": "日历",
+  "historyClock": "时钟",
+  "historyTaste": "音乐品味",
+  "historyHabits": "收听习惯",
+  "historyCosmos": "星图",
+  "historyTimeline": "时间线",
+  "historyEntity": "详情",
+  "historyPeriodScope": "时段",
+  "historyPeriodSpan": "时间范围",
+  "historyMonthsInYear": "{year} 年的月份",
+  "historyThisWeek": "本周",
+  "historyAllTime": "全部时间",
+  "historyLastDays": "最近 {days} 天",
+  "historyNoDataForPeriod": "这段时间没有收听记录",
+  "historyLoadFailed": "无法加载收听记录",
+  "historyFeatureUnavailable": "此音乐库不支持收听记录",
+  "historyListening": "收听概览",
+  "historyTopTracks": "热门曲目",
+  "historySpread": "收听分布",
+  "historyPlaysCount": "播放 {count} 次",
+  "historyDaysCount": "{count} 天",
+  "historyOpenActivity": "查看收听活动",
+  "historyOpenTopCharts": "查看排行榜",
+  "historyOpenCosmos": "打开星图",
+  "historyOpenTimeline": "查看时间线",
+  "historyOpenCalendar": "查看日历",
+  "historyOpenClock": "查看收听时钟",
+  "historyOpenTaste": "查看音乐品味",
+  "historyOpenHabits": "查看收听习惯",
+  "historyRoutesUnavailable": "暂无路线",
+  "historyJourneysUnavailable": "暂无旅程",
+  "historyNearbyUnavailable": "暂无相邻曲目",
+  "historyLoading": "正在加载…",
+  "historyUnknownError": "出现了错误",
+  "historyNewBadge": "新上榜",
+  "historyNearby": "附近",
+  "historyRoutes": "路线",
+  "historyJourneys": "旅程",
+  "historyClosePanel": "关闭面板",
+  "historyCollapseSidebar": "收起侧边栏",
+  "historyBackToMode": "返回{mode}",
+  "historyLensSemantic": "语义",
+  "historyLensInstruments": "乐器",
+  "historyLensMood": "情绪",
+  "historyLensTimeOfDay": "时段",
+  "historyOpenTrackDetails": "查看曲目详情",
+  "historyOpenInTimeline": "在时间线中查看",
+  "historyOpenInCalendar": "在日历中查看",
+  "historyLocateInCosmos": "在星图中定位",
+  "historyUniqueTracksCount": "{count} 首不同的曲目",
+  "historySkippedCount": "跳过 {count} 次",
+  "historyCompletedRatio": "共播放 {total} 次，完整播放 {completed} 次",
+  "historyPlays": "播放次数",
+  "historyListened": "收听时长",
+  "historyPreviousPeriod": "上一时段",
+  "historyThroughWeek": "一周里的收听分布",
+  "historyWeekdays": "周一至周五",
+  "historyWeekends": "周末",
+  "historyLongestSessions": "最长连续收听",
+  "historySessions": "收听场次",
+  "historyNoSessions": "这段时间没有连续收听记录",
+  "historyHours": "小时",
+  "historyDays": "天数",
+  "historyActiveDays": "听歌天数",
+  "historyLongestStreak": "最长连续听歌",
+  "historyActiveDayAverage": "听歌日平均播放次数",
+  "historyLongestGap": "最长听歌间隔",
+  "historyBiggestDays": "听歌最多的日子",
+  "historyThisDay": "这一天",
+  "historyPeakHour": "播放高峰",
+  "historyPeakSame": "与上一时段的高峰时间相同",
+  "historyPeakEarlier": "比上期的 {time} 提前 {hours} 小时",
+  "historyPeakLater": "比上期的 {time} 推迟 {hours} 小时",
+  "historyPickHour": "选择一个时段，探索当时常听的音乐。",
+  "historyAvgBpm": "平均节奏（BPM）",
+  "historyAnalyzed": "已分析的播放次数",
+  "historyHourSound": "这个时段的声音特征",
+  "historyNoHourPlays": "这个时段没有播放记录",
+  "historyNoTone": "这个时段暂无音频分析结果",
+  "historyArousal": "激昂度",
+  "historyDanceability": "律动感",
+  "historyAcousticness": "原声感",
+  "historyThroughDay": "一天里的收听分布",
+  "historyLateNight": "凌晨",
+  "historyMorning": "上午",
+  "historyAfternoon": "下午",
+  "historyEvening": "傍晚",
+  "historyNight": "夜晚",
+  "historySoundWorlds": "声音世界",
+  "historyTopSoundWorld": "最常听的声音世界",
+  "historyNoWorlds": "这段时间暂无声音世界数据",
+  "historyThroughSeasons": "四季里的收听分布",
+  "historySpring": "春",
+  "historySummer": "夏",
+  "historyAutumn": "秋",
+  "historyWinter": "冬",
+  "historyReleaseYears": "发行年份",
+  "historyMedianYear": "发行年份中位数",
+  "historyNoReleaseYears": "这段时间暂无发行年份数据",
+  "historyFinishing": "听完率",
+  "historyCompletionRate": "完整听完的比例",
+  "historySources": "播放来源",
+  "historySourceAlbum": "专辑",
+  "historySourceMix": "Mix",
+  "historySourceUnknown": "未知",
+  "historySkips": "跳过次数",
+  "historySkipWindow": "最常跳过的时段",
+  "historySkipEarly": "前 30 秒内跳过的占比",
+  "historyMedianSkip": "跳过时间中位数",
+  "historySkipBand": "歌曲中的跳过位置",
+  "historySkipBandRange": "歌曲进度 {start} 至 {end}",
+  "historySkipBandShare": "跳过 {count} 次，占有时长记录的跳过次数的 {share}",
+  "historySkipBandUnavailable": "缺少歌曲时长，无法显示跳过位置。",
+  "historySkipBandSample": "共跳过 {total} 次，其中 {known} 次有歌曲时长。",
+  "historyPlayUnit": "播放次数",
+  "historyCosmosChange": "调整",
+  "historyCosmosDone": "完成",
+  "historySkipPositions": "何时跳过",
+  "historyOutcomes": "播放如何结束",
+  "historyPlayedThrough": "听完",
+  "historyPartial": "部分收听",
+  "historyPreviousHour": "上一小时",
+  "historyNextHour": "下一小时",
+  "historyPreviousMonth": "上个月",
+  "historyNextMonth": "下个月",
+  "historyPreviousPage": "上一页",
+  "historyNextPage": "下一页",
+  "historySkipped": "跳过",
+  "historyCoverToCover": "专辑听完率",
+  "historyNoFullAlbums": "这段时间没有播放达八次的专辑",
+  "historyCosmosLens": "星图视角",
+  "historyCosmosCenter": "居中显示选中的曲目",
+  "historyCosmosZoomIn": "放大",
+  "historyCosmosZoomOut": "缩小",
+  "historyCosmosViews": "星图视图",
+  "historyCosmosControls": "星图操作",
+  "historyCosmosMap": "曲目星图",
+  "historyCosmosMapHelp": "点选星星查看曲目。拖动旋转，双指缩放或滚动调整大小。",
+  "historyCosmosKeyHelp": "方向键选择曲目，Shift 加方向键旋转，+ 和 − 缩放，R 居中，I 展开面板，1–4 切换视角。",
+  "historyCosmosNoTracks": "播放或分析曲目后，就能在这里看到它们。",
+  "historyCosmosListening": "收听星图",
+  "historyCosmosAnalyze": "分析资料库后，即可使用声音视角和特征筛选。",
+  "historyCosmosNoMatch": "没有匹配项",
+  "historyCosmosNoRoutes": "创建播放列表后，即可在星图上查看路线。",
+  "historyCosmosNoStops": "此路线没有可在星图上显示的曲目。",
+  "historyCosmosPreviousStop": "上一站",
+  "historyCosmosNextStop": "下一站",
+  "historyCosmosSteer": "调整相似曲目",
+  "historyCosmosSteerHint": "选择更多或更少，再次点选可取消。",
+  "historyCosmosFavor": "更多",
+  "historyCosmosAvoid": "更少",
+  "historyCosmosAmbient": "氛围",
+  "historyCosmosPiano": "钢琴",
+  "historyCosmosSynth": "合成器",
+  "historyCosmosStrings": "弦乐",
+  "historyCosmosMelancholic": "忧郁",
+  "historyCosmosLoFi": "低保真",
+  "historyCosmosAcoustic": "原声",
+  "historyCosmosEpic": "史诗",
+  "historyCosmosMissing": "选中的曲目不在这张星图上。",
+  "historyYears": "年份",
+  "historySilent": "未播放",
+  "historyMonthPeak": "本月播放次数最多的一天",
+  "historyAlbumOfDay": "当日播放最多的专辑",
+  "historyArtist": "艺人",
+  "historyAlbum": "专辑",
+  "historyTrack": "曲目",
+  "historyTopArtists": "热门艺人",
+  "historyRank": "排名",
+  "historyUp": "上升",
+  "historyDown": "下降",
+  "historyUnchanged": "排名不变",
+  "historyChartComparison": "排名与上一时段相比的变化",
+  "historyOfPlays": "占总播放次数的比例",
+  "historyPlayStrip": "每次播放",
+  "historyPlayBins": "每条柱表示相应日期范围内的播放次数。",
+  "historyChooseYear": "选择年份",
+  "historyPlayUnavailable": "资料库中已找不到这首曲目。",
+  "historyTimelineActions": "查看当日收听记录",
+  "historyTimelineKeyboardHint": "用方向键在网格中移动，或按 Shift+方向键、[ 和 ] 逐个浏览有收听记录的日期。",
+  "historyCosmosLit": "点亮的星星",
+  "historyCosmosLoadMore": "加载更多站点",
+  "historyNoArtistData": "这段时间没有艺人信息",
+  "historyNoActivity": "播放音乐后，这里会显示你的收听记录。",
+  "historyWaffleUnit": "每格代表艺人播放人次的 1%。",
+  "historyHoursShort": "时",
+  "historyMinutesShort": "分",
+  "historySecondsShort": "秒",
+  "historyMappedPlays": "已分类的播放",
+  "historySourcePlaylist": "歌单",
+  "retry": "重试",
+  "historyOfTotalPlays": "占总播放次数",
+  "historyOfMappedPlays": "占已映射播放",
+  "historyComparedWith": "与 {period} 相比",
+  "historyInspectChart": "调整数值或用方向键浏览。",
+  "historyShowChartValue": "显示当前数值",
+  "historyHideChartValue": "收起当前数值",
+  "historyNewArtistDescription": "同一次播放中有多位新听艺人时，只计一次。",
+  "historyEntityBy": "艺人",
+  "@historyEntityBy": {
+    "description": "History detail flyout · by."
+  },
+  "historyEntityOn": "专辑",
+  "@historyEntityOn": {
+    "description": "History detail flyout · on."
+  },
+  "historyEntityIn": "声音世界",
+  "@historyEntityIn": {
+    "description": "History detail flyout · in."
+  },
+  "historyEntityCatalog": "{albums} 张专辑，{tracks} 首曲目",
+  "@historyEntityCatalog": {
+    "description": "History detail flyout · catalog.",
+    "placeholders": {
+      "albums": {
+        "type": "int"
+      },
+      "tracks": {
+        "type": "int"
+      }
+    }
+  },
+  "historyEntityPlaysIn": "{period}播放次数",
+  "@historyEntityPlaysIn": {
+    "description": "History detail flyout · plays in.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyEntityAmong": "{entities}排名",
+  "@historyEntityAmong": {
+    "description": "History detail flyout · among.",
+    "placeholders": {
+      "entities": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityListened": "收听时长",
+  "@historyEntityListened": {
+    "description": "History detail flyout · listened."
+  },
+  "historyEntityShare": "占总播放次数",
+  "@historyEntityShare": {
+    "description": "History detail flyout · share."
+  },
+  "historyEntityUnranked": "未上榜",
+  "@historyEntityUnranked": {
+    "description": "History detail flyout · unranked."
+  },
+  "historyEntityOver": "{period}播放趋势",
+  "@historyEntityOver": {
+    "description": "History detail flyout · over.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityMostPlays": "{unit}播放最多，共 {total} 次中有 {plays} 次。",
+  "@historyEntityMostPlays": {
+    "description": "History detail flyout · most plays.",
+    "placeholders": {
+      "unit": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityWhen": "播放时段",
+  "@historyEntityWhen": {
+    "description": "History detail flyout · when."
+  },
+  "historyEntityPeak": "通常在 {time} 左右播放。",
+  "@historyEntityPeak": {
+    "description": "History detail flyout · peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntitySamePeak": "通常在 {time} 左右播放，和整体收听高峰一致。",
+  "@historyEntitySamePeak": {
+    "description": "History detail flyout · same peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityComparedPeak": "通常在 {time} 左右播放，整体收听高峰则在 {overall}。",
+  "@historyEntityComparedPeak": {
+    "description": "History detail flyout · compared peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      },
+      "overall": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityFinished": "播完",
+  "@historyEntityFinished": {
+    "description": "History detail flyout · finished."
+  },
+  "historyEntityEarly": "中途停止",
+  "@historyEntityEarly": {
+    "description": "History detail flyout · early."
+  },
+  "historyEntityPlayedFrom": "播放来源",
+  "@historyEntityPlayedFrom": {
+    "description": "History detail flyout · played from."
+  },
+  "historyEntityTopTrackShare": "《{title}》占播放次数的 {share}。",
+  "@historyEntityTopTrackShare": {
+    "description": "History detail flyout · top track share.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityFinishedShare": "{share} 播完",
+  "@historyEntityFinishedShare": {
+    "description": "History detail flyout · finished share.",
+    "placeholders": {
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityReachedEnd": "{plays}中有 {finished} 次播完。",
+  "@historyEntityReachedEnd": {
+    "description": "History detail flyout · reached end.",
+    "placeholders": {
+      "finished": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityEarlySkips": "每次跳过都发生在第一分钟内。",
+  "@historyEntityEarlySkips": {
+    "description": "History detail flyout · early skips."
+  },
+  "historyEntityTypicalSkip": "通常在 {time} 跳过。",
+  "@historyEntityTypicalSkip": {
+    "description": "History detail flyout · typical skip.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityLastPlayed": "上次播放于{when}。",
+  "@historyEntityLastPlayed": {
+    "description": "History detail flyout · last played.",
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityDateTime": "{date} {time}",
+  "@historyEntityDateTime": {
+    "description": "History detail flyout · date time.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityPlayNote": "每根柱代表一次播放，高度表示听完的比例。",
+  "@historyEntityPlayNote": {
+    "description": "History detail flyout · play note."
+  },
+  "historyEntityDayNote": "每根柱代表一天，高度表示当天播放次数。",
+  "@historyEntityDayNote": {
+    "description": "History detail flyout · day note."
+  },
+  "historyEntityWeekNote": "每根柱代表一周，高度表示当周播放次数。",
+  "@historyEntityWeekNote": {
+    "description": "History detail flyout · week note."
+  },
+  "historyEntityMonthNote": "每根柱代表一个月，高度表示当月播放次数。",
+  "@historyEntityMonthNote": {
+    "description": "History detail flyout · month note."
+  },
+  "historyEntityYearNote": "每根柱代表一年，高度表示当年播放次数。",
+  "@historyEntityYearNote": {
+    "description": "History detail flyout · year note."
+  },
+  "historyEntityWeekOf": "{date}当周",
+  "@historyEntityWeekOf": {
+    "description": "History detail flyout · week of.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntitySameDays": "与{period}同期相比",
+  "@historyEntitySameDays": {
+    "description": "History detail flyout · same days.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyCosmosBright": "明亮",
+  "historyCosmosHighEnergy": "高能量",
+  "historyCosmosCalm": "平静",
+  "historyCosmosCenterLabel": "居中",
+  "historyCosmosSteerLabel": "引导",
+  "historyCosmosAllTraits": "全部特征",
+  "historyCosmosReset": "清除全部",
+  "historyCosmosMonthly": "按月",
+  "historyCosmosSessions": "按场次",
+  "historyWorldAmbient": "夜色氛围",
+  "historyWorldAcoustic": "原声与室内乐",
+  "historyWorldElectronic": "合成律动",
+  "historyWorldIndie": "忧郁独立乐",
+  "historyWorldKinetic": "动感脉冲",
+  "historyWorldOrchestral": "电影管弦乐",
+  "historyAlbumLeader": "播放最多的专辑是{artist}的《{title}》。",
+  "@historyAlbumLeader": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTrackLeader": "播放最多的歌曲是{artist}的《{title}》。",
+  "@historyTrackLeader": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPeakReading": "{period}达到峰值 {value}。",
+  "@historyPeakReading": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      },
+      "value": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWeekPeak": "听歌最多的时段是{day} {hour}。",
+  "@historyWeekPeak": {
+    "placeholders": {
+      "day": {
+        "type": "String"
+      },
+      "hour": {
+        "type": "String"
+      }
+    }
+  },
+  "historyLongestSession": "最长的一次聆听在{day}，持续了{duration}。通常一次聆听持续{typical}。",
+  "@historyLongestSession": {
+    "placeholders": {
+      "duration": {
+        "type": "String"
+      },
+      "day": {
+        "type": "String"
+      },
+      "typical": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBestSource": "来自{source}的歌曲最常听完，完整播放率为 {rate}。",
+  "@historyBestSource": {
+    "placeholders": {
+      "source": {
+        "type": "String"
+      },
+      "rate": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTopDay": "{date}听得最多，共{plays}，是平时的 {ratio} 倍。",
+  "@historyTopDay": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      },
+      "ratio": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTopDaypart": "{daypart}是你听歌最多的时段。",
+  "@historyTopDaypart": {
+    "placeholders": {
+      "daypart": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestMonth": "{date}是听歌最多的月份。",
+  "@historyBusiestMonth": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestDate": "{date}是听歌最多的一天。",
+  "@historyBusiestDate": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestYear": "{date}是听歌最多的一年。",
+  "@historyBusiestYear": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestMonthBy": "{date}听歌最多，最常听的是{artist}。",
+  "@historyBusiestMonthBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestDateBy": "{date}听歌最多，最常听的是{artist}。",
+  "@historyBusiestDateBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestYearBy": "{date}听歌最多，最常听的是{artist}。",
+  "@historyBusiestYearBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historySameDays": "对比{period}同期",
+  "@historySameDays": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyAtHour": "{hour}",
+  "@historyAtHour": {
+    "placeholders": {
+      "hour": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPreviousShare": "{period}为{share}",
+  "@historyPreviousShare": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTilePrevious": "占全部播放，{period}为{share}",
+  "@historyTilePrevious": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTileTopTracks": "{count, plural, =1{最常听的歌曲} other{前 {count} 首歌曲}}",
+  "@historyTileTopTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTileFiveNote": "的播放来自五首歌曲",
+  "historyTileTopTracksNote": "的播放来自{count, plural, =1{一首歌曲} other{ {count} 首歌曲}}",
+  "@historyTileTopTracksNote": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTileArtistShare": "占总播放的 {share}",
+  "@historyTileArtistShare": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTileAlsoFirst": "{period}也排名第一",
+  "@historyTileAlsoFirst": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTilePriorRank": "{period}排名第 {rank}",
+  "@historyTilePriorRank": {
+    "placeholders": {
+      "rank": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyStarsNote": "每首歌都是一颗星。《{title}》最亮。打开星图，穿行其中。",
+  "@historyStarsNote": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksClaim": "《{title}》以{plays}位居榜首。",
+  "@historyTracksClaim": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksNew": "对比{period}，前 {total} 首中有 {count} 首新上榜。",
+  "@historyTracksNew": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksFamiliar": "{total, plural, =1{你在{period}也听过这首歌。} other{这 {total} 首歌在{period}都听过。}}",
+  "@historyTracksFamiliar": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksLegend": "{count, plural, =1{最常听的歌曲} other{前 {count} 首歌曲}}占总播放的 {share}",
+  "@historyTracksLegend": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTracksMove": "与{period}相比的排名变化",
+  "@historyTracksMove": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historySpreadLabel": "前五位艺人占比",
+  "historySpreadWide": "收听较分散，没有哪位艺人占主导。",
+  "historySpreadBalanced": "少数艺人占据了较高的播放占比。",
+  "historySpreadNarrow": "大部分播放集中在几位艺人身上。",
+  "historyDaysMusic": "听歌天数",
+  "historyDaysStreak": "连续天数",
+  "historyBusiestWeekday": "一周中{day}听歌最多。",
+  "@historyBusiestWeekday": {
+    "placeholders": {
+      "day": {
+        "type": "String"
+      }
+    }
+  },
+  "historyHourLeading": "这个时段听得最多的是{artist}，共{plays}。",
+  "@historyHourLeading": {
+    "placeholders": {
+      "artist": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWorldTop": "最常听的声音世界",
+  "historyWorldSteady": "你收听的各个声音世界占比保持稳定。",
+  "historyWorldIncreased": "{world}增加最多，较{period}增长 {change} 个百分点。",
+  "@historyWorldIncreased": {
+    "placeholders": {
+      "world": {
+        "type": "String"
+      },
+      "change": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPlayedFully": "完整播放",
+  "historySkippedWhere": "跳过位置",
+  "historyOverview": "概览",
+  "historyPointsDelta": "{value} 个百分点",
+  "@historyPointsDelta": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      },
+      "magnitude": {
+        "type": "int"
+      }
+    }
+  },
+  "historyRankLeader": "第一名",
+  "historyRankNext": "第 2 至 5 名",
+  "historyRankMiddle": "第 6 至 20 名",
+  "historyRankTail": "其余艺人",
+  "historyArtistsReturning": "再次收听的艺人",
+  "historyWeekdayTitle": "一周分布",
+  "historySkipTypical": "最常跳过的区间",
+  "historySkipWithin": "前 30 秒内",
+  "historySkipsInPlays": "{plays}，{skips}",
+  "@historySkipsInPlays": {
+    "placeholders": {
+      "skips": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWholeHours": "{count} 小时",
+  "@historyWholeHours": {
+    "description": "Number of hours in a rounded listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyWholeMinutes": "{count} 分钟",
+  "@historyWholeMinutes": {
+    "description": "Number of minutes in a rounded listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyWholeSeconds": "{count} 秒",
+  "@historyWholeSeconds": {
+    "description": "Number of seconds in a listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historySubsecond": "不到一秒",
+  "@historySubsecond": {
+    "description": "Spoken equivalent of a listening duration below one second."
+  }
 }

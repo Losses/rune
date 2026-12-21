@@ -9,19 +9,19 @@ const HEADER_SIZE: usize = 48;
 const PEAKS_START: usize = HEADER_SIZE + 8;
 const PEAK_RECORD_SIZE: usize = 5;
 
-fn convert_sample_rate(x: i32) -> i32 {
+fn convert_sample_rate(x: i32) -> Result<i32, String> {
     match x {
-        1 => 8000,
-        2 => 11025,
-        3 => 16000,
-        4 => 32000,
-        5 => 44100,
-        8000 => 1,
-        11025 => 2,
-        16000 => 3,
-        32000 => 4,
-        44100 => 5,
-        _ => panic!("Invalid sample rate: {x}"),
+        1 => Ok(8000),
+        2 => Ok(11025),
+        3 => Ok(16000),
+        4 => Ok(32000),
+        5 => Ok(44100),
+        8000 => Ok(1),
+        11025 => Ok(2),
+        16000 => Ok(3),
+        32000 => Ok(4),
+        44100 => Ok(5),
+        _ => Err(format!("Invalid sample rate: {x}")),
     }
 }
 
@@ -34,8 +34,9 @@ impl Signature {
         }
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
         let mut buf = Vec::new();
+        let encoded_rate = convert_sample_rate(self.sample_rate)? as u32;
 
         // Helper function to write u32
         let write_u32 = |buf: &mut Vec<u8>, value: u32| {
@@ -50,10 +51,7 @@ impl Signature {
         write_u32(&mut buf, 0);
         write_u32(&mut buf, 0);
         write_u32(&mut buf, 0);
-        write_u32(
-            &mut buf,
-            (convert_sample_rate(self.sample_rate) as u32) << 27,
-        );
+        write_u32(&mut buf, encoded_rate << 27);
         write_u32(&mut buf, 0);
         write_u32(&mut buf, 0);
         write_u32(
@@ -108,7 +106,7 @@ impl Signature {
             .write_u32::<LittleEndian>(checksum)
             .unwrap();
 
-        buf
+        Ok(buf)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, String> {
@@ -150,7 +148,7 @@ impl Signature {
         let sample_rate_encoded = (&buf[28..32])
             .read_u32::<LittleEndian>()
             .map_err(|e| e.to_string())?;
-        let sample_rate = convert_sample_rate((sample_rate_encoded >> 27) as i32);
+        let sample_rate = convert_sample_rate((sample_rate_encoded >> 27) as i32)?;
 
         let samples_with_offset = (&buf[40..44])
             .read_u32::<LittleEndian>()
@@ -248,5 +246,19 @@ impl Signature {
             num_samples,
             peaks_by_band,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_sample_rate_returns_error() {
+        let sig = Signature::new(96000, 100, Default::default());
+        assert!(sig.encode().is_err());
+        assert!(convert_sample_rate(0).is_err());
+        assert_eq!(convert_sample_rate(44100), Ok(5));
+        assert_eq!(convert_sample_rate(5), Ok(44100));
     }
 }

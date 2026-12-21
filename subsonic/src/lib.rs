@@ -198,25 +198,45 @@ impl SubsonicClient {
     /// authenticated account lookup (tokenInfo followed by getUser for API keys).
     pub async fn probe(&self) -> Result<SubsonicProbe, SubsonicError> {
         let ping: PingResponse = self.call("ping", &[]).await?;
-        let mut extensions = Vec::new();
-        if ping.open_subsonic {
-            let response: ExtensionsResponse = self.call("getOpenSubsonicExtensions", &[]).await?;
-            extensions = response
-                .extensions
-                .unwrap_or_default()
-                .into_iter()
-                .map(|extension| (extension.name, extension.versions.unwrap_or_default()))
-                .collect();
-        }
-        let username = match self.credentials.load().user().map(str::to_owned) {
-            Some(user) => user,
-            None => {
-                let response: TokenInfoResponse = self.call("tokenInfo", &[]).await?;
-                response
+        let cached_user = self.credentials.load().user().map(str::to_owned);
+        let (extensions, username) = match (ping.open_subsonic, cached_user) {
+            (true, None) => {
+                let (ext_res, token_res): (ExtensionsResponse, TokenInfoResponse) = tokio::try_join!(
+                    self.call("getOpenSubsonicExtensions", &[]),
+                    self.call("tokenInfo", &[]),
+                )?;
+                let extensions = ext_res
+                    .extensions
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|extension| (extension.name, extension.versions.unwrap_or_default()))
+                    .collect();
+                let username = token_res
                     .token_info
                     .and_then(|info| info.username)
-                    .ok_or_else(|| SubsonicError::Malformed("tokenInfo omitted username".into()))?
+                    .ok_or_else(|| SubsonicError::Malformed("tokenInfo omitted username".into()))?;
+                (extensions, username)
             }
+            (true, Some(user)) => {
+                let ext_res: ExtensionsResponse =
+                    self.call("getOpenSubsonicExtensions", &[]).await?;
+                let extensions = ext_res
+                    .extensions
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|extension| (extension.name, extension.versions.unwrap_or_default()))
+                    .collect();
+                (extensions, user)
+            }
+            (false, None) => {
+                let token_res: TokenInfoResponse = self.call("tokenInfo", &[]).await?;
+                let username = token_res
+                    .token_info
+                    .and_then(|info| info.username)
+                    .ok_or_else(|| SubsonicError::Malformed("tokenInfo omitted username".into()))?;
+                (Vec::new(), username)
+            }
+            (false, Some(user)) => (Vec::new(), user),
         };
         let user_response: UserResponse = self
             .call("getUser", &[("username", username.as_str())])
@@ -826,7 +846,7 @@ impl SubsonicClient {
                 .iter()
                 .map(|(key, value)| (*key, (*value).to_owned())),
         );
-        let response = self
+        let mut response = self
             .http
             .get(url)
             .query(&query)
@@ -842,10 +862,31 @@ impl SubsonicClient {
             }
             return Err(SubsonicError::HttpStatus(status));
         }
-        let bytes = response
-            .bytes()
+        const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+        if let Some(len) = response.content_length()
+            && len > MAX_RESPONSE_BYTES as u64
+        {
+            return Err(SubsonicError::Malformed(format!(
+                "response too large: {len} bytes"
+            )));
+        }
+        let initial_cap = response
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .map_or(0, |len| len.min(MAX_RESPONSE_BYTES));
+        let mut bytes = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|error| SubsonicError::Transport(error.without_url().to_string()))?;
+            .map_err(|error| SubsonicError::Transport(error.without_url().to_string()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(SubsonicError::Malformed(format!(
+                    "response exceeded {MAX_RESPONSE_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         let envelope: RawEnvelope = serde_json::from_slice(&bytes).map_err(|error| {
             SubsonicError::Malformed(Self::redact_secrets(
                 &credentials,

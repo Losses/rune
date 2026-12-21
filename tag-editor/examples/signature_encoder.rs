@@ -41,7 +41,7 @@ fn main() -> io::Result<()> {
     };
 
     let signature = Signature::new(sample_rate, num_samples, peaks_by_band);
-    let binary_data = signature.encode();
+    let binary_data = signature.encode().map_err(io::Error::other)?;
 
     // Print as hex
     for (i, byte) in binary_data.iter().enumerate() {

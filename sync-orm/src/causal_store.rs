@@ -924,24 +924,37 @@ impl<M: SyncModel> CausalReplica<M> {
                 .to_owned();
             tx.execute(&q).await?;
         }
-        for dot in &removed {
-            let q = Query::update()
-                .table(Alias::new("sync_candidates"))
-                .value(Alias::new("live_until"), state)
-                .and_where(
-                    Expr::col(Alias::new("namespace")).eq(self.namespace.as_bytes().to_vec()),
-                )
-                .and_where(Expr::col(Alias::new("collection")).eq(tag.as_bytes().to_vec()))
-                .and_where(
-                    Expr::col(Alias::new("writer")).eq(dot.writer_incarnation.as_bytes().to_vec()),
-                )
-                .and_where(Expr::col(Alias::new("counter")).eq(i64::try_from(dot.counter)?))
-                .and_where(Expr::col(Alias::new("live_until")).is_null())
-                .to_owned();
-            ensure!(
-                tx.execute(&q).await?.rows_affected() == 1,
-                "observed candidate changed"
-            );
+        if !removed.is_empty() {
+            let ns = self.namespace.as_bytes().to_vec();
+            let col = tag.as_bytes().to_vec();
+            let removed_dots: Vec<_> = removed.iter().collect();
+            for chunk in removed_dots.chunks(150) {
+                let mut keys = Vec::with_capacity(chunk.len());
+                for dot in chunk {
+                    keys.push((
+                        dot.writer_incarnation.as_bytes().to_vec(),
+                        i64::try_from(dot.counter)?,
+                    ));
+                }
+                let q = Query::update()
+                    .table(Alias::new("sync_candidates"))
+                    .value(Alias::new("live_until"), state)
+                    .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
+                    .and_where(Expr::col(Alias::new("collection")).eq(col.clone()))
+                    .and_where(
+                        Expr::tuple([
+                            Expr::col(Alias::new("writer")),
+                            Expr::col(Alias::new("counter")),
+                        ])
+                        .in_tuples(keys),
+                    )
+                    .and_where(Expr::col(Alias::new("live_until")).is_null())
+                    .to_owned();
+                ensure!(
+                    tx.execute(&q).await?.rows_affected() == chunk.len() as u64,
+                    "observed candidate changed"
+                );
+            }
         }
         let (manifest, fragments) = crate::causal_manifests::fragment_body(
             ManifestKind::KeyEvent,
@@ -1503,30 +1516,40 @@ impl<M: SyncModel> CausalReplica<M> {
         }
         ensure!(delta.removed.len() <= 64, protocol::SyncError::WorkLimit);
         let tag = M::collection_tag(&delta.key.collection);
-        for dot in &delta.removed {
-            if let Some(row) = tx
-                .query_one(
-                    &Query::select()
-                        .column(Alias::new("object"))
-                        .from(Alias::new("sync_candidates"))
-                        .and_where(
-                            Expr::col(Alias::new("namespace"))
-                                .eq(self.namespace.as_bytes().to_vec()),
-                        )
-                        .and_where(Expr::col(Alias::new("collection")).eq(tag.as_bytes().to_vec()))
-                        .and_where(
-                            Expr::col(Alias::new("writer"))
-                                .eq(dot.writer_incarnation.as_bytes().to_vec()),
-                        )
-                        .and_where(Expr::col(Alias::new("counter")).eq(i64::try_from(dot.counter)?))
-                        .to_owned(),
-                )
-                .await?
-            {
-                ensure!(
-                    row.try_get_by_index::<Vec<u8>>(0)? == delta.key.id.as_bytes(),
-                    protocol::SyncError::ConflictingDot
-                );
+        if !delta.removed.is_empty() {
+            let ns = self.namespace.as_bytes().to_vec();
+            let col = tag.as_bytes().to_vec();
+            for chunk in delta.removed.chunks(150) {
+                let mut keys = Vec::with_capacity(chunk.len());
+                for dot in chunk {
+                    keys.push((
+                        dot.writer_incarnation.as_bytes().to_vec(),
+                        i64::try_from(dot.counter)?,
+                    ));
+                }
+                let rows = tx
+                    .query_all(
+                        &Query::select()
+                            .column(Alias::new("object"))
+                            .from(Alias::new("sync_candidates"))
+                            .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
+                            .and_where(Expr::col(Alias::new("collection")).eq(col.clone()))
+                            .and_where(
+                                Expr::tuple([
+                                    Expr::col(Alias::new("writer")),
+                                    Expr::col(Alias::new("counter")),
+                                ])
+                                .in_tuples(keys),
+                            )
+                            .to_owned(),
+                    )
+                    .await?;
+                for row in rows {
+                    ensure!(
+                        row.try_get_by_index::<Vec<u8>>(0)? == delta.key.id.as_bytes(),
+                        protocol::SyncError::ConflictingDot
+                    );
+                }
             }
         }
         let before = winner(&self.key_candidates_on(tx, &delta.key).await?)?;
@@ -2514,7 +2537,19 @@ impl<M: SyncModel> CausalReplica<M> {
         let mut context = observed.clone();
         let mut close = BTreeSet::new();
         let mut keys = BTreeSet::new();
-        for (writer, a, b) in observed.intervals() {
+        let observed_intervals: Vec<(Uuid, u64, u64)> = observed.intervals().collect();
+        for chunk in observed_intervals.chunks(64) {
+            let mut any_interval = Condition::any();
+            for &(writer, a, b) in chunk {
+                any_interval = any_interval.add(
+                    Condition::all()
+                        .add(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
+                        .add(
+                            Expr::col(Alias::new("counter"))
+                                .between(i64::try_from(a)?, i64::try_from(b)?),
+                        ),
+                );
+            }
             let q = Query::select()
                 .columns(["object", "writer", "counter"].map(Alias::new))
                 .from(Alias::new("sync_candidates"))
@@ -2522,10 +2557,7 @@ impl<M: SyncModel> CausalReplica<M> {
                     Expr::col(Alias::new("namespace")).eq(self.namespace.as_bytes().to_vec()),
                 )
                 .and_where(Expr::col(Alias::new("collection")).eq(tag.to_vec()))
-                .and_where(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
-                .and_where(
-                    Expr::col(Alias::new("counter")).between(i64::try_from(a)?, i64::try_from(b)?),
-                )
+                .cond_where(any_interval)
                 .and_where(Expr::col(Alias::new("live_from")).is_not_null())
                 .and_where(Expr::col(Alias::new("live_until")).is_null())
                 .limit(cmp::min(*budget, protocol::MAX_MUTATIONS).saturating_add(1))
@@ -3840,6 +3872,70 @@ mod tests {
         assert_eq!(again.compressed, 0);
         assert!(again.done);
         assert!(again.next.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batched_removed_dot_checks_detect_conflict_and_retire_live_dots() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        causal_schema::install_fresh(&db).await?;
+        let namespace = Uuid::new_v4();
+        let store_a = store_with_identity(
+            db.clone(),
+            namespace,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .await?;
+        let key_a = ObjectKey {
+            collection: Collection::Notes,
+            id: Uuid::new_v4(),
+        };
+        let key_b = ObjectKey {
+            collection: Collection::Notes,
+            id: Uuid::new_v4(),
+        };
+        let tx = db.begin().await?;
+        store_a
+            .write_local_projected_on(&tx, key_a.clone(), Some(Note { text: "a1".into() }))
+            .await?;
+        store_a
+            .write_local_projected_on(&tx, key_b.clone(), Some(Note { text: "b1".into() }))
+            .await?;
+        // Overwrite key_a to exercise batched live_until retirement on removed dots.
+        store_a
+            .write_local_projected_on(&tx, key_a.clone(), Some(Note { text: "a2".into() }))
+            .await?;
+        tx.commit().await?;
+
+        let tx = db.begin().await?;
+        let candidates_b = store_a.key_candidates_on(&tx, &key_b).await?;
+        tx.commit().await?;
+        assert_eq!(candidates_b.len(), 1);
+
+        // A KeyDelta for key_a claiming to remove key_b's dot must be rejected with ConflictingDot.
+        let conflicting_delta = protocol::KeyDelta {
+            key: key_a.clone(),
+            added: vec![],
+            removed: vec![candidates_b[0].dot],
+            author: protocol::Revision {
+                actor: Uuid::new_v4(),
+                counter: 99,
+            },
+        };
+        let origin = store_a.identity_on(&db).await?;
+        let tx = db.begin().await?;
+        let err = store_a
+            .apply_key_on(&tx, &conflicting_delta, &origin)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<protocol::SyncError>(),
+            Some(&protocol::SyncError::ConflictingDot)
+        );
+        tx.rollback().await?;
         Ok(())
     }
 }

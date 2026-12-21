@@ -39,17 +39,35 @@ float carved(vec2 w, out float wl, out float fl){
   }
   return h;
 }
+float carvedH(vec2 w){
+  float h = terrainH(w);
+  float wz = mod(w.y, 4096.0);
+  int c0 = int(floor(wz / 256.0));
+  for (int dc = -1; dc <= 1; dc++){
+    int c = (c0 + dc + 16) & 15;
+    vec4 L = uLake[c];
+    if (L.z <= 0.0) continue;
+    float dz = wz - L.y; dz -= floor(dz / 4096.0 + 0.5) * 4096.0;
+    float rn = length(vec2((w.x - L.x) / L.z, dz / L.w));
+    if (rn < 1.6) h = carveOne(h, rn, uLakeLv[c].x, 1.6, 4.0);
+  }
+  float sw = streamW(wz);
+  if (sw > 0.05){
+    float rn = abs(w.x - streamX(wz)) / sw;
+    if (rn < 1.6) h = carveOne(h, rn, streamLv(wz), 0.8, 1.5);
+  }
+  return h;
+}
 void main(){
   ivec2 ij = ivec2(gl_FragCoord.xy);
   vec2 w = uOrig + vec2(ij) * 2.0;
-  float wl, fl, d1, d2;
+  float hx = carvedH(w + vec2(1.0, 0.0)) - carvedH(w - vec2(1.0, 0.0));
+  float hz = carvedH(w + vec2(0.0, 1.0)) - carvedH(w - vec2(0.0, 1.0));
+  float wl, fl;
   float h = carved(w, wl, fl);
-  float hx = carved(w + vec2(1.0, 0.0), d1, d2) - carved(w - vec2(1.0, 0.0), d1, d2);
-  float hz = carved(w + vec2(0.0, 1.0), d1, d2) - carved(w - vec2(0.0, 1.0), d1, d2);
   float v = floor(clamp((h + 32.0) / 64.0, 0.0, 1.0) * 65535.0 + 0.5);
   float hi = floor(v / 256.0);
-  float lo = v - hi * 256.0;
-  oCol = vec4(hi / 255.0, lo / 255.0, clamp(hx / 8.0 + 0.5, 0.0, 1.0), clamp(hz / 8.0 + 0.5, 0.0, 1.0));
+  oCol = vec4(hi / 255.0, (v - hi * 256.0) / 255.0, clamp(hx / 8.0 + 0.5, 0.0, 1.0), clamp(hz / 8.0 + 0.5, 0.0, 1.0));
   float vw = floor(clamp((wl + 32.0) / 64.0, 0.0, 1.0) * 65535.0 + 0.5);
   float wh = floor(vw / 256.0);
   oWater = vec4(wh / 255.0, (vw - wh * 256.0) / 255.0, fl * 0.5 + 0.5, 1.0);

@@ -29,7 +29,8 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
   String? _selectedFingerprint;
   List<DiscoveredDeviceMessage> _devices = [];
   Timer? _pollingTimer;
-  StreamSubscription? _responseSubscription;
+  bool _discoveryStarted = false;
+  bool _isActive = true;
   StreamSubscription<RustSignalPack<GetDiscoveredDeviceResponse>>?
   _subscription;
 
@@ -45,18 +46,45 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
     _startDiscovery();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (widget.initialDevices != null) return;
+    final routeActive = ModalRoute.of(context)?.isCurrent ?? true;
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    final nextActive = routeActive && tickerEnabled;
+    if (_isActive == nextActive) return;
+    _isActive = nextActive;
+    if (_isActive) {
+      _startPolling();
+      _fetchDevices();
+    } else {
+      _pollingTimer?.cancel();
+      _pollingTimer = null;
+    }
+  }
+
   void _startListening() {
     _subscription = GetDiscoveredDeviceResponse.rustSignalStream.listen(
       _onData,
     );
   }
 
+  void _startPolling() {
+    if (_pollingTimer != null) return;
+    _pollingTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (mounted && _isActive) {
+        _fetchDevices();
+      }
+    });
+  }
+
   void _startDiscovery() {
+    if (_discoveryStarted) return;
+    _discoveryStarted = true;
     StartListeningRequest(alias: 'discovery').sendSignalToRust();
 
-    _pollingTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      _fetchDevices();
-    });
+    _startPolling();
     _fetchDevices();
   }
 
@@ -64,7 +92,8 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
     GetDiscoveredDeviceRequest().sendSignalToRust();
   }
 
-  _onData(RustSignalPack<GetDiscoveredDeviceResponse> response) {
+  void _onData(RustSignalPack<GetDiscoveredDeviceResponse> response) {
+    if (!mounted) return;
     setState(() {
       _devices = response.message.devices;
     });
@@ -73,7 +102,7 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
   @override
   void dispose() {
     _pollingTimer?.cancel();
-    _responseSubscription?.cancel();
+    _pollingTimer = null;
 
     if (widget.initialDevices == null) {
       final stopRequest = StopListeningRequest();

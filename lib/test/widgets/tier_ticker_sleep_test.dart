@@ -70,11 +70,12 @@ Future<(List<int>, List<int>)> _run(
 }
 
 void main() {
-  // A ticker asks for every frame. Between the frames a tier draws (every
-  // third refresh on T0) those frames drew nothing new but still went through
-  // the raster thread and the GPU: on a Radxa ZERO 3 the scene then drew at
-  // 17 to 19 fps of its 20.
-  testWidgets('on T0 a sleeping ticker asks only for the frames it draws', (
+  // A ticker asks for every frame. Between the frames a paced tier draws
+  // (e.g. every third refresh at 20 fps, or every second refresh at 30 fps on
+  // T0/T1) those frames drew nothing new but still went through the raster
+  // thread and the GPU: on a Radxa ZERO 3 a 20 fps scene then drew at 17 to
+  // 19 fps.
+  testWidgets('at 20 fps a sleeping ticker asks only for the frames it draws', (
     tester,
   ) async {
     final (drew, asked) = await _run(tester, fps: 20, refreshes: 13);

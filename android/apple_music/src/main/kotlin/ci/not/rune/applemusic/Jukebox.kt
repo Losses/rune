@@ -223,8 +223,17 @@ internal class Jukebox(
         player.listener = this
     }
 
-    /** Whether [tick] should run: while the host holds entries. */
-    val wantsTicks: Boolean get() = entries.isNotEmpty()
+    /** Whether [tick] should run: while playback is active or transitions are settling. */
+    val wantsTicks: Boolean
+        get() = entries.isNotEmpty() && !ended && (
+            wantPlaying ||
+                loading ||
+                change != null ||
+                waitingSeek != null ||
+                playedOut ||
+                leftEarlyAt != null ||
+                player.state == PlayerState.PLAYING
+            )
 
     private val currentEntry: Entry? get() = current?.let { entries.getOrNull(it) }
 
@@ -854,6 +863,9 @@ internal class Jukebox(
             fail(entry, Failure.NETWORK)
         }
         report(periodic = true)
+        if (!wantsTicks) {
+            lastTick = null
+        }
     }
 
     /**

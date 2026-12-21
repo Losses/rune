@@ -24,11 +24,11 @@ const _cutTransitions = [
 // The Play card's sections are a line each: the name in a column this wide,
 // then the controls; a line is as wide as the widest needs, up to the most
 // here.
-const _nameWidth = 84.0;
-const _lineWidth = 460.0;
+const labNameWidth = 84.0;
+const labLineWidth = 460.0;
 // The narrowest a column of lines gets, when the card is too narrow for
 // them: the name and a button.
-const _lineMinWidth = 200.0;
+const labLineMinWidth = 200.0;
 
 /// The room around the scene's name in its button. The Play card's margin is
 /// this much less at its top and left, so that the name stands where the names
@@ -36,28 +36,32 @@ const _lineMinWidth = 200.0;
 /// the card.
 const labTitleInset = 8.0;
 // The space between two buttons of a line, and between two of its rows.
-const _buttonGap = 6.0;
+const labButtonGap = 6.0;
 
 /// Asks for [extra] more width at most than its child does: a [Wrap] leaves
 /// the spacing between its children out of its widest intrinsic width, and a
 /// line of buttons that fits its content would wrap by that much.
-class _WrapSpacing extends SingleChildRenderObjectWidget {
-  const _WrapSpacing({required this.extra, required Widget super.child});
+class LabWrapSpacing extends SingleChildRenderObjectWidget {
+  const LabWrapSpacing({
+    super.key,
+    required this.extra,
+    required Widget super.child,
+  });
 
   final double extra;
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderWrapSpacing(extra);
+      _RenderLabWrapSpacing(extra);
 
   @override
   void updateRenderObject(BuildContext context, RenderObject renderObject) {
-    (renderObject as _RenderWrapSpacing).extra = extra;
+    (renderObject as _RenderLabWrapSpacing).extra = extra;
   }
 }
 
-class _RenderWrapSpacing extends RenderProxyBox {
-  _RenderWrapSpacing(this._extra);
+class _RenderLabWrapSpacing extends RenderProxyBox {
+  _RenderLabWrapSpacing(this._extra);
 
   double _extra;
   set extra(double value) {
@@ -73,10 +77,39 @@ class _RenderWrapSpacing extends RenderProxyBox {
 
 // The name of a line of the Play card, as the app writes a setting's
 // subtitle.
-TextStyle? _nameStyle(BuildContext context) {
+TextStyle? labNameStyle(BuildContext context) {
   final theme = FluentTheme.of(context);
   return theme.typography.caption?.apply(
     color: theme.inactiveColor.withAlpha(160),
+  );
+}
+
+/// A section of a card on one line: its [name] in a column of its own, then
+/// its [controls], the name on the baseline of their first line should they
+/// wrap. A list is [centered] on the name instead: fluent's reports the
+/// baseline of its arrow, which stands higher than its text.
+Widget labLine(
+  BuildContext context,
+  String name,
+  Widget controls, {
+  bool centered = false,
+}) {
+  final label = Text(
+    name,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: labNameStyle(context),
+  );
+  return Row(
+    crossAxisAlignment: centered
+        ? CrossAxisAlignment.center
+        : CrossAxisAlignment.baseline,
+    textBaseline: TextBaseline.alphabetic,
+    children: [
+      SizedBox(width: labNameWidth, child: label),
+      const SizedBox(width: 8),
+      Flexible(child: controls),
+    ],
   );
 }
 
@@ -261,38 +294,20 @@ class LabPlayBody extends StatelessWidget {
     );
   }
 
-  /// A section of the card on one line: its [name] in a column of its own,
-  /// then its [controls], the name on the baseline of their first line should
-  /// they wrap. A list is [centered] on the name instead: fluent's reports the
-  /// baseline of its arrow, which stands higher than its text.
   Widget _line(
     BuildContext context,
     String name,
     Widget controls, {
     bool centered = false,
-  }) {
-    final label = Text(
-      name,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: _nameStyle(context),
-    );
-    return Row(
-      crossAxisAlignment: centered
-          ? CrossAxisAlignment.center
-          : CrossAxisAlignment.baseline,
-      textBaseline: TextBaseline.alphabetic,
-      children: [
-        SizedBox(width: _nameWidth, child: label),
-        const SizedBox(width: 8),
-        Flexible(child: controls),
-      ],
-    );
-  }
+  }) => labLine(context, name, controls, centered: centered);
 
-  Widget _buttons(List<Widget> buttons) => _WrapSpacing(
-    extra: _buttonGap * (buttons.length - 1),
-    child: Wrap(spacing: _buttonGap, runSpacing: _buttonGap, children: buttons),
+  Widget _buttons(List<Widget> buttons) => LabWrapSpacing(
+    extra: labButtonGap * (buttons.length - 1),
+    child: Wrap(
+      spacing: labButtonGap,
+      runSpacing: labButtonGap,
+      children: buttons,
+    ),
   );
 
   /// A list to hold one of [names] from, or none with Auto. It takes the rest
@@ -393,9 +408,9 @@ class LabPlayBody extends StatelessWidget {
     // As wide as the widest row of buttons, which the lists and the choice
     // fill without asking for more.
     return LabSectionFlow(
-      columnWidth: _lineWidth,
+      columnWidth: labLineWidth,
       fitContent: true,
-      minColumnWidth: _lineMinWidth,
+      minColumnWidth: labLineMinWidth,
       flowHeight: flowHeight,
       sectionGap: 8,
       children: [

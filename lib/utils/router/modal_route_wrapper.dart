@@ -1,5 +1,6 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../widgets/no_shortcuts.dart';
 import 'history.dart';
 import 'modal_route_entry.dart';
 
@@ -78,7 +79,7 @@ class _ModalRouteWrapperState extends State<ModalRouteWrapper> {
       child: MediaQuery.removeViewInsets(
         context: context,
         removeBottom: true,
-        child: widget.builder(context, _handleClose),
+        child: NoShortcuts(widget.builder(context, _handleClose)),
       ),
     );
   }

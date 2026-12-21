@@ -86,20 +86,73 @@ impl Sandbox {
             }
         }
         let mut child = command.spawn()?;
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(status.success());
+        wait_with_deadline(&mut child, deadline)
+    }
+}
+
+fn wait_with_deadline(child: &mut std::process::Child, deadline: Duration) -> io::Result<bool> {
+    let started = Instant::now();
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: SYS_pidfd_open takes (pid_t, unsigned int) and returns a new
+        // file descriptor or -1 with errno set.
+        let raw_fd =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0u32) };
+        if raw_fd >= 0 {
+            // SAFETY: raw_fd is a valid, newly opened file descriptor owned by us.
+            let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as RawFd) };
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status.success());
+                }
+                let remaining = deadline.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                let timeout_ms =
+                    remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: pidfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pfd points to a valid pollfd struct for 1 descriptor.
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if rc == 0 {
+                    break;
+                }
             }
-            if started.elapsed() > deadline {
-                // The program leads its own process group; take all of it.
-                // SAFETY: kill with a negative id signals that group only.
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                let _ = child.wait();
-                return Ok(false);
-            }
-            thread::sleep(Duration::from_millis(20));
+            // The program leads its own process group; take all of it.
+            // SAFETY: kill with a negative id signals that group only.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            return Ok(false);
         }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOSYS) {
+            log::debug!("pidfd_open failed ({err}), falling back to polling");
+        }
+    }
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if started.elapsed() > deadline {
+            // The program leads its own process group; take all of it.
+            // SAFETY: kill with a negative id signals that group only.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 

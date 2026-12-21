@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -7,8 +6,14 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../config/route_paths.dart';
 import '../../screens/settings_home/settings_home.dart';
+import '../../utils/dialogs/show_history_period_dialog.dart'
+    show showHistoryPeriodDialog;
+import '../../utils/history/history_formatters.dart';
+import '../../utils/history/history_layout.dart';
 import '../../utils/kept_clear.dart';
+import '../../utils/l10n.dart';
 import '../../utils/settings_manager.dart';
 import '../../utils/router/navigation.dart';
 import '../../utils/router/history.dart';
@@ -19,6 +24,7 @@ import '../../utils/navigation/utils/escape_from_search.dart';
 import '../../config/navigation_query.dart';
 import '../../widgets/smooth_horizontal_scroll.dart';
 import '../../widgets/navigation_bar/navigation_back_button.dart';
+import '../../providers/history_scope.dart';
 import '../../providers/router_path.dart';
 import '../../utils/native_window_metrics.dart';
 import '../../providers/responsive_providers.dart';
@@ -27,6 +33,8 @@ import '../../providers/linux_custom_window_controls.dart';
 import '../ax_reveal/ax_reveal.dart';
 import '../rune_clickable.dart';
 
+import 'constants/navigation_bar_height.dart';
+import 'page_chrome.dart';
 import 'parent_link.dart';
 import 'slibing_link.dart';
 import 'flip_animation_manager.dart';
@@ -156,7 +164,8 @@ class NavigationBarState extends State<NavigationBar> {
     if (previous != null) {
       if (previous.path != next.path) {
         _onRouteChanged(previous, next);
-      } else if (previous.parent?.path != next.parent?.path) {
+      } else if (previous.parent?.path != next.parent?.path ||
+          !identical(previous.opener, next.opener)) {
         _lastParentTransition = _ParentTransitionDirection.none;
         _incomingParentWillFly = false;
         _incomingChildFlightPath = null;
@@ -259,6 +268,10 @@ class NavigationBarState extends State<NavigationBar> {
     }
 
     if (item == null) return;
+    if (_snapshot?.page != null &&
+        !identical(_snapshot!.page, $history.currentPage)) {
+      return;
+    }
 
     // Up to the page this one was opened from is back to that page as it was
     // left, scrolled where it was. Another parent opens afresh.
@@ -267,6 +280,10 @@ class NavigationBarState extends State<NavigationBar> {
         return;
       case HeaderTapAction.pop:
         $pop();
+      case HeaderTapAction.popTo:
+        if (!$popTo(item.path)) {
+          $replace(item.path);
+        }
       case HeaderTapAction.replace:
         $replace(item.path);
     }
@@ -282,14 +299,85 @@ class NavigationBarState extends State<NavigationBar> {
     final snapshot = _snapshot!;
     final isZune = snapshot.isZune;
     final path = snapshot.path;
+
+    final bool showTopRightSearchButton =
+        !isZune &&
+        defaultTargetPlatform != TargetPlatform.windows &&
+        !(defaultTargetPlatform == TargetPlatform.linux &&
+            context.watch<LinuxCustomWindowControlsProvider>().enabled);
+    final isSearch = path == '/search';
+    final searchButton = showTopRightSearchButton
+        ? AxReveal0(
+            child: Semantics(
+              button: true,
+              label: isSearch
+                  ? FluentLocalizations.of(context).closeButtonLabel
+                  : FluentLocalizations.of(context).searchLabel,
+              child: RuneClickable(
+                padding: 12,
+                child: Icon(
+                  isSearch ? Symbols.close : Symbols.search,
+                  size: 24,
+                ),
+                onPressed: () {
+                  if (isSearch) {
+                    escapeFromSearch();
+                  } else {
+                    $push('/search');
+                  }
+                },
+              ),
+            ),
+          )
+        : null;
+    final controlsWidth = defaultTargetPlatform == TargetPlatform.macOS
+        ? nativeWindowLogicalToLocal(context, 24)
+        : 0.0;
+
+    final cosmosPane = path == historyCosmosRoute
+        ? context.watch<HistoryScopeProvider?>()?.cosmosPane
+        : null;
+    return AnimatedBuilder(
+      animation: cosmosPane ?? const AlwaysStoppedAnimation<int>(0),
+      builder: (context, _) {
+        final value = cosmosPane?.value;
+        if (value?.overlay == true) return const SizedBox.shrink();
+        return _buildBar(
+          context,
+          searchButton: searchButton,
+          showTopRightSearchButton: showTopRightSearchButton,
+          controlsWidth: controlsWidth,
+          rightInset: value?.right ?? 0,
+        );
+      },
+    );
+  }
+
+  Widget _buildBar(
+    BuildContext context, {
+    required Widget? searchButton,
+    required bool showTopRightSearchButton,
+    required double controlsWidth,
+    required double rightInset,
+  }) {
+    final snapshot = _snapshot!;
+    final isZune = snapshot.isZune;
+    final path = snapshot.path;
     final item = snapshot.current;
     final parent = snapshot.parent;
+    final opener = snapshot.opener;
     final validSlibings = snapshot.validSlibings;
+    final isSearch = path == '/search';
 
     final titleFlipKey = 'title:${parent?.path}';
     final disableAnimations =
         MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    final currentParentSlotKey = ValueKey<String>('parent-slot:${parent?.path}');
+    final parentIdentity = opener != null
+        ? '${parent?.path}@${identityHashCode(opener)}'
+        : '${parent?.path}';
+    final currentParentSlotKey = ValueKey<String>(
+      'parent-slot:$parentIdentity',
+    );
 
     final keptClear = context.keptClear;
 
@@ -307,9 +395,11 @@ class NavigationBarState extends State<NavigationBar> {
                   key: currentParentSlotKey,
                   padding: const EdgeInsets.only(right: 12),
                   child: SizedBox(
-                    height: 92,
+                    height: navigationTitleHeight(
+                      MediaQuery.textScalerOf(context),
+                    ),
                     child: ParentLink(
-                      key: ValueKey<String>('parent:${parent.path}'),
+                      key: ValueKey<String>('parent:$parentIdentity'),
                       titleFlipKey: titleFlipKey,
                       text: parent.titleBuilder(context),
                       onPressed: () => _onHeaderTap(context, parent),
@@ -355,11 +445,7 @@ class NavigationBarState extends State<NavigationBar> {
                     ),
                   );
                   final opacityCurve = CurveTween(
-                    curve: const Interval(
-                      0.18,
-                      0.85,
-                      curve: Curves.easeOut,
-                    ),
+                    curve: const Interval(0.18, 0.85, curve: Curves.easeOut),
                   );
                   opacity = animation.drive(opacityCurve);
                   position = animation.drive(
@@ -392,10 +478,7 @@ class NavigationBarState extends State<NavigationBar> {
                 ignoring: !isCurrent,
                 child: FadeTransition(
                   opacity: opacity,
-                  child: SlideTransition(
-                    position: position,
-                    child: child,
-                  ),
+                  child: SlideTransition(position: position, child: child),
                 ),
               );
             },
@@ -409,10 +492,19 @@ class NavigationBarState extends State<NavigationBar> {
       (route) => route == item,
     );
 
+    final bool showPeriodScopeTrigger =
+        isHistoryPeriodScopedRoute(path) &&
+        !historyPeriodInPage(context.watch<ResponsiveProvider>());
+    final HistoryScopeProvider? historyScopeProvider = showPeriodScopeTrigger
+        ? context.watch<HistoryScopeProvider?>()
+        : null;
+    final bool hasPeriodScopeTrigger =
+        showPeriodScopeTrigger && historyScopeProvider != null;
+
     final childrenWidget = SmallerOrEqualTo(
       deviceType: DeviceType.fish,
       builder: (context, isFish) {
-        return SmoothHorizontalScroll(
+        final Widget siblingsScroller = SmoothHorizontalScroll(
           key: ValueKey<String>('siblings-scroll:${parent?.path}'),
           builder: (context, scrollController) =>
               NotificationListener<ScrollUpdateNotification>(
@@ -425,11 +517,9 @@ class NavigationBarState extends State<NavigationBar> {
                   controller: scrollController,
                   padding: isFish
                       ? const EdgeInsets.symmetric(horizontal: 20, vertical: 0)
-                      : const EdgeInsets.only(
+                      : EdgeInsets.only(
                           left: 20,
-                          right: 20,
-                          top: 0,
-                          bottom: 12,
+                          right: hasPeriodScopeTrigger ? 12 : 20,
                         ),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.start,
@@ -456,6 +546,8 @@ class NavigationBarState extends State<NavigationBar> {
                         ),
                         route: route,
                         isSelected: route == item,
+                        // The space below the text is part of the tap target.
+                        bottomPadding: isFish ? 12 : 24,
                         delay: delay,
                         onPressed: () => _onRouteSelected(route),
                       );
@@ -464,10 +556,72 @@ class NavigationBarState extends State<NavigationBar> {
                 ),
               ),
         );
+
+        final String? periodLabel = hasPeriodScopeTrigger
+            ? formatHistoryPeriodScope(context, historyScopeProvider.scope)
+            : null;
+        final typography = FluentTheme.of(context).typography;
+        final double trailingRightPadding = showTopRightSearchButton
+            ? 60
+            : (isFish ? 16 : 20);
+
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(child: siblingsScroller),
+            if (periodLabel != null)
+              Padding(
+                padding: EdgeInsets.only(left: 8, right: trailingRightPadding),
+                child: Tooltip(
+                  message: S.of(context).historyPeriodScope,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: 48,
+                      maxWidth: isFish ? 140 : 200,
+                    ),
+                    child: Semantics(
+                      button: true,
+                      label:
+                          '${S.of(context).historyPeriodScope}: $periodLabel',
+                      onTap: () => showHistoryPeriodDialog(context),
+                      excludeSemantics: true,
+                      child: Button(
+                        onPressed: () => showHistoryPeriodDialog(context),
+                        style: ButtonStyle(
+                          padding: WidgetStateProperty.all(
+                            const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Symbols.calendar_month, size: 15),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                periodLabel,
+                                style: typography.caption,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            const Icon(Symbols.keyboard_arrow_down, size: 16),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
       },
     );
 
-    final isSearch = path == '/search';
     final bool isAndroid =
         !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
     final double topOffset = isAndroid ? keptClear.top : -44 + keptClear.top;
@@ -481,12 +635,8 @@ class NavigationBarState extends State<NavigationBar> {
             offset: Offset(0, topOffset),
             child: Padding(
               padding: EdgeInsets.only(
-                left:
-                    keptClear.left +
-                    (Platform.isMacOS
-                        ? nativeWindowLogicalToLocal(context, 24)
-                        : 0),
-                right: keptClear.right,
+                left: keptClear.left + controlsWidth,
+                right: keptClear.right + rightInset,
               ),
               child: FocusTraversalGroup(
                 child: Column(
@@ -497,28 +647,11 @@ class NavigationBarState extends State<NavigationBar> {
               ),
             ),
           ),
-        if (!isZune &&
-            !Platform.isWindows &&
-            !(Platform.isLinux &&
-                context.watch<LinuxCustomWindowControlsProvider>().enabled))
+        if (searchButton != null)
           Positioned(
-            top: 16 + keptClear.top,
-            right: 16 + keptClear.right,
-            child: AxReveal0(
-              child: RuneClickable(
-                child: Icon(
-                  isSearch ? Symbols.close : Symbols.search,
-                  size: 24,
-                ),
-                onPressed: () {
-                  if (isSearch) {
-                    escapeFromSearch();
-                  } else {
-                    $push('/search');
-                  }
-                },
-              ),
-            ),
+            top: 12 + keptClear.top,
+            right: 12 + keptClear.right + rightInset,
+            child: searchButton,
           ),
       ],
     );
@@ -532,7 +665,9 @@ class NavigationBackParent extends StatelessWidget {
   Widget build(BuildContext context) {
     // The bar around it is already below the status bar.
     return Padding(
-      padding: const EdgeInsetsDirectional.only(top: 20),
+      padding: const EdgeInsetsDirectional.only(
+        top: navigationBackParentHeight - 60,
+      ),
       child: Align(
         alignment: Alignment.centerLeft,
         child: SizedBox(width: 60, height: 60, child: NavigationBackButton()),

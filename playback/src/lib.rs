@@ -10,6 +10,7 @@ mod realtime_fft;
 mod sfx_internal;
 mod shown_playback;
 
+pub mod buffered_source;
 pub mod controller;
 pub mod decoder;
 pub mod hosted;

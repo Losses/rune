@@ -73,13 +73,29 @@ constexpr EGLint kEglExtensions = 0x3055;
 constexpr EGLenum kEglPlatformDeviceExt = 0x313F;
 constexpr EGLint kEglD3d11DeviceAngle = 0x33A1;
 
-// EGL_ANGLE_platform_angle + EGL_ANGLE_platform_angle_d3d
+// EGL_ANGLE_platform_angle + EGL_ANGLE_platform_angle_d3d / vulkan
 constexpr EGLenum kEglPlatformAngleAngle = 0x3202;
 constexpr EGLint kEglPlatformAngleTypeAngle = 0x3203;
 constexpr EGLint kEglPlatformAngleTypeD3D11Angle = 0x3208;
+constexpr EGLint kEglPlatformAngleTypeVulkanAngle = 0x3450;
 
 // EGL_ANGLE_surface_d3d_texture_2d_share_handle
 constexpr EGLenum kEglD3DTexture2DShareHandleAngle = 0x3200;
+
+// GL string query tokens for diagnostics.
+constexpr unsigned int kGlVendor = 0x1F00;
+constexpr unsigned int kGlRenderer = 0x1F01;
+constexpr unsigned int kGlVersion = 0x1F02;
+
+// GLES 3.0 sync objects for cross-API synchronization (ANGLE Vulkan -> D3D11).
+using GLsync = struct __GLsync*;
+using GLenum = unsigned int;
+using GLbitfield = unsigned int;
+using GLuint64 = uint64_t;
+constexpr GLenum kGlSyncGpuCommandsComplete = 0x9117;
+constexpr GLbitfield kGlSyncFlushCommandsBit = 0x00000001;
+constexpr GLenum kGlAlreadySignaled = 0x911A;
+constexpr GLenum kGlConditionSatisfied = 0x911C;
 
 using PFNEGLCREATEDEVICEANGLEPROC = EGLDeviceEXT(__stdcall*)(EGLint,
                                                              void*,
@@ -122,6 +138,10 @@ using PfnEglSetBlobCacheFuncsAndroid = void(__stdcall*)(EGLDisplay,
                                                         EGLGetBlobFuncANDROID);
 using PfnGlFlush = void(__stdcall*)();
 using PfnGlFinish = void(__stdcall*)();
+using PfnGlGetString = const unsigned char*(__stdcall*)(unsigned int);
+using PfnGlFenceSync = GLsync(__stdcall*)(GLenum, GLbitfield);
+using PfnGlClientWaitSync = GLenum(__stdcall*)(GLsync, GLbitfield, GLuint64);
+using PfnGlDeleteSync = void(__stdcall*)(GLsync);
 
 // Dynamically loads ANGLE (`libEGL.dll` + `libGLESv2.dll`) and provides
 // an on-disk `EGL_ANDROID_blob_cache` for compiled DXBC shaders.
@@ -163,6 +183,10 @@ class AngleLoader {
   PfnEglSetBlobCacheFuncsAndroid eglSetBlobCacheFuncsANDROID = nullptr;
   PfnGlFlush glFlush = nullptr;
   PfnGlFinish glFinish = nullptr;
+  PfnGlGetString glGetString = nullptr;
+  PfnGlFenceSync glFenceSync = nullptr;
+  PfnGlClientWaitSync glClientWaitSync = nullptr;
+  PfnGlDeleteSync glDeleteSync = nullptr;
 
  private:
   HMODULE egl_module_ = nullptr;

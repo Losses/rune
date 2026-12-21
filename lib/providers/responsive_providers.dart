@@ -226,21 +226,20 @@ Future<Size?> getSavedWindowSize() async {
 }
 
 class ScreenSizeProvider extends ChangeNotifier with WidgetsBindingObserver {
-  ScreenSizeProvider([
-    AppScaleProvider? scale,
-    bool persistenceEnabled = true,
-  ]) : this.withWriter(
-         scale,
-         (size) =>
-             SettingsManager().setValue<String>(kRememberdWindowSizeKey, size),
-         persistenceEnabled: persistenceEnabled,
-       );
+  ScreenSizeProvider([AppScaleProvider? scale, bool persistenceEnabled = true])
+    : this.withWriter(
+        scale,
+        (size) =>
+            SettingsManager().setValue<String>(kRememberdWindowSizeKey, size),
+        persistenceEnabled: persistenceEnabled,
+      );
 
   ScreenSizeProvider.withWriter(
     this._scale,
     this._writeSize, {
     bool persistenceEnabled = true,
-  }) : _persistenceEnabled = persistenceEnabled {
+  }) : _persistenceEnabled = persistenceEnabled,
+       _lastScaleFactor = _scale?.scaleFactor {
     _scale?.addListener(_scaleChanged);
     WidgetsBinding.instance.addObserver(this);
     _updateScreenSize();
@@ -250,6 +249,7 @@ class ScreenSizeProvider extends ChangeNotifier with WidgetsBindingObserver {
   final Future<void> Function(String) _writeSize;
   Future<void> _writes = Future.value();
   bool _persistenceEnabled;
+  double? _lastScaleFactor;
   Size _rawWindowSize = Size.zero;
   EdgeInsets _keptClear = EdgeInsets.zero;
   Timer? _debounceTimer;
@@ -274,7 +274,12 @@ class ScreenSizeProvider extends ChangeNotifier with WidgetsBindingObserver {
       ) /
       (_scale?.scaleFactor ?? 1);
 
-  void _scaleChanged() => notifyListeners();
+  void _scaleChanged() {
+    final current = _scale?.scaleFactor;
+    if (current == _lastScaleFactor) return;
+    _lastScaleFactor = current;
+    notifyListeners();
+  }
 
   @override
   void didChangeMetrics() => _updateScreenSize();

@@ -60,10 +60,8 @@ void main() {
       ),
     );
 
-    double scaleX() => tester
-        .widget<Transform>(find.byType(Transform))
-        .transform
-        .storage[0];
+    double scaleX() =>
+        tester.widget<Transform>(find.byType(Transform)).transform.storage[0];
 
     // The art faces left: no mirror until a frame says the character faces
     // right, and back again when it turns around.
@@ -106,13 +104,13 @@ void main() {
       ),
     );
 
-    double opacity() =>
-        tester.widget<Opacity>(find.byType(Opacity)).opacity;
+    double opacity() => tester
+        .widget<FadeTransition>(find.byType(FadeTransition))
+        .opacity
+        .value;
     // The mirror is the only scale-bearing transform, and it stays at 1.
-    double scaleX() => tester
-        .widget<Transform>(find.byType(Transform))
-        .transform
-        .storage[0];
+    double scaleX() =>
+        tester.widget<Transform>(find.byType(Transform)).transform.storage[0];
 
     // The enter envelope plays from the first mount.
     await tester.pump();
