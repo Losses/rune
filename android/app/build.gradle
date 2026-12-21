@@ -40,6 +40,7 @@ android {
 
     sourceSets {
         main.java.srcDirs += "src/${appleMusic ? "withAppleMusic" : "withoutAppleMusic"}/kotlin"
+        main.jniLibs.srcDir(layout.buildDirectory.dir("generated/jniLibs").get().asFile)
     }
 
     if (appleMusic) {
@@ -75,6 +76,8 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.debug
+            minifyEnabled true
+            shrinkResources true
             // ndk-saf resolves androidx.documentfile.provider.DocumentFile by
             // binary name from JNI, which R8 cannot see: without these rules the
             // class is shrunk/renamed and picking a library folder crashes.
@@ -82,19 +85,30 @@ android {
         }
     }
 
-    // below are the configurations for Rust and libc++_shared.so
-    // in short, we copy the libc++_shared.so from NDK to JniLibs and clean it after assembling
+    // Copy libc++_shared.so from the NDK into a generated jniLibs directory so
+    // Gradle tracks inputs/outputs cleanly without mutating src/main/jniLibs.
     afterEvaluate {
         def ndkDir = android.ndkDirectory
         def prebuiltDir = new File("$ndkDir/toolchains/llvm/prebuilt")
         def platformFolder = prebuiltDir.listFiles().find { it.isDirectory() }?.name
         if (platformFolder == null) {
-            throw new Exception("Unable to find prebuilt folder in NDK directory: $prebuiltDir")
+            throw new GradleException("Unable to find prebuilt folder in NDK directory: $prebuiltDir")
         }
         def libCppDir = "$ndkDir/toolchains/llvm/prebuilt/$platformFolder/sysroot/usr/lib"
-        def jniLibsDir = "$projectDir/src/main/jniLibs"
-        // newer NDK versions put the abi in clang target arch folders, thus we need to map the abi to the target arch
-        def abis = ["armeabi-v7a", "arm64-v8a", "x86", "x86_64"]
+        def generatedJniLibsDir = layout.buildDirectory.dir("generated/jniLibs")
+        def targetPlatformProp = project.findProperty("target-platform")?.toString()
+        def platformToAbi = [
+            "android-arm": "armeabi-v7a",
+            "android-arm64": "arm64-v8a",
+            "android-x86": "x86",
+            "android-x64": "x86_64"
+        ]
+        def abis = targetPlatformProp
+            ? targetPlatformProp.split(",").collect { platformToAbi[it.trim()] }.findAll { it != null }
+            : ["armeabi-v7a", "arm64-v8a", "x86", "x86_64"]
+        if (abis.isEmpty()) {
+            abis = ["armeabi-v7a", "arm64-v8a", "x86", "x86_64"]
+        }
         def abiToTargetMap = [
             "arm64-v8a": "aarch64-linux-android",
             "armeabi-v7a": "arm-linux-androideabi",
@@ -102,58 +116,23 @@ android {
             "x86_64": "x86_64-linux-android"
         ]
 
-        // clean JniLibs before and after merge, ensuring that the libc++_shared.so is always up-to-date.
-        task cleanJniLibs {
-            doLast {
-                abis.each { abi ->
-                    def libcSoDest = file("$jniLibsDir/$abi/libc++_shared.so")
-                    if (libcSoDest.exists()) {
-                        println "Deleting $libcSoDest"
-                        libcSoDest.delete() // Cleanup files before building
-                    }
+        def copyLibcxxShared = tasks.register("copyLibcxxShared", Copy) {
+            into(generatedJniLibsDir)
+            abis.each { abi ->
+                def libcSoSrc = file("$libCppDir/${abiToTargetMap[abi]}/libc++_shared.so")
+                if (!libcSoSrc.exists()) {
+                    throw new GradleException("libc++_shared.so for ABI $abi not found in NDK at $libCppDir.")
+                }
+                from(libcSoSrc) {
+                    into(abi)
                 }
             }
         }
 
-        // copy libc++_shared.so to JniLibs
-        task copyLibcxxShared {
-            doLast {
-                println "Now let's make libhub.so happy ;)"
-                abis.each { abi ->
-                    def libcSoSrc = file("$libCppDir/${abiToTargetMap[abi]}/libc++_shared.so")
-                    def libcSoDest = file("$jniLibsDir/$abi/libc++_shared.so")
-                    if (libcSoSrc.exists()) {
-                        println "Copying $libcSoSrc to $libcSoDest"
-                        copy {
-                            from libcSoSrc
-                            into "$jniLibsDir/$abi"
-                        }
-                    } else {
-                        throw new Exception("libc++_shared.so for ABI $abi not found in NDK at $libCppDir.")
-                    }
-                }
-            }
-        }
-
-        // when merging JniLibs, first clean then copy
-        tasks.matching { 
+        tasks.matching {
             it.name.startsWith('merge') && it.name.contains('JniLib')
-        }.all { task ->
-            task.dependsOn cleanJniLibs
-            task.dependsOn copyLibcxxShared
-        }
-
-        // after assembling, clean JniLibs
-        tasks.matching { 
-            it.name.startsWith('assemble') || it.name.contains('build')
-        }.all { task ->
-            // avoid using task.finalizedBy(cleanJniLibs) because it will cause circular dependency
-            task.doLast {
-                println "Cleaning JniLibs after $task.name"
-                cleanJniLibs.actions.each {
-                    it.execute(task)
-                }
-            }
+        }.configureEach { task ->
+            task.dependsOn(copyLibcxxShared)
         }
     }
 }

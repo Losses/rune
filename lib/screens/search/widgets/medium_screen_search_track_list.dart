@@ -51,6 +51,7 @@ class MediumScreenSearchTrackList extends StatelessWidget {
                     items: items[CollectionType.artist],
                     groupId: 0,
                     physics: const NeverScrollableScrollPhysics(),
+                    shrinkWrap: true,
                   ),
                   if (items[CollectionType.album]?.isNotEmpty ?? false)
                     SearchListSectionTitle(text: S.of(context).albums),
@@ -63,6 +64,7 @@ class MediumScreenSearchTrackList extends StatelessWidget {
                     items: items[CollectionType.album],
                     groupId: 1,
                     physics: const NeverScrollableScrollPhysics(),
+                    shrinkWrap: true,
                   ),
                   if (items[CollectionType.playlist]?.isNotEmpty ?? false)
                     SearchListSectionTitle(text: S.of(context).playlists),
@@ -75,6 +77,7 @@ class MediumScreenSearchTrackList extends StatelessWidget {
                     items: items[CollectionType.playlist],
                     groupId: 2,
                     physics: const NeverScrollableScrollPhysics(),
+                    shrinkWrap: true,
                   ),
                   if (items[CollectionType.genre]?.isNotEmpty ?? false)
                     SearchListSectionTitle(text: S.of(context).genres),
@@ -87,6 +90,7 @@ class MediumScreenSearchTrackList extends StatelessWidget {
                     items: items[CollectionType.genre],
                     groupId: 4,
                     physics: const NeverScrollableScrollPhysics(),
+                    shrinkWrap: true,
                   ),
                   if (items[CollectionType.track]?.isNotEmpty ?? false)
                     SearchListSectionTitle(text: S.of(context).tracks),
@@ -99,6 +103,7 @@ class MediumScreenSearchTrackList extends StatelessWidget {
                     items: items[CollectionType.track],
                     groupId: 3,
                     physics: const NeverScrollableScrollPhysics(),
+                    shrinkWrap: true,
                   ),
                 ],
               );

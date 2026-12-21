@@ -22,6 +22,10 @@ class LargeScreenSearchTrackListImplementation extends StatelessWidget {
   /// grid takes [NeverScrollableScrollPhysics].
   final ScrollPhysics? physics;
 
+  /// Only enable when embedded inside an unbounded scroll view (e.g. a
+  /// [Column] within a [SingleChildScrollView]).
+  final bool shrinkWrap;
+
   const LargeScreenSearchTrackListImplementation({
     super.key,
     required this.rows,
@@ -32,43 +36,47 @@ class LargeScreenSearchTrackListImplementation extends StatelessWidget {
     required this.items,
     required this.groupId,
     this.physics,
+    this.shrinkWrap = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final resolvedItems = items ?? defaultList;
-    return GridView.builder(
-      shrinkWrap: true,
-      physics: physics,
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: rows,
-        mainAxisSpacing: gapSize,
-        crossAxisSpacing: gapSize,
-        childAspectRatio: ratio,
-      ),
-      padding: getScrollContainerPadding(
-        context,
-        left: false,
-        right: false,
-      ),
-      itemCount: resolvedItems.length,
-      itemBuilder: (context, index) {
-        final int row = index % rows;
-        final int column = index ~/ rows;
-        final key = '${collectionType.toString()}-$row:$column';
+    return SearchCardCellSize(
+      size: cellSize / ratio,
+      child: GridView.builder(
+        shrinkWrap: shrinkWrap,
+        physics: physics,
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: rows,
+          mainAxisSpacing: gapSize,
+          crossAxisSpacing: gapSize,
+          childAspectRatio: ratio,
+        ),
+        padding: getScrollContainerPadding(
+          context,
+          left: false,
+          right: false,
+        ),
+        itemCount: resolvedItems.length,
+        itemBuilder: (context, index) {
+          final int row = index % rows;
+          final int column = index ~/ rows;
+          final key = '${collectionType.toString()}-$row:$column';
 
-        return ManagedStartScreenItem(
-          key: Key(key),
-          prefix: collectionType.toString(),
-          groupId: groupId,
-          row: row,
-          column: column,
-          width: cellSize / ratio,
-          height: cellSize,
-          child: resolvedItems[index],
-        );
-      },
+          return ManagedStartScreenItem(
+            key: Key(key),
+            prefix: collectionType.toString(),
+            groupId: groupId,
+            row: row,
+            column: column,
+            width: cellSize / ratio,
+            height: cellSize,
+            child: resolvedItems[index],
+          );
+        },
+      ),
     );
   }
 }

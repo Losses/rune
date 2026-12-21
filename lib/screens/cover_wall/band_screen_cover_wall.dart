@@ -13,7 +13,6 @@ import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
 import '../../providers/playing_item_capabilities.dart';
 import '../../providers/request_capabilities.dart';
 import '../../providers/status.dart';
-import '../../providers/volume.dart';
 import '../../providers/playback_controller.dart';
 import '../../providers/responsive_providers.dart';
 import '../../widgets/capability_gate.dart';
@@ -62,7 +61,6 @@ class LibraryHomeListState extends State<BandScreenCoverWallView> {
         item: provider.playingItem,
       ),
     );
-    Provider.of<VolumeProvider>(context);
 
     final children = controllers
         .availableEntries(context)
