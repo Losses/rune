@@ -140,54 +140,67 @@ class ControllerProgressBar extends StatelessWidget {
                   ],
                 )
               else
-                Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Selector<
-                      PlaybackStatusProvider,
-                      ({
-                        double duration,
-                        double progressPercentage,
-                        bool canSeek,
-                      })
-                    >(
-                      selector: (_, provider) {
-                        final s = provider.playbackStatus;
-                        return (
-                          duration: s.duration,
-                          progressPercentage: s.progressPercentage,
-                          canSeek: s.canSeek,
-                        );
-                      },
-                      builder: (selectorContext, progress, _) => buildSlider(
-                        selectorContext,
-                        duration: progress.duration,
-                        progressPercentage: progress.progressPercentage,
-                        canSeek: progress.canSeek,
-                        seekStatus: selectorContext
-                            .read<PlaybackStatusProvider>()
-                            .playbackStatus,
-                      ),
-                    ),
-                    Selector<
-                      PlaybackStatusProvider,
-                      ({int elapsedSec, int remainingSec})
-                    >(
-                      selector: (_, provider) {
-                        final s = provider.playbackStatus;
-                        return (
-                          elapsedSec: s.progressSeconds.floor(),
-                          remainingSec: (s.duration - s.progressSeconds)
-                              .floor(),
-                        );
-                      },
-                      builder: (_, labels, _) => buildTimeLabels(
-                        elapsed: formatTime(labels.elapsedSec.toDouble()),
-                        remaining:
-                            '-${formatTime(labels.remainingSec.toDouble())}',
-                      ),
-                    ),
-                  ],
+                Builder(
+                  builder: (builderContext) {
+                    final provider = builderContext
+                        .read<PlaybackStatusProvider>();
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Selector<
+                          PlaybackStatusProvider,
+                          ({double duration, bool canSeek})
+                        >(
+                          selector: (_, p) {
+                            final s = p.playbackStatus;
+                            return (duration: s.duration, canSeek: s.canSeek);
+                          },
+                          builder: (selectorContext, meta, _) =>
+                              ValueListenableBuilder<
+                                ({
+                                  double progressSeconds,
+                                  double progressPercentage,
+                                })
+                              >(
+                                valueListenable: provider.progressNotifier,
+                                builder: (valueContext, progress, _) =>
+                                    buildSlider(
+                                      valueContext,
+                                      duration: meta.duration,
+                                      progressPercentage:
+                                          progress.progressPercentage,
+                                      canSeek: meta.canSeek,
+                                      seekStatus: provider.playbackStatus,
+                                    ),
+                              ),
+                        ),
+                        Selector<PlaybackStatusProvider, double>(
+                          selector: (_, p) => p.playbackStatus.duration,
+                          builder: (_, duration, _) =>
+                              ValueListenableBuilder<
+                                ({
+                                  double progressSeconds,
+                                  double progressPercentage,
+                                })
+                              >(
+                                valueListenable: provider.progressNotifier,
+                                builder: (_, progress, _) {
+                                  final elapsedSec = progress.progressSeconds
+                                      .floor();
+                                  final remainingSec =
+                                      (duration - progress.progressSeconds)
+                                          .floor();
+                                  return buildTimeLabels(
+                                    elapsed: formatTime(elapsedSec.toDouble()),
+                                    remaining:
+                                        '-${formatTime(remainingSec.toDouble())}',
+                                  );
+                                },
+                              ),
+                        ),
+                      ],
+                    );
+                  },
                 ),
             ],
           ),

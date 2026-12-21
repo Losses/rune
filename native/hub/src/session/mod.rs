@@ -1768,8 +1768,48 @@ struct ItemEventState {
     feed_chart_download: Option<u64>,
     /// Last `PlaybackStatus` broadcast to the UI so identical paused/stopped ticks are skipped.
     last_emitted_status: Option<PlaybackStatus>,
-    /// Last `(playback, buffering)` sent to system media controls.
-    last_controls_progress: Option<(MediaPlayback, bool)>,
+    /// Last `(playback, buffering, sent_at)` sent to system media controls.
+    last_controls_progress: Option<(MediaPlayback, bool, Instant)>,
+}
+
+fn should_skip_media_controls_progress(
+    last: Option<&(MediaPlayback, bool, Instant)>,
+    item_changed: bool,
+    playback: &MediaPlayback,
+    buffering: bool,
+    now: Instant,
+) -> bool {
+    if item_changed {
+        return false;
+    }
+    let Some((prev_playback, prev_buffering, prev_at)) = last else {
+        return false;
+    };
+    if *prev_buffering != buffering {
+        return false;
+    }
+    match (prev_playback, playback) {
+        (
+            MediaPlayback::Playing {
+                progress: Some(prev_pos),
+            },
+            MediaPlayback::Playing {
+                progress: Some(curr_pos),
+            },
+        ) => {
+            let elapsed = now.saturating_duration_since(*prev_at);
+            if elapsed >= Duration::from_secs(1) {
+                return false;
+            }
+            let expected = prev_pos.0 + elapsed;
+            let drift = curr_pos.0.abs_diff(expected);
+            drift < Duration::from_secs(1)
+        }
+        (MediaPlayback::Playing { progress: None }, MediaPlayback::Playing { progress: None }) => {
+            true
+        }
+        _ => prev_playback == playback,
+    }
 }
 
 #[cfg(test)]
@@ -2556,10 +2596,16 @@ async fn handle_status_event(
         && system_now_playing.progress
     {
         let (playback, buffering) = now_playing_playback(&value, item_state.metadata_found);
-        let skip_redundant =
-            !playing && item_state.last_controls_progress == Some((playback.clone(), buffering));
+        let now = Instant::now();
+        let skip_redundant = should_skip_media_controls_progress(
+            item_state.last_controls_progress.as_ref(),
+            item_changed,
+            &playback,
+            buffering,
+            now,
+        );
         if !skip_redundant {
-            item_state.last_controls_progress = Some((playback.clone(), buffering));
+            item_state.last_controls_progress = Some((playback.clone(), buffering, now));
             let _ = update_media_controls_progress(manager.clone(), playback, buffering).await;
         }
     }

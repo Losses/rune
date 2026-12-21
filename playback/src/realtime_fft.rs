@@ -732,7 +732,9 @@ impl RealTimeFFT {
     /// Subscribes to emitted spectrum frames (`SPECTRUM_BANDS` values in `0.0..=1.0`), paired with
     /// their capture epoch.
     pub fn subscribe(&self) -> SimpleReceiver<SpectrumFrame> {
-        self.fft_result_tx.subscribe()
+        let rx = self.fft_result_tx.subscribe();
+        self.tap.unpark_worker();
+        rx
     }
 
     #[cfg(test)]
@@ -854,6 +856,25 @@ fn run_worker(
         if last_epoch != Some(active_epoch) {
             analyzer.reset();
             last_epoch = Some(active_epoch);
+        }
+
+        if !has_subscribers() {
+            #[cfg(test)]
+            control.completed_ticks.fetch_add(1, Ordering::SeqCst);
+            tap.worker_idle.store(true, Ordering::SeqCst);
+            #[cfg(test)]
+            let paused = control.paused.load(Ordering::SeqCst);
+            #[cfg(not(test))]
+            let paused = false;
+            let should_park = !has_subscribers()
+                && tap.is_enabled()
+                && !control.shutdown.load(Ordering::Acquire)
+                && !paused;
+            if should_park {
+                thread::park();
+            }
+            tap.worker_idle.store(false, Ordering::SeqCst);
+            continue;
         }
 
         let mut ingested = false;

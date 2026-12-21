@@ -1131,10 +1131,14 @@ class RuneLifecycleState extends State<RuneLifecycle>
 
     final nextStatus = Provider.of<PlaybackStatusProvider>(context, listen: false);
     if (!identical(_status, nextStatus)) {
-      _status?.removeListener(_throttleUpdateTray);
+      if (isDesktop) {
+        _status?.removeListener(_throttleUpdateTray);
+      }
       _status = nextStatus;
       status = nextStatus;
-      nextStatus.addListener(_throttleUpdateTray);
+      if (isDesktop) {
+        nextStatus.addListener(_throttleUpdateTray);
+      }
     }
 
     final nextLicense = Provider.of<LicenseProvider>(context, listen: false);
@@ -1145,12 +1149,14 @@ class RuneLifecycleState extends State<RuneLifecycle>
       nextLicense.addListener(_updateLicense);
     }
 
-    if (!_globalListenersAttached) {
+    if (isDesktop && !_globalListenersAttached) {
       _globalListenersAttached = true;
       $router.addListener(_throttleUpdateTray);
       appTheme.addListener(_throttleUpdateTray);
     }
-    _throttleUpdateTray();
+    if (isDesktop) {
+      _throttleUpdateTray();
+    }
 
     _updateLicense();
   }
@@ -1181,7 +1187,9 @@ class RuneLifecycleState extends State<RuneLifecycle>
     _libraryManager?.removeListener(_updateSyncForeground);
     _remoteReconnect.dispose();
     _license?.removeListener(_updateLicense);
-    _status?.removeListener(_throttleUpdateTray);
+    if (isDesktop) {
+      _status?.removeListener(_throttleUpdateTray);
+    }
     if (_globalListenersAttached) {
       _globalListenersAttached = false;
       $router.removeListener(_throttleUpdateTray);

@@ -119,6 +119,14 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
   final PlaybackStatusState _playbackStatusState = PlaybackStatusState();
   PlayingItem? _playingItem;
 
+  /// Dedicated listenable for 10 Hz playback position updates so progress
+  /// widgets update without waking unrelated [PlaybackStatusProvider] listeners.
+  final ValueNotifier<({double progressSeconds, double progressPercentage})>
+  progressNotifier = ValueNotifier((
+    progressSeconds: 0.0,
+    progressPercentage: 0.0,
+  ));
+
   PlaybackStatusState get playbackStatus => _playbackStatusState;
   PlayingItem? get playingItem => _playingItem;
 
@@ -186,8 +194,16 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
       _positionNotification = null;
     } else if (_pendingLifecycleNotify) {
       _pendingLifecycleNotify = false;
+      _syncProgressNotifier();
       notifyListeners();
     }
+  }
+
+  void _syncProgressNotifier() {
+    progressNotifier.value = (
+      progressSeconds: _playbackStatusState.progressSeconds,
+      progressPercentage: _playbackStatusState.progressPercentage,
+    );
   }
 
   @override
@@ -200,6 +216,7 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
     _positionNotification?.cancel();
     _positionNotification = null;
     statusSubscription.cancel();
+    progressNotifier.dispose();
     super.dispose();
   }
 
@@ -208,12 +225,12 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
   // post-frame callback would wait, and the page would show the old status
   // until something else drew.
   //
-  // A new position alone, ten times a second while playing, waits while the
-  // visualizer or the spectrum sleeps between the frames it draws on T0 and
-  // T1 (TierFramePace), and is drawn with their next frame, at most ~33 ms
-  // after it arrived at 30 fps. Asked for at once it took a frame between
-  // theirs, one more frame to raster and composite when the GPU had none to
-  // spare. Anything else (a pause, a new track) still draws at once.
+  // A new position alone, ten times a second while playing, is delivered only
+  // through [progressNotifier] so unrelated listeners never wake. When no
+  // progress widget is mounted (`!progressNotifier.hasListeners`), zero frames
+  // are scheduled. While the visualizer or the spectrum sleeps between the
+  // frames it draws on T0 and T1 (TierFramePace), the notification waits and
+  // is drawn with their next frame, at most ~33 ms after it arrived at 30 fps.
   void _scheduleNotification({required bool positionOnly}) {
     if (_disposed) return;
     if (_appHidden) {
@@ -223,17 +240,26 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
       return;
     }
     if (positionOnly) {
+      if (!progressNotifier.hasListeners) {
+        _positionNotification?.cancel();
+        _positionNotification = null;
+        return;
+      }
       final wait = _framePace.untilTickersWake();
       if (wait != null) {
         if (!_hasPendingNotification) {
           _positionNotification ??= Timer(wait, () {
             _positionNotification = null;
             if (_disposed) return;
-            _scheduleNotification(positionOnly: false);
+            _syncProgressNotifier();
           });
         }
         return;
       }
+      _positionNotification?.cancel();
+      _positionNotification = null;
+      _syncProgressNotifier();
+      return;
     }
     _positionNotification?.cancel();
     _positionNotification = null;
@@ -242,6 +268,7 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
       SchedulerBinding.instance.scheduleFrameCallback((_) {
         _hasPendingNotification = false;
         if (_disposed) return;
+        _syncProgressNotifier();
         notifyListeners();
       });
       // A post-frame callback runs only when a frame happens, and an idle

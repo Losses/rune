@@ -26,6 +26,8 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
       (capabilities) => capabilities.seekRequest,
     );
 
+    final provider = context.read<PlaybackStatusProvider>();
+
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
@@ -33,39 +35,33 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
           child: RepaintBoundary(
             child: Selector<
               PlaybackStatusProvider,
-              ({
-                double duration,
-                double progressPercentage,
-                bool canSeek,
-              })
+              ({double duration, bool canSeek})
             >(
-              selector: (_, provider) {
-                final s = provider.playbackStatus;
-                return (
-                  duration: s.duration,
-                  progressPercentage: s.progressPercentage,
-                  canSeek: s.canSeek,
-                );
+              selector: (_, p) {
+                final s = p.playbackStatus;
+                return (duration: s.duration, canSeek: s.canSeek);
               },
-              builder: (selectorContext, progress, _) {
-                return CapabilityGate(
-                  capability: seekCapability,
-                  child: withLabMarkers(
-                    selectorContext,
-                    duration: progress.duration,
-                    slider: Slider(
-                      value: progress.progressPercentage * 100,
-                      onChanged: progress.canSeek
-                          ? (v) => seek(
-                              v,
-                              selectorContext
-                                  .read<PlaybackStatusProvider>()
-                                  .playbackStatus,
-                            )
-                          : null,
-                      style: const SliderThemeData(useThumbBall: false),
-                    ),
-                  ),
+              builder: (selectorContext, meta, _) {
+                return ValueListenableBuilder<
+                  ({double progressSeconds, double progressPercentage})
+                >(
+                  valueListenable: provider.progressNotifier,
+                  builder: (valueContext, progress, _) {
+                    return CapabilityGate(
+                      capability: seekCapability,
+                      child: withLabMarkers(
+                        valueContext,
+                        duration: meta.duration,
+                        slider: Slider(
+                          value: progress.progressPercentage * 100,
+                          onChanged: meta.canSeek
+                              ? (v) => seek(v, provider.playbackStatus)
+                              : null,
+                          style: const SliderThemeData(useThumbBall: false),
+                        ),
+                      ),
+                    );
+                  },
                 );
               },
             ),
@@ -75,36 +71,34 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
           offset: const Offset(0, -24),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: Selector<
-              PlaybackStatusProvider,
-              ({String elapsed, String remaining})
-            >(
-              selector: (_, provider) {
-                final s = provider.playbackStatus;
-                return (
-                  elapsed: formatTime(s.progressSeconds),
-                  remaining: '-${formatTime(s.duration - s.progressSeconds)}',
-                );
-              },
-              builder: (_, labels, _) {
-                return Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      labels.elapsed,
-                      style: typography.caption?.apply(
-                        shadows: widget.shadows,
-                        fontSizeFactor: 0.9,
-                      ),
-                    ),
-                    Text(
-                      labels.remaining,
-                      style: typography.caption?.apply(
-                        shadows: widget.shadows,
-                        fontSizeFactor: 0.9,
-                      ),
-                    ),
-                  ],
+            child: Selector<PlaybackStatusProvider, double>(
+              selector: (_, p) => p.playbackStatus.duration,
+              builder: (_, duration, _) {
+                return ValueListenableBuilder<
+                  ({double progressSeconds, double progressPercentage})
+                >(
+                  valueListenable: provider.progressNotifier,
+                  builder: (_, progress, _) {
+                    return Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          formatTime(progress.progressSeconds),
+                          style: typography.caption?.apply(
+                            shadows: widget.shadows,
+                            fontSizeFactor: 0.9,
+                          ),
+                        ),
+                        Text(
+                          '-${formatTime(duration - progress.progressSeconds)}',
+                          style: typography.caption?.apply(
+                            shadows: widget.shadows,
+                            fontSizeFactor: 0.9,
+                          ),
+                        ),
+                      ],
+                    );
+                  },
                 );
               },
             ),

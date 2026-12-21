@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:math';
 
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:provider/provider.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
@@ -148,6 +147,7 @@ class _LyricsPageState extends State<LyricsPage>
     final status = Provider.of<PlaybackStatusProvider>(context, listen: false);
     if (_listeningToStatus && !identical(status, playbackStatus)) {
       playbackStatus.removeListener(_handlePlaybackStatusUpdate);
+      playbackStatus.progressNotifier.removeListener(_syncInterpolatedTime);
       _listeningToStatus = false;
     }
     playbackStatus = status;
@@ -162,6 +162,7 @@ class _LyricsPageState extends State<LyricsPage>
 
     if (!_listeningToStatus) {
       playbackStatus.addListener(_handlePlaybackStatusUpdate);
+      playbackStatus.progressNotifier.addListener(_syncInterpolatedTime);
       _listeningToStatus = true;
     }
     _handlePlaybackStatusUpdate();
@@ -172,6 +173,7 @@ class _LyricsPageState extends State<LyricsPage>
     WidgetsBinding.instance.removeObserver(this);
     _onlineLyricsSubscription?.cancel();
     playbackStatus.removeListener(_handlePlaybackStatusUpdate);
+    playbackStatus.progressNotifier.removeListener(_syncInterpolatedTime);
     _capabilities?.removeListener(_handlePlaybackStatusUpdate);
     _ticker.dispose();
     _interpolatedTime.dispose();
@@ -317,26 +319,6 @@ class _LyricsPageState extends State<LyricsPage>
     return activeLines;
   }
 
-  ({
-    List<int> activeLines,
-    int trackDuration,
-    List<LyricContentLine> lyrics,
-  })
-  _selectActiveLyrics(BuildContext context, PlaybackStatusProvider status) {
-    final currentTimeMilliseconds =
-        (status.playbackStatus.progressSeconds * 1000).round();
-    final trackDuration = (status.playbackStatus.duration * 1000).round();
-    final normalizedLyrics = _getNormalizedLyrics(trackDuration);
-    return (
-      activeLines: _computeActiveLines(
-        normalizedLyrics,
-        currentTimeMilliseconds,
-      ),
-      trackDuration: trackDuration,
-      lyrics: normalizedLyrics,
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     return FutureBuilder(
@@ -350,33 +332,38 @@ class _LyricsPageState extends State<LyricsPage>
         }) {
           return Selector<
             PlaybackStatusProvider,
-            ({
-              List<int> activeLines,
-              int trackDuration,
-              List<LyricContentLine> lyrics,
-            })
+            ({int trackDuration, List<LyricContentLine> lyrics})
           >(
-            selector: _selectActiveLyrics,
-            shouldRebuild: (previous, next) =>
-                previous.trackDuration != next.trackDuration ||
-                !identical(previous.lyrics, next.lyrics) ||
-                !listEquals(previous.activeLines, next.activeLines),
-            builder: (context, selection, child) {
-              final currentTimeMilliseconds =
-                  (context
-                              .read<PlaybackStatusProvider>()
-                              .playbackStatus
-                              .progressSeconds *
-                          1000)
-                      .round();
+            selector: (_, status) {
+              final trackDuration = (status.playbackStatus.duration * 1000)
+                  .round();
+              return (
+                trackDuration: trackDuration,
+                lyrics: _getNormalizedLyrics(trackDuration),
+              );
+            },
+            builder: (context, trackMeta, child) {
+              return ValueListenableBuilder<
+                ({double progressSeconds, double progressPercentage})
+              >(
+                valueListenable: playbackStatus.progressNotifier,
+                builder: (context, progress, _) {
+                  final currentTimeMilliseconds =
+                      (progress.progressSeconds * 1000).round();
+                  final activeLines = _computeActiveLines(
+                    trackMeta.lyrics,
+                    currentTimeMilliseconds,
+                  );
 
-              return LyricsLayoutDisplay(
-                item: _cachedPlayingItem,
-                lyrics: selection.lyrics,
-                currentTimeMilliseconds: currentTimeMilliseconds,
-                activeLines: selection.activeLines,
-                interpolatedTime: _interpolatedTime,
-                rotateForMini: isBandOrDock,
+                  return LyricsLayoutDisplay(
+                    item: _cachedPlayingItem,
+                    lyrics: trackMeta.lyrics,
+                    currentTimeMilliseconds: currentTimeMilliseconds,
+                    activeLines: activeLines,
+                    interpolatedTime: _interpolatedTime,
+                    rotateForMini: isBandOrDock,
+                  );
+                },
               );
             },
           );

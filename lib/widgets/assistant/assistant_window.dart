@@ -289,6 +289,7 @@ class AssistantProcessHost with WidgetsBindingObserver {
     );
     _dialogueBubble.addListener(_onDialogueChanged);
     status.addListener(_onStatus);
+    status.progressNotifier.addListener(_onProgress);
     appTheme.addListener(_onTheme);
     WidgetsBinding.instance.addObserver(this);
 
@@ -417,6 +418,12 @@ class AssistantProcessHost with WidgetsBindingObserver {
     unawaited(_character?.setSkin(next.name));
     _send(AssistantSettingsMessage(skin: next.name));
     unawaited($settingsManager.setValue(kAssistantSheepSkinKey, next.name));
+  }
+
+  void _onProgress() {
+    if (_disposed) return;
+    _playbackDirty = true;
+    _flushPlayback();
   }
 
   void _onStatus() {
@@ -565,6 +572,7 @@ class AssistantProcessHost with WidgetsBindingObserver {
     _childStdout?.cancel();
     _childStderr?.cancel();
     status.removeListener(_onStatus);
+    status.progressNotifier.removeListener(_onProgress);
     appTheme.removeListener(_onTheme);
     WidgetsBinding.instance.removeObserver(this);
     _groove?.dispose();

@@ -71,11 +71,13 @@ void main() {
                     );
                   },
                 ),
-                Selector<PlaybackStatusProvider, double>(
-                  selector: (_, p) => p.playbackStatus.progressSeconds,
-                  builder: (_, seconds, _) {
+                ValueListenableBuilder<
+                  ({double progressSeconds, double progressPercentage})
+                >(
+                  valueListenable: provider.progressNotifier,
+                  builder: (_, progress, _) {
                     progressBuilds++;
-                    return Text('$seconds');
+                    return Text('${progress.progressSeconds}');
                   },
                 ),
               ],
