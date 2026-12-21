@@ -567,7 +567,7 @@ mod android {
             let class = ndk_saf::find_class(SERVICE_CLASS)?;
             let update_method = env.get_static_method_id(&class, UPDATE.0, UPDATE.1)?;
             let class = env.new_global_ref(class)?;
-            Ok((class, update_method))
+            Ok::<_, jni::errors::Error>((class, update_method))
         })?;
         Ok(Java {
             vm,
