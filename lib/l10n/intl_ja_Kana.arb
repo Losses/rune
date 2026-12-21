@@ -2447,5 +2447,1161 @@
     "description": "Section title for layout and window settings on the Theme settings page."
   },
   "visualizerPreparing": "ビジュアライザーをプリペアリング...",
-  "visualizerPreparingProgress": "ビジュアライザーをプリペアリング ({completed}/{total})..."
+  "visualizerPreparingProgress": "ビジュアライザーをプリペアリング ({completed}/{total})...",
+  "history": "ヒストリー",
+  "@history": {
+    "description": "Top-level navigation title for playback history."
+  },
+  "historyActivity": "アクティビティ",
+  "@historyActivity": {
+    "description": "Navigation title for the listening activity page under History."
+  },
+  "historyTopCharts": "トップチャーツ",
+  "@historyTopCharts": {
+    "description": "Navigation title for the top artists, albums, and tracks page under History."
+  },
+  "historyCalendar": "カレンダー",
+  "@historyCalendar": {
+    "description": "Navigation title for the listening calendar page under History."
+  },
+  "historyClock": "クロック",
+  "@historyClock": {
+    "description": "Navigation title for the time-of-day listening clock page under History."
+  },
+  "historyTaste": "テイスト",
+  "@historyTaste": {
+    "description": "Navigation title for the listening taste breakdown page under History."
+  },
+  "historyHabits": "ハビッツ",
+  "@historyHabits": {
+    "description": "Navigation title for the listening habits page under History."
+  },
+  "historyCosmos": "コスモス",
+  "@historyCosmos": {
+    "description": "Navigation title for the interactive Cosmos listening map under History."
+  },
+  "historyTimeline": "タイムライン",
+  "@historyTimeline": {
+    "description": "Navigation title for the chronological listening timeline page under History."
+  },
+  "historyEntity": "ディテール",
+  "@historyEntity": {
+    "description": "Fallback navigation title for a History entity detail page."
+  },
+  "historyPeriodScope": "ピリオド",
+  "@historyPeriodScope": {
+    "description": "Tooltip and accessible label for the History period scope selector button."
+  },
+  "historyPeriodSpan": "スパン",
+  "@historyPeriodSpan": {
+    "description": "Section header in the History period selector dialog for selecting a year, week, or all time."
+  },
+  "historyMonthsInYear": "{year} のマンスズ",
+  "@historyMonthsInYear": {
+    "description": "Section header in the History period selector dialog for picking a specific month in a given year.",
+    "placeholders": {
+      "year": {
+        "type": "int"
+      }
+    }
+  },
+  "historyThisWeek": "ディスウィーク",
+  "@historyThisWeek": {
+    "description": "Period scope option representing the current ISO week."
+  },
+  "historyAllTime": "オールタイム",
+  "@historyAllTime": {
+    "description": "Period scope option representing all recorded listening history."
+  },
+  "historyLastDays": "{days, plural, =1{ラストデイ} other{ラスト {days} デイズ}}",
+  "@historyLastDays": {
+    "description": "Period scope label representing a rolling window of recent days.",
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "retry": "リトライ",
+  "@retry": {
+    "description": "Button label to retry a failed operation."
+  },
+  "previousYear": "プリビアスイヤー",
+  "@previousYear": {
+    "description": "Tooltip label for navigating to the previous year in a period selector."
+  },
+  "nextYear": "ネクストイヤー",
+  "@nextYear": {
+    "description": "Tooltip label for navigating to the next year in a period selector."
+  },
+  "historyNoDataForPeriod": "このピリオドのリスニングヒストリーはありません",
+  "@historyNoDataForPeriod": {
+    "description": "Empty state message shown when no playback history exists for the selected period."
+  },
+  "historyLoadFailed": "リスニングヒストリーをロードできませんでした。",
+  "@historyLoadFailed": {
+    "description": "Error message shown when playback history data fails to load."
+  },
+  "historyFeatureUnavailable": "このライブラリではリスニングヒストリーがアベイラブルではありません",
+  "@historyFeatureUnavailable": {
+    "description": "Message shown when the current library does not support listening history."
+  },
+  "historyListening": "リスニング",
+  "@historyListening": {
+    "description": "Section title for the listening summary block on the History overview."
+  },
+  "historyTopTracks": "トップトラックス",
+  "@historyTopTracks": {
+    "description": "Section title for the top tracks block on the History overview."
+  },
+  "historySpread": "スプレッド",
+  "@historySpread": {
+    "description": "Section title for the listening spread summary block on the History overview."
+  },
+  "historyPlaysCount": "{count, plural, =1{1 プレイ} other{{count} プレイズ}}",
+  "@historyPlaysCount": {
+    "description": "Formatted play count label in History views.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyDaysCount": "{count, plural, =1{1 デイ} other{{count} デイズ}}",
+  "@historyDaysCount": {
+    "description": "Formatted active day count label in History views.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyOpenActivity": "アクティビティをオープン",
+  "@historyOpenActivity": {
+    "description": "Action label to open the History activity page."
+  },
+  "historyOpenTopCharts": "トップチャーツをオープン",
+  "@historyOpenTopCharts": {
+    "description": "Action label to open the History top charts page."
+  },
+  "historyOpenCosmos": "コスモスをオープン",
+  "@historyOpenCosmos": {
+    "description": "Action label to open the History Cosmos listening map."
+  },
+  "historyOpenTimeline": "タイムラインをオープン",
+  "@historyOpenTimeline": {
+    "description": "Action label to open the History timeline page."
+  },
+  "historyOpenCalendar": "カレンダーをオープン",
+  "@historyOpenCalendar": {
+    "description": "Action label to open the History calendar page."
+  },
+  "historyOpenClock": "クロックをオープン",
+  "@historyOpenClock": {
+    "description": "Action label to open the History clock page."
+  },
+  "historyOpenTaste": "テイストをオープン",
+  "@historyOpenTaste": {
+    "description": "Action label to open the History taste page."
+  },
+  "historyOpenHabits": "ハビッツをオープン",
+  "@historyOpenHabits": {
+    "description": "Action label to open the History habits page."
+  },
+  "historyRoutesUnavailable": "ルートズはまだアベイラブルではありません",
+  "@historyRoutesUnavailable": {
+    "description": "Empty state message shown when listening routes are not yet available."
+  },
+  "historyJourneysUnavailable": "ジャーニーズはまだアベイラブルではありません",
+  "@historyJourneysUnavailable": {
+    "description": "Empty state message shown when listening journeys are not yet available."
+  },
+  "historyNearbyUnavailable": "ニアバイトラックスはまだアベイラブルではありません",
+  "@historyNearbyUnavailable": {
+    "description": "Empty state message shown when nearby tracks are not yet available."
+  },
+  "historyLoading": "ローディング…",
+  "@historyLoading": {
+    "description": "Status text shown while playback history data is loading."
+  },
+  "historyUnknownError": "サムシングがウェントロングしました。",
+  "@historyUnknownError": {
+    "description": "Generic error message shown when a playback history request fails unexpectedly."
+  },
+  "historyNewBadge": "ニュー",
+  "@historyNewBadge": {
+    "description": "Badge label marking a newly discovered artist, album, or track in playback history."
+  },
+  "historyNearby": "ニアバイ",
+  "@historyNearby": {
+    "description": "Mode label in the Cosmos sidebar for exploring tracks near the current selection."
+  },
+  "historyRoutes": "ルートズ",
+  "@historyRoutes": {
+    "description": "Mode label in the Cosmos sidebar for listening routes across sound clusters."
+  },
+  "historyJourneys": "ジャーニーズ",
+  "@historyJourneys": {
+    "description": "Mode label in the Cosmos sidebar for historical listening trajectories."
+  },
+  "historyClosePanel": "パネルをクローズ",
+  "@historyClosePanel": {
+    "description": "Tooltip and accessible label for closing a History side panel."
+  },
+  "historyCollapseSidebar": "サイドバーをコラプス",
+  "@historyCollapseSidebar": {
+    "description": "Tooltip and accessible label for collapsing the Cosmos sidebar."
+  },
+  "historyBackToMode": "{mode}にバック",
+  "@historyBackToMode": {
+    "description": "Button label to navigate back from a Cosmos detail view to the parent sidebar mode.",
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "historyLensSemantic": "セマンティック",
+  "@historyLensSemantic": {
+    "description": "Cosmos visualization lens grouping tracks by semantic tags."
+  },
+  "historyLensInstruments": "インストゥルメンツ",
+  "@historyLensInstruments": {
+    "description": "Cosmos visualization lens grouping tracks by instruments."
+  },
+  "historyLensMood": "ムード",
+  "@historyLensMood": {
+    "description": "Cosmos visualization lens grouping tracks by musical mood."
+  },
+  "historyLensTimeOfDay": "タイムオブデイ",
+  "@historyLensTimeOfDay": {
+    "description": "Cosmos visualization lens coloring tracks by typical time of day played."
+  },
+  "historyOpenTrackDetails": "トラックディテールをオープン",
+  "@historyOpenTrackDetails": {
+    "description": "Action label to open the History detail page for a track."
+  },
+  "historyOpenInTimeline": "タイムラインでオープン",
+  "@historyOpenInTimeline": {
+    "description": "Action label to open the selected date or item in the History timeline."
+  },
+  "historyOpenInCalendar": "カレンダーでオープン",
+  "@historyOpenInCalendar": {
+    "description": "Action label to open the selected date in the History calendar."
+  },
+  "historyLocateInCosmos": "コスモスでロケート",
+  "@historyLocateInCosmos": {
+    "description": "Action label to focus the selected track or date in the Cosmos map."
+  },
+  "historyUniqueTracksCount": "{count, plural, =1{1 ユニークトラック} other{{count} ユニークトラックス}}",
+  "@historyUniqueTracksCount": {
+    "description": "Formatted count of distinct tracks played in a period or session.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historySkippedCount": "{count, plural, other{{count} スキップド}}",
+  "@historySkippedCount": {
+    "description": "Formatted count of skipped plays in a period or session.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyCompletedRatio": "{total} のうち {completed} をコンプリート",
+  "@historyCompletedRatio": {
+    "description": "Formatted ratio of completed plays out of total plays.",
+    "placeholders": {
+      "completed": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "historyElectronic": "エレクトロニック",
+  "historyOther": "アザー",
+  "historyNoSkips": "このピリオドにスキップスはありません",
+  "historyArrowKeys": "アジャストするか、アローキーズでエクスプロアします。アクティベートするかエンターをプレスしてセレクトします。",
+  "historyAverage": "アベレージ",
+  "historyTopArtist": "トップアーティスト",
+  "historyTopAlbum": "トップアルバム",
+  "historyTopTrack": "トップトラック",
+  "historyNewArtists": "ニューアーティスツ",
+  "historyArtistCredits": "アーティストクレジッツのシェア",
+  "historyArtists": "アーティスツ",
+  "historyAlbums": "アルバムズ",
+  "historyTracks": "トラックス",
+  "historyOpenPeriod": "ピリオドをチェンジ",
+  "historyTrackMap": "あなたのリスニングマップをエクスプロア",
+  "historyPlays": "プレイズ",
+  "historyListened": "リスニングタイム",
+  "historyPreviousPeriod": "プリビアスピリオド",
+  "historyThroughWeek": "スルーザウィーク",
+  "historyWeekdays": "ウィークデイズ",
+  "historyWeekends": "ウィークエンズ",
+  "historyLongestSessions": "ロンゲストセッションズ",
+  "historySessions": "{count, plural, =1{セッション} other{セッションズ}}",
+  "@historySessions": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyNoSessions": "このピリオドにリスニングセッションズはありません",
+  "historyHours": "アワーズ",
+  "historyDays": "デイズ",
+  "historyActiveDays": "デイズウィズミュージック",
+  "historyLongestStreak": "ロンゲストストリーク",
+  "historyActiveDayAverage": "アクティブデイごとのプレイズ",
+  "historyLongestGap": "リスニングデイズのあいだのロンゲストブレイク",
+  "historyBiggestDays": "ビッゲストデイズ",
+  "historyThisDay": "ディスデイ",
+  "historyPeakHour": "ピークアワー",
+  "historyPeakSame": "ラストピリオドとセイムピークアワー",
+  "historyPeakEarlier": "ラストピリオド ({time}) より{hours, plural, =1{1 アワーアーリアー} other{{hours} アワーズアーリアー}}",
+  "@historyPeakEarlier": {
+    "description": "Change in the busiest listening hour, using the shortest distance around midnight.",
+    "placeholders": {
+      "hours": {
+        "type": "int"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPeakLater": "ラストピリオド ({time}) より{hours, plural, =1{1 アワーレイター} other{{hours} アワーズレイター}}",
+  "@historyPeakLater": {
+    "description": "Change in the busiest listening hour, using the shortest distance around midnight.",
+    "placeholders": {
+      "hours": {
+        "type": "int"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPickHour": "アワーをチョイスして、そのサウンドをエクスプロアしましょう。",
+  "historyAvgBpm": "アベレージビーツパーミニット",
+  "historyAnalyzed": "アナライズドプレイズ",
+  "historyHourSound": "このアワーのサウンド",
+  "historyNoHourPlays": "このアワーにプレイズはありません",
+  "historyNoTone": "このアワーのオーディオアナリシスはありません",
+  "historyArousal": "アラウザル",
+  "historyDanceability": "ダンサビリティ",
+  "historyAcousticness": "アコースティックネス",
+  "historyThroughDay": "スルーザデイ",
+  "historyLateNight": "レイトナイト",
+  "historyMorning": "モーニング",
+  "historyAfternoon": "アフタヌーン",
+  "historyEvening": "イブニング",
+  "historyNight": "ナイト",
+  "historySoundWorlds": "サウンドワールズ",
+  "historyTopSoundWorld": "トップサウンドワールド",
+  "historyNoWorlds": "このピリオドにマップされたサウンドワールズはありません",
+  "historyThroughSeasons": "スルーザシーズンズ",
+  "historySpring": "スプリング",
+  "historySummer": "サマー",
+  "historyAutumn": "オータム",
+  "historyWinter": "ウィンター",
+  "historyReleaseYears": "リリースイヤーズ",
+  "historyMedianYear": "メディアンリリースイヤー",
+  "historyNoReleaseYears": "このピリオドのリリースイヤーズはアベイラブルではありません",
+  "historyFinishing": "フィニッシング",
+  "historyCompletionRate": "オールザウェイスループレイド",
+  "historySources": "リスニングがスタートするところ",
+  "historySourceAlbum": "アルバム",
+  "historySourceMix": "ミックス",
+  "historySourceUnknown": "アンノウン",
+  "historySkips": "スキップス",
+  "historySkipWindow": "モストコモンなスキップウィンドウ",
+  "historySkipEarly": "ファースト 30 セカンズのスキップス",
+  "historyMedianSkip": "メディアンスキップタイム",
+  "historySkipBand": "ソングのどこでスキップスがハプンするか",
+  "historySkipBandRange": "ソングの {start} から {end}",
+  "@historySkipBandRange": {
+    "placeholders": {
+      "start": {
+        "type": "String"
+      },
+      "end": {
+        "type": "String"
+      }
+    }
+  },
+  "historySkipBandShare": "{count, plural, one{1 スキップ} other{{count} スキップス}}、メジャードスキップスの {share}",
+  "@historySkipBandShare": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historySkipBandUnavailable": "トラックデュレーションズがないと、スキップポジションズはアンアベイラブルです。",
+  "historySkipBandSample": "{total} スキップスのうち {known} にはノウンなトラックデュレーションがあります。",
+  "@historySkipBandSample": {
+    "placeholders": {
+      "known": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "historyPlayUnit": "{count, plural, =1{プレイ} other{プレイズ}}",
+  "@historyPlayUnit": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyCosmosChange": "チェンジ",
+  "historyCosmosDone": "ダン",
+  "historySkipPositions": "スキップスがハプンするところ",
+  "historyOutcomes": "プレイズのエンドしかた",
+  "historyPlayedThrough": "プレイドスルー",
+  "historyPartial": "パーシャリープレイド",
+  "historyPreviousHour": "プリビアスアワー",
+  "historyNextHour": "ネクストアワー",
+  "historyPreviousMonth": "プリビアスマンス",
+  "historyNextMonth": "ネクストマンス",
+  "historyPreviousPage": "プリビアスページ",
+  "historyNextPage": "ネクストページ",
+  "historySkipped": "スキップド",
+  "historyCoverToCover": "カバートゥカバー",
+  "historyNoFullAlbums": "このピリオドに 8 プレイズオアモアのアルバムズはありません",
+  "historyCosmosLens": "マップレンズ",
+  "historyCosmosCenter": "セレクトしたトラックにセンター",
+  "historyCosmosZoomIn": "ズームイン",
+  "historyCosmosZoomOut": "ズームアウト",
+  "historyCosmosViews": "コスモスビューズ",
+  "historyCosmosControls": "マップコントロールズ",
+  "historyCosmosMap": "トラックマップ",
+  "historyCosmosMapHelp": "スターをセレクトするとそのトラックをショーします。ドラッグしてローテート、ピンチかスクロールでズームします。",
+  "historyCosmosKeyHelp": "アローキーズでトラックスをセレクト。シフトとアローズでローテート。+ と − でズーム。アールでセンター。アイでパネルをオープン。1～4 でレンズをスイッチ。",
+  "historyCosmosNoTracks": "トラックスをプレイかアナライズすると、ここにショーされます。",
+  "historyCosmosListening": "リスニングマップ",
+  "historyCosmosAnalyze": "ライブラリをアナライズして、サウンドレンズとトレイトフィルターズをアンロックしましょう。",
+  "historyCosmosNoMatch": "ノーマッチ",
+  "historyCosmosNoRoutes": "プレイリストをクリエイトしてルートをトレースしましょう。",
+  "historyCosmosNoStops": "このルートにはマップにのっているトラックスがありません。",
+  "historyCosmosPreviousStop": "プリビアスストップ",
+  "historyCosmosNextStop": "ネクストストップ",
+  "historyCosmosSteer": "ニアバイトラックスをチューン",
+  "historyCosmosSteerHint": "それぞれのトレイトのモアかレスをチョイスします。もういちどセレクトするとクリアします。",
+  "historyCosmosFavor": "モア",
+  "historyCosmosAvoid": "レス",
+  "historyCosmosAmbient": "アンビエント",
+  "historyCosmosPiano": "ピアノ",
+  "historyCosmosSynth": "シンセサイザー",
+  "historyCosmosStrings": "ストリングス",
+  "historyCosmosMelancholic": "メランコリック",
+  "historyCosmosLoFi": "ローファイ",
+  "historyCosmosAcoustic": "アコースティック",
+  "historyCosmosEpic": "エピック",
+  "historyCosmosMissing": "セレクトしたトラックはこのマップにありません。",
+  "historyYears": "イヤーズ",
+  "historySilent": "ノープレイズ",
+  "historyMonthPeak": "ディスマンスのモストプレイズ",
+  "historyAlbumOfDay": "そのデイのモストプレイドアルバム",
+  "historyArtist": "アーティスト",
+  "historyAlbum": "アルバム",
+  "historyTrack": "トラック",
+  "historyTopArtists": "トップアーティスツ",
+  "historyRank": "ランク",
+  "historyUp": "アップ",
+  "historyDown": "ダウン",
+  "historyUnchanged": "セイムランク",
+  "historyChartComparison": "プリビアスピリオドからのランクチェンジズ",
+  "historyOfPlays": "オールプレイズのシェア",
+  "historyPlayStrip": "エブリプレイ",
+  "historyPlayBins": "それぞれのバーはデートレンジのプレイズのナンバーをショーします。",
+  "historyChooseYear": "イヤーをチョイス",
+  "historyPlayUnavailable": "このトラックはもうライブラリでアベイラブルではありません。",
+  "historyTimelineActions": "リスニングデイをオープン",
+  "historyTimelineKeyboardHint": "アローキーズでグリッドをムーブするか、シフト+アローか [ と ] でアクティブデイズをステップします。",
+  "@historyTimelineKeyboardHint": {
+    "description": "Screen reader hint on a listening timeline month grid explaining directional and sequential day keyboard navigation"
+  },
+  "historyCosmosLit": "ライトされたスターズ",
+  "historyCosmosLoadMore": "モアストップスをロード",
+  "historyNoArtistData": "このピリオドのアーティストインフォメーションはありません",
+  "historyNoActivity": "ミュージックをプレイして、リスニングヒストリーをスタートしましょう。",
+  "historyWaffleUnit": "それぞれのスクエアはアーティストクレジッツの 1% をリプレゼントします。",
+  "historyHoursShort": "アワー",
+  "historyMinutesShort": "ミニット",
+  "historySecondsShort": "セカンド",
+  "historyMappedPlays": "サウンドワールドのあるプレイズ",
+  "historySourcePlaylist": "プレイリスト",
+  "historyOfTotalPlays": "オブプレイズ",
+  "historyOfMappedPlays": "オブマップドプレイズ",
+  "historyComparedWith": "バーサス {period}",
+  "@historyComparedWith": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyInspectChart": "アジャストするか、アローキーズでエクスプロアします。",
+  "historyShowChartValue": "カレントバリューをショー",
+  "historyHideChartValue": "カレントバリューをハイド",
+  "historyNewArtistDescription": "いくつかのアーティスツがニューでも、それぞれのプレイはワンスだけカウントします。",
+  "historyEntityBy": "バイ",
+  "@historyEntityBy": {
+    "description": "History detail flyout · by."
+  },
+  "historyEntityOn": "オン",
+  "@historyEntityOn": {
+    "description": "History detail flyout · on."
+  },
+  "historyEntityIn": "イン",
+  "@historyEntityIn": {
+    "description": "History detail flyout · in."
+  },
+  "historyEntityCatalog": "{albums, plural, =1{1 アルバム} other{{albums} アルバムズ}}、{tracks, plural, =1{1 トラック} other{{tracks} トラックス}}",
+  "@historyEntityCatalog": {
+    "description": "History detail flyout · catalog.",
+    "placeholders": {
+      "albums": {
+        "type": "int"
+      },
+      "tracks": {
+        "type": "int"
+      }
+    }
+  },
+  "historyEntityPlaysIn": "{count, plural, =1{{period}のプレイ} other{{period}のプレイズ}}",
+  "@historyEntityPlaysIn": {
+    "description": "History detail flyout · plays in.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyEntityAmong": "{entities}のなかで",
+  "@historyEntityAmong": {
+    "description": "History detail flyout · among.",
+    "placeholders": {
+      "entities": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityListened": "リスンド",
+  "@historyEntityListened": {
+    "description": "History detail flyout · listened."
+  },
+  "historyEntityShare": "オブオールプレイズ",
+  "@historyEntityShare": {
+    "description": "History detail flyout · share."
+  },
+  "historyEntityUnranked": "アンランクド",
+  "@historyEntityUnranked": {
+    "description": "History detail flyout · unranked."
+  },
+  "historyEntityOver": "{period}をとおして",
+  "@historyEntityOver": {
+    "description": "History detail flyout · over.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityMostPlays": "{unit}がモストプレイズで、{total} のうち {plays} です。",
+  "@historyEntityMostPlays": {
+    "description": "History detail flyout · most plays.",
+    "placeholders": {
+      "unit": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityWhen": "あなたがプレイするとき",
+  "@historyEntityWhen": {
+    "description": "History detail flyout · when."
+  },
+  "historyEntityPeak": "モストリー {time} ごろです。",
+  "@historyEntityPeak": {
+    "description": "History detail flyout · peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntitySamePeak": "モストリー {time} ごろで、ほかのリスニングとセイムアワーです。",
+  "@historyEntitySamePeak": {
+    "description": "History detail flyout · same peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityComparedPeak": "モストリー {time} ごろで、ほかのリスニングは {overall} にピークします。",
+  "@historyEntityComparedPeak": {
+    "description": "History detail flyout · compared peak.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      },
+      "overall": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityFinished": "フィニッシュド",
+  "@historyEntityFinished": {
+    "description": "History detail flyout · finished."
+  },
+  "historyEntityEarly": "ストップドアーリー",
+  "@historyEntityEarly": {
+    "description": "History detail flyout · early."
+  },
+  "historyEntityPlayedFrom": "プレイドフロム",
+  "@historyEntityPlayedFrom": {
+    "description": "History detail flyout · played from."
+  },
+  "historyEntityTopTrackShare": "「{title}」がプレイズの {share} をキャリーしています。",
+  "@historyEntityTopTrackShare": {
+    "description": "History detail flyout · top track share.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityFinishedShare": "{share} フィニッシュド",
+  "@historyEntityFinishedShare": {
+    "description": "History detail flyout · finished share.",
+    "placeholders": {
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityReachedEnd": "{plays}のうち {finished} がエンドにリーチしました。",
+  "@historyEntityReachedEnd": {
+    "description": "History detail flyout · reached end.",
+    "placeholders": {
+      "finished": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityEarlySkips": "すべてのスキップスはファーストミニットにカムしました。",
+  "@historyEntityEarlySkips": {
+    "description": "History detail flyout · early skips."
+  },
+  "historyEntityTypicalSkip": "スキップスはティピカリー {time} にカムしました。",
+  "@historyEntityTypicalSkip": {
+    "description": "History detail flyout · typical skip.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityLastPlayed": "ラストプレイド：{when}。",
+  "@historyEntityLastPlayed": {
+    "description": "History detail flyout · last played.",
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityDateTime": "{date} {time}",
+  "@historyEntityDateTime": {
+    "description": "History detail flyout · date time.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntityPlayNote": "ワンプレイにワンバー。ハイトはトラックをどれだけヒアしたかです。",
+  "@historyEntityPlayNote": {
+    "description": "History detail flyout · play note."
+  },
+  "historyEntityDayNote": "ワンデイにワンバー。ハイトはそのデイのプレイズです。",
+  "@historyEntityDayNote": {
+    "description": "History detail flyout · day note."
+  },
+  "historyEntityWeekNote": "ワンウィークにワンバー。ハイトはそのウィークのプレイズです。",
+  "@historyEntityWeekNote": {
+    "description": "History detail flyout · week note."
+  },
+  "historyEntityMonthNote": "ワンマンスにワンバー。ハイトはそのマンスのプレイズです。",
+  "@historyEntityMonthNote": {
+    "description": "History detail flyout · month note."
+  },
+  "historyEntityYearNote": "ワンイヤーにワンバー。ハイトはそのイヤーのプレイズです。",
+  "@historyEntityYearNote": {
+    "description": "History detail flyout · year note."
+  },
+  "historyEntityWeekOf": "{date} のウィーク",
+  "@historyEntityWeekOf": {
+    "description": "History detail flyout · week of.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyEntitySameDays": "バーサス {period}、セイムデイズ",
+  "@historyEntitySameDays": {
+    "description": "History detail flyout · same days.",
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyCosmosBright": "ブライト",
+  "historyCosmosHighEnergy": "ハイエナジー",
+  "historyCosmosCalm": "カーム",
+  "historyCosmosCenterLabel": "センター",
+  "historyCosmosSteerLabel": "ステア",
+  "historyCosmosAllTraits": "オールトレイツ",
+  "historyCosmosReset": "オールをクリア",
+  "historyCosmosMonthly": "バイマンス",
+  "historyCosmosSessions": "バイセッション",
+  "historyWorldAmbient": "ノクターナルアンビエント",
+  "historyWorldAcoustic": "アコースティックアンドチェンバー",
+  "historyWorldElectronic": "シンセトランジット",
+  "historyWorldIndie": "メランコリックインディー",
+  "historyWorldKinetic": "キネティックパルス",
+  "historyWorldOrchestral": "シネマティックオーケストラル",
+  "historyAlbumLeader": "「{title}」バイ {artist} がモストプレイドアルバムです。",
+  "@historyAlbumLeader": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTrackLeader": "「{title}」バイ {artist} がトラックスをリードしています。",
+  "@historyTrackLeader": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPeakReading": "{period}は {value} でピークしました。",
+  "@historyPeakReading": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      },
+      "value": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWeekPeak": "ビジエストスロットは{day}の {hour} です。",
+  "@historyWeekPeak": {
+    "placeholders": {
+      "day": {
+        "type": "String"
+      },
+      "hour": {
+        "type": "String"
+      }
+    }
+  },
+  "historyLongestSession": "ロンゲストは{day}の {duration} でした。ティピカルなセッションは {typical} ラストします。",
+  "@historyLongestSession": {
+    "placeholders": {
+      "duration": {
+        "type": "String"
+      },
+      "day": {
+        "type": "String"
+      },
+      "typical": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBestSource": "{source}からのプレイズがモストオフンにフィニッシュし、{rate} のタイムです。",
+  "@historyBestSource": {
+    "placeholders": {
+      "source": {
+        "type": "String"
+      },
+      "rate": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTopDay": "{date}が {plays}でピリオドのトップ、ティピカルなデイの {ratio} タイムズでした。",
+  "@historyTopDay": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      },
+      "ratio": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTopDaypart": "{daypart}がモストリスニングをキャリーしています。",
+  "@historyTopDaypart": {
+    "placeholders": {
+      "daypart": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestMonth": "{date}がビジエストマンスでした。",
+  "@historyBusiestMonth": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestDate": "{date}がビジエストデイでした。",
+  "@historyBusiestDate": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestYear": "{date}がビジエストイヤーでした。",
+  "@historyBusiestYear": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestMonthBy": "{date}がビジエストマンスで、{artist} がリードしました。",
+  "@historyBusiestMonthBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestDateBy": "{date}がビジエストデイで、{artist} がリードしました。",
+  "@historyBusiestDateBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historyBusiestYearBy": "{date}がビジエストイヤーで、{artist} がリードしました。",
+  "@historyBusiestYearBy": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "historySameDays": "バーサス {period}、セイムデイズ",
+  "@historySameDays": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyAtHour": "アット {hour}",
+  "@historyAtHour": {
+    "placeholders": {
+      "hour": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPreviousShare": "バーサス {period}の {share}",
+  "@historyPreviousShare": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTilePrevious": "オブプレイズ、{period}は {share}",
+  "@historyTilePrevious": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTileTopTracks": "{count, plural, =1{トップトラック} other{トップ {count} トラックス}}",
+  "@historyTileTopTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTileFiveNote": "オールプレイズのうち、ファイブトラックスからのシェア",
+  "historyTileTopTracksNote": "オールプレイズのうち、{count, plural, =1{ワントラック} other{{count} トラックス}}からのシェア",
+  "@historyTileTopTracksNote": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTileArtistShare": "オールリスニングの {share}",
+  "@historyTileArtistShare": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTileAlsoFirst": "{period}でもナンバーワン",
+  "@historyTileAlsoFirst": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTilePriorRank": "{period}ではナンバー {rank}",
+  "@historyTilePriorRank": {
+    "placeholders": {
+      "rank": {
+        "type": "String"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyStarsNote": "すべてのトラックはスターです。「{title}」がブライテストにバーンします。マップをオープンしてフライスルーしましょう。",
+  "@historyStarsNote": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksClaim": "「{title}」が {plays}でリードしています。",
+  "@historyTracksClaim": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksNew": "これらの {total} のうち {count} は{period}からニューです。",
+  "@historyTracksNew": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksFamiliar": "{total, plural, =1{{period}にもそれをプレイしました。} other{オール {total} は{period}にもプレイしていました。}}",
+  "@historyTracksFamiliar": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyTracksLegend": "{count, plural, =1{トップトラック} other{トップ {count} トラックス}}がプレイズの {share} をメイクアップ",
+  "@historyTracksLegend": {
+    "placeholders": {
+      "share": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyTracksMove": "バーサス {period}のプレイスムーブ",
+  "@historyTracksMove": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historySpreadLabel": "トップ 5 アーティスツのシェア",
+  "historySpreadWide": "リスニングはワイドにスプレッドしています：シングルアーティストはドミネイトしていません。",
+  "historySpreadBalanced": "スモールグループのアーティスツがリスニングをリードしています。",
+  "historySpreadNarrow": "フューアーティスツがリスニングのモストをキャリーしています。",
+  "historyDaysMusic": "デイズウィズミュージック",
+  "historyDaysStreak": "デイストリーク",
+  "historyBusiestWeekday": "{day}がウィークのビジエストデイです。",
+  "@historyBusiestWeekday": {
+    "placeholders": {
+      "day": {
+        "type": "String"
+      }
+    }
+  },
+  "historyHourLeading": "{artist} が {plays}でこのアワーをオウンしています。",
+  "@historyHourLeading": {
+    "placeholders": {
+      "artist": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWorldTop": "トップサウンドワールド",
+  "historyWorldSteady": "あなたのサウンドワールズのミックスはステディにホールドしました。",
+  "historyWorldIncreased": "{world}がモストグロウし、{period}から{change, plural, =1{1 ポイント} other{{change} ポインツ}}です。",
+  "@historyWorldIncreased": {
+    "placeholders": {
+      "world": {
+        "type": "String"
+      },
+      "change": {
+        "type": "int"
+      },
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "historyPlayedFully": "オールザウェイスループレイド",
+  "historySkippedWhere": "スキップスがハプンするところ",
+  "historyOverview": "オーバービュー",
+  "historyPointsDelta": "{value} {magnitude, plural, =1{ポイント} other{ポインツ}}",
+  "@historyPointsDelta": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      },
+      "magnitude": {
+        "type": "int"
+      }
+    }
+  },
+  "historyRankLeader": "ナンバーワンアーティスト",
+  "historyRankNext": "ランクス 2 から 5",
+  "historyRankMiddle": "ランクス 6 から 20",
+  "historyRankTail": "ロングテール",
+  "historyArtistsReturning": "リターニングアーティスツ",
+  "historyWeekdayTitle": "バイウィークデイ",
+  "historySkipTypical": "モストコモンウィンドウ",
+  "historySkipWithin": "ファースト 30 セカンズのなか",
+  "historySkipsInPlays": "{plays}のうち {skips}",
+  "@historySkipsInPlays": {
+    "placeholders": {
+      "skips": {
+        "type": "String"
+      },
+      "plays": {
+        "type": "String"
+      }
+    }
+  },
+  "historyWholeHours": "{count, plural, =1{1 アワー} other{{count} アワーズ}}",
+  "@historyWholeHours": {
+    "description": "Number of hours in a rounded listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyWholeMinutes": "{count, plural, =1{1 ミニット} other{{count} ミニッツ}}",
+  "@historyWholeMinutes": {
+    "description": "Number of minutes in a rounded listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyWholeSeconds": "{count, plural, =1{1 セカンド} other{{count} セカンズ}}",
+  "@historyWholeSeconds": {
+    "description": "Number of seconds in a listening duration, read aloud.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historySubsecond": "レスザンアセカンド",
+  "@historySubsecond": {
+    "description": "Spoken equivalent of a listening duration below one second."
+  }
 }
