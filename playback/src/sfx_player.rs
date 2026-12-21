@@ -126,4 +126,8 @@ impl SfxPlayer {
     pub fn set_volume(&mut self, volume: f32) {
         self.command(SfxPlayerCommand::SetVolume(volume));
     }
+
+    pub fn stop(&self) {
+        self.command(SfxPlayerCommand::Stop);
+    }
 }

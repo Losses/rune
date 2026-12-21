@@ -43,6 +43,7 @@ pub struct SfxClockEvent {
 pub enum SfxPlayerCommand {
     Load { path: PathBuf, seq_id: Option<u64> },
     SetVolume(f32),
+    Stop,
 }
 
 #[derive(Debug, PartialEq)]
@@ -377,6 +378,10 @@ impl SfxPlayerInternal {
                         res
                     }
                     SfxPlayerCommand::SetVolume(volume) => self.set_volume(volume),
+                    SfxPlayerCommand::Stop => {
+                        self.stop();
+                        Ok(())
+                    }
                 };
                 if let Err(e) = result {
                     error!("Sound effect command failed: {e:#}");
@@ -555,6 +560,16 @@ impl SfxPlayerInternal {
         } else {
             active.next_poll = active.loaded_at + START_TIMEOUT;
         }
+    }
+
+    fn stop(&mut self) {
+        self.active = None;
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
+        self._stream = None;
+        self.state = InternalSfxPlaybackState::Stopped;
+        debug!("SFX playback stopped and output released");
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<()> {
@@ -885,5 +900,38 @@ mod tests {
 
         internal.set_volume(-0.4).unwrap();
         assert_eq!(internal.volume, 0.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_command_clears_active_playback_and_sink() {
+        let (mut internal, commands_sender, _clock_rx) = make_internal();
+        let (sink, _queue) = Player::new();
+        let source = SineWave::new(440.0).take_duration(Duration::from_secs(5));
+        let (clocked, handle) = ClockedSource::new(source);
+        sink.append(clocked);
+        let now = Instant::now();
+        internal.sink = Some(sink);
+        internal.state = InternalSfxPlaybackState::Playing;
+        internal.active = Some(ActiveSfxPlayback {
+            seq_id: Some(11),
+            clock: handle,
+            started_emitted: true,
+            loaded_at: now,
+            next_poll: now + CLOCK_TICK_INTERVAL,
+        });
+
+        commands_sender.send(SfxPlayerCommand::Stop).unwrap();
+        run_for_steps(
+            &mut internal,
+            &commands_sender,
+            2,
+            Duration::from_millis(10),
+        )
+        .await;
+
+        assert!(internal.active.is_none());
+        assert!(internal.sink.is_none());
+        assert!(internal._stream.is_none());
+        assert_eq!(internal.state, InternalSfxPlaybackState::Stopped);
     }
 }

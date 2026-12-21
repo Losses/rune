@@ -7,7 +7,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use jni::objects::{JObject, JString, JValue};
+use jni::objects::{JMethodID, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
 use jni::JNIEnv;
 use rusqlite::{params, Connection};
 use tokio_util::sync::CancellationToken;
@@ -75,19 +76,23 @@ fn resolver_and_uri<'local>(
     Ok((resolver, uri))
 }
 
-fn cursor_optional_string(
+fn cursor_optional_string_unchecked(
     env: &mut JNIEnv,
     cursor: &JObject,
+    get_string: JMethodID,
     column: i32,
 ) -> jni::errors::Result<Option<String>> {
-    let obj = env
-        .call_method(
+    // SAFETY: `get_string` was resolved from `cursor`'s runtime class with signature
+    // `(I)Ljava/lang/String;`, and `column` is passed as an `int`.
+    let obj = unsafe {
+        env.call_method_unchecked(
             cursor,
-            "getString",
-            "(I)Ljava/lang/String;",
-            &[JValue::Int(column)],
+            get_string,
+            ReturnType::Object,
+            &[JValue::Int(column).as_jni()],
         )?
-        .l()?;
+    }
+    .l()?;
     if obj.is_null() {
         return Ok(None);
     }
@@ -107,29 +112,62 @@ fn uri_string(env: &mut JNIEnv, uri: &JObject, method: &str) -> anyhow::Result<S
 }
 
 fn read_rows(env: &mut JNIEnv, cursor: &JObject) -> anyhow::Result<Vec<SafRow>> {
+    let cursor_class = env.get_object_class(cursor)?;
+    let get_column_index = env.get_method_id(
+        &cursor_class,
+        "getColumnIndexOrThrow",
+        "(Ljava/lang/String;)I",
+    )?;
+    let move_to_next = env.get_method_id(&cursor_class, "moveToNext", "()Z")?;
+    let get_string = env.get_method_id(&cursor_class, "getString", "(I)Ljava/lang/String;")?;
+    let get_long = env.get_method_id(&cursor_class, "getLong", "(I)J")?;
+
     let mut columns = [0; 4];
     for (index, name) in DOCUMENT_COLUMNS.iter().enumerate() {
         let column = env.new_string(name)?;
-        columns[index] = env
-            .call_method(
+        // SAFETY: `get_column_index` was resolved from `cursor`'s class with `(Ljava/lang/String;)I`.
+        columns[index] = unsafe {
+            env.call_method_unchecked(
                 cursor,
-                "getColumnIndexOrThrow",
-                "(Ljava/lang/String;)I",
-                &[(&column).into()],
+                get_column_index,
+                ReturnType::Primitive(Primitive::Int),
+                &[JValue::Object(&column).as_jni()],
             )?
-            .i()?;
+        }
+        .i()?;
     }
     let mut rows = Vec::new();
-    while env.call_method(cursor, "moveToNext", "()Z", &[])?.z()? {
+    // SAFETY: `move_to_next` was resolved from `cursor`'s class with `()Z`.
+    while unsafe {
+        env.call_method_unchecked(
+            cursor,
+            move_to_next,
+            ReturnType::Primitive(Primitive::Boolean),
+            &[],
+        )?
+    }
+    .z()?
+    {
         let row = env.with_local_frame(8, |env| -> anyhow::Result<SafRow> {
-            let document_id = cursor_optional_string(env, cursor, columns[0])?
-                .ok_or_else(|| anyhow::anyhow!("document provider returned null document_id"))?;
-            let filename = cursor_optional_string(env, cursor, columns[1])?.unwrap_or_default();
-            let size = env
-                .call_method(cursor, "getLong", "(I)J", &[JValue::Int(columns[2])])?
-                .j()?
-                .max(0) as usize;
-            let mime = cursor_optional_string(env, cursor, columns[3])?.unwrap_or_default();
+            let document_id = cursor_optional_string_unchecked(
+                env, cursor, get_string, columns[0],
+            )?
+            .ok_or_else(|| anyhow::anyhow!("document provider returned null document_id"))?;
+            let filename = cursor_optional_string_unchecked(env, cursor, get_string, columns[1])?
+                .unwrap_or_default();
+            // SAFETY: `get_long` was resolved from `cursor`'s class with `(I)J`.
+            let size = unsafe {
+                env.call_method_unchecked(
+                    cursor,
+                    get_long,
+                    ReturnType::Primitive(Primitive::Long),
+                    &[JValue::Int(columns[2]).as_jni()],
+                )?
+            }
+            .j()?
+            .max(0) as usize;
+            let mime = cursor_optional_string_unchecked(env, cursor, get_string, columns[3])?
+                .unwrap_or_default();
             let is_dir = mime == DIRECTORY_MIME_TYPE;
             Ok(SafRow {
                 document_id,
@@ -982,8 +1020,7 @@ impl FileIo for AndroidFsIo {
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
         let mut file = self.open_sync(path, OpenMode::Read)?;
-        let capacity = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-        let mut buffer = Vec::with_capacity(capacity);
+        let mut buffer = Vec::with_capacity(8192);
         file.read_to_end(&mut buffer)?;
         Ok(buffer)
     }

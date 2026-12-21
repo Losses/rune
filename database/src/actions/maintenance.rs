@@ -25,7 +25,7 @@ use crate::actions::cover_art::attach_body;
 use crate::actions::resolved_metadata::encode_provenance;
 use crate::actions::resolved_metadata::lifecycle::{BrowseKind, allocate_handle};
 use crate::actions::resolved_metadata::synced::TAG_LIMIT;
-use crate::actions::search::replace_catalog_terms;
+use crate::actions::search::{catalog_doc_count, replace_catalog_terms};
 use crate::actions::utils::background_compute_pool;
 use crate::entities::music_metadata::{album_summaries, browse_handles};
 use crate::entities::{media_cover_art, media_files, search_index, source_tags};
@@ -592,7 +592,7 @@ async fn batch_owner_doc_counts(
 }
 
 fn indexed_doc_count(texts: &[String]) -> u64 {
-    texts.iter().filter(|text| !text.trim().is_empty()).count() as u64 * 2
+    catalog_doc_count(texts)
 }
 
 async fn backfill_track_documents(db: &DatabaseConnection) -> Result<u64> {

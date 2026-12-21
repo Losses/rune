@@ -21,11 +21,11 @@ use sea_orm::entity::prelude::*;
 use sea_orm::{
     ColumnTrait, DatabaseTransaction, EntityTrait, JoinType, Order, QueryFilter, QueryOrder,
     QuerySelect, QueryTrait, Set, TransactionTrait,
-    sea_query::{BinOper, Condition, Expr, LikeExpr, Query, SelectStatement, UnionType},
+    sea_query::{BinOper, Condition, Expr, Query, SelectStatement, UnionType},
 };
 
 use crate::actions::analysis::{
-    current_analysis_condition, get_analyze_count, get_percentile_analysis_result,
+    current_analysis_condition, get_percentile_analysis_result, has_any_analysis,
 };
 use crate::connection::{MainDbConnection, RecommendationDbConnection};
 use crate::entities::{
@@ -1698,19 +1698,26 @@ fn sort_media_files(
     media_files
 }
 
-/// The escape character of the LIKE patterns built by [`escape_like`].
-const LIKE_ESCAPE: char = '\\';
-
-/// Escapes `text` so it matches only itself inside a LIKE pattern that uses [`LIKE_ESCAPE`].
-fn escape_like(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, LIKE_ESCAPE | '%' | '_') {
-            escaped.push(LIKE_ESCAPE);
-        }
-        escaped.push(c);
+/// Matches `dir` itself or any descendant under `dir/` using a binary-collation B-tree range.
+/// Returns `None` when `dir` refers to the library root (empty or slashes only).
+fn directory_deep_condition(dir: &str) -> Option<Condition> {
+    let prefix = dir.strip_prefix('/').unwrap_or(dir).trim_end_matches('/');
+    if prefix.is_empty() {
+        return None;
     }
-    escaped
+    let lower = format!("{prefix}/");
+    // In ASCII/UTF-8 binary collation, '0' (0x30) immediately follows '/' (0x2F),
+    // so [prefix + '/', prefix + '0') covers exactly every descendant under prefix/.
+    let upper = format!("{prefix}0");
+    Some(
+        Condition::any()
+            .add(Expr::col(media_files::Column::Directory).eq(prefix))
+            .add(
+                Expr::col(media_files::Column::Directory)
+                    .gte(lower)
+                    .and(Expr::col(media_files::Column::Directory).lt(upper)),
+            ),
+    )
 }
 
 /// An artist page query, which a library answers by itself.
@@ -1905,7 +1912,7 @@ pub async fn query_mix_media_files_with_roaming(
             return Ok([].to_vec());
         }
 
-        let has_acoustic = get_analyze_count(main_db).await? >= 1;
+        let has_acoustic = has_any_analysis(main_db).await?;
         let has_semantic =
             if recommend_group < 0 && roaming_options.engine != RoamingEngine::Acoustic {
                 has_current_semantic_tone_analysis(main_db).await?
@@ -2003,16 +2010,16 @@ pub async fn query_mix_media_files_with_roaming(
     } else if !directories_deep.is_empty() {
         let mut dir_conditions = Condition::any();
         for dir in directories_deep {
-            let dir = dir.strip_prefix('/').unwrap_or(&dir);
-
-            let descendants = LikeExpr::new(format!("{}/%", escape_like(dir))).escape(LIKE_ESCAPE);
-            dir_conditions = dir_conditions.add(
-                Expr::col(media_files::Column::Directory)
-                    .eq(dir)
-                    .or(Expr::col(media_files::Column::Directory).like(descendants)),
-            );
+            if let Some(condition) = directory_deep_condition(&dir) {
+                dir_conditions = dir_conditions.add(condition);
+            } else {
+                all = true;
+                break;
+            }
         }
-        or_condition = or_condition.add(dir_conditions);
+        if !all {
+            or_condition = or_condition.add(dir_conditions);
+        }
     }
 
     // Filter by directories if provided
@@ -2723,5 +2730,39 @@ mod query_plan_tests {
                 .any(|detail| detail.contains("idx_media_file_likes_liked")),
             "{plan:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn directory_deep_condition_matches_exact_subtree_without_neighbors() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        fixtures::migrate(&db, Uuid::new_v4()).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO media_files (id, directory, file_name, extension, sample_rate, duration, cover_art_uuid, file_hash, last_modified, local_available, source_uuid) VALUES
+             (1, 'dir', 'a.flac', 'flac', 44100, 100.0, NULL, 'h1', '2026-01-01', 1, 's1'),
+             (2, 'dir/a', 'b.flac', 'flac', 44100, 100.0, NULL, 'h2', '2026-01-01', 1, 's2'),
+             (3, 'dir/sub/b', 'c.flac', 'flac', 44100, 100.0, NULL, 'h3', '2026-01-01', 1, 's3'),
+             (4, 'dir2', 'd.flac', 'flac', 44100, 100.0, NULL, 'h4', '2026-01-01', 1, 's4'),
+             (5, 'dir_other', 'e.flac', 'flac', 44100, 100.0, NULL, 'h5', '2026-01-01', 1, 's5'),
+             (6, 'dir-dash', 'f.flac', 'flac', 44100, 100.0, NULL, 'h6', '2026-01-01', 1, 's6')",
+        )
+        .await
+        .unwrap();
+
+        assert!(directory_deep_condition("/").is_none());
+        assert!(directory_deep_condition("").is_none());
+
+        for input in ["dir", "/dir", "dir/"] {
+            let cond = directory_deep_condition(input).unwrap();
+            let ids: Vec<i32> = media_files::Entity::find()
+                .select_only()
+                .column(media_files::Column::Id)
+                .filter(cond)
+                .order_by_asc(media_files::Column::Id)
+                .into_tuple()
+                .all(&db)
+                .await
+                .unwrap();
+            assert_eq!(ids, vec![1, 2, 3], "unexpected match for input {input:?}");
+        }
     }
 }
