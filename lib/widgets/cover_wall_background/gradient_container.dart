@@ -236,7 +236,7 @@ class GradientContainer extends StatefulWidget {
 }
 
 class GradientContainerState extends State<GradientContainer>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final Future<CoverWallGradient> _gradient;
 
   // The gradient moves every frame, and the pointer moves it too. Both reach
@@ -255,13 +255,31 @@ class GradientContainerState extends State<GradientContainer>
 
   final GlobalKey _containerKey = GlobalKey();
 
+  static const Duration _minFrameInterval = Duration(milliseconds: 33);
+  Duration? _lastElapsed;
+  Duration? _lastTickElapsed;
+  double _currentTime = 0.0;
+  bool _appPaused = false;
+  bool _gradientLoaded = false;
+
+  static bool _isBackgroundState(AppLifecycleState? state) {
+    return state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _appPaused = _isBackgroundState(WidgetsBinding.instance.lifecycleState);
     _gradient = CoverWallGradient.load();
     _gradient.then((gradient) {
       if (mounted) {
-        _ticker.start();
+        _gradientLoaded = true;
+        if (!_appPaused) {
+          _ticker.start();
+        }
       } else {
         gradient.dispose();
       }
@@ -271,17 +289,51 @@ class GradientContainerState extends State<GradientContainer>
     WidgetsBinding.instance.pointerRouter.addGlobalRoute(_updateMousePosition);
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final paused = _isBackgroundState(state);
+    if (paused == _appPaused) return;
+    _appPaused = paused;
+    if (paused) {
+      if (_ticker.isActive) {
+        _ticker.stop();
+      }
+      _lastElapsed = null;
+      _lastTickElapsed = null;
+    } else if (_gradientLoaded && !_ticker.isActive) {
+      _lastElapsed = null;
+      _lastTickElapsed = null;
+      _ticker.start();
+    }
+  }
+
   void _onTick(Duration elapsed) {
+    if (_lastElapsed == null || _lastTickElapsed == null) {
+      _lastElapsed = elapsed;
+      _lastTickElapsed = elapsed;
+      return;
+    }
+
+    if (elapsed - _lastTickElapsed! < _minFrameInterval) {
+      return;
+    }
+
+    final delta = elapsed - _lastElapsed!;
+    _lastElapsed = elapsed;
+    _lastTickElapsed = elapsed;
     // A tenth of a unit each second.
-    _time.value = elapsed.inMicroseconds / Duration.microsecondsPerSecond / 10;
+    _currentTime += delta.inMicroseconds / Duration.microsecondsPerSecond / 10;
+    _time.value = _currentTime;
   }
 
   void _updateMousePosition(PointerEvent event) {
+    if (event.kind == ui.PointerDeviceKind.touch) return;
     _globalMousePosition.value = event.position;
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
     WidgetsBinding.instance.pointerRouter.removeGlobalRoute(
       _updateMousePosition,

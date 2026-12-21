@@ -73,6 +73,7 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   bool _isExecuting = false;
   bool _frontImagesReady = false;
   bool _standaloneRevealFinished = false;
+  bool _tickerEnabled = true;
   int? _targetSize;
   int _loadGeneration = 0;
 
@@ -90,6 +91,9 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     _checkTimer?.cancel();
     _checkTimer = null;
     if (widget.paths.length > 1 && _frontImagesReady) {
+      if (!_tickerEnabled || (_ticker?.muted ?? false)) {
+        return;
+      }
       final elapsed = clock.now().difference(_lastFlipTime);
       final remaining = const Duration(seconds: flipInterval) - elapsed;
       final delay = remaining > minDelay ? remaining : minDelay;
@@ -99,7 +103,10 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
         // A grid under another page (its ticker muted by TickerMode) turns
         // nothing: its turns would draw nowhere, and the covers it loads for
         // them would still ask for frames.
-        if (_frontImagesReady && !_isExecuting && !(_ticker?.muted ?? false)) {
+        if (!_tickerEnabled || (_ticker?.muted ?? false)) {
+          return;
+        }
+        if (_frontImagesReady && !_isExecuting) {
           _check();
         } else {
           _startCheckTimer(minDelay: const Duration(seconds: 1));
@@ -128,8 +135,18 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
       _revealScope?.clearContentGate();
       _revealScope = newScope;
     }
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
     pixelRatio = MediaQuery.devicePixelRatioOf(context);
     _updateTargetSize();
+    if (!_tickerEnabled) {
+      _checkTimer?.cancel();
+      _checkTimer = null;
+    } else if (_checkTimer == null &&
+        _frontImagesReady &&
+        !_isExecuting &&
+        widget.paths.length > 1) {
+      _startCheckTimer();
+    }
   }
 
   bool _sameCoverMultiset(List<String> a, List<String> b) {

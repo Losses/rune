@@ -2,6 +2,7 @@ import 'dart:math';
 import 'dart:async';
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../../../config/animation.dart';
 
@@ -43,11 +44,14 @@ class StartScreenLayoutManager with ChangeNotifier {
   final Map<String, StartGroupItemData> _items = {};
   final Map<int, Size> _groupSizes = {};
   double _currentAnimationDistance = 0;
+  double _maxDistance = 0;
   bool _animationFinished = false;
   bool _playRequested = false;
   bool _disposed = false;
   double _pendingSpeed = 0.3;
-  Timer? _animationTimer;
+  double _animationSpeed = 0.3;
+  int? _frameCallbackId;
+  Duration? _lastFrameTimestamp;
   Timer? _replayTimer;
 
   StartItemRegisterResult registerItem(
@@ -66,11 +70,12 @@ class StartScreenLayoutManager with ChangeNotifier {
     final distance = _calculateDistance(groupId, row, column);
 
     // If the current animation wave has already passed this element's distance,
-    // it has missed the animation and must be marked played so the timer does
-    // not invoke startAnimation() later and flash it back to opacity 0.
+    // it has missed the animation and must be marked played so the frame loop
+    // does not invoke startAnimation() later and flash it back to opacity 0.
     final skipAnimation =
         _currentAnimationDistance > distance || _animationFinished;
 
+    final previous = _items[key];
     _items[key] = StartGroupItemData(
         key: key,
         groupId: groupId,
@@ -82,7 +87,15 @@ class StartScreenLayoutManager with ChangeNotifier {
         columns: columns,
         rows: rows);
 
-    if (_playRequested && !_animationFinished && _animationTimer == null) {
+    if (distance > _maxDistance) {
+      _maxDistance = distance;
+    } else if (previous != null &&
+        previous.distance == _maxDistance &&
+        distance < previous.distance) {
+      _recalculateMaxDistance();
+    }
+
+    if (_playRequested && !_animationFinished && _frameCallbackId == null) {
       playAnimations(_pendingSpeed);
     }
 
@@ -94,10 +107,14 @@ class StartScreenLayoutManager with ChangeNotifier {
   void unregisterItem(StartGroupItemData data) {
     if (_animationFinished) return;
 
-    _items.remove(data.key);
+    final removed = _items.remove(data.key);
 
     // Recalculate group size when an item is removed
     _recalculateGroupSize(data.groupId);
+
+    if (removed != null && removed.distance == _maxDistance) {
+      _recalculateMaxDistance();
+    }
   }
 
   StartGroupItemData? getItem(int groupId, int row, int column) {
@@ -112,7 +129,7 @@ class StartScreenLayoutManager with ChangeNotifier {
   void playAnimations([double speed = 0.3]) {
     if (_animationFinished) return;
     // This means the animation is already playing
-    if (_animationTimer != null) return;
+    if (_frameCallbackId != null) return;
     // Do not mark animations finished before any items have registered;
     // remember the request so the wave starts as soon as the first item mounts.
     if (_items.isEmpty) {
@@ -122,40 +139,65 @@ class StartScreenLayoutManager with ChangeNotifier {
     }
 
     _playRequested = false;
+    _animationSpeed = speed;
+    _lastFrameTimestamp = null;
+    _scheduleNextFrame();
+  }
 
-    // Increase the animation distance by speed every frame
-    _animationTimer = Timer.periodic(const Duration(milliseconds: 16), (timer) {
-      _currentAnimationDistance += speed;
+  void _scheduleNextFrame() {
+    _frameCallbackId =
+        SchedulerBinding.instance.scheduleFrameCallback(_onAnimationFrame);
+  }
 
-      // Recompute maxDistance each tick so items registered while the wave is
-      // in flight animate at their own distance instead of snapping in all at
-      // once against a stale bound.
-      double maxDistance = 0;
-      for (final item in _items.values) {
-        if (item.distance > maxDistance) {
-          maxDistance = item.distance;
-        }
+  void _onAnimationFrame(Duration timeStamp) {
+    _frameCallbackId = null;
+    if (_disposed || _animationFinished) return;
+
+    final elapsedMs = _lastFrameTimestamp == null
+        ? 16.0
+        : (timeStamp - _lastFrameTimestamp!).inMicroseconds / 1000.0;
+    _lastFrameTimestamp = timeStamp;
+
+    // Preserve the original 16 ms tick progression rate across refresh rates.
+    final step = _animationSpeed * (elapsedMs.clamp(0.0, 100.0) / 16.0);
+    _currentAnimationDistance += step;
+
+    // Find elements whose distance is less than _currentAnimationDistance
+    // and have not played their animation yet.
+    for (final item in _items.values) {
+      if ((item.distance < _currentAnimationDistance ||
+              _currentAnimationDistance > _maxDistance) &&
+          !item.played) {
+        item.startAnimation();
+        item.played = true;
       }
+    }
 
-      // Find elements whose distance is less than _currentAnimationDistance
-      // and have not played their animation yet.
-      for (final item in _items.values) {
-        if ((item.distance < _currentAnimationDistance ||
-                _currentAnimationDistance > maxDistance) &&
-            !item.played) {
-          item.startAnimation();
-          item.played = true;
-        }
-      }
+    // Continue playing animations until all elements have played
+    if (_currentAnimationDistance > _maxDistance) {
+      _animationFinished = true;
+      _lastFrameTimestamp = null;
+    } else {
+      _scheduleNextFrame();
+    }
+  }
 
-      // Continue playing animations until all elements have played
-      if (_currentAnimationDistance > maxDistance) {
-        // Set _animationFinished to true
-        _animationFinished = true;
-        _animationTimer = null;
-        timer.cancel();
+  void _cancelAnimationFrame() {
+    if (_frameCallbackId != null) {
+      SchedulerBinding.instance.cancelFrameCallbackWithId(_frameCallbackId!);
+      _frameCallbackId = null;
+    }
+    _lastFrameTimestamp = null;
+  }
+
+  void _recalculateMaxDistance() {
+    double maxDistance = 0;
+    for (final item in _items.values) {
+      if (item.distance > maxDistance) {
+        maxDistance = item.distance;
       }
-    });
+    }
+    _maxDistance = maxDistance;
   }
 
   /// Replays the entrance animation once [reload] is done, for the items it
@@ -182,8 +224,7 @@ class StartScreenLayoutManager with ChangeNotifier {
     _pendingSpeed = 0.3;
     _replayTimer?.cancel();
     _replayTimer = null;
-    _animationTimer?.cancel();
-    _animationTimer = null;
+    _cancelAnimationFrame();
     _items.forEach((_, item) {
       item.played = false;
     });
@@ -237,10 +278,10 @@ class StartScreenLayoutManager with ChangeNotifier {
   void cleanup() {
     _replayTimer?.cancel();
     _replayTimer = null;
-    _animationTimer?.cancel();
-    _animationTimer = null;
+    _cancelAnimationFrame();
     _playRequested = false;
     _pendingSpeed = 0.3;
+    _maxDistance = 0;
     _items.clear();
     _groupSizes.clear();
   }

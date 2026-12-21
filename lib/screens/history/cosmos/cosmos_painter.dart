@@ -715,5 +715,11 @@ class _SkyPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_SkyPainter oldDelegate) => true;
+  bool shouldRepaint(_SkyPainter oldDelegate) {
+    return !identical(oldDelegate.state, state) ||
+        oldDelegate.m != m ||
+        oldDelegate.direction != direction ||
+        oldDelegate.scaler != scaler ||
+        oldDelegate.months != months;
+  }
 }

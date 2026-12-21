@@ -37,7 +37,7 @@ class CoverArtDisk extends StatefulWidget {
 }
 
 class CoverArtDiskState extends State<CoverArtDisk>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final FocusNode _focusNode = FocusNode(debugLabel: 'Cover Art Disk');
   final _contextController = RouterAwareFlyoutController();
   final _contextAttachKey = GlobalKey();
@@ -50,8 +50,16 @@ class CoverArtDiskState extends State<CoverArtDisk>
   double _currentRotation = 0.0;
   // Target rotation angle
   double _targetRotation = 0.0;
-  // Last update timestamp
-  DateTime? _lastUpdateTime;
+  // Last update timestamp from the ticker's monotonic clock
+  Duration? _lastUpdateTime;
+  bool _appPaused = false;
+  static const Duration _minTickInterval = Duration(milliseconds: 33);
+
+  static bool _isBackgroundState(AppLifecycleState? state) {
+    return state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+  }
 
   // Animation configuration
   static const double rotationsPerSecond = 0.04; // Rotations per second
@@ -85,8 +93,24 @@ class CoverArtDiskState extends State<CoverArtDisk>
   @override
   void initState() {
     super.initState();
-
+    WidgetsBinding.instance.addObserver(this);
+    _appPaused = _isBackgroundState(WidgetsBinding.instance.lifecycleState);
     _ticker = createTicker(_onTick);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final paused = _isBackgroundState(state);
+    if (paused == _appPaused) return;
+    _appPaused = paused;
+    if (paused) {
+      if (_ticker.isTicking) {
+        _ticker.stop();
+      }
+      _lastUpdateTime = null;
+    } else if (mounted) {
+      setState(() {});
+    }
   }
 
   // Interpolate between two angles
@@ -123,17 +147,19 @@ class CoverArtDiskState extends State<CoverArtDisk>
             _restOffset;
   }
 
-  void _onTick(Duration _) {
-    final now = DateTime.now();
+  void _onTick(Duration now) {
     if (_lastUpdateTime != null) {
+      final diff = now - _lastUpdateTime!;
+      if (diff < _minTickInterval) {
+        return;
+      }
+
       final status = Provider.of<PlaybackStatusProvider>(
         context,
         listen: false,
       ).playbackStatus;
       final playing = status.state == PlaybackState.playing;
-      final elapsed =
-          now.difference(_lastUpdateTime!).inMicroseconds /
-          Duration.microsecondsPerSecond;
+      final elapsed = diff.inMicroseconds / Duration.microsecondsPerSecond;
 
       if (playing) {
         // Update target angle
@@ -157,22 +183,27 @@ class CoverArtDiskState extends State<CoverArtDisk>
         return;
       }
 
+      // Scale per-60Hz lerp factors by elapsed time so throttling preserves motion speed
+      final frameScale = (elapsed * 60.0).clamp(0.0, 6.0);
+      final rotationT = 1.0 - pow(1.0 - lerpFactor, frameScale).toDouble();
+      final offsetT = 1.0 - pow(1.0 - dragLerpFactor, frameScale).toDouble();
+
       // Use lerp to smoothly transition to the target angle and offset
       _currentRotation = _lerpAngle(
         _currentRotation,
         _targetRotation,
-        lerpFactor,
+        rotationT,
       );
 
       _finalOffsetX = _lerpDouble(
         _finalOffsetX,
         0 - _baseOffsetX + _targetDragOffsetX,
-        dragLerpFactor,
+        offsetT,
       );
       _finalOffsetY = _lerpDouble(
         _finalOffsetY,
         0 - _baseOffsetY + _targetDragOffsetY,
-        dragLerpFactor,
+        offsetT,
       );
       _motion.value = (
         rotation: _currentRotation,
@@ -215,6 +246,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
     _motion.dispose();
     _focusNode.dispose();
@@ -447,7 +479,10 @@ class CoverArtDiskState extends State<CoverArtDisk>
         : (screen.height / 2) + screen.height / 6;
 
     final tickerEnabled = TickerMode.valuesOf(context).enabled;
-    final shouldTick = tickerEnabled && (!_atRest(statusData.playing) || _isSwitching);
+    final shouldTick =
+        !_appPaused &&
+        tickerEnabled &&
+        (!_atRest(statusData.playing) || _isSwitching);
     if (shouldTick && !_ticker.isTicking) {
       _ticker.start();
     } else if (!shouldTick && _ticker.isTicking) {
@@ -561,16 +596,17 @@ class CoverArtDiskState extends State<CoverArtDisk>
       ({double rotation, double offsetX, double offsetY})
     >(
       valueListenable: _motion,
-      child: diskChild,
+      child: RepaintBoundary(child: diskChild),
       builder: (context, motion, child) {
         return Positioned(
           // In the car layouts the disk peeks in from the right edge, clear of a
           // notch there. Elsewhere it rises from the bottom edge, clear of
           // Android's navigation bar there.
-          right: isCar ? motion.offsetX + keptClear.right : motion.offsetX,
-          bottom: isCar ? motion.offsetY : motion.offsetY + keptClear.bottom,
+          right: isCar ? keptClear.right : 0,
+          bottom: isCar ? 0 : keptClear.bottom,
           child: Transform(
             transform: Matrix4.identity()
+              ..translateByDouble(-motion.offsetX, -motion.offsetY, 0.0, 1.0)
               ..scaleByDouble(0.9, 0.9, 0.9, 1.0)
               ..rotateZ(motion.rotation),
             alignment: Alignment.center,
