@@ -1132,6 +1132,7 @@ impl PlayerSession {
             // The queue the loop handled last, and whether it waits to go out again, named anew.
             let mut last_playlist: Option<PlaylistStatus> = None;
             let mut late_queue = false;
+            let mut persist_throttle = PersistStatusThrottle::default();
             loop {
                 tokio::select! {
                     biased;
@@ -1157,7 +1158,12 @@ impl PlayerSession {
                                 handle_track_ended_event(&node, ended, &recording_policy).await;
                             }
                             playback::player::PlaybackEvent::Status(value) => {
-                                if persist_status_tx.send(StatusCursor::from(&value)).await.is_err() { return; }
+                                let cursor = StatusCursor::from(&value);
+                                if persist_throttle.should_send(cursor, Instant::now())
+                                    && persist_status_tx.send(cursor).await.is_err()
+                                {
+                                    return;
+                                }
                                 let track_identity_changed = last_status.as_ref().is_none_or(|prev| {
                                     prev.item != value.item || prev.path != value.path
                                 });
@@ -1432,6 +1438,43 @@ async fn revoke_playback_owner_once(
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
 const PLAYING_POSITION_PERSIST_INTERVAL: Duration = Duration::from_secs(20);
 
+#[derive(Default)]
+struct PersistStatusThrottle {
+    last_sent: Option<StatusCursor>,
+    last_position_sent_at: Option<Instant>,
+}
+
+impl PersistStatusThrottle {
+    fn should_send(&mut self, cursor: StatusCursor, now: Instant) -> bool {
+        let send = match self.last_sent {
+            None => true,
+            Some(prev) => {
+                let structural = prev.index != cursor.index
+                    || prev.playback_mode != cursor.playback_mode
+                    || prev.state != cursor.state;
+                if structural {
+                    true
+                } else if prev.position != cursor.position {
+                    if cursor.state == PlaybackState::Playing {
+                        self.last_position_sent_at.is_none_or(|at| {
+                            now.duration_since(at) >= PLAYING_POSITION_PERSIST_INTERVAL
+                        })
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if send {
+            self.last_sent = Some(cursor);
+            self.last_position_sent_at = Some(now);
+        }
+        send
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct StatusCursor {
     index: Option<usize>,
@@ -1690,6 +1733,7 @@ struct ItemEventState {
     last_controls_progress: Option<(MediaPlayback, bool)>,
 }
 
+#[cfg(test)]
 fn playback_status_eq(a: &PlaybackStatus, b: &PlaybackStatus) -> bool {
     a.session_id == b.session_id
         && a.state == b.state
@@ -1708,6 +1752,80 @@ fn playback_status_eq(a: &PlaybackStatus, b: &PlaybackStatus) -> bool {
         && a.lib_path == b.lib_path
 }
 
+fn status_matches_cache(
+    prev: &PlaybackStatus,
+    status: &PlayerStatus,
+    cached: &CachedStatusFields,
+    session_id: &str,
+) -> bool {
+    let progress_seconds = status.position.as_secs_f32();
+    let progress_percentage = if cached.duration > 0.0 {
+        progress_seconds / cached.duration as f32
+    } else {
+        0.0
+    };
+    let next_state: crate::messages::PlaybackState = status.state.into();
+    let next_mode: crate::messages::PlaybackMode = status.playback_mode.into();
+    prev.session_id == session_id
+        && prev.state == next_state
+        && prev.progress_seconds == progress_seconds
+        && prev.progress_percentage == progress_percentage
+        && prev.artist == cached.artist
+        && prev.album == cached.album
+        && prev.title == cached.title
+        && prev.duration == cached.duration
+        && prev.index == status.index.map(|i| i as i32)
+        && prev.item == cached.item
+        && prev.item_request == cached.item_request
+        && prev.playback_mode == next_mode
+        && prev.ready == status.ready
+        && prev.cover_art_path == cached.cover_art_path
+        && prev.lib_path == cached.root
+}
+
+fn emit_status_from_cache_if_changed(
+    last_emitted: &mut Option<PlaybackStatus>,
+    broadcaster: &dyn Broadcaster,
+    status: &PlayerStatus,
+    cached: &CachedStatusFields,
+    session_id: &str,
+) -> bool {
+    if let Some(prev) = last_emitted.as_mut() {
+        if status_matches_cache(prev, status, cached, session_id) {
+            return false;
+        }
+        let metadata_same = prev.session_id == session_id
+            && prev.artist == cached.artist
+            && prev.album == cached.album
+            && prev.title == cached.title
+            && prev.duration == cached.duration
+            && prev.item == cached.item
+            && prev.item_request == cached.item_request
+            && prev.cover_art_path == cached.cover_art_path
+            && prev.lib_path == cached.root;
+        if metadata_same {
+            let progress_seconds = status.position.as_secs_f32();
+            prev.state = status.state.into();
+            prev.progress_seconds = progress_seconds;
+            prev.progress_percentage = if cached.duration > 0.0 {
+                progress_seconds / cached.duration as f32
+            } else {
+                0.0
+            };
+            prev.index = status.index.map(|i| i as i32);
+            prev.playback_mode = status.playback_mode.into();
+            prev.ready = status.ready;
+            broadcaster.broadcast(prev);
+            return true;
+        }
+    }
+    let report = format_status_from_cache(status, cached, session_id);
+    broadcaster.broadcast(&report);
+    *last_emitted = Some(report);
+    true
+}
+
+#[cfg(test)]
 fn emit_status_if_changed(
     item_state: &mut ItemEventState,
     broadcaster: &dyn Broadcaster,
@@ -2403,7 +2521,6 @@ async fn handle_status_event(
             root,
         })
     });
-    let report = format_status_from_cache(&value, cached, session_id);
     if let Some(manager) = controls
         && system_now_playing.progress
     {
@@ -2415,7 +2532,13 @@ async fn handle_status_event(
             let _ = update_media_controls_progress(manager.clone(), playback, buffering).await;
         }
     }
-    emit_status_if_changed(item_state, broadcaster.as_ref(), report);
+    emit_status_from_cache_if_changed(
+        &mut item_state.last_emitted_status,
+        broadcaster.as_ref(),
+        &value,
+        cached,
+        session_id,
+    );
 
     if attached_controllers == 0 {
         item_state.feed_item = None;
