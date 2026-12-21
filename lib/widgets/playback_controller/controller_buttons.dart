@@ -171,10 +171,7 @@ class _ControllerButtonsState extends State<ControllerButtons> {
               child: RuneClickable(
                 child: const Icon(Symbols.more_vert),
                 onPressed: () async {
-                  final locale = Localizations.localeOf(context);
-                  if (flyoutItems.isEmpty || currentLocale != locale) {
-                    await _fetchFlyoutItems(locale);
-                  }
+                  await _fetchFlyoutItems(Localizations.localeOf(context));
                   if (!context.mounted) return;
 
                   _menuController.showFlyout(

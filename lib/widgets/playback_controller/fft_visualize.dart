@@ -1,4 +1,3 @@
-import 'dart:io' show Platform;
 import 'dart:math';
 import 'dart:async';
 import 'dart:ui' as ui;
@@ -278,17 +277,12 @@ class FFTVisualizeState extends State<FFTVisualize>
 
   /// The frame rate the spectrum keeps to, or null to repaint every tick.
   int? _targetFps() {
-    int? baseFps;
     try {
       final tier = context.read<VisualizerTierProvider>().effectiveTier;
-      baseFps = tier.number <= 1 ? TierProfile.forTier(tier).targetFps : null;
+      return tier.number <= 1 ? TierProfile.forTier(tier).targetFps : null;
     } on ProviderNotFoundException {
-      baseFps = null;
+      return null;
     }
-    if (Platform.isAndroid || Platform.isIOS) {
-      return baseFps == null ? 24 : min(baseFps, 24);
-    }
-    return baseFps;
   }
 
   void _onTick(Duration elapsed) {
@@ -488,10 +482,6 @@ class SpectrumGlow {
   /// side two to a read, rounded up to whole entries.
   static const int _glowReads = 40;
 
-  /// Maximum per-bar half-height change (in logical pixels) considered
-  /// visually unchanged, allowing reuse of the cached glow texture.
-  static const double _redrawEpsilonPx = 0.05;
-
   static final Map<double, _GlowKernel> _kernelCache = {};
 
   static _GlowKernel _kernelFor(double resolution) {
@@ -613,7 +603,7 @@ class SpectrumGlow {
     for (int i = 0; i < count; i++) {
       final halfHeight = (values[i] * halfSizeHeight).abs();
       if (halfHeight > tallest) tallest = halfHeight;
-      if (unchanged && (halfHeight - _lastHalfHeights[i]).abs() >= _redrawEpsilonPx) {
+      if (unchanged && halfHeight != _lastHalfHeights[i]) {
         unchanged = false;
       }
     }

@@ -1,5 +1,3 @@
-import 'dart:async';
-import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
@@ -45,8 +43,6 @@ class CoverArtDiskState extends State<CoverArtDisk>
   final _contextAttachKey = GlobalKey();
 
   late final Ticker _ticker;
-  Timer? _timer;
-  bool _isPlaying = false;
   final ValueNotifier<({double rotation, double offsetX, double offsetY})>
   _motion = ValueNotifier((rotation: 0.0, offsetX: 0.0, offsetY: 0.0));
 
@@ -102,30 +98,16 @@ class CoverArtDiskState extends State<CoverArtDisk>
     _ticker = createTicker(_onTick);
   }
 
-  void _stopAllDrivers() {
-    if (_ticker.isTicking) {
-      _ticker.stop();
-    }
-    _timer?.cancel();
-    _timer = null;
-    _lastUpdateTime = null;
-  }
-
-  void _onTimerTick(Timer timer) {
-    if (!mounted || _appPaused) {
-      _stopAllDrivers();
-      return;
-    }
-    _onTick(_minTickInterval * timer.tick);
-  }
-
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final paused = _isBackgroundState(state);
     if (paused == _appPaused) return;
     _appPaused = paused;
     if (paused) {
-      _stopAllDrivers();
+      if (_ticker.isTicking) {
+        _ticker.stop();
+      }
+      _lastUpdateTime = null;
     } else if (mounted) {
       setState(() {});
     }
@@ -172,7 +154,11 @@ class CoverArtDiskState extends State<CoverArtDisk>
         return;
       }
 
-      final playing = _isPlaying;
+      final status = Provider.of<PlaybackStatusProvider>(
+        context,
+        listen: false,
+      ).playbackStatus;
+      final playing = status.state == PlaybackState.playing;
       final elapsed = diff.inMicroseconds / Duration.microsecondsPerSecond;
 
       if (playing) {
@@ -182,8 +168,8 @@ class CoverArtDiskState extends State<CoverArtDisk>
       }
 
       if (_atRest(playing)) {
-        // The motion driver restarts from build, which every change that moves
-        // the disk goes through.
+        // The ticker restarts from build, which every change that moves the
+        // disk goes through.
         _currentRotation = _targetRotation;
         _finalOffsetX = 0 - _baseOffsetX + _targetDragOffsetX;
         _finalOffsetY = 0 - _baseOffsetY + _targetDragOffsetY;
@@ -192,7 +178,8 @@ class CoverArtDiskState extends State<CoverArtDisk>
           offsetX: _finalOffsetX,
           offsetY: _finalOffsetY,
         );
-        _stopAllDrivers();
+        _ticker.stop();
+        _lastUpdateTime = null;
         return;
       }
 
@@ -260,7 +247,6 @@ class CoverArtDiskState extends State<CoverArtDisk>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _stopAllDrivers();
     _ticker.dispose();
     _motion.dispose();
     _focusNode.dispose();
@@ -474,11 +460,12 @@ class CoverArtDiskState extends State<CoverArtDisk>
     }
 
     if (isWatch) {
-      _stopAllDrivers();
+      if (_ticker.isTicking) {
+        _ticker.stop();
+        _lastUpdateTime = null;
+      }
       return Container();
     }
-
-    _isPlaying = statusData.playing;
 
     _baseOffsetY = isCar
         ? 0.0
@@ -497,31 +484,11 @@ class CoverArtDiskState extends State<CoverArtDisk>
         !_appPaused &&
         tickerEnabled &&
         (!_atRest(statusData.playing) || _isSwitching);
-    final useSteadyTimer =
-        shouldTick && statusData.playing && !_isDragging && !_isSwitching;
-    if (!shouldTick) {
-      _stopAllDrivers();
-    } else if (useSteadyTimer) {
-      if (_ticker.isTicking) {
-        _ticker.stop();
-        _lastUpdateTime = null;
-      }
-      if (_timer == null) {
-        _lastUpdateTime = Duration.zero;
-        _timer = Timer.periodic(_minTickInterval, _onTimerTick);
-        // Kick off one frame so listeners and frame-driven tests observe
-        // motion resuming immediately while steady rotation runs on the timer.
-        SchedulerBinding.instance.scheduleFrame();
-      }
-    } else {
-      if (_timer != null) {
-        _timer?.cancel();
-        _timer = null;
-        _lastUpdateTime = null;
-      }
-      if (!_ticker.isTicking) {
-        _ticker.start();
-      }
+    if (shouldTick && !_ticker.isTicking) {
+      _ticker.start();
+    } else if (!shouldTick && _ticker.isTicking) {
+      _ticker.stop();
+      _lastUpdateTime = null;
     }
 
     Color borderColor;
@@ -589,15 +556,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
           child: Container(
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(512),
-              boxShadow: (Platform.isAndroid || Platform.isIOS)
-                  ? const [
-                      BoxShadow(
-                        color: Color.fromRGBO(0, 0, 0, 0.22),
-                        offset: Offset(0, 4),
-                        blurRadius: 6,
-                      ),
-                    ]
-                  : axShadow(10),
+              boxShadow: axShadow(10),
             ),
             child: SizedBox(
               width: size,

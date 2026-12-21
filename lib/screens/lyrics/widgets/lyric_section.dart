@@ -1,5 +1,3 @@
-import 'dart:io' show Platform;
-
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
@@ -210,12 +208,11 @@ class _LyricContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final glowAlpha = (blur / 5.0).clamp(0.0, 1.0);
-    final maxBlurRadius = (Platform.isAndroid || Platform.isIOS) ? 5.0 : 10.0;
     final shadows = (isActive || blur > 0.0) && glowAlpha > 0.0
         ? [
             Shadow(
               color: Colors.white.withValues(alpha: glowAlpha * 0.65),
-              blurRadius: (blur * 2.0).clamp(0.0, maxBlurRadius),
+              blurRadius: blur * 2.0,
             ),
           ]
         : null;

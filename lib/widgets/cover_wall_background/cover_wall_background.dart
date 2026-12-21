@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 import 'dart:math' show min;
 
 import '../../utils/api/request_failure.dart';
@@ -30,7 +29,7 @@ const maxConcurrentDecodes = 4;
 /// Upper bound for one cover's decode size. The largest tile on the wall is
 /// [maxRandomGridConfigSize] grid cells wide, so this only trims decodes on
 /// very large or high-DPR walls, where the extra pixels are never visible.
-final int maxDecodeSize = (Platform.isAndroid || Platform.isIOS) ? 256 : 512;
+const maxDecodeSize = 512;
 
 /// Decoded covers are published in one setState per this many images, or
 /// per [flushInterval], plus a final setState when every load has settled —

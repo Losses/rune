@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:flutter/foundation.dart' show listEquals;
@@ -79,11 +78,6 @@ class _LyricsPageState extends State<LyricsPage>
   double _durationMs = 0;
   bool _isPlaying = false;
   bool _appPaused = false;
-  static final Duration _minTickInterval =
-      (Platform.isAndroid || Platform.isIOS)
-      ? const Duration(milliseconds: 33)
-      : Duration.zero;
-  int _lastTickMicros = 0;
 
   static bool _isBackgroundState(AppLifecycleState? state) {
     return state == AppLifecycleState.paused ||
@@ -97,7 +91,6 @@ class _LyricsPageState extends State<LyricsPage>
   void _updateTickerState() {
     final shouldRun = _isPlaying && _hasWordTimedLyrics && !_appPaused;
     if (shouldRun && !_ticker.isActive) {
-      _lastTickMicros = 0;
       _ticker.start();
     } else if (!shouldRun && _ticker.isActive) {
       _ticker.stop();
@@ -186,15 +179,7 @@ class _LyricsPageState extends State<LyricsPage>
   }
 
   void _onTick(Duration _) {
-    final nowMicros = _clock.elapsedMicroseconds;
-    if (_minTickInterval > Duration.zero &&
-        _lastTickMicros > 0 &&
-        nowMicros - _lastTickMicros < _minTickInterval.inMicroseconds) {
-      return;
-    }
-    _lastTickMicros = nowMicros;
-
-    final elapsedMs = (nowMicros - _anchorMicros) / 1000.0;
+    final elapsedMs = (_clock.elapsedMicroseconds - _anchorMicros) / 1000.0;
     var time = _anchorMs + min(elapsedMs, _maxInterpolationLeadMs);
     if (_durationMs > 0) time = min(time, _durationMs);
 

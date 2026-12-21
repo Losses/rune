@@ -286,7 +286,7 @@ class _QueueState extends State<Queue> {
             boxShadow: [
               BoxShadow(
                 color: theme.shadowColor.withValues(alpha: 0.16 * t),
-                blurRadius: 8.0,
+                blurRadius: 8 * t,
                 offset: Offset(0, 2 * t),
               ),
             ],
