@@ -64,6 +64,11 @@ class _AxRevealState extends State<AxReveal> {
       child: ListenableBuilder(
         listenable: _controller!,
         builder: (context, child) {
+          final localPosition = _controller!.localPosition;
+          final logicFrame = _controller!.mouseDownAnimateLogicFrame;
+          if (localPosition == null && logicFrame <= 0) {
+            return child!;
+          }
           final renderBox =
               _controller!.widgetKey.currentContext?.findRenderObject()
                   as RenderBox?;
@@ -73,10 +78,10 @@ class _AxRevealState extends State<AxReveal> {
               : null;
           return CustomPaint(
             foregroundPainter: RevealEffectPainter(
-              mousePosition: _controller!.localPosition,
+              mousePosition: localPosition,
               mouseReleased: _controller!.mouseReleased,
               mouseDownPosition: mouseDownPosition,
-              logicFrame: _controller!.mouseDownAnimateLogicFrame,
+              logicFrame: logicFrame,
               config: widget.config,
             ),
             child: child,

@@ -115,6 +115,8 @@ class CoverWallGradient {
   final ui.FragmentShader _field;
   final ui.FragmentShader _composite;
   final int fieldSize;
+  late final Paint _fieldPaint = Paint()..shader = _field;
+  late final Paint _compositePaint = Paint()..shader = _composite;
 
   /// The field the last frame drew, kept until the next one replaces it.
   ui.Image? _lastField;
@@ -194,7 +196,7 @@ class CoverWallGradient {
         ..translate(cell / 2, cell / 2)
         ..drawRect(
           Rect.fromLTWH(-cell / 2, -cell / 2, width * cell, height * cell),
-          Paint()..shader = _field,
+          _fieldPaint,
         );
       final picture = recorder.endRecording();
       field = picture.toImageSync(width, height);
@@ -228,7 +230,7 @@ class CoverWallGradient {
       ..setFloat(6, isDark ? 1 : 0)
       ..setImageSampler(0, covers)
       ..setImageSampler(1, field, filterQuality: FilterQuality.low);
-    canvas.drawRect(Offset.zero & size, Paint()..shader = _composite);
+    canvas.drawRect(Offset.zero & size, _compositePaint);
   }
 
   void dispose() {

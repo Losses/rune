@@ -71,7 +71,7 @@ double _angle(WidgetTester tester) {
               of: find.byType(CoverArtDisk),
               matching: find.byType(Transform),
             )
-            .first,
+            .at(1),
       )
       .transform;
   return atan2(transform.entry(1, 0), transform.entry(0, 0));

@@ -361,7 +361,9 @@ class FFTVisualizeState extends State<FFTVisualize>
           alignment: widget.alignment,
           child: SizedBox(
             height: parentHeight * 2,
-            child: CustomPaint(painter: FFTPainter(_bars, color, _glow)),
+            child: RepaintBoundary(
+              child: CustomPaint(painter: FFTPainter(_bars, color, _glow)),
+            ),
           ),
         );
       },
@@ -563,6 +565,8 @@ class SpectrumGlow {
   Size? _lastSize;
   Color? _lastColor;
   int _lastCount = 0;
+  int _lastLeft = 0;
+  int _lastRight = 0;
   Rect? _lastUpper;
   Rect? _lastSource;
   double _lastMiddle = 0.0;
@@ -574,7 +578,13 @@ class SpectrumGlow {
       ? null
       : Size(_lastImage!.width.toDouble(), _lastImage!.height.toDouble());
 
-  void _drawCachedImage(Canvas canvas, ui.Image image, Rect source, Rect upper, double middle) {
+  void _drawCachedImage(
+    Canvas canvas,
+    ui.Image image,
+    Rect source,
+    Rect upper,
+    double middle,
+  ) {
     canvas
       ..drawImageRect(image, source, upper, _blitPaint)
       ..save()
@@ -595,11 +605,28 @@ class SpectrumGlow {
 
     final count = min(values.length, maxBars);
     final halfSizeHeight = size.height / 2;
+    final barWidth = size.width / values.length;
+    final middle = halfSizeHeight;
+    final reach = 3 * blurSigma;
+
+    var left = ((-barWidth / 2 - reach) * resolution).floor();
+    var right = (((count - 0.5) * barWidth + reach) * resolution).ceil();
+    final clip = canvas.getLocalClipBounds();
+    if (clip.isFinite && !clip.isEmpty) {
+      final paddedClipLeft = ((clip.left - reach) * resolution).floor();
+      final paddedClipRight = ((clip.right + reach) * resolution).ceil();
+      if (paddedClipLeft > left) left = paddedClipLeft;
+      if (paddedClipRight < right) right = paddedClipRight;
+    }
+    if (left >= right) return;
+
     var tallest = 0.0;
     var unchanged = _lastImage != null &&
         _lastSize == size &&
         _lastColor == color &&
-        _lastCount == count;
+        _lastCount == count &&
+        _lastLeft == left &&
+        _lastRight == right;
     for (int i = 0; i < count; i++) {
       final halfHeight = (values[i] * halfSizeHeight).abs();
       if (halfHeight > tallest) tallest = halfHeight;
@@ -619,10 +646,7 @@ class SpectrumGlow {
       return;
     }
 
-    final barWidth = size.width / values.length;
-    final middle = halfSizeHeight;
     final alpha = color.a * glowOpacity;
-
     for (int i = 0; i < count; i++) {
       final halfHeight = (values[i] * halfSizeHeight).abs();
       _lastHalfHeights[i] = halfHeight;
@@ -642,9 +666,6 @@ class SpectrumGlow {
     // is drawn a second time flipped over the lower half, so the shaders work
     // out half the pixels. The half is grown to whole pixels of the image,
     // counted up from the middle line, where the two halves meet.
-    final reach = 3 * blurSigma;
-    final left = ((-barWidth / 2 - reach) * resolution).floor();
-    final right = (((count - 0.5) * barWidth + reach) * resolution).ceil();
     final width = right - left;
     final height = ((tallest + reach) * resolution).ceil();
     final upper = Rect.fromLTRB(
@@ -687,6 +708,8 @@ class SpectrumGlow {
     _lastSize = size;
     _lastColor = color;
     _lastCount = count;
+    _lastLeft = left;
+    _lastRight = right;
     _lastUpper = upper;
     _lastSource = source;
     _lastMiddle = middle;

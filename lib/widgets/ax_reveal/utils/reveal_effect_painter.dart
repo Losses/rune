@@ -22,23 +22,34 @@ class RevealEffectPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (mousePosition == null) return;
 
+    final drawHover =
+        config.hoverLight &&
+        mousePosition!.dx >= 0 &&
+        mousePosition!.dx <= size.width &&
+        mousePosition!.dy >= 0 &&
+        mousePosition!.dy <= size.height;
+    final drawBorder = config.borderWidth > 0 && config.diffuse;
+    final drawPress =
+        config.pressAnimation &&
+        mouseDownPosition != null &&
+        logicFrame < 1 &&
+        logicFrame > 0;
+
+    if (!drawHover && !drawBorder && !drawPress) return;
+
     final rrect = config.borderRadius
         .resolve(TextDirection.ltr)
         .toRRect(Offset.zero & size);
 
-    if (config.hoverLight &&
-        mousePosition!.dx >= 0 &&
-        mousePosition!.dx <= size.width &&
-        mousePosition!.dy >= 0 &&
-        mousePosition!.dy <= size.height) {
+    if (drawHover) {
       _drawHoverLight(canvas, size, rrect);
     }
 
-    if (config.borderWidth > 0 && config.diffuse) {
+    if (drawBorder) {
       _drawBorderLight(canvas, size, rrect);
     }
 
-    if (config.pressAnimation && logicFrame < 1 && logicFrame > 0) {
+    if (drawPress) {
       _drawPressAnimation(canvas, size, rrect);
     }
   }

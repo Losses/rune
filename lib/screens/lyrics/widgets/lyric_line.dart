@@ -42,6 +42,20 @@ class LyricLine extends StatefulWidget {
 
 class _LyricLineState extends State<LyricLine>
     with SingleTickerProviderStateMixin {
+  static final Map<double, ImageFilter> _blurFilterCache = {};
+  static const int _maxBlurFilterCacheEntries = 32;
+
+  static ImageFilter _cachedBlurFilter(double blur) {
+    final cached = _blurFilterCache[blur];
+    if (cached != null) return cached;
+    if (_blurFilterCache.length >= _maxBlurFilterCacheEntries) {
+      _blurFilterCache.remove(_blurFilterCache.keys.first);
+    }
+    final filter = ImageFilter.blur(sigmaX: blur, sigmaY: blur);
+    _blurFilterCache[blur] = filter;
+    return filter;
+  }
+
   late AnimationController _animationController;
   late Animation<double> _blurAnimation;
   late Animation<double> _opacityAnimation;
@@ -252,7 +266,7 @@ class _LyricLineState extends State<LyricLine>
                   final blur = _blurAnimation.value;
                   if (blur > 0.001) {
                     return ImageFiltered(
-                      imageFilter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+                      imageFilter: _cachedBlurFilter(blur),
                       child: child,
                     );
                   }

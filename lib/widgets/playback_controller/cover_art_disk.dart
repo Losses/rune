@@ -553,37 +553,44 @@ class CoverArtDiskState extends State<CoverArtDisk>
           onShowFocusHighlight: _handleFocusHighlight,
           onShowHoverHighlight: _handleHoverHighlight,
           actions: {ActivateIntent: ActivateLinkAction(context, _onPressed)},
-          child: Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(512),
-              boxShadow: axShadow(10),
-            ),
-            child: SizedBox(
-              width: size,
-              height: size,
-              child: AspectRatio(
-                aspectRatio: 1,
-                child: AxPressure(
-                  child: _currentPath == null
-                      ? ClipOval(
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              gradient: RadialGradient(
-                                colors: [
-                                  theme.resources.controlFillColorDefault
-                                      .withValues(alpha: 0.35),
-                                  theme.resources.controlFillColorSecondary
-                                      .withValues(alpha: 0.15),
-                                ],
-                              ),
+          child: SizedBox(
+            width: size,
+            height: size,
+            child: AspectRatio(
+              aspectRatio: 1,
+              child: AxPressure(
+                child: _currentPath == null
+                    ? ClipOval(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: RadialGradient(
+                              colors: [
+                                theme.resources.controlFillColorDefault
+                                    .withValues(alpha: 0.35),
+                                theme.resources.controlFillColorSecondary
+                                    .withValues(alpha: 0.15),
+                              ],
                             ),
-                            child: animatedBorder,
                           ),
-                        )
-                      : animatedBorder,
-                ),
+                          child: animatedBorder,
+                        ),
+                      )
+                    : animatedBorder,
               ),
             ),
+          ),
+        ),
+      ),
+    );
+
+    final shadowLayer = RepaintBoundary(
+      child: IgnorePointer(
+        child: Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(512),
+            boxShadow: axShadow(10),
           ),
         ),
       ),
@@ -604,10 +611,19 @@ class CoverArtDiskState extends State<CoverArtDisk>
           return Transform(
             transform: Matrix4.identity()
               ..translateByDouble(-motion.offsetX, -motion.offsetY, 0.0, 1.0)
-              ..scaleByDouble(0.9, 0.9, 0.9, 1.0)
-              ..rotateZ(motion.rotation),
+              ..scaleByDouble(0.9, 0.9, 0.9, 1.0),
             alignment: Alignment.center,
-            child: child,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                shadowLayer,
+                Transform.rotate(
+                  angle: motion.rotation,
+                  alignment: Alignment.center,
+                  child: child,
+                ),
+              ],
+            ),
           );
         },
       ),
