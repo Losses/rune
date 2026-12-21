@@ -623,6 +623,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             receiver: RequestReceiver::NodeLoop,
             routing: RequestRouting::OpenLibrary,
         },
+        // This device's own UI visibility, so never forwarded to a renderer.
+        RequestResponse {
+            request: "SetUiVisibilityRequest".to_string(),
+            response: None,
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
         // Device-local roaming engine and artist-spacing preference.
         RequestResponse {
             request: "SetRoamingConfigRequest".to_string(),

@@ -166,12 +166,21 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
         .listen(_updatePlaybackStatus);
   }
 
+  void _reportUiVisibility(bool visible) {
+    try {
+      SetUiVisibilityRequest(visible: visible).sendSignalToRust();
+    } catch (_) {
+      // Unit and widget tests run without an initialized Rust runtime.
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_disposed) return;
     final hidden = _isHiddenLifecycleState(state);
     if (hidden == _appHidden) return;
     _appHidden = hidden;
+    _reportUiVisibility(!hidden);
     if (hidden) {
       _positionNotification?.cancel();
       _positionNotification = null;

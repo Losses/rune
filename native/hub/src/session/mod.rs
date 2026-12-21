@@ -228,6 +228,7 @@ impl PlayerSession {
             removed: CancellationToken::new(),
         });
         self.broadcast_controllers_updated();
+        self.try_sync_low_power_progress();
         AttachedControllerGuard {
             session: self.clone(),
             id,
@@ -295,6 +296,23 @@ impl PlayerSession {
         };
         if removed {
             self.broadcast_controllers_updated();
+            self.try_sync_low_power_progress();
+        }
+    }
+
+    pub(crate) async fn sync_low_power_progress(&self) {
+        let ui_visible = self.node.upgrade().is_none_or(|node| node.is_ui_visible());
+        let low_power = !ui_visible && self.attached_controller_count() == 0;
+        self.player.lock().await.set_low_power_progress(low_power);
+    }
+
+    fn try_sync_low_power_progress(&self) {
+        let Some(node) = self.node.upgrade() else {
+            return;
+        };
+        if let Ok(mut player) = self.player.try_lock() {
+            let low_power = !node.is_ui_visible() && self.attached_controller_count() == 0;
+            player.set_low_power_progress(low_power);
         }
     }
 
@@ -1810,6 +1828,7 @@ fn emit_status_from_cache_if_changed(
     status: &PlayerStatus,
     cached: &CachedStatusFields,
     session_id: &str,
+    suppress_progress_broadcast: bool,
 ) -> bool {
     if let Some(prev) = last_emitted.as_mut() {
         if status_matches_cache(prev, status, cached, session_id) {
@@ -1825,17 +1844,27 @@ fn emit_status_from_cache_if_changed(
             && prev.cover_art_path == cached.cover_art_path
             && prev.lib_path == cached.root;
         if metadata_same {
+            let next_state: crate::messages::PlaybackState = status.state.into();
+            let next_index = status.index.map(|i| i as i32);
+            let next_mode = status.playback_mode.into();
+            let non_progress_changed = prev.state != next_state
+                || prev.index != next_index
+                || prev.playback_mode != next_mode
+                || prev.ready != status.ready;
             let progress_seconds = status.position.as_secs_f32();
-            prev.state = status.state.into();
+            prev.state = next_state;
             prev.progress_seconds = progress_seconds;
             prev.progress_percentage = if cached.duration > 0.0 {
                 progress_seconds / cached.duration as f32
             } else {
                 0.0
             };
-            prev.index = status.index.map(|i| i as i32);
-            prev.playback_mode = status.playback_mode.into();
+            prev.index = next_index;
+            prev.playback_mode = next_mode;
             prev.ready = status.ready;
+            if suppress_progress_broadcast && !non_progress_changed {
+                return false;
+            }
             broadcaster.broadcast(prev);
             return true;
         }
@@ -2562,12 +2591,15 @@ async fn handle_status_event(
             let _ = update_media_controls_progress(manager.clone(), playback, buffering).await;
         }
     }
+    let suppress_progress_broadcast =
+        !item_state.re_show && !node.is_ui_visible() && attached_controllers == 0;
     emit_status_from_cache_if_changed(
         &mut item_state.last_emitted_status,
         broadcaster.as_ref(),
         &value,
         cached,
         session_id,
+        suppress_progress_broadcast,
     );
 
     if attached_controllers == 0 {
@@ -4041,5 +4073,102 @@ mod status_dedup_tests {
         assert_eq!(formatted.lib_path, "/music");
         assert!((formatted.progress_seconds - 50.0).abs() < 1e-5);
         assert!((formatted.progress_percentage - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn background_visibility_gates_progress_ticks_but_passes_state_and_metadata_changes() {
+        let broadcaster = CountingBroadcaster {
+            count: AtomicUsize::new(0),
+        };
+        let mut cached = CachedStatusFields {
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            title: Some("Title".into()),
+            duration: 100.0,
+            item: Some("item-1".into()),
+            item_request: None,
+            cover_art_path: Some("cover.png".into()),
+            root: "/music".into(),
+        };
+        let mut status = PlayerStatus {
+            item: Some(PlayingItem::IndependentFile("/music/song.flac".into())),
+            index: Some(0),
+            path: None,
+            position: Duration::from_secs(10),
+            state: PlaybackState::Playing,
+            playlist: Arc::from(Vec::new()),
+            unavailable: Arc::from(Vec::new()),
+            unavailable_reasons: Arc::default(),
+            playback_mode: PlaybackMode::Sequential,
+            ready: true,
+            volume: 1.0,
+            hosted_by: None,
+            host_shows_in_media_controls: false,
+            host_buffering: false,
+        };
+        let mut last_emitted = None;
+
+        // First status always emits even if UI is hidden.
+        assert!(emit_status_from_cache_if_changed(
+            &mut last_emitted,
+            &broadcaster,
+            &status,
+            &cached,
+            "sess-1",
+            true,
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 1);
+
+        // Pure progress tick while hidden is suppressed, but cache still advances.
+        status.position = Duration::from_secs(25);
+        assert!(!emit_status_from_cache_if_changed(
+            &mut last_emitted,
+            &broadcaster,
+            &status,
+            &cached,
+            "sess-1",
+            true,
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 1);
+        let prev = last_emitted.as_ref().unwrap();
+        assert!((prev.progress_seconds - 25.0).abs() < 1e-5);
+        assert!((prev.progress_percentage - 0.25).abs() < 1e-5);
+
+        // Same progress tick with visible UI (or attached controller) emits.
+        status.position = Duration::from_secs(30);
+        assert!(emit_status_from_cache_if_changed(
+            &mut last_emitted,
+            &broadcaster,
+            &status,
+            &cached,
+            "sess-1",
+            false,
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 2);
+
+        // State change while hidden always emits immediately.
+        status.state = PlaybackState::Paused;
+        status.position = Duration::from_secs(31);
+        assert!(emit_status_from_cache_if_changed(
+            &mut last_emitted,
+            &broadcaster,
+            &status,
+            &cached,
+            "sess-1",
+            true,
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 3);
+
+        // Metadata change while hidden always emits immediately.
+        cached.title = Some("Title 2".into());
+        assert!(emit_status_from_cache_if_changed(
+            &mut last_emitted,
+            &broadcaster,
+            &status,
+            &cached,
+            "sess-1",
+            true,
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 4);
     }
 }

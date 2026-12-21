@@ -65,6 +65,9 @@ const HOST_NEXT_TIMEOUT: Duration = Duration::from_secs(5);
 /// often while the process runs, so more than [`FROZEN_GAP`] since the loop last ran means that
 /// the process did not run meanwhile.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// Relaxed progress reporting cadence used when the local UI is hidden and no
+/// remote controllers are attached. Stays well below [`FROZEN_GAP`] (5s).
+const LOW_POWER_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 async fn bound_source_start<T>(
     limit: Duration,
@@ -593,6 +596,7 @@ pub enum PlayerCommand {
     SetRealtimeFFTEnabled(bool),
     SetAdaptiveSwitchingEnabled(bool),
     SetMixWithOthers(bool),
+    SetLowPowerProgress(bool),
     StatusAfterPending(oneshot::Sender<PlayerStatus>),
     Output(OutputEvent),
     Hosted(HostEvent),
@@ -1142,6 +1146,9 @@ pub(crate) struct PlayerInternal {
     // the playlist snapshot it produces carries it. Mutations without one, such as the tracks a
     // session was restored with, leave it.
     queue_revision: u64,
+    // When true, progress polling slows from PROGRESS_INTERVAL (100ms) to
+    // LOW_POWER_PROGRESS_INTERVAL (1s) while keeping state transitions immediate.
+    low_power_progress: bool,
 }
 
 impl PlayerInternal {
@@ -1218,6 +1225,7 @@ impl PlayerInternal {
             host_run_request: 0,
             host_run_limit: RUN_LIMIT,
             queue_revision: 0,
+            low_power_progress: false,
         }
     }
 
@@ -1253,8 +1261,17 @@ impl PlayerInternal {
                 && (self.sink.is_some() || self.hosted.is_some()))
     }
 
+    fn current_progress_interval(&self) -> Duration {
+        if self.low_power_progress {
+            LOW_POWER_PROGRESS_INTERVAL
+        } else {
+            PROGRESS_INTERVAL
+        }
+    }
+
     pub async fn run(&mut self) -> Result<()> {
-        let mut progress_interval = interval(PROGRESS_INTERVAL);
+        let mut active_progress_interval = self.current_progress_interval();
+        let mut progress_interval = interval(active_progress_interval);
         // After a time that the process did not run, one report comes rather than every one that
         // was missed.
         progress_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1873,6 +1890,23 @@ impl PlayerInternal {
                         PlayerCommand::SetRealtimeFFTEnabled(enabled) => self.set_realtime_fft_enabled(enabled)?,
                         PlayerCommand::SetAdaptiveSwitchingEnabled(enabled) => self.set_adaptive_switching(enabled)?,
                         PlayerCommand::SetMixWithOthers(enabled) => self.set_mix_with_others(enabled)?,
+                        PlayerCommand::SetLowPowerProgress(enabled) => {
+                            self.low_power_progress = enabled;
+                            let next_interval = self.current_progress_interval();
+                            if next_interval != active_progress_interval {
+                                active_progress_interval = next_interval;
+                                let start = if enabled {
+                                    // Avoid an extra burst tick when entering background mode.
+                                    Instant::now() + active_progress_interval
+                                } else {
+                                    // Tick immediately on foreground resume so progress snaps.
+                                    Instant::now()
+                                };
+                                progress_interval =
+                                    tokio_time::interval_at(start, active_progress_interval);
+                                progress_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                            }
+                        }
                         PlayerCommand::StatusAfterPending(response) => {
                             if self.debounce_timer.take().is_some() {
                                 self.send_playlist_updated()?;
@@ -4560,7 +4594,7 @@ impl PlayerInternal {
         let gap = now.saturating_duration_since(*last_run);
         *last_run = now;
         if gap > FROZEN_GAP {
-            self.resume_after_freeze(gap.saturating_sub(PROGRESS_INTERVAL));
+            self.resume_after_freeze(gap.saturating_sub(self.current_progress_interval()));
         }
     }
 

@@ -915,6 +915,29 @@ impl Signal for SetMixWithOthersRequest {
     }
 }
 
+impl ParamsExtractor for SetUiVisibilityRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        Arc::clone(&all_params.node)
+    }
+}
+
+impl Signal for SetUiVisibilityRequest {
+    type Params = Arc<NodeContext>;
+    type Response = ();
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        dart_signal: &Self,
+    ) -> Result<Option<Self::Response>> {
+        node.set_ui_visible(dart_signal.visible).await;
+        Ok(Some(()))
+    }
+}
+
 impl ParamsExtractor for SetRoamingConfigRequest {
     type Params = Arc<NodeContext>;
 

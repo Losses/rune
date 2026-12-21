@@ -72,6 +72,7 @@ pub struct RequestCapabilities {
     pub set_realtime_f_f_t_enabled_request: RequestCapability,
     pub set_adaptive_switching_enabled_request: RequestCapability,
     pub set_mix_with_others_request: RequestCapability,
+    pub set_ui_visibility_request: RequestCapability,
     pub set_roaming_config_request: RequestCapability,
     pub set_mix_visibility_config_request: RequestCapability,
     pub start_visualizer_request: RequestCapability,
