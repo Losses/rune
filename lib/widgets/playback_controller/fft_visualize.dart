@@ -1,3 +1,4 @@
+import 'dart:io' show Platform;
 import 'dart:math';
 import 'dart:async';
 import 'dart:ui' as ui;
@@ -219,6 +220,7 @@ class FFTVisualizeState extends State<FFTVisualize>
   final _sleep = TierTickerSleep();
   SpectrumGlow? _glow;
   List<double> _targetFftValues = [];
+  List<double> _zeroBuffer = const [];
   List<double> _mildBuffer = [];
   late final Ticker _ticker = createTicker(_onTick);
   bool _hasData = false;
@@ -276,12 +278,17 @@ class FFTVisualizeState extends State<FFTVisualize>
 
   /// The frame rate the spectrum keeps to, or null to repaint every tick.
   int? _targetFps() {
+    int? baseFps;
     try {
       final tier = context.read<VisualizerTierProvider>().effectiveTier;
-      return tier.number <= 1 ? TierProfile.forTier(tier).targetFps : null;
+      baseFps = tier.number <= 1 ? TierProfile.forTier(tier).targetFps : null;
     } on ProviderNotFoundException {
-      return null;
+      baseFps = null;
     }
+    if (Platform.isAndroid || Platform.isIOS) {
+      return baseFps == null ? 24 : min(baseFps, 24);
+    }
+    return baseFps;
   }
 
   void _onTick(Duration elapsed) {
@@ -296,18 +303,27 @@ class FFTVisualizeState extends State<FFTVisualize>
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastUpdateTime > 168) {
       final current = _bars.values;
-      final reduced = current.fold<double>(0.0, (a, b) => a + b);
-      if (!_hasData && reduced < 1e-2) {
+      var hasEnergy = false;
+      for (int i = 0; i < current.length; i++) {
+        if (current[i].abs() >= 1e-2) {
+          hasEnergy = true;
+          break;
+        }
+      }
+      if (!_hasData && !hasEnergy) {
         // The bars have fallen: draw them flat once and stop until the next
         // spectrum arrives.
-        _bars.values = List.filled(current.length, 0.0);
+        current.fillRange(0, current.length, 0.0);
         _bars.changed();
         _sleep.cancel();
         _ticker.stop();
         return;
       }
 
-      _targetFftValues = List.filled(current.length, 0.0);
+      if (_zeroBuffer.length != current.length) {
+        _zeroBuffer = List<double>.filled(current.length, 0.0);
+      }
+      _targetFftValues = _zeroBuffer;
       _hasData = false;
     }
 
@@ -552,9 +568,7 @@ class SpectrumGlow {
     ..filterQuality = FilterQuality.low
     ..isAntiAlias = false;
 
-  /// The images the last frame drew, kept until the next one replaces them:
-  /// the columns of the first pass and the glow of the second.
-  ui.Image? _lastColumns;
+  /// The glow image the last frame drew, kept until the next one replaces it.
   ui.Image? _lastImage;
   Size? _lastSize;
   Color? _lastColor;
@@ -675,10 +689,9 @@ class SpectrumGlow {
     final glowPicture = glowRecorder.endRecording();
     final image = glowPicture.toImageSync(width, height);
     glowPicture.dispose();
+    columns.dispose();
 
     _drawCachedImage(canvas, image, source, upper, middle);
-    _lastColumns?.dispose();
-    _lastColumns = columns;
     _lastImage?.dispose();
     _lastImage = image;
     _lastSize = size;
@@ -690,8 +703,6 @@ class SpectrumGlow {
   }
 
   void dispose() {
-    _lastColumns?.dispose();
-    _lastColumns = null;
     _lastImage?.dispose();
     _lastImage = null;
     _barsShader.dispose();

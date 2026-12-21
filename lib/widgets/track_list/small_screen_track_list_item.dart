@@ -52,23 +52,28 @@ class _SmallScreenTrackListItemState extends State<SmallScreenTrackListItem>
 
   bool _isHovered = false;
   bool _isFocused = false;
-  late final AnimationController _highlightController = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 150),
-  );
+  AnimationController? _highlightController;
   bool _hasAnimated = false;
+
+  AnimationController _ensureHighlightController() {
+    return _highlightController ??= AnimationController(
+      vsync: this,
+      duration: FluentTheme.of(context).fastAnimationDuration,
+    );
+  }
 
   void _syncAnimation() {
     final active = _isHovered || _isFocused;
     if (active) {
+      final controller = _ensureHighlightController();
       if (!_hasAnimated) {
         setState(() {
           _hasAnimated = true;
         });
       }
-      _highlightController.forward();
+      controller.forward();
     } else if (_hasAnimated) {
-      _highlightController.reverse();
+      _highlightController?.reverse();
     }
   }
 
@@ -106,7 +111,7 @@ class _SmallScreenTrackListItemState extends State<SmallScreenTrackListItem>
 
   @override
   void dispose() {
-    _highlightController.dispose();
+    _highlightController?.dispose();
     _contextController.dispose();
     super.dispose();
   }
@@ -226,7 +231,10 @@ class _SmallScreenTrackListItemState extends State<SmallScreenTrackListItem>
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
     final typography = theme.typography;
-    _highlightController.duration = theme.fastAnimationDuration;
+    final highlightController = _highlightController;
+    if (highlightController != null) {
+      highlightController.duration = theme.fastAnimationDuration;
+    }
 
     return ContextMenuWrapper(
       contextAttachKey: _contextAttachKey,
@@ -257,12 +265,12 @@ class _SmallScreenTrackListItemState extends State<SmallScreenTrackListItem>
           onShowFocusHighlight: _handleFocusHighlight,
           onShowHoverHighlight: _handleHoverHighlight,
           actions: {ActivateIntent: ActivateLinkAction(context, onPressed)},
-          child: !_hasAnimated
+          child: (!_hasAnimated || highlightController == null)
               ? _buildRow(context, theme, typography, 0.0, 0.0)
               : AnimatedBuilder(
-                  animation: _highlightController,
+                  animation: highlightController,
                   builder: (context, _) {
-                    final hoverValue = _highlightController.value;
+                    final hoverValue = highlightController.value;
                     final focusValue = _isFocused ? hoverValue : 0.0;
                     return _buildRow(
                       context,

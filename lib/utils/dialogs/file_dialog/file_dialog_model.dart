@@ -287,11 +287,14 @@ String _groupDigits(int value) {
   return buffer.toString();
 }
 
+final _pathSeparatorPattern = RegExp(r'[/\\]');
+final _driveRootPattern = RegExp(r'^[A-Za-z]:$');
+
 /// The parent folder of [location], or null at the top of its root.
 FileDialogLocation? parentOf(FileDialogLocation location) {
   final path = location.path;
   final trimmed = _trimSeparators(path);
-  final separator = trimmed.lastIndexOf(RegExp(r'[/\\]'));
+  final separator = trimmed.lastIndexOf(_pathSeparatorPattern);
   if (separator < 0) {
     // A document tree's top is the empty path.
     if (location.root is FileDialogRootDocumentTree && trimmed.isNotEmpty) {
@@ -301,7 +304,7 @@ FileDialogLocation? parentOf(FileDialogLocation location) {
   }
   var parent = trimmed.substring(0, separator);
   // "C:" alone is a drive's current folder, its root is "C:\".
-  if (RegExp(r'^[A-Za-z]:$').hasMatch(parent)) parent = '$parent\\';
+  if (_driveRootPattern.hasMatch(parent)) parent = '$parent\\';
   if (parent.isEmpty) parent = trimmed.startsWith('/') ? '/' : '';
   if (parent == path) return null;
   return FileDialogLocation(root: location.root, path: parent);
@@ -320,7 +323,7 @@ String _trimSeparators(String path) {
 /// The last component of [location]'s path, or the path itself for a root.
 String nameOf(FileDialogLocation location) {
   final trimmed = _trimSeparators(location.path);
-  final separator = trimmed.lastIndexOf(RegExp(r'[/\\]'));
+  final separator = trimmed.lastIndexOf(_pathSeparatorPattern);
   final name = separator < 0 ? trimmed : trimmed.substring(separator + 1);
   return name.isEmpty ? trimmed : name;
 }

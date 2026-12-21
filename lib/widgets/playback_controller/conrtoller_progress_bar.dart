@@ -171,19 +171,20 @@ class ControllerProgressBar extends StatelessWidget {
                     ),
                     Selector<
                       PlaybackStatusProvider,
-                      ({String elapsed, String remaining})
+                      ({int elapsedSec, int remainingSec})
                     >(
                       selector: (_, provider) {
                         final s = provider.playbackStatus;
                         return (
-                          elapsed: formatTime(s.progressSeconds),
-                          remaining:
-                              '-${formatTime(s.duration - s.progressSeconds)}',
+                          elapsedSec: s.progressSeconds.floor(),
+                          remainingSec: (s.duration - s.progressSeconds)
+                              .floor(),
                         );
                       },
                       builder: (_, labels, _) => buildTimeLabels(
-                        elapsed: labels.elapsed,
-                        remaining: labels.remaining,
+                        elapsed: formatTime(labels.elapsedSec.toDouble()),
+                        remaining:
+                            '-${formatTime(labels.remainingSec.toDouble())}',
                       ),
                     ),
                   ],

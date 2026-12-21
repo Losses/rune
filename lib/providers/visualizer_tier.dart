@@ -126,6 +126,8 @@ class TierProfile {
     'toriisea',
   };
 
+  static final RegExp _sceneIdSeparatorPattern = RegExp(r'[\s\-_]');
+
   /// Whether T0 AB-frame offscreen time-slicing activates for [sceneId].
   ///
   /// Only enabled on T0 for the 8 native GL scenes that render into a
@@ -140,7 +142,7 @@ class TierProfile {
     if (normalized.startsWith('builtin:')) {
       normalized = normalized.substring('builtin:'.length);
     }
-    normalized = normalized.replaceAll(RegExp(r'[\s\-_]'), '');
+    normalized = normalized.replaceAll(_sceneIdSeparatorPattern, '');
     return _abTimeSlicedGlScenes.contains(normalized);
   }
 

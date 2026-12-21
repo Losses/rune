@@ -118,6 +118,9 @@ android {
 
         def copyLibcxxShared = tasks.register("copyLibcxxShared", Copy) {
             into(generatedJniLibsDir)
+            filePermissions {
+                unix("0644")
+            }
             abis.each { abi ->
                 def libcSoSrc = file("$libCppDir/${abiToTargetMap[abi]}/libc++_shared.so")
                 if (!libcSoSrc.exists()) {

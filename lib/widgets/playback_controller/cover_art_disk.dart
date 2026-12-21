@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
@@ -447,13 +448,16 @@ class CoverArtDiskState extends State<CoverArtDisk>
           );
         });
     final notReady = statusData.notReady;
-    final r = Provider.of<ResponsiveProvider>(context);
-    final screen = Provider.of<ScreenSizeProvider>(context).screenSize;
+    final isCar = context.select<ResponsiveProvider, bool>(
+      (r) => r.smallerOrEqualTo(DeviceType.car, false),
+    );
+    final screen = context.select<ScreenSizeProvider, Size>(
+      (s) => s.screenSize,
+    );
 
     final theme = FluentTheme.of(context);
     final size = min(screen.height, screen.width);
 
-    final isCar = r.smallerOrEqualTo(DeviceType.car, false);
     final isWatch = smallerThanWatch(screen);
 
     if (_currentPath != statusData.coverArtPath &&
@@ -585,7 +589,15 @@ class CoverArtDiskState extends State<CoverArtDisk>
           child: Container(
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(512),
-              boxShadow: axShadow(10),
+              boxShadow: (Platform.isAndroid || Platform.isIOS)
+                  ? const [
+                      BoxShadow(
+                        color: Color.fromRGBO(0, 0, 0, 0.22),
+                        offset: Offset(0, 4),
+                        blurRadius: 6,
+                      ),
+                    ]
+                  : axShadow(10),
             ),
             child: SizedBox(
               width: size,
