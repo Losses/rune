@@ -24,9 +24,9 @@ import io.flutter.plugin.common.MethodChannel
  *
  * Dart decides all of it through [SyncForeground]: [setActive] starts the service in the
  * foreground while initialization work runs and stops it once none does. A partial wake lock,
- * held only while the service runs and bounded by [WAKE_LOCK_TIMEOUT_MS], keeps Doze from
- * suspending the CPU under it. The service stops when the app's task is removed, and when
- * Android 15's dataSync time limit ends it.
+ * held only while the service runs and bounded by a rolling [WAKE_LOCK_LEASE_MS] lease, keeps
+ * Doze from suspending the CPU under it. The service stops when the app's task is removed, and
+ * when Android 15's dataSync time limit ends it.
  */
 class SyncService : Service() {
     companion object {
@@ -37,8 +37,8 @@ class SyncService : Service() {
         // 1 is PlaybackService's notification.
         private const val NOTIFICATION_ID = 2
 
-        /** The most a leaked wake lock may hold the CPU, as the dataSync day limit. */
-        private const val WAKE_LOCK_TIMEOUT_MS = 6 * 60 * 60 * 1000L
+        /** Rolling wake-lock lease renewed on active sync commands or progress signals. */
+        private const val WAKE_LOCK_LEASE_MS = 15 * 60 * 1000L
 
         private val main = Handler(Looper.getMainLooper())
 
@@ -58,10 +58,14 @@ class SyncService : Service() {
                 wanted = active
                 val service = running
                 if (active) {
-                    if (service == null && at > taskRemovedAt) {
-                        // A call made before the app's task was removed is of the work that
-                        // ended with it, and starts nothing.
-                        start(context.applicationContext)
+                    if (service == null) {
+                        if (at > taskRemovedAt) {
+                            // A call made before the app's task was removed is of the work that
+                            // ended with it, and starts nothing.
+                            start(context.applicationContext)
+                        }
+                    } else {
+                        service.renewWakeLock()
                     }
                 } else {
                     service?.release()
@@ -161,7 +165,7 @@ class SyncService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-            acquireWakeLock()
+            renewWakeLock()
         } catch (e: IllegalStateException) {
             // Refused in the background without an exemption: the service must stop at once,
             // as `startForegroundService` asks for the foreground it did not get.
@@ -171,13 +175,15 @@ class SyncService : Service() {
         }
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock != null) return
-        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rune:sync").apply {
-            setReferenceCounted(false)
-            acquire(WAKE_LOCK_TIMEOUT_MS)
+    private fun renewWakeLock() {
+        if (released) return
+        val lock = wakeLock ?: run {
+            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+            power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rune:sync").apply {
+                setReferenceCounted(false)
+            }.also { wakeLock = it }
         }
+        lock.acquire(WAKE_LOCK_LEASE_MS)
     }
 
     /** Stops the service and gives up everything it holds. Once released, it runs no more. */

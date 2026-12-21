@@ -182,6 +182,23 @@ class PlaybackService : Service() {
         val at: Long,
     )
 
+    private data class MetadataKey(
+        val title: String?,
+        val artist: String?,
+        val album: String?,
+        val durationMs: Long,
+        val artworkPath: String?,
+        val artworkGeneration: Int,
+    )
+
+    private data class NotificationKey(
+        val title: String?,
+        val artist: String?,
+        val album: String?,
+        val playing: Boolean,
+        val artworkGeneration: Int,
+    )
+
     private lateinit var session: MediaSession
     private lateinit var notifications: NotificationManager
     private lateinit var audio: AudioManager
@@ -195,6 +212,9 @@ class PlaybackService : Service() {
     @Volatile
     private var artworkPath: String? = null
     private var artwork: Bitmap? = null
+    private var artworkGeneration = 0
+    private var lastMetadataKey: MetadataKey? = null
+    private var lastNotificationKey: NotificationKey? = null
     private val artworkExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "playback-artwork").apply { isDaemon = true }
     }
@@ -307,19 +327,47 @@ class PlaybackService : Service() {
             return
         }
         loadArtwork(shown.artwork)
-        session.setMetadata(metadata(shown))
+        val metadataKey = MetadataKey(
+            shown.title,
+            shown.artist,
+            shown.album,
+            shown.durationMs,
+            artworkPath,
+            artworkGeneration,
+        )
+        if (metadataKey != lastMetadataKey) {
+            session.setMetadata(metadata(shown))
+            lastMetadataKey = metadataKey
+        }
         session.setPlaybackState(playbackState(shown))
         session.isActive = true
-        val notification = notification(shown)
+        val playing = plays(shown.state)
+        val notificationKey = NotificationKey(
+            shown.title,
+            shown.artist,
+            shown.album,
+            playing,
+            artworkGeneration,
+        )
+        val notificationChanged = notificationKey != lastNotificationKey
         when (shown.service) {
             SERVICE_FOREGROUND -> {
                 cancelLeavingForeground()
-                enterForeground(notification)
+                if (!foreground) {
+                    enterForeground(notification(shown))
+                    lastNotificationKey = notificationKey
+                } else if (notificationChanged) {
+                    notifications.notify(NOTIFICATION_ID, notification(shown))
+                    lastNotificationKey = notificationKey
+                }
             }
             SERVICE_BACKGROUND -> {
                 // The notification stays. A service in the foreground stays there for a while from
                 // the first such write on, which the writes after it do not make longer.
-                notifications.notify(NOTIFICATION_ID, notification)
+                if (notificationChanged) {
+                    notifications.notify(NOTIFICATION_ID, notification(shown))
+                    lastNotificationKey = notificationKey
+                }
                 if (foreground) leaveForegroundLater()
             }
         }
@@ -408,6 +456,8 @@ class PlaybackService : Service() {
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         foreground = false
+        lastMetadataKey = null
+        lastNotificationKey = null
         notifications.cancel(NOTIFICATION_ID)
         stopSelf()
     }
@@ -545,6 +595,7 @@ class PlaybackService : Service() {
         if (path == artworkPath) return
         artworkPath = path
         artwork = null
+        artworkGeneration++
         if (path == null) return
         artworkExecutor.execute {
             if (released || artworkPath != path) return@execute
@@ -557,6 +608,7 @@ class PlaybackService : Service() {
                 val shown = latest
                 if (bitmap != null && !released && artworkPath == path && shown != null) {
                     artwork = bitmap
+                    artworkGeneration++
                     show(shown)
                 } else {
                     bitmap?.recycle()
