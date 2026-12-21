@@ -97,7 +97,11 @@ const PEER_CONCURRENCY: usize = 4;
 const PEER_RETRY_START: Duration = Duration::from_secs(1);
 const PEER_RETRY_CAP: Duration = Duration::from_secs(30);
 const PEER_ACTIVE_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
-const PEER_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(60);
+const PEER_IDLE_SAFETY_INTERVAL: Duration = if cfg!(any(target_os = "android", target_os = "ios")) {
+    Duration::from_secs(180)
+} else {
+    Duration::from_secs(60)
+};
 const SHARE_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
 const METADATA_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
 const TOKEN_SAFETY_MARGIN: Duration = Duration::from_secs(30);
@@ -1276,7 +1280,11 @@ fn pass_notification(
 }
 
 const MANAGED_AUDIO_CYCLE_COOLDOWN: Duration = Duration::from_secs(300);
-const MANAGED_AUDIO_IDLE_POLL: Duration = Duration::from_secs(30);
+const MANAGED_AUDIO_IDLE_POLL: Duration = if cfg!(any(target_os = "android", target_os = "ios")) {
+    Duration::from_secs(120)
+} else {
+    Duration::from_secs(30)
+};
 const MANAGED_AUDIO_ACTIVE_POLL: Duration = Duration::from_secs(1);
 
 async fn verify_managed_audio(

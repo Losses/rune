@@ -119,7 +119,7 @@ pub struct PlayerSession {
     persistence_writes: Arc<AtomicUsize>,
     attached_controllers: StdMutex<Vec<ControllerEntry>>,
     /// Asks the event loop to show this session in the UI again.
-    show_requests: mpsc::UnboundedSender<ShowRequest>,
+    show_requests: mpsc::Sender<ShowRequest>,
     /// Wakes the event loop to name the current track again.
     rename_items: Arc<Notify>,
     /// Wakes the event loop to name the current track and the queue again.
@@ -790,7 +790,7 @@ impl PlayerSession {
         let (shown, answer) = oneshot::channel();
         // A stopped event loop sends nothing more. The request comes back and is dropped, which
         // shows the session and answers at once.
-        let _ = self.show_requests.send(ShowRequest { hidden, shown });
+        let _ = self.show_requests.try_send(ShowRequest { hidden, shown });
         async move {
             if timeout(SHOW_AGAIN_WAIT, answer).await.is_err() {
                 log::warn!(
@@ -941,7 +941,7 @@ impl PlayerSession {
         } else {
             None
         };
-        let (show_requests, show_receiver) = mpsc::unbounded_channel();
+        let (show_requests, show_receiver) = mpsc::channel(32);
         let session = Arc::new(Self {
             player,
             scrobbler: Arc::new(Mutex::new(ScrobblingManager::new(
@@ -1021,7 +1021,7 @@ impl PlayerSession {
     async fn start_events(
         &self,
         node: &Arc<NodeContext>,
-        mut show_requests: mpsc::UnboundedReceiver<ShowRequest>,
+        mut show_requests: mpsc::Receiver<ShowRequest>,
     ) {
         let player = self.player.lock().await;
         // The one stream keeps statuses and completions in the order the player produced them,
@@ -1068,17 +1068,27 @@ impl PlayerSession {
         let item_capabilities_changed = self.item_capabilities_changed.clone();
         let (persist_status_tx, mut persist_status_rx) = mpsc::channel(32);
         let (persist_playlist_tx, mut persist_playlist_rx) = mpsc::channel(32);
-        // Authentication can hold the scrobbler lock across network retries.
-        let (now_playing_tx, mut now_playing_rx) = mpsc::unbounded_channel();
+        // Authentication can hold the scrobbler lock across network retries; latest-wins slot
+        // avoids unbounded backlog while keeping the current track accurate without Clone.
+        let now_playing_tx = Arc::new(StdMutex::new(None::<ScrobblingTrack>));
+        let now_playing_notify = Arc::new(Notify::new());
+        let now_playing_slot = Arc::clone(&now_playing_tx);
+        let now_playing_wait = Arc::clone(&now_playing_notify);
         let report_scrobbler = self.scrobbler.clone();
         let report_cancel = self.cancel.clone();
         let now_playing_policy = Arc::clone(&self.recording_policy);
         let now_playing_task = tokio::spawn(async move {
             let _ = report_cancel
                 .run_until_cancelled(async {
-                    while let Some(track) = now_playing_rx.recv().await {
-                        if decode_recording_policy(now_playing_policy.load(Ordering::Acquire))
-                            == RecordingPolicy::Normal
+                    loop {
+                        now_playing_wait.notified().await;
+                        let track = now_playing_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(track) = track
+                            && decode_recording_policy(now_playing_policy.load(Ordering::Acquire))
+                                == RecordingPolicy::Normal
                         {
                             report_scrobbler.lock().await.update_now_playing_all(track);
                         }
@@ -1086,7 +1096,7 @@ impl PlayerSession {
                 })
                 .await;
         });
-        let (late_cover_tx, mut late_cover_rx) = mpsc::unbounded_channel();
+        let (late_cover_tx, mut late_cover_rx) = mpsc::channel(32);
         let stream_audios = self.player.lock().await.stream_audios();
         let stream_feed_chart = Arc::clone(&self.stream_feed_chart);
         let recording_policy = Arc::clone(&self.recording_policy);
@@ -1101,7 +1111,13 @@ impl PlayerSession {
                         if changed.is_err() {
                             return;
                         }
-                        let value = fft_watch_rx.borrow_and_update().clone();
+                        let value = {
+                            let borrowed = fft_watch_rx.borrow_and_update();
+                            match borrowed.as_deref() {
+                                Some(values) if !values.is_empty() => Some(values.to_vec()),
+                                _ => None,
+                            }
+                        };
                         if let Some(value) = value {
                             fft_broadcaster.broadcast(&RealtimeFFT { value });
                         }
@@ -1174,7 +1190,7 @@ impl PlayerSession {
                                 if track_identity_changed || had_barrier_answer {
                                     note_local_track(&node, &value);
                                 }
-                                handle_status_event(&node, value, &mut item_state, &status_controls, Some(&now_playing_tx), &broadcaster, &session_id).await;
+                                handle_status_event(&node, value, &mut item_state, &status_controls, Some((&now_playing_tx, &now_playing_notify)), &broadcaster, &session_id).await;
                             }
                         }
                     }
@@ -1186,7 +1202,7 @@ impl PlayerSession {
                             // moved to another item, they report that change in order.
                             if status.item == item_state.last_item {
                                 last_status = Some(status.clone());
-                                handle_status_event(&node, status, &mut item_state, &status_controls, Some(&now_playing_tx), &broadcaster, &session_id).await;
+                                handle_status_event(&node, status, &mut item_state, &status_controls, Some((&now_playing_tx, &now_playing_notify)), &broadcaster, &session_id).await;
                             }
                         }
                     }
@@ -1238,7 +1254,7 @@ impl PlayerSession {
                             && let Some(status) = last_status.clone()
                         {
                             note_local_track(&node, &status);
-                            handle_status_event(&node, status, &mut item_state, &status_controls, Some(&now_playing_tx), &broadcaster, &session_id).await;
+                            handle_status_event(&node, status, &mut item_state, &status_controls, Some((&now_playing_tx, &now_playing_notify)), &broadcaster, &session_id).await;
                         }
                     }
                     // The queue goes out again the same way, as handled last, once no report waits.
@@ -1250,7 +1266,9 @@ impl PlayerSession {
                         }
                     }
                     Ok(value) = fft.recv() => {
-                        let _ = fft_watch_tx.send(Some(value));
+                        if !value.is_empty() {
+                            let _ = fft_watch_tx.send(Some(value));
+                        }
                     }
                     Ok(detail) = crash.recv() => broadcaster.broadcast(&CrashResponse { detail }),
                     Ok(error) = logs.recv() => {
@@ -1274,6 +1292,7 @@ impl PlayerSession {
                         late_queue = true;
                     }
                     _ = item_capabilities_changed.notified() => {
+                        item_state.ui_library_resolved = false;
                         let Some(node) = weak.upgrade() else { return };
                         item_capabilities::changed(&node, &mut item_state, broadcaster.as_ref()).await;
                     }
@@ -1684,6 +1703,8 @@ struct ItemEventState {
     /// `last_item` as sent to Dart, valid for `request_ui_library`.
     request: Option<PlayingItemRef>,
     request_ui_library: Option<Uuid>,
+    /// Whether `request_ui_library` has been resolved for the current UI attachment.
+    ui_library_resolved: bool,
     /// Cached formatted fields for `last_item` while `item_changed` is `false`.
     cached_fields: Option<Box<CachedStatusFields>>,
     /// What the UI was last told `request` supports.
@@ -1700,7 +1721,7 @@ struct ItemEventState {
     feed_generation: prior_cache::FeedGeneration,
     /// Where a cover that finishes downloading after its track started is sent, when the
     /// caller follows the player and can show it.
-    late_covers: Option<mpsc::UnboundedSender<LateCover>>,
+    late_covers: Option<mpsc::Sender<LateCover>>,
     /// Told when a service names a track only after its status went out unnamed, when the
     /// caller follows the player and can name the track again.
     late_names: Option<Arc<Notify>>,
@@ -2083,7 +2104,7 @@ async fn playing_track_library(
     item: &PlayingItem,
     library_id: Uuid,
     track: &str,
-    late_covers: Option<&mpsc::UnboundedSender<LateCover>>,
+    late_covers: Option<&mpsc::Sender<LateCover>>,
     late_names: Option<&Arc<Notify>>,
 ) -> Result<(
     ResolvedLibrary,
@@ -2122,7 +2143,7 @@ async fn service_track_metadata(
     binding: &Arc<dyn ServiceBinding>,
     item: &PlayingItem,
     track: &str,
-    late_covers: Option<&mpsc::UnboundedSender<LateCover>>,
+    late_covers: Option<&mpsc::Sender<LateCover>>,
     late_names: Option<&Arc<Notify>>,
 ) -> Result<(PlayingItemMetadataSummary, Option<String>)> {
     let mut lookup = {
@@ -2172,7 +2193,7 @@ fn fetch_late_cover(
     binding: &Arc<dyn ServiceBinding>,
     item: &PlayingItem,
     track: &str,
-    late_covers: &mpsc::UnboundedSender<LateCover>,
+    late_covers: &mpsc::Sender<LateCover>,
 ) {
     let binding = Arc::clone(binding);
     let item = item.clone();
@@ -2181,7 +2202,7 @@ fn fetch_late_cover(
     tokio::spawn(async move {
         match binding.cover_when_cached(&track).await {
             Ok(Some(cover)) => {
-                let _ = late_covers.send(LateCover { item, cover });
+                let _ = late_covers.try_send(LateCover { item, cover });
             }
             Ok(None) => {}
             Err(error) => log::warn!("Could not fetch the playing service cover: {error:#}"),
@@ -2297,7 +2318,7 @@ async fn handle_status_event(
     value: PlayerStatus,
     item_state: &mut ItemEventState,
     controls: &Option<Arc<Mutex<MediaControlManager>>>,
-    now_playing: Option<&mpsc::UnboundedSender<ScrobblingTrack>>,
+    now_playing: Option<(&StdMutex<Option<ScrobblingTrack>>, &Notify)>,
     broadcaster: &Arc<dyn Broadcaster>,
     session_id: &str,
 ) {
@@ -2361,10 +2382,11 @@ async fn handle_status_event(
         && let Some(now_playing) = now_playing
     {
         item_state.now_playing_pending = false;
-        let _ = now_playing.send(metadata_summary_to_scrobbling_track(
-            &item_state.metadata,
-            Some(SystemTime::now()),
-        ));
+        let (slot, notify) = now_playing;
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+            metadata_summary_to_scrobbling_track(&item_state.metadata, Some(SystemTime::now())),
+        );
+        notify.notify_one();
     }
     let (system_now_playing, hand_off) = now_playing_step(item_state, &value, item_changed);
     if let (Some(manager), Some(hand_off)) = (controls, hand_off)
@@ -2488,7 +2510,15 @@ async fn handle_status_event(
             }
         }
     }
-    let ui_library_id = current_ui_library_id(node).await;
+    let refresh_ui_library =
+        item_changed || !item_state.ui_library_resolved || item_state.cached_fields.is_none();
+    let ui_library_id = if refresh_ui_library {
+        let id = current_ui_library_id(node).await;
+        item_state.ui_library_resolved = true;
+        id
+    } else {
+        item_state.request_ui_library
+    };
     if item_changed || ui_library_id != item_state.request_ui_library {
         item_state.request_ui_library = ui_library_id;
         item_state.cached_fields = None;

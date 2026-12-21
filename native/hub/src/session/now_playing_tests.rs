@@ -36,7 +36,8 @@ async fn now_playing_waits_for_each_tracks_first_start() -> Result<()> {
         Arc::new(Visualizer::new()),
     )
     .await?;
-    let (now_playing_tx, mut now_playing_rx) = mpsc::unbounded_channel();
+    let now_playing_tx = StdMutex::new(None::<ScrobblingTrack>);
+    let now_playing_notify = Notify::new();
     let mut recorded = Vec::new();
     let mut item_state = ItemEventState::default();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/startup_0.ogg");
@@ -87,12 +88,16 @@ async fn now_playing_waits_for_each_tracks_first_start() -> Result<()> {
             },
             &mut item_state,
             &None,
-            Some(&now_playing_tx),
+            Some((&now_playing_tx, &now_playing_notify)),
             &broadcaster,
             "test",
         )
         .await;
-        while let Ok(track) = now_playing_rx.try_recv() {
+        if let Some(track) = now_playing_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             recorded.push(track.track);
         }
         assert!(
@@ -608,7 +613,8 @@ async fn a_track_named_late_goes_to_runes_scrobblers_unless_its_service_counts_i
             track_started: true,
             ..ItemEventState::default()
         };
-        let (now_playing, mut told) = mpsc::unbounded_channel();
+        let now_playing = StdMutex::new(None::<ScrobblingTrack>);
+        let now_playing_notify = Notify::new();
 
         name_late_track(&mut item_state, &None, true).await;
         handle_status_event(
@@ -631,14 +637,14 @@ async fn a_track_named_late_goes_to_runes_scrobblers_unless_its_service_counts_i
             },
             &mut item_state,
             &None,
-            Some(&now_playing),
+            Some((&now_playing, &now_playing_notify)),
             &broadcaster,
             "test",
         )
         .await;
 
         assert_eq!(item_state.metadata.title, "Late Name", "{service:?}");
-        let sent = told.try_recv().ok();
+        let sent = now_playing.lock().unwrap_or_else(|e| e.into_inner()).take();
         assert_eq!(
             sent.is_some(),
             scrobbled,
