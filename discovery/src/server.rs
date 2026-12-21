@@ -197,29 +197,32 @@ impl PermissionManager {
                 let fingerprints = known
                     .keys()
                     .chain(next.users.keys())
-                    .cloned()
-                    .collect::<collections::HashSet<_>>();
+                    .map(String::as_str)
+                    .collect::<collections::HashSet<&str>>();
                 let mut status_changed = false;
+                let mut additional_hooks: Option<Vec<TrustChangeHook>> = None;
                 for fingerprint in fingerprints {
-                    let old_status = known.get(&fingerprint).map(|user| &user.status);
-                    let new_status = next.users.get(&fingerprint).map(|user| &user.status);
+                    let old_status = known.get(fingerprint).map(|user| &user.status);
+                    let new_status = next.users.get(fingerprint).map(|user| &user.status);
                     if old_status == new_status {
                         continue;
                     }
                     status_changed = true;
                     if let Some(hook) = &trust_change_hook
-                        && let Err(error) = hook(&fingerprint, new_status)
+                        && let Err(error) = hook(fingerprint, new_status)
                     {
                         log::warn!(
                             "Could not apply external trust change for {fingerprint}: {error}"
                         );
                     }
-                    let hooks = additional_trust_change_hooks
-                        .read()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone();
-                    for hook in &hooks {
-                        if let Err(error) = hook(&fingerprint, new_status) {
+                    let hooks = additional_hooks.get_or_insert_with(|| {
+                        additional_trust_change_hooks
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone()
+                    });
+                    for hook in hooks {
+                        if let Err(error) = hook(fingerprint, new_status) {
                             log::warn!(
                                 "Could not apply external trust change for {fingerprint}: {error}"
                             );

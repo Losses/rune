@@ -132,14 +132,24 @@ pub async fn get_ordered_files_by_ids(
     let files = get_files_by_ids(main_db, file_ids).await?;
 
     // Create a HashMap to store file_id -> file mapping
-    let file_map: HashMap<i32, media_files::Model> =
+    let mut file_map: HashMap<i32, media_files::Model> =
         files.into_iter().map(|file| (file.id, file)).collect();
 
-    // Reorder files based on the order of recommendation_ids
-    let ordered_files: Vec<media_files::Model> = file_ids
-        .iter()
-        .filter_map(|id| file_map.get(id).cloned())
-        .collect();
+    let mut seen = std::collections::HashSet::with_capacity(file_ids.len());
+    let has_duplicates = file_ids.iter().any(|id| !seen.insert(*id));
+
+    // Reorder files based on the order of recommendation_ids, moving without cloning when unique.
+    let ordered_files: Vec<media_files::Model> = if has_duplicates {
+        file_ids
+            .iter()
+            .filter_map(|id| file_map.get(id).cloned())
+            .collect()
+    } else {
+        file_ids
+            .iter()
+            .filter_map(|id| file_map.remove(id))
+            .collect()
+    };
 
     Ok(ordered_files)
 }
@@ -255,43 +265,47 @@ pub async fn get_file_ids_by_descriptions(
     db: &DatabaseConnection,
     descriptions: &[Option<FileDescription>],
 ) -> Result<Vec<i32>, DbErr> {
-    if descriptions.is_empty() {
+    const DESC_CHUNK_SIZE: usize = 250;
+    let valid: Vec<&FileDescription> = descriptions.iter().filter_map(Option::as_ref).collect();
+    if valid.is_empty() {
         return Ok(vec![]);
     }
 
-    let mut conditions = Condition::any();
-
-    for description in descriptions {
-        match description {
-            Some(x) => {
-                conditions = conditions.add(
-                    media_files::Column::Directory
-                        .eq(x.directory.clone())
-                        .and(media_files::Column::FileName.eq(x.file_name.clone())),
-                );
-            }
-            _none => {}
+    let mut file_ids = Vec::with_capacity(valid.len());
+    for chunk in valid.chunks(DESC_CHUNK_SIZE) {
+        let mut conditions = Condition::any();
+        for description in chunk {
+            conditions = conditions.add(
+                media_files::Column::Directory
+                    .eq(description.directory.as_str())
+                    .and(media_files::Column::FileName.eq(description.file_name.as_str())),
+            );
         }
+
+        let mut batch = media_files::Entity::find()
+            .filter(conditions)
+            .select_only()
+            .column(media_files::Column::Id)
+            .into_tuple::<i32>()
+            .all(db)
+            .await?;
+        file_ids.append(&mut batch);
     }
-
-    let file_entries = media_files::Entity::find()
-        .filter(conditions)
-        .all(db)
-        .await?;
-
-    let file_ids = file_entries.into_iter().map(|entry| entry.id).collect();
 
     Ok(file_ids)
 }
 
 pub async fn get_duration_by_file_id(db: &DatabaseConnection, file_id: i32) -> Result<f64> {
-    let analysis_entry: Option<media_files::Model> = media_files::Entity::find()
+    let duration: Option<Decimal> = media_files::Entity::find()
         .filter(media_files::Column::Id.eq(file_id))
+        .select_only()
+        .column(media_files::Column::Duration)
+        .into_tuple::<Decimal>()
         .one(db)
         .await?;
 
-    if let Some(entry) = analysis_entry {
-        entry.duration.to_f64().context("invalid track duration")
+    if let Some(duration) = duration {
+        duration.to_f64().context("invalid track duration")
     } else {
         Err(ExpectedError::NotFound {
             what: "analysis record",
@@ -389,8 +403,20 @@ async fn remove_track_links<E: EntityTrait>(
         .filter(track_column.eq(track))
         .exec(tx)
         .await?;
-    for id in ids {
-        author_removal(tx, store, collection, &id).await?;
+    if !ids.is_empty() {
+        let batch = ids
+            .into_iter()
+            .map(|id| {
+                Ok((
+                    ObjectKey {
+                        collection,
+                        id: id.parse()?,
+                    },
+                    None,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        store.author_batch_on(tx, batch).await?;
     }
     Ok(())
 }

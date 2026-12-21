@@ -266,6 +266,33 @@ async fn reconcile_disc(db: &impl ConnectionTrait, disc: Uuid) -> Result<()> {
         assignments.push((id, group));
     }
 
+    // Batch check whether any anonymous recording is shared by files outside its group.
+    let mut candidate_recordings = BTreeSet::new();
+    for (_, group) in &assignments {
+        if let Some(row) = group.iter().find(|row| row.anonymous) {
+            candidate_recordings.insert(row.recording.to_string());
+        }
+    }
+    let mut recording_files: HashMap<String, std::collections::HashSet<i32>> = HashMap::new();
+    if !candidate_recordings.is_empty() {
+        let recording_ids: Vec<String> = candidate_recordings.into_iter().collect();
+        for chunk in recording_ids.chunks(500) {
+            let rows = db
+                .query_all(
+                    Query::select()
+                        .columns([A::RecordingId, A::FileId].map(|c| c.as_column_ref()))
+                        .from(orm_audio::Entity)
+                        .and_where(A::RecordingId.is_in(chunk.iter().cloned())),
+                )
+                .await?;
+            for row in rows {
+                let rec_id: String = row.try_get("", "recording_id")?;
+                let file_id: i32 = row.try_get("", "file_id")?;
+                recording_files.entry(rec_id).or_default().insert(file_id);
+            }
+        }
+    }
+
     // Insert the desired links first so moving the final encoding cannot delete a retained track.
     let mut track_rows = Vec::new();
     let mut deferred_recordings = Vec::new();
@@ -278,17 +305,12 @@ async fn reconcile_disc(db: &impl ConnectionTrait, disc: Uuid) -> Result<()> {
         let fallback = track_fallback(*id);
         let recording = if let Some(row) = group.iter().find(|row| row.anonymous) {
             // A migration or a directory move can change the track UUID while keeping its performance.
-            let shared = db
-                .query_one(
-                    Query::select()
-                        .expr(Expr::val(1))
-                        .from(orm_audio::Entity)
-                        .and_where(A::RecordingId.eq(row.recording.to_string()))
-                        .and_where(A::FileId.is_not_in(group.iter().map(|row| row.file)))
-                        .limit(1),
-                )
-                .await?;
-            if shared.is_some() {
+            let group_files: std::collections::HashSet<i32> =
+                group.iter().map(|row| row.file).collect();
+            let shared = recording_files
+                .get(&row.recording.to_string())
+                .is_some_and(|files| files.iter().any(|file| !group_files.contains(file)));
+            if shared {
                 Uuid::new_v5(&row.recording, id.as_bytes())
             } else {
                 row.recording

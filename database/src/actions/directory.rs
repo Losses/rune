@@ -30,21 +30,16 @@ impl DirectoryTreeMap {
     }
 
     fn add_path(&mut self, path_str: &str) {
-        let path = Path::new(&path_str);
-        if let Some((first, rest)) = path
-            .iter()
-            .map(|s| s.to_str().unwrap())
-            .collect::<Vec<_>>()
-            .split_first()
-        {
-            let child_path = format!("{}/{}", self.path, first);
-            let child = self
-                .children
-                .entry(first.to_string())
-                .or_insert_with(|| DirectoryTreeMap::new(first, &child_path));
-            if !rest.is_empty() {
-                child.add_path(&rest.join("/"));
+        let mut current = self;
+        for component in Path::new(path_str).components() {
+            let part = component.as_os_str().to_str().unwrap();
+            if !current.children.contains_key(part) {
+                let child_path = format!("{}/{}", current.path, part);
+                current
+                    .children
+                    .insert(part.to_string(), DirectoryTreeMap::new(part, &child_path));
             }
+            current = current.children.get_mut(part).unwrap();
         }
     }
 

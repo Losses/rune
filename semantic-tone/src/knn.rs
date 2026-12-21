@@ -7,22 +7,33 @@ use std::collections::HashMap;
 
 use crate::simd_kernels::{SimdKernels, global_kernels};
 
+/// L2-normalize a slice in place, scaling by `max_abs` first
+/// to prevent sum-of-squares overflow on large finite magnitudes.
+pub fn l2_normalize_in_place(v: &mut [f32]) {
+    let max_abs = v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+    if !max_abs.is_finite() || max_abs <= 1e-30 {
+        v.fill(0.0);
+        return;
+    }
+    let inv_scale = 1.0 / max_abs;
+    for x in v.iter_mut() {
+        *x *= inv_scale;
+    }
+    let kernels = global_kernels();
+    let norm = kernels.dot_f32(v, v).sqrt();
+    if norm <= 1e-12 {
+        v.fill(0.0);
+    } else {
+        kernels.l2_normalize_f32(v, 1e-12);
+    }
+}
+
 /// L2-normalize a slice into a unit-length `Vec<f32>`, scaling by `max_abs` first
 /// to prevent sum-of-squares overflow on large finite magnitudes.
 pub fn l2_normalize(v: &[f32]) -> Vec<f32> {
-    let max_abs = v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
-    if !max_abs.is_finite() || max_abs <= 1e-30 {
-        return vec![0.0; v.len()];
-    }
-    let inv_scale = 1.0 / max_abs;
-    let mut out: Vec<f32> = v.iter().map(|&x| x * inv_scale).collect();
-    let norm = global_kernels().dot_f32(&out, &out).sqrt();
-    if norm <= 1e-12 {
-        vec![0.0; v.len()]
-    } else {
-        global_kernels().l2_normalize_f32(&mut out, 1e-12);
-        out
-    }
+    let mut out = v.to_vec();
+    l2_normalize_in_place(&mut out);
+    out
 }
 
 /// Exact in-memory L2-normalized k-NN index sorted by ascending `file_id`,
@@ -56,18 +67,53 @@ impl CalibratedKnn {
 
     /// Build a new index explicitly restricted to `dim`-dimensional embeddings.
     pub fn new_with_dim(dim: usize, items: Vec<(u32, Vec<f32>)>) -> Self {
-        let mut entries: Vec<(u32, Vec<f32>)> = items
-            .into_iter()
-            .filter(|(_, v)| v.len() == dim && dim > 0)
-            .map(|(id, v)| (id, l2_normalize(&v)))
-            .collect();
+        if dim == 0 {
+            return Self {
+                dim: 0,
+                ids: Vec::new(),
+                vectors: Vec::new(),
+            };
+        }
+        let mut entries: Vec<(u32, Vec<f32>)> =
+            items.into_iter().filter(|(_, v)| v.len() == dim).collect();
         entries.sort_unstable_by_key(|(id, _)| *id);
 
         let mut ids = Vec::with_capacity(entries.len());
         let mut vectors = Vec::with_capacity(entries.len() * dim);
         for (id, v) in entries {
             ids.push(id);
+            let start = vectors.len();
             vectors.extend_from_slice(&v);
+            l2_normalize_in_place(&mut vectors[start..start + dim]);
+        }
+        Self { dim, ids, vectors }
+    }
+
+    /// Build a new index directly from parallel `ids` and a contiguous flat `[n * dim]` buffer,
+    /// normalizing each `dim`-sized vector in place without per-item allocations.
+    pub fn from_flat(dim: usize, mut ids: Vec<u32>, mut vectors: Vec<f32>) -> Self {
+        if dim == 0 || ids.is_empty() || vectors.len() != ids.len() * dim {
+            return Self {
+                dim,
+                ids: Vec::new(),
+                vectors: Vec::new(),
+            };
+        }
+        if !ids.windows(2).all(|w| w[0] <= w[1]) {
+            let mut order: Vec<usize> = (0..ids.len()).collect();
+            order.sort_unstable_by_key(|&i| ids[i]);
+            let mut sorted_ids = Vec::with_capacity(ids.len());
+            let mut sorted_vectors = Vec::with_capacity(vectors.len());
+            for i in order {
+                sorted_ids.push(ids[i]);
+                let start = i * dim;
+                sorted_vectors.extend_from_slice(&vectors[start..start + dim]);
+            }
+            ids = sorted_ids;
+            vectors = sorted_vectors;
+        }
+        for slice in vectors.chunks_exact_mut(dim) {
+            l2_normalize_in_place(slice);
         }
         Self { dim, ids, vectors }
     }
