@@ -119,9 +119,9 @@ async fn identify_implementation(
         .send()
         .await?;
 
-    let response_text = response.text().await?;
+    let response_bytes = response.bytes().await?;
 
-    let parsed_response: AcoustIdResponse = serde_json::from_str(&response_text)?;
+    let parsed_response: AcoustIdResponse = serde_json::from_slice(&response_bytes)?;
 
     match parsed_response {
         AcoustIdResponse::Success { results, .. } => Ok(results),

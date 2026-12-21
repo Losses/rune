@@ -44,7 +44,7 @@ use crate::{
     messages::*,
     rpc::TargetRequest,
     server::{
-        api::fetch_device_info_at_port,
+        api::fetch_device_info_with_client,
         generate_or_load_certificates, get_or_generate_alias,
         sync_worker::{
             PeerHttpClientPool, PeerHttpProfile, SyncTokenStore, obtain_or_reuse_token, peer_base,
@@ -309,13 +309,13 @@ impl RendererLink {
             Some(&node.peer_http_clients),
         )
         .await?;
-        let device_info = fetch_device_info_at_port(
-            &host,
-            port,
-            Arc::new(Arc::new(validator.clone()).into_client_config()),
-        )
-        .await
-        .map_err(|_| RemoteConnectError::Unreachable)?;
+        let pooled_client = node
+            .peer_http_clients
+            .get_or_create(fingerprint, PeerHttpProfile::Sync, validator.clone())
+            .map_err(|_| RemoteConnectError::Unreachable)?;
+        let device_info = fetch_device_info_with_client(&pooled_client, &host, port)
+            .await
+            .map_err(|_| RemoteConnectError::Unreachable)?;
         let alias = device_info.alias;
         let Some(peer_version) = device_info.protocol_version else {
             return Err(RemoteConnectError::PeerNeedsUpdate {

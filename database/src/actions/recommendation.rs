@@ -92,32 +92,76 @@ pub fn get_recommendation_by_parameter(
     Ok(nearest(&recommend_db.vectors(), &feature_vector, n))
 }
 
-/// The feature columns of `media_analysis`, in the order of the vector.
-///
-/// This is the same order as `impl From<AggregatedAnalysisResult> for [f32; 61]`.
-fn feature_columns() -> Vec<String> {
-    let mut columns: Vec<String> = [
-        "rms",
-        "zcr",
-        "energy",
-        "spectral_centroid",
-        "spectral_flatness",
-        "spectral_slope",
-        "spectral_rolloff",
-        "spectral_spread",
-        "spectral_skewness",
-        "spectral_kurtosis",
-    ]
-    .iter()
-    .map(|c| (*c).to_owned())
-    .collect();
-    columns.extend((0..12).map(|i| format!("chroma{i}")));
-    columns.push("perceptual_spread".to_string());
-    columns.push("perceptual_sharpness".to_string());
-    columns.extend((0..24).map(|i| format!("perceptual_loudness{i}")));
-    columns.extend((0..13).map(|i| format!("mfcc{i}")));
-    columns
-}
+/// Query selecting `media_analysis.file_id` followed by all 61 feature columns
+/// in the exact order expected by `impl From<AggregatedAnalysisResult> for [f32; 61]`.
+const LOAD_RECOMMENDATION_VECTORS_SQL: &str = "\
+SELECT media_analysis.file_id, \
+media_analysis.rms, \
+media_analysis.zcr, \
+media_analysis.energy, \
+media_analysis.spectral_centroid, \
+media_analysis.spectral_flatness, \
+media_analysis.spectral_slope, \
+media_analysis.spectral_rolloff, \
+media_analysis.spectral_spread, \
+media_analysis.spectral_skewness, \
+media_analysis.spectral_kurtosis, \
+media_analysis.chroma0, \
+media_analysis.chroma1, \
+media_analysis.chroma2, \
+media_analysis.chroma3, \
+media_analysis.chroma4, \
+media_analysis.chroma5, \
+media_analysis.chroma6, \
+media_analysis.chroma7, \
+media_analysis.chroma8, \
+media_analysis.chroma9, \
+media_analysis.chroma10, \
+media_analysis.chroma11, \
+media_analysis.perceptual_spread, \
+media_analysis.perceptual_sharpness, \
+media_analysis.perceptual_loudness0, \
+media_analysis.perceptual_loudness1, \
+media_analysis.perceptual_loudness2, \
+media_analysis.perceptual_loudness3, \
+media_analysis.perceptual_loudness4, \
+media_analysis.perceptual_loudness5, \
+media_analysis.perceptual_loudness6, \
+media_analysis.perceptual_loudness7, \
+media_analysis.perceptual_loudness8, \
+media_analysis.perceptual_loudness9, \
+media_analysis.perceptual_loudness10, \
+media_analysis.perceptual_loudness11, \
+media_analysis.perceptual_loudness12, \
+media_analysis.perceptual_loudness13, \
+media_analysis.perceptual_loudness14, \
+media_analysis.perceptual_loudness15, \
+media_analysis.perceptual_loudness16, \
+media_analysis.perceptual_loudness17, \
+media_analysis.perceptual_loudness18, \
+media_analysis.perceptual_loudness19, \
+media_analysis.perceptual_loudness20, \
+media_analysis.perceptual_loudness21, \
+media_analysis.perceptual_loudness22, \
+media_analysis.perceptual_loudness23, \
+media_analysis.mfcc0, \
+media_analysis.mfcc1, \
+media_analysis.mfcc2, \
+media_analysis.mfcc3, \
+media_analysis.mfcc4, \
+media_analysis.mfcc5, \
+media_analysis.mfcc6, \
+media_analysis.mfcc7, \
+media_analysis.mfcc8, \
+media_analysis.mfcc9, \
+media_analysis.mfcc10, \
+media_analysis.mfcc11, \
+media_analysis.mfcc12 \
+FROM media_analysis \
+JOIN media_files ON media_files.id = media_analysis.file_id \
+WHERE media_analysis.analysis_version = ? \
+AND media_analysis.source_hash = media_files.content_hash \
+AND media_analysis.source_size = media_files.content_size";
 
 /// Decode one feature value: the column's `f64` as `f32`, NULL as 0, and
 /// `None` for a value that is not a finite `f32` (not finite, which
@@ -155,25 +199,8 @@ pub(crate) async fn load_recommendation_vectors(
     main_db: &MainDbConnection,
     recommend_db: &RecommendationDbConnection,
 ) -> Result<()> {
-    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT media_analysis.file_id, ");
-    // Column names come only from the fixed feature list; values stay bound.
-    query
-        .push(
-            feature_columns()
-                .iter()
-                .map(|column| format!("media_analysis.{column}"))
-                .collect::<Vec<_>>()
-                .join(", "),
-        )
-        .push(
-            " FROM media_analysis JOIN media_files ON media_files.id = media_analysis.file_id \
-             WHERE media_analysis.analysis_version = ",
-        )
-        .push_bind(analysis::CURRENT_ANALYSIS_VERSION)
-        .push(" AND media_analysis.source_hash = media_files.content_hash")
-        .push(" AND media_analysis.source_size = media_files.content_size");
-    let rows = query
-        .build()
+    let rows = sqlx::query(LOAD_RECOMMENDATION_VECTORS_SQL)
+        .bind(analysis::CURRENT_ANALYSIS_VERSION)
         .fetch_all(main_db.get_sqlite_connection_pool())
         .await
         .with_context(|| "Failed to read analysis data")?;

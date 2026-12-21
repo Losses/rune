@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -298,15 +298,20 @@ struct ReqwestLrclib {
     http: reqwest::Client,
 }
 
+static SHARED_LRCLIB_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
 impl ReqwestLrclib {
     fn new() -> Self {
-        Self::with_client(
-            reqwest::Client::builder()
-                .user_agent(Self::user_agent())
-                .timeout(TIMEOUT)
-                .build()
-                .unwrap_or_default(),
-        )
+        let http = SHARED_LRCLIB_CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .user_agent(Self::user_agent())
+                    .timeout(TIMEOUT)
+                    .build()
+                    .unwrap_or_default()
+            })
+            .clone();
+        Self::with_client(http)
     }
 
     #[cfg(test)]

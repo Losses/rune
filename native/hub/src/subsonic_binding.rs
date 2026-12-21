@@ -1920,7 +1920,7 @@ mod visualizer_feed_tests {
                 user: "alice".into(),
                 password: "secret".into(),
             },
-            Client::new(),
+            crate::utils::shared_subsonic_http_client().expect("shared subsonic http client"),
         );
         let probe = client.probe().await.unwrap();
         Arc::new(SubsonicBinding::new(

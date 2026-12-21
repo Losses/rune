@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -7,7 +7,7 @@ use reqwest::Client;
 
 use crate::{
     AuthResponse, ScrobblingAuthFailure, ScrobblingClient, ScrobblingTrack,
-    send_audioscrobbler_request,
+    send_audioscrobbler_request, shared_http_client,
 };
 
 #[derive(Clone)]
@@ -19,10 +19,7 @@ pub struct LibreFmClient {
 
 impl LibreFmClient {
     pub fn new() -> Result<Self> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let client = shared_http_client()?;
         Ok(LibreFmClient {
             session_key: None,
             client,

@@ -12,6 +12,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error;
 use std::fmt;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+pub(crate) fn shared_http_client() -> Result<Client> {
+    if let Some(client) = SHARED_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    Ok(SHARED_HTTP_CLIENT.get_or_init(|| client).clone())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastFmApiCredentialField {

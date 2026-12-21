@@ -18,6 +18,25 @@ use std::{
     time::Duration,
 };
 
+const SCRATCH_SAMPLES: usize = 256;
+
+fn fill_f32_chunked<R: Iterator<Item = f32>>(mixer_rx: &mut R, out: &mut [f32]) {
+    for chunk in out.chunks_mut(SCRATCH_SAMPLES) {
+        let mut filled = 0;
+        for slot in chunk.iter_mut() {
+            if let Some(sample) = mixer_rx.next() {
+                *slot = sample;
+                filled += 1;
+            } else {
+                break;
+            }
+        }
+        if filled < chunk.len() {
+            chunk[filled..].fill(0.0);
+        }
+    }
+}
+
 pub struct RuneOutputStream {
     mixer: Arc<Mixer>,
     _stream: Option<cpal::Stream>,
@@ -222,9 +241,7 @@ impl RuneOutputStream {
                     let out = unsafe {
                         std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), total_samples)
                     };
-                    for dst in out.iter_mut() {
-                        *dst = mixer_rx.next().unwrap_or(0.0);
-                    }
+                    fill_f32_chunked(&mut mixer_rx, out);
                     AudioCallbackResult::Continue
                 },
             ))
@@ -426,8 +443,6 @@ impl CpalDeviceExt for cpal::Device {
         let (mixer_tx, mut mixer_rx) = mixer::mixer(channels, sample_rate);
         let config = stream_config(&format);
 
-        const SCRATCH_SAMPLES: usize = 256;
-
         fn fill_converted<T, R>(
             mixer_rx: &mut R,
             data: &mut [T],
@@ -459,11 +474,7 @@ impl CpalDeviceExt for cpal::Device {
         match format.sample_format() {
             cpal::SampleFormat::F32 => self.build_output_stream::<f32, _, _>(
                 config,
-                move |data, _| {
-                    for dst in data.iter_mut() {
-                        *dst = mixer_rx.next().unwrap_or(0f32);
-                    }
-                },
+                move |data, _| fill_f32_chunked(&mut mixer_rx, data),
                 error_callback,
                 None,
             ),
