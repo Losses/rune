@@ -140,7 +140,8 @@ Future<void> _shrinkAndRestore(
     await tester.pump();
     expect(tester.takeException(), isNull, reason: 'overflow in the $name');
     for (final control in controls) {
-      await tester.ensureVisible(control);
+      // Its center: a button can be wider than the dock.
+      await Scrollable.ensureVisible(tester.element(control), alignment: 0.5);
       await tester.pump();
       expect(
         control.hitTestable(),
@@ -392,6 +393,10 @@ void main() {
         onMixesChanged: (_, _) {},
       ),
       hasField: false,
+      controls: [
+        find.widgetWithText(FilledButton, 'Start sync'),
+        find.widgetWithText(Button, 'Cancel'),
+      ],
       providers: [
         ChangeNotifierProvider<LibraryRegistryProvider>.value(value: registry),
         ChangeNotifierProvider<LibraryManagerProvider>.value(value: manager),
@@ -905,13 +910,19 @@ void main() {
         onSelectColor: (_) {},
       ),
       hasField: false,
+      controls: [find.widgetWithText(Button, 'Close')],
     );
   });
 
   testWidgets('the language picker dialog survives the window shrinking', (
     tester,
   ) async {
-    await _survivesShrinking(tester, showLanguagePickerDialog, hasField: false);
+    await _survivesShrinking(
+      tester,
+      showLanguagePickerDialog,
+      hasField: false,
+      controls: [find.widgetWithText(Button, 'Close')],
+    );
   });
 
   testWidgets('the library home dialog survives the window shrinking', (
@@ -921,6 +932,7 @@ void main() {
       tester,
       showLibraryHomeDialog,
       hasField: false,
+      controls: [find.widgetWithText(Button, 'Close')],
       providers: [
         ChangeNotifierProvider(
           create: (_) => LibraryHomeProvider(readStored: () async => null),
@@ -975,10 +987,15 @@ void main() {
     },
   );
 
-  for (final (name, open) in <(String, _Open)>[
-    ('library mode', (context) => showSelectLibraryModeDialog(context)),
+  for (final (name, button, open) in <(String, String, _Open)>[
+    (
+      'library mode',
+      'Cancel',
+      (context) => showSelectLibraryModeDialog(context),
+    ),
     (
       'log detail',
+      'Close',
       (context) => $showModal<bool>(
         context,
         (context, close) => LogDetailDialog(
@@ -1002,7 +1019,17 @@ void main() {
         'text', (tester) async {
       tester.platformDispatcher.textScaleFactorTestValue = 1.5;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-      await _survivesShrinking(tester, open, hasField: false);
+      await _survivesShrinking(
+        tester,
+        open,
+        hasField: false,
+        controls: [
+          find.widgetWithText(
+            button == 'Close' ? FilledButton : Button,
+            button,
+          ),
+        ],
+      );
     });
   }
 
@@ -1032,6 +1059,10 @@ void main() {
       locale: const Locale('uk'),
       hasField: false,
       settle: false,
+      controls: [
+        find.widgetWithText(Button, 'Створити пару'),
+        find.widgetWithText(Button, 'Скасувати'),
+      ],
       providers: [
         ChangeNotifierProvider(
           create: (_) => ScreenSizeProvider.withWriter(null, (_) async {}),
