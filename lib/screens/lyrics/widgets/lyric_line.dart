@@ -34,6 +34,11 @@ class LyricLine extends StatefulWidget {
   /// Optional precomputed section font size hoisted from [LyricsDisplay].
   final double? sectionFontSize;
 
+  /// Optional precomputed target blur hoisted from [LyricsDisplay] so
+  /// unrelated lines do not re-evaluate animations when another line crosses
+  /// a blur bucket.
+  final double? targetBlur;
+
   const LyricLine({
     super.key,
     required this.sections,
@@ -44,7 +49,32 @@ class LyricLine extends StatefulWidget {
     required this.isStatic,
     this.seekCapability,
     this.sectionFontSize,
+    this.targetBlur,
   });
+
+  /// Computes the quantized target blur for a lyric line.
+  static double calculateTargetBlur({
+    required bool isActive,
+    required bool isPassed,
+    required int startTime,
+    required int endTime,
+    required int currentTimeMilliseconds,
+  }) {
+    if (isActive) return 0.0;
+
+    final timeDiff = isPassed
+        ? currentTimeMilliseconds - endTime
+        : startTime - currentTimeMilliseconds;
+
+    const maxTimeDiff = 5000.0;
+    if (timeDiff <= 0) return 0.0;
+    if (timeDiff >= maxTimeDiff) return 3.0;
+    final blur = (timeDiff / maxTimeDiff) * 3.0;
+
+    // Quantized so a slowly growing blur does not restart the animation on
+    // every position update.
+    return (blur * 4).round() / 4;
+  }
 
   @override
   State<LyricLine> createState() => _LyricLineState();
@@ -182,7 +212,11 @@ class _LyricLineState extends State<LyricLine> with TickerProviderStateMixin {
   @override
   void didUpdateWidget(LyricLine oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.currentTimeMilliseconds != widget.currentTimeMilliseconds ||
+    final blurInputChanged =
+        widget.targetBlur != null || oldWidget.targetBlur != null
+        ? oldWidget.targetBlur != widget.targetBlur
+        : oldWidget.currentTimeMilliseconds != widget.currentTimeMilliseconds;
+    if (blurInputChanged ||
         oldWidget.isActive != widget.isActive ||
         oldWidget.isPassed != widget.isPassed) {
       _updateAnimations();
@@ -245,23 +279,15 @@ class _LyricLineState extends State<LyricLine> with TickerProviderStateMixin {
       widget.sections.isEmpty ? _startTime : widget.sections.last.endTime;
 
   double _calculateTargetBlur() {
-    if (widget.isActive) return 0.0;
-
-    final startTime = _startTime;
-    final endTime = _endTime;
-
-    final timeDiff = widget.isPassed
-        ? widget.currentTimeMilliseconds - endTime
-        : startTime - widget.currentTimeMilliseconds;
-
-    const maxTimeDiff = 5000.0;
-    if (timeDiff <= 0) return 0.0;
-    if (timeDiff >= maxTimeDiff) return 3.0;
-    final blur = (timeDiff / maxTimeDiff) * 3.0;
-
-    // Quantized so a slowly growing blur does not restart the animation on
-    // every position update.
-    return (blur * 4).round() / 4;
+    final precomputed = widget.targetBlur;
+    if (precomputed != null) return precomputed;
+    return LyricLine.calculateTargetBlur(
+      isActive: widget.isActive,
+      isPassed: widget.isPassed,
+      startTime: _startTime,
+      endTime: _endTime,
+      currentTimeMilliseconds: widget.currentTimeMilliseconds,
+    );
   }
 
   void _openLyricContextMenu(Offset localPosition) async {
@@ -320,9 +346,7 @@ class _LyricLineState extends State<LyricLine> with TickerProviderStateMixin {
           (capabilities) => capabilities.seekRequest,
         );
     final double? sectionFontSize;
-    if (widget.isStatic) {
-      sectionFontSize = null;
-    } else if (widget.sectionFontSize != null) {
+    if (widget.sectionFontSize != null) {
       sectionFontSize = widget.sectionFontSize;
     } else {
       final responsive = Provider.of<ResponsiveProvider?>(context);
@@ -350,6 +374,7 @@ class _LyricLineState extends State<LyricLine> with TickerProviderStateMixin {
                     key: ValueKey(section.$1),
                     section: section.$2,
                     isPassed: widget.isPassed,
+                    fontSize: sectionFontSize,
                   );
                 }).toList(),
               )

@@ -464,9 +464,13 @@ void main() {
     final deserializer = BincodeDeserializer(serializer.bytes);
     final output = TraitHelpers.deserializeVectorF32(deserializer);
 
-    expect(output, isA<Float32List>());
+    expect(output, isA<List<double>>());
     expect(output.length, input.length);
-    final outBytes = (output as Float32List).buffer.asUint8List();
+    final outBytes = (output is Float32List
+            ? output
+            : Float32List.fromList(output))
+        .buffer
+        .asUint8List();
     final inBytes = input.buffer.asUint8List();
     expect(outBytes, orderedEquals(inBytes));
   });

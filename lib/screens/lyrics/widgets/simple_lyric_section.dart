@@ -10,17 +10,22 @@ class SimpleLyricSection extends StatelessWidget {
   final LyricContentLineSection section;
   final bool isPassed;
 
+  /// Optional precomputed font size hoisted from the parent [LyricLine] to
+  /// avoid querying [ResponsiveProvider] for every word/section.
+  final double? fontSize;
+
   const SimpleLyricSection({
     super.key,
     required this.section,
     required this.isPassed,
+    this.fontSize,
   });
 
   @override
   Widget build(BuildContext context) {
     return _LyricText(
       content: section.content,
-      isPassed: isPassed,
+      fontSize: fontSize,
       alpha: isPassed ? 255 : 160,
     );
   }
@@ -28,24 +33,30 @@ class SimpleLyricSection extends StatelessWidget {
 
 class _LyricText extends StatelessWidget {
   final String content;
-  final bool isPassed;
+  final double? fontSize;
   final int alpha;
 
   const _LyricText({
     required this.content,
-    required this.isPassed,
+    required this.fontSize,
     required this.alpha,
   });
 
   @override
   Widget build(BuildContext context) {
-    final r = Provider.of<ResponsiveProvider>(context);
-    final isMini = r.smallerOrEqualTo(DeviceType.zune, false);
+    final resolvedFontSize =
+        fontSize ??
+        (Provider.of<ResponsiveProvider>(context).smallerOrEqualTo(
+              DeviceType.zune,
+              false,
+            )
+            ? 24.0
+            : 32.0);
 
     return Text(
       content,
       style: TextStyle(
-        fontSize: isMini ? 24 : 32,
+        fontSize: resolvedFontSize,
         fontWeight: fontWeight,
         color: Colors.white.withAlpha(alpha),
       ),

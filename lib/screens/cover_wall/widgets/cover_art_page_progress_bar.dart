@@ -45,23 +45,24 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
                   return (duration: s.duration, canSeek: s.canSeek);
                 },
                 builder: (selectorContext, meta, _) {
-                  return ValueListenableBuilder<
+                  final slider = ValueListenableBuilder<
                     ({double progressSeconds, double progressPercentage})
                   >(
                     valueListenable: provider.progressNotifier,
-                    builder: (valueContext, progress, _) {
-                      return withLabMarkers(
-                        valueContext,
-                        duration: meta.duration,
-                        slider: Slider(
-                          value: progress.progressPercentage * 100,
-                          onChanged: meta.canSeek
-                              ? (v) => seek(v, provider.playbackStatus)
-                              : null,
-                          style: const SliderThemeData(useThumbBall: false),
-                        ),
+                    builder: (_, progress, _) {
+                      return Slider(
+                        value: progress.progressPercentage * 100,
+                        onChanged: meta.canSeek
+                            ? (v) => seek(v, provider.playbackStatus)
+                            : null,
+                        style: const SliderThemeData(useThumbBall: false),
                       );
                     },
+                  );
+                  return withLabMarkers(
+                    selectorContext,
+                    duration: meta.duration,
+                    slider: slider,
                   );
                 },
               ),

@@ -240,17 +240,32 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
           final eT = line.endTime;
           final sT = line.startTime;
           final cT = widget.currentTimeMilliseconds;
+          final isActive = _activeLinesSet.contains(actualIndex);
+          final isPassed = eT <= cT;
+          final sectionStart =
+              line.sections.isEmpty ? 0 : line.sections.first.startTime;
+          final sectionEnd =
+              line.sections.isEmpty ? sectionStart : line.sections.last.endTime;
+          final targetBlur = LyricLine.calculateTargetBlur(
+            isActive: isActive,
+            isPassed: isPassed,
+            startTime: sectionStart,
+            endTime: sectionEnd,
+            currentTimeMilliseconds: cT,
+          );
 
           return ViewportGradientMaskItem(
             child: LyricLine(
+              key: ValueKey(actualIndex),
               sections: line.sections,
               currentTimeMilliseconds: cT,
               interpolatedTime: widget.interpolatedTime,
-              isActive: _activeLinesSet.contains(actualIndex),
-              isPassed: eT <= cT,
+              isActive: isActive,
+              isPassed: isPassed,
               isStatic: eT + 500 < cT || sT - 500 > cT,
               seekCapability: seekCapability,
               sectionFontSize: sectionFontSize,
+              targetBlur: targetBlur,
             ),
           );
         },
