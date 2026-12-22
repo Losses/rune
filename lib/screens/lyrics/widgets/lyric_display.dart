@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart' as foundation;
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:rune_gl_texture/rune_gl_texture.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import '../../../bindings/bindings.dart';
@@ -12,6 +15,7 @@ import '../../../widgets/capability_gate.dart';
 
 import 'lyric_line.dart';
 import 'gradient_mask.dart';
+import 'native_lyrics_surface.dart';
 
 class LyricsDisplay extends StatefulWidget {
   final List<LyricContentLine> lyrics;
@@ -19,12 +23,23 @@ class LyricsDisplay extends StatefulWidget {
   final List<int> activeLines;
   final foundation.ValueListenable<double> interpolatedTime;
 
+  /// Optional override to enable or disable the native OpenGL lyrics surface
+  /// in tests. When `null`, defaults to [isNativeLyricsSupportedByPlatform].
+  @foundation.visibleForTesting
+  final bool? enableNativeGl;
+
+  /// Optional factory override for creating [RuneGlTextureController] in tests.
+  @foundation.visibleForTesting
+  final RuneGlTextureController Function()? glControllerFactory;
+
   const LyricsDisplay({
     super.key,
     required this.lyrics,
     required this.currentTimeMilliseconds,
     required this.activeLines,
     required this.interpolatedTime,
+    this.enableNativeGl,
+    this.glControllerFactory,
   });
 
   @override
@@ -58,6 +73,14 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
   // current offset.
   double? _measuredScrollOffset;
 
+  RuneGlTextureController? _nativeController;
+  int? _nativeTextureId;
+  bool _nativeInitializing = false;
+  bool _nativeInitFailed = false;
+
+  bool get _nativeGlEnabled =>
+      widget.enableNativeGl ?? isNativeLyricsSupportedByPlatform;
+
   @override
   void initState() {
     super.initState();
@@ -69,7 +92,76 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
   @override
   void dispose() {
     _itemPositionsListener.itemPositions.removeListener(_offsetListener);
+    final controller = _nativeController;
+    _nativeController = null;
+    _nativeTextureId = null;
+    if (controller != null) {
+      unawaited(controller.dispose().catchError((Object _) {}));
+    }
     super.dispose();
+  }
+
+  void _maybeInitNativeGl(double width, double height, double dpr) {
+    if (!_nativeGlEnabled ||
+        _nativeInitFailed ||
+        _nativeInitializing ||
+        _nativeTextureId != null) {
+      return;
+    }
+    final physW = clampRuneGlDimension((width * dpr).round());
+    final physH = clampRuneGlDimension((height * dpr).round());
+    if (physW < 2 || physH < 2) return;
+
+    _nativeInitializing = true;
+    final controller =
+        (widget.glControllerFactory ?? RuneGlTextureController.new)();
+    _nativeController = controller;
+    unawaited(_initNativeController(controller, physW, physH));
+  }
+
+  Future<void> _initNativeController(
+    RuneGlTextureController controller,
+    int physW,
+    int physH,
+  ) async {
+    try {
+      final id = await controller.create(
+        width: physW,
+        height: physH,
+        shaderDir: '',
+        assetDir: '',
+        sceneId: 'lyrics',
+      );
+      await controller.setScene('lyrics');
+      if (!mounted || controller.isDisposed || !identical(_nativeController, controller)) {
+        await controller.dispose().catchError((Object _) {});
+        return;
+      }
+      setState(() {
+        _nativeTextureId = id;
+        _nativeInitializing = false;
+        _snapPending = true;
+      });
+    } on MissingPluginException {
+      _handleNativeInitFailure(controller);
+    } on PlatformException {
+      _handleNativeInitFailure(controller);
+    } catch (_) {
+      _handleNativeInitFailure(controller);
+    }
+  }
+
+  void _handleNativeInitFailure(RuneGlTextureController controller) {
+    if (identical(_nativeController, controller)) {
+      _nativeController = null;
+    }
+    unawaited(controller.dispose().catchError((Object _) {}));
+    if (!mounted) return;
+    setState(() {
+      _nativeTextureId = null;
+      _nativeInitializing = false;
+      _nativeInitFailed = true;
+    });
   }
 
   @override
@@ -320,6 +412,59 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
           _measuredScrollOffset = null;
           _lastConstraints = null;
           return const SizedBox.shrink();
+        }
+
+        final dpr = MediaQuery.devicePixelRatioOf(context);
+        final nativeController = _nativeController;
+        final nativeTextureId = _nativeTextureId;
+        if (_nativeGlEnabled &&
+            !_nativeInitFailed &&
+            nativeTextureId == null &&
+            !_nativeInitializing) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _maybeInitNativeGl(
+              constraints.maxWidth,
+              constraints.maxHeight,
+              dpr,
+            );
+          });
+        }
+
+        if (_nativeGlEnabled &&
+            !_nativeInitFailed &&
+            nativeTextureId != null &&
+            nativeController != null) {
+          if (_lastConstraints != constraints) {
+            _lastConstraints = constraints;
+            _snapPending = true;
+          }
+          final paddingSize =
+              (isMini ? constraints.maxWidth : constraints.maxHeight) / 2;
+          return SizedBox(
+            key: _viewportKey,
+            width: constraints.maxWidth,
+            height: constraints.maxHeight,
+            child: NativeLyricsSurface(
+              controller: nativeController,
+              textureId: nativeTextureId,
+              lyrics: widget.lyrics,
+              currentTimeMilliseconds: widget.currentTimeMilliseconds,
+              activeLinesSet: _activeLinesSet,
+              interpolatedTime: widget.interpolatedTime,
+              sectionFontSize: sectionFontSize,
+              seekCapability: seekCapability,
+              itemScrollController: _itemScrollController,
+              scrollOffsetController: _scrollOffsetController,
+              itemPositionsListener: _itemPositionsListener,
+              plain: _plain,
+              paddingSize: paddingSize,
+              initialScrollIndex: _targetLines.isEmpty ? 0 : _centreIndex(),
+              initialAlignment: _targetLines.isEmpty ? 0 : 0.5,
+              viewportWidth: constraints.maxWidth,
+              viewportHeight: constraints.maxHeight,
+            ),
+          );
         }
 
         return ViewportGradientMaskScope(
