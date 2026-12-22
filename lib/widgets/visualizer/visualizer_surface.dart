@@ -326,6 +326,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         _clearToCoverWall();
         return;
       }
+      _startStatusPolling();
       _latestFrame = signal.message;
       _latestSurfaceBytes = signal.binary.isNotEmpty ? signal.binary : null;
       final spec = SceneRegistry.byName(signal.message.sceneName);
@@ -402,15 +403,27 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     );
     _visible = windowVisible;
     _visibility.registerSurface(windowVisible: windowVisible);
-    if (widget.debugSendSignal == null) {
-      _statusTimer = Timer.periodic(
-        const Duration(milliseconds: 250),
-        (_) => _pollStatus(),
-      );
-    }
+    _startStatusPolling();
+  }
+
+  bool get _canPollStatus =>
+      !_disposed && widget.debugSendSignal == null && _visible != false;
+
+  void _startStatusPolling() {
+    if (!_canPollStatus || _statusTimer != null) return;
+    _statusTimer = Timer.periodic(
+      const Duration(milliseconds: 250),
+      (_) => _pollStatus(),
+    );
+  }
+
+  void _stopStatusPolling() {
+    _statusTimer?.cancel();
+    _statusTimer = null;
   }
 
   void _clearToCoverWall() {
+    _stopStatusPolling();
     final wasUsingNativeGl = _isUsingNativeGl;
     _latestFrame = null;
     _latestSurfaceBytes = null;
@@ -565,16 +578,23 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _visible = visible;
     _visibility.setMainWindowVisibility(visible);
     if (!visible) {
+      _stopStatusPolling();
       _sleep.cancel();
       if (_ticker.isActive) {
         _ticker.stop();
       }
-    } else if (_started &&
-        !_disposed &&
-        !_isUsingNativeGl &&
-        _preparedSceneId != null &&
-        !_ticker.isActive) {
-      unawaited(_ticker.start());
+    } else {
+      if (_controller.scenePath.value != kCoverWallScenePath &&
+          _latestFrame?.isCoverWall != true) {
+        _startStatusPolling();
+      }
+      if (_started &&
+          !_disposed &&
+          !_isUsingNativeGl &&
+          _preparedSceneId != null &&
+          !_ticker.isActive) {
+        unawaited(_ticker.start());
+      }
     }
     if (mounted) {
       setState(() {});
@@ -590,7 +610,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _sleep.cancel();
     _ticker.stop();
     _ticker.dispose();
-    _statusTimer?.cancel();
+    _stopStatusPolling();
     _frameSub?.cancel();
     _controller.detach();
     _hasFrame.dispose();

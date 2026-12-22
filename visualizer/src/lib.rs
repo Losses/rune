@@ -1534,6 +1534,21 @@ fn run(
         }
 
         let chart = charts.tick(&lock(&shared.playback), Instant::now());
+        if hidden {
+            let since = Instant::now();
+            match commands.recv() {
+                Ok(Command::Stop) | Err(_) => return Ok(()),
+                Ok(command) => {
+                    apply(shared, library, &mut engine, &mut hidden, command);
+                    still_drawn = false;
+                }
+            }
+            frozen += since.elapsed();
+            deadline = Instant::now();
+            window_start = deadline;
+            window_frames = 0;
+            continue;
+        }
         let paused =
             !shared.playing.load(Ordering::Relaxed) || !shared.visible.load(Ordering::Relaxed);
         let viewport = (
@@ -1567,24 +1582,11 @@ fn run(
         }
         still_drawn = paused;
         drawn_position = Some(lock(&shared.playback).position);
-        if !pcm.is_empty() && !hidden {
+        if !pcm.is_empty() {
             engine.push_pcm(&pcm, channels);
         }
 
         let time = (started.elapsed() - frozen).as_secs_f64();
-        if hidden {
-            let since = Instant::now();
-            match commands.recv_timeout(PAUSED_POLL) {
-                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                Ok(command) => apply(shared, library, &mut engine, &mut hidden, command),
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            frozen += since.elapsed();
-            deadline = Instant::now();
-            window_start = deadline;
-            window_frames = 0;
-            continue;
-        }
 
         let chart = bind::forced_chart(engine.lab().level, chart);
         let rhythm = chart::trusted_rhythm(tracker.rhythm(), chart.as_ref());
