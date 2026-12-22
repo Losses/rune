@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -113,7 +113,7 @@ jobs:
 
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Fetch semantic-tone weights
         shell: pwsh
@@ -141,7 +141,7 @@ jobs:
       # 2. Nix Store Cache (C:\nix\store)
       - name: Restore Nix Store Cache
         id: nix-store-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: C:\nix\store
           key: nova-nix-store-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('nix/platforms/windows/**', 'windows.nix') }}
@@ -166,7 +166,7 @@ jobs:
 
       # 3. Flutter Pub Dependencies Cache
       - name: Cache Flutter Pub dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~\AppData\Local\Pub\Cache
@@ -386,7 +386,7 @@ jobs:
         # restored by that ref alone, while tags and pull requests all
         # restore master's.
         if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: C:\nix\store
           key: ${{ steps.nix-store-cache.outputs.cache-primary-key }}
@@ -399,7 +399,7 @@ jobs:
         run: |
           .\scripts\windows_build.ps1 -Arch ${{ matrix.arch }} -BuildInstaller
 
-      - uses: benjlevesque/short-sha@v3.0
+      - uses: benjlevesque/short-sha@v5.0
         id: short-sha
         with:
           length: 7
@@ -418,7 +418,7 @@ jobs:
           SHORT_SHA: ${{ steps.short-sha.outputs.sha }}
 
       - name: Upload Portable Application Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.artifact.outputs.prefix }}-${{ matrix.arch }}
           path: build/windows/${{ matrix.arch }}/runner/Release/
@@ -434,7 +434,7 @@ jobs:
           ./scripts/test_windows_msix.ps1 -Arch ${{ matrix.arch }}
 
       - name: Upload MSIX artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.artifact.outputs.prefix }}-${{ matrix.arch }}-msix
           path: build/windows/${{ matrix.arch }}/runner/Release/rune.msix
@@ -442,14 +442,14 @@ jobs:
 
       # Retain the direct-install Inno package alongside the reference MSIX output.
       - name: Upload Inno Setup Installer Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.artifact.outputs.prefix }}-${{ matrix.arch }}-installer
           path: Output/Rune-${{ matrix.arch }}-Setup.exe
           if-no-files-found: error
 
       - name: Upload Windows debug symbols
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.artifact.outputs.prefix }}-${{ matrix.arch }}-symbols
           path: |
@@ -506,7 +506,7 @@ jobs:
             flutter_arch: arm64
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Fetch semantic-tone weights
         run: git lfs pull --include "semantic-tone/weights/*"
@@ -545,7 +545,7 @@ jobs:
       - name: Build linux
         run: flutter build linux --release --verbose
 
-      - uses: benjlevesque/short-sha@v3.0
+      - uses: benjlevesque/short-sha@v5.0
         id: short-sha
         with:
           length: 7
@@ -568,7 +568,7 @@ jobs:
           cp assets/source/linux/* build/linux/${{ matrix.flutter_arch }}/release/bundle/assets
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: build/linux/${{ matrix.flutter_arch }}/release/bundle/
           name: ${{ steps.artifact.outputs.prefix }}-linux-${{ matrix.arch }}
@@ -628,13 +628,13 @@ jobs:
           swap-storage: true
 
       - name: Checkout branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Fetch MusicKit and semantic-tone weights
         run: git lfs pull --include "android/apple_music/libs/*.aar,semantic-tone/weights/*"
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -689,7 +689,7 @@ jobs:
 
       - name: Restore Gradle cache
         id: gradle-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.gradle/caches
@@ -754,7 +754,7 @@ jobs:
         # commit the same shared cache key.
         if: steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master' && matrix.abi == 'arm64-v8a'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.gradle/caches
@@ -764,7 +764,7 @@ jobs:
       - name: Verify permissions in release APK
         run: bash android/tests/release-permissions.sh "build/app/outputs/flutter-apk/app-${{ matrix.abi }}-release.apk"
 
-      - uses: benjlevesque/short-sha@v3.0
+      - uses: benjlevesque/short-sha@v5.0
         id: short-sha
         with:
           length: 7
@@ -784,7 +784,7 @@ jobs:
           SHORT_SHA: ${{ steps.short-sha.outputs.sha }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: dist/*.apk
           name: ${{ steps.artifact.outputs.prefix }}-android-${{ matrix.abi }}
@@ -824,7 +824,7 @@ jobs:
           fi
 
       - name: Upload Android debug symbols
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.artifact.outputs.prefix }}-android-${{ matrix.abi }}-symbols
           path: dist-symbols/*.tar.gz
@@ -906,7 +906,7 @@ jobs:
           git config --global --add safe.directory '*'
 
       - name: Checkout branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Fetch semantic-tone weights
         run: git lfs pull --include "semantic-tone/weights/*"
@@ -952,7 +952,7 @@ jobs:
           test -f "$bundle/soc/rockchip,rk3566.conf"
           test -f "$bundle/rune-kiosk.conf"
 
-      - uses: benjlevesque/short-sha@v3.0
+      - uses: benjlevesque/short-sha@v5.0
         id: short-sha
         with:
           length: 7
@@ -969,7 +969,7 @@ jobs:
           SHORT_SHA: ${{ steps.short-sha.outputs.sha }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: build/embedded/Rune-*-embedded-${{ matrix.arch }}.tar.gz
           name: ${{ steps.artifact.outputs.prefix }}-embedded-${{ matrix.release_suffix }}
@@ -1012,7 +1012,7 @@ jobs:
             release_suffix: arm64
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install dependencies
         run: |
@@ -1068,7 +1068,7 @@ jobs:
             --base-packages "$RUNNER_TEMP/steamrt4-base-packages.txt" \
             --expected-arch "${{ matrix.arch }}"
 
-      - uses: benjlevesque/short-sha@v3.0
+      - uses: benjlevesque/short-sha@v5.0
         id: short-sha
         with:
           length: 7
@@ -1085,7 +1085,7 @@ jobs:
           SHORT_SHA: ${{ steps.short-sha.outputs.sha }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: build/linux/${{ matrix.flutter_arch }}/release/bundle/
           name: ${{ steps.artifact.outputs.prefix }}-steam-rt4-${{ matrix.release_suffix }}
@@ -1123,7 +1123,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
 
@@ -1145,7 +1145,7 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - uses: benjlevesque/short-sha@v3.0
+      - uses: benjlevesque/short-sha@v5.0
         id: short-sha
         with:
           length: 7
@@ -1217,19 +1217,19 @@ jobs:
           mv temp_macos/*.zip "temp_macos/${{ steps.artifact.outputs.prefix }}-macOS.zip"
 
       - name: Upload artifact macOS DMG
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: temp_macos/${{ steps.artifact.outputs.prefix }}-macOS.dmg
           name: ${{ steps.artifact.outputs.prefix }}-macOS.dmg
 
       - name: Upload artifact macOS ZIP
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: temp_macos/${{ steps.artifact.outputs.prefix }}-macOS.zip
           name: ${{ steps.artifact.outputs.prefix }}-macOS.zip
 
       - name: Upload macOS debug symbols
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.artifact.outputs.prefix }}-macOS-symbols
           path: build/macos/Build/Products/Release/**/*.dSYM
@@ -1284,7 +1284,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'mac-app-store'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
 
@@ -1306,7 +1306,7 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - uses: benjlevesque/short-sha@v3.0
+      - uses: benjlevesque/short-sha@v5.0
         id: short-sha
         with:
           length: 7
@@ -1397,7 +1397,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios-app-store'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
 
@@ -1497,7 +1497,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
 
@@ -1519,7 +1519,7 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - uses: benjlevesque/short-sha@v3.0
+      - uses: benjlevesque/short-sha@v5.0
         id: short-sha
         with:
           length: 7
@@ -1541,7 +1541,7 @@ jobs:
           just ios-ci-unsigned "build/ios/ipa/${{ steps.ipa.outputs.name }}"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: build/ios/ipa/${{ steps.ipa.outputs.name }}
           name: ${{ steps.ipa.outputs.name }}
@@ -1566,7 +1566,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check Apple signing secrets
         env:
@@ -1619,9 +1619,9 @@ jobs:
       )
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - uses: benjlevesque/short-sha@v3.0
+      - uses: benjlevesque/short-sha@v5.0
         id: short-sha
         with:
           length: 7
@@ -1695,35 +1695,35 @@ jobs:
 
       - name: Download Windows x64 artifact
         if: steps.meta.outputs.mode == 'artifacts'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ steps.meta.outputs.prefix }}-windows-x64
           path: raw-artifacts/windows-x64
 
       - name: Download Windows arm64 artifact
         if: steps.meta.outputs.mode == 'artifacts'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ steps.meta.outputs.prefix }}-windows-arm64
           path: raw-artifacts/windows-arm64
 
       - name: Download SteamRT4 Linux x64 artifact
         if: steps.meta.outputs.mode == 'artifacts'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ steps.meta.outputs.prefix }}-steam-rt4-amd64
           path: raw-artifacts/linux-x64
 
       - name: Download SteamRT4 Linux arm64 artifact
         if: steps.meta.outputs.mode == 'artifacts'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ steps.meta.outputs.prefix }}-steam-rt4-arm64
           path: raw-artifacts/linux-arm64
 
       - name: Download macOS artifact
         if: steps.meta.outputs.mode == 'artifacts'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ steps.meta.outputs.prefix }}-macOS.zip
           path: raw-artifacts/macos
