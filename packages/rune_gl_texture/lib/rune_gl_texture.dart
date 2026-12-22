@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi' as ffi;
 import 'dart:io' show Directory, File, Platform;
 import 'dart:typed_data';
 
@@ -54,11 +55,80 @@ class RuneGlWarmupProgress {
   }
 }
 
+typedef _AllocFrameBufNative = ffi.Int64 Function(ffi.Size size);
+typedef _AllocFrameBufDart = int Function(int size);
+typedef _FreeFrameBufNative = ffi.Void Function(ffi.Int64 ptr);
+typedef _FreeFrameBufDart = void Function(int ptr);
+typedef _SetLyricsFrameNative =
+    ffi.Int32 Function(
+      ffi.Int64 handle,
+      ffi.Pointer<ffi.Uint8> ptr,
+      ffi.Size len,
+    );
+typedef _SetLyricsFrameDart =
+    int Function(int handle, ffi.Pointer<ffi.Uint8> ptr, int len);
+
+/// Direct C-ABI bypass for pushing binary lyrics frames on Android without
+/// crossing `MethodChannel`, `StandardMethodCodec`, Android Main Thread, or JNI.
+class RuneGlAndroidLyricsFfi {
+  RuneGlAndroidLyricsFfi._(this._alloc, this._free, this._setFrame);
+
+  final _AllocFrameBufDart _alloc;
+  final _FreeFrameBufDart _free;
+  final _SetLyricsFrameDart _setFrame;
+
+  static RuneGlAndroidLyricsFfi? _cached;
+  static bool _attempted = false;
+
+  /// Loads `librune_gl_texture_android.so` once on Android and resolves the
+  /// lyrics frame C-ABI entry points. Returns `null` if unavailable.
+  static RuneGlAndroidLyricsFfi? tryOpen() {
+    if (!Platform.isAndroid) return null;
+    if (_attempted) return _cached;
+    _attempted = true;
+    try {
+      final lib = ffi.DynamicLibrary.open('librune_gl_texture_android.so');
+      final alloc = lib
+          .lookupFunction<_AllocFrameBufNative, _AllocFrameBufDart>(
+            'rune_gl_android_alloc_frame_buf',
+          );
+      final free = lib.lookupFunction<_FreeFrameBufNative, _FreeFrameBufDart>(
+        'rune_gl_android_free_frame_buf',
+      );
+      final setFrame = lib
+          .lookupFunction<_SetLyricsFrameNative, _SetLyricsFrameDart>(
+            'rune_gl_android_lyrics_set_frame',
+          );
+      _cached = RuneGlAndroidLyricsFfi._(alloc, free, setFrame);
+    } catch (_) {
+      _cached = null;
+    }
+    return _cached;
+  }
+
+  /// Allocate a native byte buffer of [size] bytes. Returns `0` on failure.
+  int allocBuffer(int size) => size <= 0 ? 0 : _alloc(size);
+
+  /// Free a buffer previously returned by [allocBuffer].
+  void freeBuffer(int address) {
+    if (address != 0) _free(address);
+  }
+
+  /// Synchronously push [len] bytes at [ptr] to the native renderer [handle].
+  /// Returns `true` when the native layer accepted the frame.
+  bool setFrame(int handle, ffi.Pointer<ffi.Uint8> ptr, int len) {
+    if (handle == 0 || len <= 0) return false;
+    return _setFrame(handle, ptr, len) == 0;
+  }
+}
+
 /// Controller managing a native OpenGL texture registered via `FlTextureGL`.
 class RuneGlTextureController {
   static const MethodChannel _channel = MethodChannel('rune_gl_texture');
 
   int? _textureId;
+  int? _nativeHandle;
+  bool _nativeHandleQueried = false;
   bool _disposed = false;
 
   /// The Flutter texture identifier returned by `create`, or `null` if not
@@ -281,10 +351,34 @@ class RuneGlTextureController {
     }
   }
 
+  /// Query the opaque native renderer handle address once for direct `dart:ffi`
+  /// calls on Android. Returns `null` on unsupported platforms or errors.
+  Future<int?> getNativeHandle() async {
+    if (_nativeHandleQueried) return _nativeHandle;
+    final id = _textureId;
+    if (_disposed || id == null) return null;
+    _nativeHandleQueried = true;
+    try {
+      final handle = await _channel.invokeMethod<int>(
+        'getNativeHandle',
+        <String, Object>{
+          'textureId': id,
+        },
+      );
+      _nativeHandle = (handle != null && handle != 0) ? handle : null;
+      return _nativeHandle;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   /// Unregister and destroy the native GL texture and its renderer handle.
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _nativeHandle = null;
     final id = _textureId;
     _textureId = null;
     if (id != null) {

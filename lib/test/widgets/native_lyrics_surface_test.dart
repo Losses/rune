@@ -161,6 +161,7 @@ void main() {
     expect(kLyricGlHeaderBytes, 20);
     expect(kLyricGlLineBytes, 52);
     expect(kLyricGlWordBytes, 20);
+    expect(kLyricGlMaxCachedLines, 24);
 
     final data = ByteData.sublistView(bytes);
     // Header

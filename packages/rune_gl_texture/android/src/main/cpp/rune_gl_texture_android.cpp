@@ -9,10 +9,13 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -339,26 +342,43 @@ class RuneGlTextureAndroid {
       LyricsCmd cmd;
       cmd.kind = LyricsCmd::Kind::kClear;
       pending_lyrics_cmds_.push_back(std::move(cmd));
+      has_pending_lyrics_frame_ = false;
+      pending_lyrics_frame_bytes_.clear();
+      last_lyrics_frame_bytes_.clear();
       frame_requested_ = true;
     }
     cv_.notify_one();
     return true;
   }
 
-  bool LyricsSetFrame(std::vector<uint8_t> frame) {
+  bool LyricsSetFrameBytes(const uint8_t* data, size_t len) {
+    if (data == nullptr || len == 0) {
+      return false;
+    }
+    bool should_notify = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stopping_ || stopped_ || hub_.lyrics_set_frame == nullptr) {
         return false;
       }
-      LyricsCmd cmd;
-      cmd.kind = LyricsCmd::Kind::kSetFrame;
-      cmd.bytes = std::move(frame);
-      pending_lyrics_cmds_.push_back(std::move(cmd));
+      if (last_lyrics_frame_bytes_.size() == len &&
+          std::memcmp(last_lyrics_frame_bytes_.data(), data, len) == 0) {
+        return true;
+      }
+      pending_lyrics_frame_bytes_.assign(data, data + len);
+      last_lyrics_frame_bytes_.assign(data, data + len);
+      has_pending_lyrics_frame_ = true;
       frame_requested_ = true;
+      should_notify = true;
     }
-    cv_.notify_one();
+    if (should_notify) {
+      cv_.notify_one();
+    }
     return true;
+  }
+
+  bool LyricsSetFrame(std::vector<uint8_t> frame) {
+    return LyricsSetFrameBytes(frame.data(), frame.size());
   }
 
   void Dispose() {
@@ -697,6 +717,8 @@ class RuneGlTextureAndroid {
       uint32_t target_w = 2;
       uint32_t target_h = 2;
       std::deque<LyricsCmd> lyrics_cmds;
+      bool apply_lyrics_frame = false;
+      std::vector<uint8_t> lyrics_frame_bytes;
 
       {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -704,7 +726,7 @@ class RuneGlTextureAndroid {
           return stopping_ || pending_surface_op_ != SurfaceOp::kNone ||
                  has_pending_scene_ || warmup_begin_pending_ ||
                  warmup_active_ || !pending_lyrics_cmds_.empty() ||
-                 frame_requested_;
+                 has_pending_lyrics_frame_ || frame_requested_;
         });
 
         if (stopping_) {
@@ -713,6 +735,13 @@ class RuneGlTextureAndroid {
 
         if (!pending_lyrics_cmds_.empty()) {
           lyrics_cmds.swap(pending_lyrics_cmds_);
+        }
+
+        if (has_pending_lyrics_frame_) {
+          lyrics_frame_bytes.swap(pending_lyrics_frame_bytes_);
+          pending_lyrics_frame_bytes_.clear();
+          has_pending_lyrics_frame_ = false;
+          apply_lyrics_frame = true;
         }
 
         if (pending_surface_op_ != SurfaceOp::kNone) {
@@ -798,6 +827,12 @@ class RuneGlTextureAndroid {
               break;
           }
         }
+      }
+
+      if (apply_lyrics_frame && rust_renderer_ != nullptr &&
+          hub_.lyrics_set_frame != nullptr) {
+        hub_.lyrics_set_frame(rust_renderer_, lyrics_frame_bytes.data(),
+                              lyrics_frame_bytes.size());
       }
 
       if (run_warmup_step && rust_renderer_ != nullptr) {
@@ -934,7 +969,13 @@ class RuneGlTextureAndroid {
   bool warmup_has_progress_ = false;
   WarmupProgress warmup_progress_{};
   std::deque<LyricsCmd> pending_lyrics_cmds_;
+  bool has_pending_lyrics_frame_ = false;
+  std::vector<uint8_t> pending_lyrics_frame_bytes_;
+  std::vector<uint8_t> last_lyrics_frame_bytes_;
 };
+
+std::mutex g_handles_mutex;
+std::unordered_set<int64_t> g_live_handles;
 
 jlong NativeCreate(JNIEnv* env, jobject /*thiz*/, jobject surface, jint width,
                    jint height, jstring shader_dir, jstring asset_dir,
@@ -962,7 +1003,12 @@ jlong NativeCreate(JNIEnv* env, jobject /*thiz*/, jobject surface, jint width,
     delete instance;
     return 0;
   }
-  return reinterpret_cast<jlong>(instance);
+  const int64_t handle = reinterpret_cast<int64_t>(instance);
+  {
+    std::lock_guard<std::mutex> lock(g_handles_mutex);
+    g_live_handles.insert(handle);
+  }
+  return static_cast<jlong>(handle);
 }
 
 void NativeAttachSurface(JNIEnv* env, jobject /*thiz*/, jlong handle,
@@ -1122,6 +1168,10 @@ void NativeDispose(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
   if (handle == 0) {
     return;
   }
+  {
+    std::lock_guard<std::mutex> lock(g_handles_mutex);
+    g_live_handles.erase(static_cast<int64_t>(handle));
+  }
   auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
   delete instance;
 }
@@ -1180,4 +1230,33 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
 
   env->DeleteLocalRef(clazz);
   return JNI_VERSION_1_6;
+}
+
+extern "C" __attribute__((visibility("default"))) int64_t
+rune_gl_android_alloc_frame_buf(size_t size) {
+  if (size == 0) {
+    return 0;
+  }
+  return reinterpret_cast<int64_t>(std::malloc(size));
+}
+
+extern "C" __attribute__((visibility("default"))) void
+rune_gl_android_free_frame_buf(int64_t ptr) {
+  if (ptr != 0) {
+    std::free(reinterpret_cast<void*>(ptr));
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+rune_gl_android_lyrics_set_frame(int64_t handle, const uint8_t* ptr,
+                                 size_t len) {
+  if (handle == 0 || ptr == nullptr || len == 0) {
+    return -1;
+  }
+  std::lock_guard<std::mutex> lock(rune_gl::g_handles_mutex);
+  if (rune_gl::g_live_handles.find(handle) == rune_gl::g_live_handles.end()) {
+    return -2;
+  }
+  auto* instance = reinterpret_cast<rune_gl::RuneGlTextureAndroid*>(handle);
+  return instance->LyricsSetFrameBytes(ptr, len) ? 0 : -3;
 }

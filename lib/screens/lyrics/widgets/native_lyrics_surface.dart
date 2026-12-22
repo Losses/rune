@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi' as ffi;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -34,13 +35,13 @@ const int kLyricGlFrameVersion = 1;
 const int kLyricGlHeaderBytes = 20;
 const int kLyricGlLineBytes = 52;
 const int kLyricGlWordBytes = 20;
-const int kLyricGlMaxCachedLines = 64;
+const int kLyricGlMaxCachedLines = 24;
 const int kLyricGlMaxWordsPerLine = 32;
 const int kLyricGlFlagWholeLine = 1 << 0;
 const double kLyricGlDefaultFadeFraction = 0.30;
 
 /// Prefetch buffer (in lines above and below the visible range).
-const int _kPrefetchBufferLines = 6;
+const int _kPrefetchBufferLines = 3;
 
 /// Vertical & horizontal padding matching `LyricLine`'s container.
 const double _kLinePaddingVertical = 10.0;
@@ -157,14 +158,6 @@ Uint8List encodeLyricGlFrame({
 /// the current platform.
 bool get isNativeLyricsSupportedByPlatform =>
     defaultTargetPlatform == TargetPlatform.android && !kIsWeb;
-
-bool _bytesEqual(Uint8List? a, Uint8List b) {
-  if (a == null || a.length != b.length) return false;
-  for (var i = 0; i < b.length; i++) {
-    if (a[i] != b[i]) return false;
-  }
-  return true;
-}
 
 class _ScalarAnim {
   double current;
@@ -355,6 +348,13 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
   int? _hoveredLineIndex;
   int? _contextMenuLineIndex;
   Uint8List? _lastSentPacket;
+  int _lastSentLen = 0;
+  Uint8List _encodeBuffer = Uint8List(0);
+  RuneGlAndroidLyricsFfi? _ffi;
+  int? _ffiHandle;
+  int _ffiBufAddr = 0;
+  int _ffiBufCap = 0;
+  Uint8List? _ffiBufView;
   bool _dirty = true;
   bool _disposed = false;
   bool _frameInFlight = false;
@@ -365,7 +365,74 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     widget.itemPositionsListener.itemPositions.addListener(_onPositionsChanged);
     widget.interpolatedTime.addListener(_onInterpolatedTimeChanged);
     _updateLineAnimTargets(snap: true);
+    _initDirectFfi();
     _scheduleFrame();
+  }
+
+  void _initDirectFfi() {
+    final ffiBridge = RuneGlAndroidLyricsFfi.tryOpen();
+    if (ffiBridge == null) return;
+    _ffi = ffiBridge;
+    unawaited(
+      widget.controller.getNativeHandle().then((handle) {
+        if (_disposed || handle == null || handle == 0) return;
+        _ffiHandle = handle;
+      }),
+    );
+  }
+
+  void _releaseFfiBuffer() {
+    final ffiBridge = _ffi;
+    if (ffiBridge != null && _ffiBufAddr != 0) {
+      ffiBridge.freeBuffer(_ffiBufAddr);
+    }
+    _ffiBufAddr = 0;
+    _ffiBufCap = 0;
+    _ffiBufView = null;
+  }
+
+  Uint8List? _ensureFfiBuffer(int requiredBytes) {
+    final ffiBridge = _ffi;
+    if (ffiBridge == null) return null;
+    if (_ffiBufAddr != 0 && _ffiBufCap >= requiredBytes && _ffiBufView != null) {
+      return _ffiBufView;
+    }
+    _releaseFfiBuffer();
+    final nextCap = requiredBytes < 4096 ? 4096 : requiredBytes * 2;
+    final addr = ffiBridge.allocBuffer(nextCap);
+    if (addr == 0) return null;
+    _ffiBufAddr = addr;
+    _ffiBufCap = nextCap;
+    _ffiBufView = ffi.Pointer<ffi.Uint8>.fromAddress(addr).asTypedList(nextCap);
+    return _ffiBufView;
+  }
+
+  Uint8List _ensureEncodeBuffer(int requiredBytes) {
+    if (_encodeBuffer.length >= requiredBytes) {
+      return _encodeBuffer;
+    }
+    final nextCap = requiredBytes < 4096 ? 4096 : requiredBytes * 2;
+    _encodeBuffer = Uint8List(nextCap);
+    return _encodeBuffer;
+  }
+
+  bool _packetMatchesLast(Uint8List buf, int len) {
+    final last = _lastSentPacket;
+    if (last == null || _lastSentLen != len) return false;
+    for (var i = 0; i < len; i++) {
+      if (last[i] != buf[i]) return false;
+    }
+    return true;
+  }
+
+  void _storeLastPacket(Uint8List buf, int len) {
+    var last = _lastSentPacket;
+    if (last == null || last.length < len) {
+      last = Uint8List(len < 4096 ? 4096 : len * 2);
+      _lastSentPacket = last;
+    }
+    last.setRange(0, len, buf, 0);
+    _lastSentLen = len;
   }
 
   @override
@@ -449,6 +516,9 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     _rasterizingLines.clear();
     _measuredHeights.clear();
     _lineAnims.clear();
+    _lastSentPacket = null;
+    _lastSentLen = 0;
+    _releaseFfiBuffer();
     super.dispose();
   }
 
@@ -469,6 +539,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     _rasterizingLines.clear();
     _measuredHeights.clear();
     _lastSentPacket = null;
+    _lastSentLen = 0;
     _dirty = true;
     unawaited(widget.controller.clearLyricLines());
   }
@@ -796,8 +867,59 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     final positions = widget.itemPositionsListener.itemPositions.value;
 
     var anyAnimating = false;
-    final linesPayload = <LyricGlLinePayload>[];
-    final wordsPayload = <LyricGlWordPayload>[];
+    var lineCount = 0;
+    var wordCount = 0;
+
+    for (final pos in positions) {
+      final lineIndex = pos.index - 1;
+      if (lineIndex < 0 || lineIndex >= widget.lyrics.length) continue;
+
+      final uploaded = _uploadedLines[lineIndex];
+      if (uploaded == null) continue;
+
+      final anim = _lineAnims[lineIndex];
+      if (anim != null && anim.advance(nowMicros)) {
+        anyAnimating = true;
+      }
+
+      lineCount++;
+      final line = widget.lyrics[lineIndex];
+      if (line.sections.length > 1) {
+        final maxWords = line.sections.length < uploaded.wordBoxesPhys.length
+            ? line.sections.length
+            : uploaded.wordBoxesPhys.length;
+        wordCount += maxWords > kLyricGlMaxWordsPerLine
+            ? kLyricGlMaxWordsPerLine
+            : maxWords;
+      }
+    }
+
+    final totalBytes =
+        kLyricGlHeaderBytes +
+        lineCount * kLyricGlLineBytes +
+        wordCount * kLyricGlWordBytes;
+
+    final ffiBridge = _ffi;
+    final ffiHandle = _ffiHandle;
+    final useFfi =
+        ffiBridge != null &&
+        ffiHandle != null &&
+        !widget.controller.isDisposed;
+    final targetBuf = useFfi
+        ? (_ensureFfiBuffer(totalBytes) ?? _ensureEncodeBuffer(totalBytes))
+        : _ensureEncodeBuffer(totalBytes);
+    final usingFfiBuf = useFfi && identical(targetBuf, _ffiBufView);
+
+    final data = ByteData.sublistView(targetBuf, 0, totalBytes);
+    data.setUint32(0, kLyricGlFrameVersion, Endian.little);
+    data.setFloat32(4, dpr, Endian.little);
+    data.setFloat32(8, kLyricGlDefaultFadeFraction, Endian.little);
+    data.setUint32(12, lineCount, Endian.little);
+    data.setUint32(16, wordCount, Endian.little);
+
+    var lineOff = kLyricGlHeaderBytes;
+    var wordOff = kLyricGlHeaderBytes + lineCount * kLyricGlLineBytes;
+    var wordIndex = 0;
 
     for (final pos in positions) {
       final lineIndex = pos.index - 1;
@@ -808,10 +930,6 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
 
       final line = widget.lyrics[lineIndex];
       final anim = _lineAnims[lineIndex];
-      if (anim != null && anim.advance(nowMicros)) {
-        anyAnimating = true;
-      }
-
       final isActive = widget.activeLinesSet.contains(lineIndex);
       final isPassed = line.endTime <= cT;
       final wholeLine = line.sections.length <= 1;
@@ -834,7 +952,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       }
 
       final yPhys = pos.itemLeadingEdge * viewportHeight * dpr;
-      final wordOffset = wordsPayload.length;
+      final lineWordOffset = wordIndex;
       var lineWordCount = 0;
 
       if (!wholeLine) {
@@ -863,55 +981,61 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
               );
             }
           }
-          wordsPayload.add(
-            LyricGlWordPayload(
-              x: box.x,
-              y: box.y,
-              w: box.w,
-              h: box.h,
-              progress: progress,
-            ),
-          );
+          data.setFloat32(wordOff, box.x, Endian.little);
+          data.setFloat32(wordOff + 4, box.y, Endian.little);
+          data.setFloat32(wordOff + 8, box.w, Endian.little);
+          data.setFloat32(wordOff + 12, box.h, Endian.little);
+          data.setFloat32(wordOff + 16, progress, Endian.little);
+          wordOff += kLyricGlWordBytes;
+          wordIndex++;
           lineWordCount++;
         }
       }
 
-      linesPayload.add(
-        LyricGlLinePayload(
-          lineId: lineIndex,
-          x: 0.0,
-          y: yPhys,
-          width: uploaded.physW.toDouble(),
-          height: uploaded.physH.toDouble(),
-          blurSigma: blurSigma,
-          glowStrength: glowStrength,
-          opacity: opacity,
-          baseAlpha: baseAlpha,
-          highlightAlpha: highlightAlpha,
-          flags: wholeLine ? kLyricGlFlagWholeLine : 0,
-          wordOffset: wordOffset,
-          wordCount: lineWordCount,
-        ),
+      data.setUint32(lineOff, lineIndex, Endian.little);
+      data.setFloat32(lineOff + 4, 0.0, Endian.little);
+      data.setFloat32(lineOff + 8, yPhys, Endian.little);
+      data.setFloat32(lineOff + 12, uploaded.physW.toDouble(), Endian.little);
+      data.setFloat32(lineOff + 16, uploaded.physH.toDouble(), Endian.little);
+      data.setFloat32(lineOff + 20, blurSigma, Endian.little);
+      data.setFloat32(lineOff + 24, glowStrength, Endian.little);
+      data.setFloat32(lineOff + 28, opacity, Endian.little);
+      data.setFloat32(lineOff + 32, baseAlpha, Endian.little);
+      data.setFloat32(lineOff + 36, highlightAlpha, Endian.little);
+      data.setUint32(
+        lineOff + 40,
+        wholeLine ? kLyricGlFlagWholeLine : 0,
+        Endian.little,
       );
+      data.setUint32(lineOff + 44, lineWordOffset, Endian.little);
+      data.setUint32(lineOff + 48, lineWordCount, Endian.little);
+      lineOff += kLyricGlLineBytes;
     }
 
-    final packet = encodeLyricGlFrame(
-      dpr: dpr,
-      fadeFraction: kLyricGlDefaultFadeFraction,
-      lines: linesPayload,
-      words: wordsPayload,
-    );
-
-    if (!_bytesEqual(_lastSentPacket, packet) && !_frameInFlight) {
-      _lastSentPacket = packet;
-      _frameInFlight = true;
-      unawaited(
-        widget.controller
-            .setLyricFrame(packet)
-            .whenComplete(() {
-              _frameInFlight = false;
-            }),
-      );
+    if (!_packetMatchesLast(targetBuf, totalBytes)) {
+      if (usingFfiBuf) {
+        final ok = ffiBridge.setFrame(
+          ffiHandle,
+          ffi.Pointer<ffi.Uint8>.fromAddress(_ffiBufAddr),
+          totalBytes,
+        );
+        if (ok) {
+          _storeLastPacket(targetBuf, totalBytes);
+        }
+      } else if (!_frameInFlight) {
+        _storeLastPacket(targetBuf, totalBytes);
+        final packetCopy = Uint8List.fromList(
+          Uint8List.sublistView(targetBuf, 0, totalBytes),
+        );
+        _frameInFlight = true;
+        unawaited(
+          widget.controller
+              .setLyricFrame(packetCopy)
+              .whenComplete(() {
+                _frameInFlight = false;
+              }),
+        );
+      }
     }
 
     _dirty = false;

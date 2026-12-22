@@ -65,6 +65,7 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "lyricsRemoveLine" -> handleLyricsRemoveLine(call, result)
             "lyricsClear" -> handleLyricsClear(call, result)
             "lyricsSetFrame" -> handleLyricsSetFrame(call, result)
+            "getNativeHandle" -> handleGetNativeHandle(call, result)
             "dispose" -> handleDispose(call, result)
             else -> result.notImplemented()
         }
@@ -353,6 +354,16 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
         result.success(nativeLyricsSetFrame(entry.nativeHandle, frame))
+    }
+
+    private fun handleGetNativeHandle(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        if (textureId == null) {
+            result.error("INVALID_ARGS", "getNativeHandle requires textureId", null)
+            return
+        }
+        val entry = entries[textureId]
+        result.success(entry?.nativeHandle)
     }
 
     private fun handleDispose(call: MethodCall, result: MethodChannel.Result) {
