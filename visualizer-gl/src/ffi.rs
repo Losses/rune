@@ -336,6 +336,7 @@ fn scene_to_ffi_id(scene: ActiveScene) -> i32 {
         ActiveScene::Paperclip => 8,
         ActiveScene::ToriiSea => 9,
         ActiveScene::Lyrics => 10,
+        ActiveScene::CoverWall => 11,
     }
 }
 
@@ -571,6 +572,170 @@ pub unsafe extern "C" fn rune_gl_lyrics_set_frame(
     result.unwrap_or(-99)
 }
 
+/// C-compatible cover wall gradient and fused radial scrim parameters.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RuneGlCoverWallParams {
+    pub color_r: f32,
+    pub color_g: f32,
+    pub color_b: f32,
+    pub color2_r: f32,
+    pub color2_g: f32,
+    pub color2_b: f32,
+    pub shadow_r: f32,
+    pub shadow_g: f32,
+    pub shadow_b: f32,
+    pub bg_r: f32,
+    pub bg_g: f32,
+    pub bg_b: f32,
+    pub mult_x: f32,
+    pub mult_y: f32,
+    pub hue_deg: f32,
+    pub brightness: f32,
+    pub mouse_influence: f32,
+    pub scale: f32,
+    pub noise: f32,
+    pub bw: f32,
+    pub mouse_x: f32,
+    pub mouse_y: f32,
+    pub scrim_from: f32,
+    pub scrim_to: f32,
+    pub scrim_radius: f32,
+    pub time_override: f32,
+    /// `1` when `time_override` should be used, `0` for continuous wall-clock animation.
+    pub has_time_override: u8,
+    /// `1` for dark theme, `0` for light theme.
+    pub is_dark: u8,
+    pub _reserved: [u8; 2],
+}
+
+impl From<RuneGlCoverWallParams> for crate::cover_wall::CoverWallParams {
+    fn from(p: RuneGlCoverWallParams) -> Self {
+        Self {
+            color: [p.color_r, p.color_g, p.color_b],
+            color2: [p.color2_r, p.color2_g, p.color2_b],
+            shadow_color: [p.shadow_r, p.shadow_g, p.shadow_b],
+            bg_color: [p.bg_r, p.bg_g, p.bg_b],
+            mult_x: p.mult_x,
+            mult_y: p.mult_y,
+            hue_deg: p.hue_deg,
+            brightness: p.brightness,
+            mouse_influence: p.mouse_influence,
+            scale: p.scale,
+            noise: p.noise,
+            bw: p.bw,
+            mouse_x: p.mouse_x,
+            mouse_y: p.mouse_y,
+            is_dark: p.is_dark != 0,
+            scrim_from: p.scrim_from,
+            scrim_to: p.scrim_to,
+            scrim_radius: p.scrim_radius,
+            time_override: (p.has_time_override != 0).then_some(p.time_override),
+        }
+    }
+}
+
+/// Enable or disable compositing the native GL lyrics overlay on top of any
+/// active background scene inside the same FBO and EGL context.
+///
+/// Returns `0` on success, `-1` if `ctx` is null.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle returned by [`rune_gl_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_lyrics_set_overlay_enabled(
+    ctx: *mut RuneGlRenderer,
+    enabled: u8,
+) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let renderer = unsafe { &mut (*ctx).inner };
+        renderer.set_lyrics_overlay_enabled(enabled != 0);
+        0
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Update parameters for the native GL cover wall gradient and fused radial scrim.
+///
+/// Returns `0` on success, `-1` on null pointers.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle returned by [`rune_gl_create`], and
+/// `params` must point to a valid [`RuneGlCoverWallParams`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_cover_wall_set_params(
+    ctx: *mut RuneGlRenderer,
+    params: *const RuneGlCoverWallParams,
+) -> i32 {
+    if ctx.is_null() || params.is_null() {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let p = unsafe { *params };
+        let renderer = unsafe { &mut (*ctx).inner };
+        renderer.cover_wall_mut().set_params(p.into());
+        0
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Queue a static RGBA8 cover-wall mosaic image for GPU upload on the next render.
+///
+/// Returns `0` on success, `-1` on null pointers, `-2` on dimension or length mismatch.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle and `rgba_ptr` must be readable for `rgba_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_cover_wall_upload_texture(
+    ctx: *mut RuneGlRenderer,
+    width: u32,
+    height: u32,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+) -> i32 {
+    if ctx.is_null() || rgba_ptr.is_null() {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bytes = unsafe { std::slice::from_raw_parts(rgba_ptr, rgba_len) };
+        let renderer = unsafe { &mut (*ctx).inner };
+        match renderer
+            .cover_wall_mut()
+            .queue_upload_cover_texture(width, height, bytes)
+        {
+            Ok(()) => 0,
+            Err(err) => {
+                error!("rune_gl_cover_wall_upload_texture failed: {err:#}");
+                -2
+            }
+        }
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Clear any uploaded cover-wall mosaic texture so the shader renders the pure
+/// procedural gradient background.
+///
+/// Returns `0` on success, `-1` if `ctx` is null.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle returned by [`rune_gl_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_cover_wall_clear_texture(ctx: *mut RuneGlRenderer) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let renderer = unsafe { &mut (*ctx).inner };
+        renderer.cover_wall_mut().queue_clear_cover_texture();
+        0
+    }));
+    result.unwrap_or(-99)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +882,84 @@ mod tests {
 
             // Step without loader => returns -2.
             assert_eq!(rune_gl_warmup_step(handle, None, &mut progress), -2);
+
+            rune_gl_destroy(handle, None);
+        }
+    }
+
+    #[test]
+    fn cover_wall_and_lyrics_overlay_ffi_validate_arguments_and_update_state() {
+        unsafe {
+            assert_eq!(rune_gl_lyrics_set_overlay_enabled(ptr::null_mut(), 1), -1);
+            assert_eq!(rune_gl_cover_wall_set_params(ptr::null_mut(), ptr::null()), -1);
+            assert_eq!(
+                rune_gl_cover_wall_upload_texture(ptr::null_mut(), 2, 2, ptr::null(), 0),
+                -1
+            );
+            assert_eq!(rune_gl_cover_wall_clear_texture(ptr::null_mut()), -1);
+
+            let shader_dir = CString::new("").unwrap();
+            let asset_dir = CString::new("").unwrap();
+            let handle = rune_gl_create(shader_dir.as_ptr(), asset_dir.as_ptr(), ptr::null());
+            assert!(!handle.is_null());
+
+            let scene = CString::new("cover_wall").unwrap();
+            assert_eq!(rune_gl_set_scene(handle, scene.as_ptr()), 0);
+            assert_eq!(scene_to_ffi_id(ActiveScene::CoverWall), 11);
+
+            assert_eq!(rune_gl_lyrics_set_overlay_enabled(handle, 1), 0);
+            assert!((*handle).inner.lyrics_overlay_enabled());
+            assert_eq!(rune_gl_lyrics_set_overlay_enabled(handle, 0), 0);
+            assert!(!(*handle).inner.lyrics_overlay_enabled());
+
+            let params = RuneGlCoverWallParams {
+                color_r: 0.2,
+                color_g: 0.4,
+                color_b: 0.8,
+                color2_r: 0.1,
+                color2_g: 0.2,
+                color2_b: 0.3,
+                shadow_r: 0.0,
+                shadow_g: 0.0,
+                shadow_b: 0.0,
+                bg_r: 0.0,
+                bg_g: 0.0,
+                bg_b: 0.0,
+                mult_x: 2.0,
+                mult_y: 2.0,
+                hue_deg: 180.0,
+                brightness: 0.9,
+                mouse_influence: -0.2,
+                scale: 1.25,
+                noise: 1.5,
+                bw: 0.1,
+                mouse_x: 0.5,
+                mouse_y: 0.5,
+                scrim_from: 170.0 / 255.0,
+                scrim_to: 1.0,
+                scrim_radius: 1.5,
+                time_override: 1.25,
+                has_time_override: 1,
+                is_dark: 1,
+                _reserved: [0; 2],
+            };
+            assert_eq!(rune_gl_cover_wall_set_params(handle, &params), 0);
+            assert_eq!((*handle).inner.cover_wall().params().time_override, Some(1.25));
+            assert!(((*handle).inner.cover_wall().params().scrim_from - 170.0 / 255.0).abs() < 1e-6);
+
+            // Bad RGBA length returns -2.
+            let bad = [0u8; 5];
+            assert_eq!(
+                rune_gl_cover_wall_upload_texture(handle, 2, 2, bad.as_ptr(), bad.len()),
+                -2
+            );
+            // Valid 2x2 RGBA8 returns 0.
+            let good = [255u8; 16];
+            assert_eq!(
+                rune_gl_cover_wall_upload_texture(handle, 2, 2, good.as_ptr(), good.len()),
+                0
+            );
+            assert_eq!(rune_gl_cover_wall_clear_texture(handle), 0);
 
             rune_gl_destroy(handle, None);
         }

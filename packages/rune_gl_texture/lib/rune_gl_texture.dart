@@ -13,6 +13,100 @@ import 'package:flutter/widgets.dart';
 /// consistently across all platforms.
 int clampRuneGlDimension(int value) => value.clamp(2, 8192) & ~1;
 
+/// Immutable parameters for the unified native GL cover wall gradient and
+/// fused radial scrim (`ActiveScene::CoverWall`).
+@immutable
+class RuneGlCoverWallParams {
+  const RuneGlCoverWallParams({
+    this.colorR = 0.28,
+    this.colorG = 0.52,
+    this.colorB = 0.90,
+    this.color2R = 0.05,
+    this.color2G = 0.12,
+    this.color2B = 0.25,
+    this.shadowR = 0.0,
+    this.shadowG = 0.0,
+    this.shadowB = 0.0,
+    this.bgR = 0.0,
+    this.bgG = 0.0,
+    this.bgB = 0.0,
+    this.multX = 2.0,
+    this.multY = 2.0,
+    this.hueDeg = 180.0,
+    this.brightness = 1.0,
+    this.mouseInfluence = -0.2,
+    this.scale = 1.25,
+    this.noise = 1.5,
+    this.bw = 0.0,
+    this.mouseX = 0.0,
+    this.mouseY = 0.0,
+    this.scrimFrom = 20.0 / 255.0,
+    this.scrimTo = 1.0,
+    this.scrimRadius = 1.5,
+    this.timeOverride,
+    this.isDark = true,
+  });
+
+  final double colorR;
+  final double colorG;
+  final double colorB;
+  final double color2R;
+  final double color2G;
+  final double color2B;
+  final double shadowR;
+  final double shadowG;
+  final double shadowB;
+  final double bgR;
+  final double bgG;
+  final double bgB;
+  final double multX;
+  final double multY;
+  final double hueDeg;
+  final double brightness;
+  final double mouseInfluence;
+  final double scale;
+  final double noise;
+  final double bw;
+  final double mouseX;
+  final double mouseY;
+  final double scrimFrom;
+  final double scrimTo;
+  final double scrimRadius;
+  final double? timeOverride;
+  final bool isDark;
+
+  Float32List toFloat32List() {
+    return Float32List.fromList(<double>[
+      colorR,
+      colorG,
+      colorB,
+      color2R,
+      color2G,
+      color2B,
+      shadowR,
+      shadowG,
+      shadowB,
+      bgR,
+      bgG,
+      bgB,
+      multX,
+      multY,
+      hueDeg,
+      brightness,
+      mouseInfluence,
+      scale,
+      noise,
+      bw,
+      mouseX,
+      mouseY,
+      scrimFrom,
+      scrimTo,
+      scrimRadius,
+      timeOverride ?? 0.0,
+    ]);
+  }
+}
+
 /// Progress snapshot reported by native stepped shader warmup.
 @immutable
 class RuneGlWarmupProgress {
@@ -341,6 +435,95 @@ class RuneGlTextureController {
         <String, Object>{
           'textureId': id,
           'frame': frameBytes,
+        },
+      );
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Enable or disable compositing the native GL lyrics overlay on top of any
+  /// active background scene inside the same FBO and EGL context.
+  Future<bool> setLyricsOverlayEnabled(bool enabled) async {
+    final id = _textureId;
+    if (_disposed || id == null) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'lyricsSetOverlayEnabled',
+        <String, Object>{
+          'textureId': id,
+          'enabled': enabled,
+        },
+      );
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Update parameters for the native GL cover wall gradient and fused scrim.
+  Future<bool> setCoverWallParams(RuneGlCoverWallParams params) async {
+    final id = _textureId;
+    if (_disposed || id == null) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'coverWallSetParams',
+        <String, Object>{
+          'textureId': id,
+          'floats': params.toFloat32List(),
+          'hasTimeOverride': params.timeOverride != null,
+          'isDark': params.isDark,
+        },
+      );
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Upload a static RGBA8 cover-wall mosaic image for GPU compositing.
+  Future<bool> uploadCoverWallTexture({
+    required int width,
+    required int height,
+    required Uint8List rgba,
+  }) async {
+    final id = _textureId;
+    if (_disposed || id == null) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'coverWallUploadTexture',
+        <String, Object>{
+          'textureId': id,
+          'width': width,
+          'height': height,
+          'rgba': rgba,
+        },
+      );
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Clear any uploaded cover-wall mosaic texture so the shader falls back to
+  /// the pure procedural gradient background.
+  Future<bool> clearCoverWallTexture() async {
+    final id = _textureId;
+    if (_disposed || id == null) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'coverWallClearTexture',
+        <String, Object>{
+          'textureId': id,
         },
       );
       return ok == true;

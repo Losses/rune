@@ -20,6 +20,7 @@ use log::{debug, info, warn};
 use visualizer::{DeviceTier, FrameSnapshot, TransitionUniforms};
 
 use crate::cache::{ProgramBinaryState, ProgramCache};
+use crate::cover_wall::CoverWallGlRenderer;
 use crate::covers::CoverAtlasGpu;
 use crate::lyrics::LyricsGlRenderer;
 use crate::fbo::{
@@ -1641,6 +1642,7 @@ pub(crate) fn internal_scene_dimensions(
                 | ActiveScene::Meadow
                 | ActiveScene::Validation
                 | ActiveScene::Lyrics
+                | ActiveScene::CoverWall
         )
     {
         ((width / 2).max(2), (height / 2).max(2))
@@ -1743,6 +1745,8 @@ pub struct GlVisualizerRenderer {
     warmup_session: Option<WarmupSession>,
     upscaler: UpscalerPipeline,
     lyrics: LyricsGlRenderer,
+    cover_wall: CoverWallGlRenderer,
+    lyrics_overlay_enabled: bool,
     gl_res: Option<GlResources>,
 }
 
@@ -1771,6 +1775,8 @@ impl GlVisualizerRenderer {
             warmup_session: None,
             upscaler: UpscalerPipeline::new(),
             lyrics: LyricsGlRenderer::new(),
+            cover_wall: CoverWallGlRenderer::new(),
+            lyrics_overlay_enabled: false,
             gl_res: None,
         }
     }
@@ -1778,6 +1784,37 @@ impl GlVisualizerRenderer {
     /// Access the unified native GL lyrics renderer for queuing uploads or frames.
     pub fn lyrics_mut(&mut self) -> &mut LyricsGlRenderer {
         &mut self.lyrics
+    }
+
+    /// Access the unified native GL cover wall renderer for params or texture uploads.
+    pub fn cover_wall_mut(&mut self) -> &mut CoverWallGlRenderer {
+        &mut self.cover_wall
+    }
+
+    /// Read-only access to the cover wall renderer.
+    pub fn cover_wall(&self) -> &CoverWallGlRenderer {
+        &self.cover_wall
+    }
+
+    /// Enable or disable compositing the native GL lyrics overlay on top of
+    /// any active background scene (including `ActiveScene::CoverWall` and any
+    /// audio visualizer scene) inside the same FBO and EGL context.
+    pub fn set_lyrics_overlay_enabled(&mut self, enabled: bool) {
+        self.lyrics_overlay_enabled = enabled;
+    }
+
+    /// Returns whether the composited lyrics overlay pass is enabled.
+    pub fn lyrics_overlay_enabled(&self) -> bool {
+        self.lyrics_overlay_enabled
+    }
+
+    /// Returns `true` when the unified lyrics overlay pass should run on top
+    /// of the active background scene for this frame.
+    #[inline]
+    pub fn should_render_lyrics_overlay(&self) -> bool {
+        self.lyrics_overlay_enabled
+            && self.active_scene != ActiveScene::Lyrics
+            && self.lyrics.has_frame()
     }
 
     /// Enable or disable T0 AB-frame offscreen time-slicing. Disabling clears
@@ -2370,6 +2407,7 @@ impl GlVisualizerRenderer {
             }
         }
 
+        let mut cover_wall_fbo: Option<Framebuffer> = None;
         let texture_id = match self.active_scene {
             ActiveScene::Validation => unsafe {
                 self.render_validation(gl, width, height, destination)
@@ -2384,6 +2422,20 @@ impl GlVisualizerRenderer {
                         .render(gl, dialect, empty_vao, width, height, destination)
                 }
             }
+            ActiveScene::CoverWall => {
+                let (dialect, empty_vao) = {
+                    let res = self.gl_res.as_ref().expect("gl_res");
+                    (res.dialect, res.empty_vao)
+                };
+                unsafe {
+                    self.cover_wall
+                        .render(gl, dialect, empty_vao, width, height, destination)
+                        .map(|(fbo, tex_id)| {
+                            cover_wall_fbo = fbo;
+                            tex_id
+                        })
+                }
+            }
             scene => {
                 let (scene_w, scene_h) = internal_scene_dimensions(
                     scene,
@@ -2396,7 +2448,9 @@ impl GlVisualizerRenderer {
                 // and `ensure_gl_initialized` succeeded above.
                 let mut ctx = unsafe { ScenePassContext::new(self, gl, width, height) };
                 match scene {
-                    ActiveScene::Validation | ActiveScene::Lyrics => unreachable!(),
+                    ActiveScene::Validation | ActiveScene::Lyrics | ActiveScene::CoverWall => {
+                        unreachable!()
+                    }
                     ActiveScene::Growth => {
                         scenes::growth::render(&mut ctx, scene_w, scene_h, destination)
                     }
@@ -2441,10 +2495,34 @@ impl GlVisualizerRenderer {
         }?;
 
         if self.pending_ab_frame.is_some() {
-            Ok(RenderFrameOutcome::DeferredPhaseA)
-        } else {
-            Ok(RenderFrameOutcome::Presented { texture_id })
+            return Ok(RenderFrameOutcome::DeferredPhaseA);
         }
+
+        // Single-context unified pass: composite lyrics directly onto the same
+        // target FBO / EGL surface immediately after the background scene.
+        if self.should_render_lyrics_overlay() {
+            let (dialect, empty_vao) = {
+                let res = self.gl_res.as_ref().expect("gl_res");
+                (res.dialect, res.empty_vao)
+            };
+            let overlay_dest = match destination {
+                RenderDestination::InternalTexture => {
+                    cover_wall_fbo.map(|fbo| RenderDestination::ExternalFbo {
+                        fbo: Some(fbo),
+                        flip_y: false,
+                    })
+                }
+                other => Some(other),
+            };
+            if let Some(dest) = overlay_dest {
+                unsafe {
+                    self.lyrics
+                        .render_overlay(gl, dialect, empty_vao, width, height, dest)?;
+                }
+            }
+        }
+
+        Ok(RenderFrameOutcome::Presented { texture_id })
     }
 
     /// Release all GPU resources owned by this renderer.
@@ -2482,6 +2560,7 @@ impl GlVisualizerRenderer {
             }
             self.upscaler.destroy(gl);
             self.lyrics.destroy(gl);
+            self.cover_wall.destroy(gl);
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -5063,5 +5142,57 @@ mod tests {
             crate::upscale::fallback_policy_for_scene(ActiveScene::ToriiSea.slug(), DeviceTier::T0)
         );
         assert_eq!(resolved.algorithm, UpscaleAlgorithm::Sgsr1);
+    }
+
+    #[test]
+    fn cover_wall_stays_full_res_and_lyrics_overlay_transitions_cleanly() {
+        for tier in [
+            DeviceTier::T0,
+            DeviceTier::T1,
+            DeviceTier::T2,
+            DeviceTier::T3,
+        ] {
+            assert_eq!(
+                internal_scene_dimensions(ActiveScene::CoverWall, tier, 1080, 2400, true),
+                (1080, 2400)
+            );
+        }
+
+        let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+        assert!(!renderer.lyrics_overlay_enabled());
+        assert!(!renderer.should_render_lyrics_overlay());
+
+        // Switching to cover_wall works cleanly.
+        renderer.set_scene("cover_wall").unwrap();
+        assert_eq!(renderer.active_scene(), ActiveScene::CoverWall);
+
+        // Enabling overlay without a decoded lyric frame stays false.
+        renderer.set_lyrics_overlay_enabled(true);
+        assert!(renderer.lyrics_overlay_enabled());
+        assert!(!renderer.should_render_lyrics_overlay());
+
+        // Installing a minimal valid empty lyric frame enables the overlay pass.
+        let mut frame = Vec::with_capacity(crate::lyrics::HEADER_BYTES);
+        frame.extend_from_slice(&crate::lyrics::LYRICS_FRAME_VERSION.to_le_bytes());
+        frame.extend_from_slice(&2.0_f32.to_le_bytes());
+        frame.extend_from_slice(&0.30_f32.to_le_bytes());
+        frame.extend_from_slice(&0_u32.to_le_bytes());
+        frame.extend_from_slice(&0_u32.to_le_bytes());
+        renderer.lyrics_mut().set_frame_bytes(&frame).unwrap();
+        assert!(renderer.should_render_lyrics_overlay());
+
+        // Overlay also runs on top of audio visualizer scenes.
+        renderer.set_scene("growth").unwrap();
+        assert!(renderer.should_render_lyrics_overlay());
+
+        // Standalone ActiveScene::Lyrics suppresses the redundant overlay pass.
+        renderer.set_scene("lyrics").unwrap();
+        assert!(!renderer.should_render_lyrics_overlay());
+
+        // Switching back to cover_wall re-enables overlay; disabling clears it.
+        renderer.set_scene("cover_wall").unwrap();
+        assert!(renderer.should_render_lyrics_overlay());
+        renderer.set_lyrics_overlay_enabled(false);
+        assert!(!renderer.should_render_lyrics_overlay());
     }
 }

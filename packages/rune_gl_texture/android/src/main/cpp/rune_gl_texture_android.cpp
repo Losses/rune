@@ -39,6 +39,41 @@ struct WarmupProgress {
   uint8_t is_complete = 0;
 };
 
+struct CoverWallParams {
+  float color_r = 0.28f;
+  float color_g = 0.52f;
+  float color_b = 0.90f;
+  float color2_r = 0.05f;
+  float color2_g = 0.12f;
+  float color2_b = 0.25f;
+  float shadow_r = 0.0f;
+  float shadow_g = 0.0f;
+  float shadow_b = 0.0f;
+  float bg_r = 0.0f;
+  float bg_g = 0.0f;
+  float bg_b = 0.0f;
+  float mult_x = 2.0f;
+  float mult_y = 2.0f;
+  float hue_deg = 180.0f;
+  float brightness = 1.0f;
+  float mouse_influence = -0.2f;
+  float scale = 1.25f;
+  float noise = 1.5f;
+  float bw = 0.0f;
+  float mouse_x = 0.0f;
+  float mouse_y = 0.0f;
+  float scrim_from = 20.0f / 255.0f;
+  float scrim_to = 1.0f;
+  float scrim_radius = 1.5f;
+  float time_override = 0.0f;
+  uint8_t has_time_override = 0;
+  uint8_t is_dark = 1;
+  uint8_t reserved[2] = {0, 0};
+};
+
+static_assert(sizeof(CoverWallParams) == 26 * 4 + 4,
+              "CoverWallParams layout must match Rust RuneGlCoverWallParams");
+
 using GetProcAddrFn = const void* (*)(const char*);
 using RuneGlCreateFn = void* (*)(const char*, const char*, const char*);
 using RuneGlDestroyFn = void (*)(void*, GetProcAddrFn);
@@ -53,6 +88,11 @@ using RuneGlLyricsUploadLineFn =
 using RuneGlLyricsRemoveLineFn = int32_t (*)(void*, uint32_t);
 using RuneGlLyricsClearFn = int32_t (*)(void*);
 using RuneGlLyricsSetFrameFn = int32_t (*)(void*, const uint8_t*, size_t);
+using RuneGlLyricsSetOverlayEnabledFn = int32_t (*)(void*, uint8_t);
+using RuneGlCoverWallSetParamsFn = int32_t (*)(void*, const CoverWallParams*);
+using RuneGlCoverWallUploadTextureFn =
+    int32_t (*)(void*, uint32_t, uint32_t, const uint8_t*, size_t);
+using RuneGlCoverWallClearTextureFn = int32_t (*)(void*);
 
 struct HubSymbols {
   void* handle = nullptr;
@@ -67,6 +107,10 @@ struct HubSymbols {
   RuneGlLyricsRemoveLineFn lyrics_remove_line = nullptr;
   RuneGlLyricsClearFn lyrics_clear = nullptr;
   RuneGlLyricsSetFrameFn lyrics_set_frame = nullptr;
+  RuneGlLyricsSetOverlayEnabledFn lyrics_set_overlay_enabled = nullptr;
+  RuneGlCoverWallSetParamsFn cover_wall_set_params = nullptr;
+  RuneGlCoverWallUploadTextureFn cover_wall_upload_texture = nullptr;
+  RuneGlCoverWallClearTextureFn cover_wall_clear_texture = nullptr;
 };
 
 struct CreateOptions {
@@ -381,6 +425,70 @@ class RuneGlTextureAndroid {
     return LyricsSetFrameBytes(frame.data(), frame.size());
   }
 
+  bool LyricsSetOverlayEnabled(bool enabled) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_ || hub_.lyrics_set_overlay_enabled == nullptr) {
+        return false;
+      }
+      pending_lyrics_overlay_enabled_ = enabled;
+      has_pending_lyrics_overlay_enabled_ = true;
+      frame_requested_ = true;
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+  bool CoverWallSetParams(const CoverWallParams& params) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_ || hub_.cover_wall_set_params == nullptr) {
+        return false;
+      }
+      pending_cover_wall_params_ = params;
+      has_pending_cover_wall_params_ = true;
+      frame_requested_ = true;
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+  bool CoverWallUploadTexture(uint32_t width, uint32_t height,
+                              std::vector<uint8_t> rgba) {
+    if (width == 0 || height == 0 || rgba.empty()) {
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_ || hub_.cover_wall_upload_texture == nullptr) {
+        return false;
+      }
+      pending_cover_wall_tex_width_ = width;
+      pending_cover_wall_tex_height_ = height;
+      pending_cover_wall_tex_bytes_ = std::move(rgba);
+      pending_cover_wall_tex_op_ = CoverWallTexOp::kUpload;
+      frame_requested_ = true;
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+  bool CoverWallClearTexture() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_ || hub_.cover_wall_clear_texture == nullptr) {
+        return false;
+      }
+      pending_cover_wall_tex_bytes_.clear();
+      pending_cover_wall_tex_width_ = 0;
+      pending_cover_wall_tex_height_ = 0;
+      pending_cover_wall_tex_op_ = CoverWallTexOp::kClear;
+      frame_requested_ = true;
+    }
+    cv_.notify_one();
+    return true;
+  }
+
   void Dispose() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -403,6 +511,12 @@ class RuneGlTextureAndroid {
     kNone,
     kAttach,
     kDetach,
+  };
+
+  enum class CoverWallTexOp {
+    kNone,
+    kUpload,
+    kClear,
   };
 
   struct LyricsCmd {
@@ -456,6 +570,18 @@ class RuneGlTextureAndroid {
         dlsym(handle, "rune_gl_lyrics_clear"));
     syms.lyrics_set_frame = reinterpret_cast<RuneGlLyricsSetFrameFn>(
         dlsym(handle, "rune_gl_lyrics_set_frame"));
+    syms.lyrics_set_overlay_enabled =
+        reinterpret_cast<RuneGlLyricsSetOverlayEnabledFn>(
+            dlsym(handle, "rune_gl_lyrics_set_overlay_enabled"));
+    syms.cover_wall_set_params =
+        reinterpret_cast<RuneGlCoverWallSetParamsFn>(
+            dlsym(handle, "rune_gl_cover_wall_set_params"));
+    syms.cover_wall_upload_texture =
+        reinterpret_cast<RuneGlCoverWallUploadTextureFn>(
+            dlsym(handle, "rune_gl_cover_wall_upload_texture"));
+    syms.cover_wall_clear_texture =
+        reinterpret_cast<RuneGlCoverWallClearTextureFn>(
+            dlsym(handle, "rune_gl_cover_wall_clear_texture"));
     hub_ = syms;
     return true;
   }
@@ -724,6 +850,14 @@ class RuneGlTextureAndroid {
       std::deque<LyricsCmd> lyrics_cmds;
       bool apply_lyrics_frame = false;
       std::vector<uint8_t> lyrics_frame_bytes;
+      bool apply_lyrics_overlay_enabled = false;
+      bool lyrics_overlay_enabled = false;
+      bool apply_cover_wall_params = false;
+      CoverWallParams cover_wall_params{};
+      CoverWallTexOp cover_wall_tex_op = CoverWallTexOp::kNone;
+      uint32_t cover_wall_tex_width = 0;
+      uint32_t cover_wall_tex_height = 0;
+      std::vector<uint8_t> cover_wall_tex_bytes;
 
       {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -731,7 +865,11 @@ class RuneGlTextureAndroid {
           return stopping_ || pending_surface_op_ != SurfaceOp::kNone ||
                  has_pending_scene_ || warmup_begin_pending_ ||
                  warmup_active_ || !pending_lyrics_cmds_.empty() ||
-                 has_pending_lyrics_frame_ || frame_requested_;
+                 has_pending_lyrics_frame_ ||
+                 has_pending_lyrics_overlay_enabled_ ||
+                 has_pending_cover_wall_params_ ||
+                 pending_cover_wall_tex_op_ != CoverWallTexOp::kNone ||
+                 frame_requested_;
         });
 
         if (stopping_) {
@@ -747,6 +885,29 @@ class RuneGlTextureAndroid {
           pending_lyrics_frame_bytes_.clear();
           has_pending_lyrics_frame_ = false;
           apply_lyrics_frame = true;
+        }
+
+        if (has_pending_lyrics_overlay_enabled_) {
+          lyrics_overlay_enabled = pending_lyrics_overlay_enabled_;
+          has_pending_lyrics_overlay_enabled_ = false;
+          apply_lyrics_overlay_enabled = true;
+        }
+
+        if (has_pending_cover_wall_params_) {
+          cover_wall_params = pending_cover_wall_params_;
+          has_pending_cover_wall_params_ = false;
+          apply_cover_wall_params = true;
+        }
+
+        if (pending_cover_wall_tex_op_ != CoverWallTexOp::kNone) {
+          cover_wall_tex_op = pending_cover_wall_tex_op_;
+          cover_wall_tex_width = pending_cover_wall_tex_width_;
+          cover_wall_tex_height = pending_cover_wall_tex_height_;
+          cover_wall_tex_bytes.swap(pending_cover_wall_tex_bytes_);
+          pending_cover_wall_tex_bytes_.clear();
+          pending_cover_wall_tex_width_ = 0;
+          pending_cover_wall_tex_height_ = 0;
+          pending_cover_wall_tex_op_ = CoverWallTexOp::kNone;
         }
 
         if (pending_surface_op_ != SurfaceOp::kNone) {
@@ -838,6 +999,29 @@ class RuneGlTextureAndroid {
           hub_.lyrics_set_frame != nullptr) {
         hub_.lyrics_set_frame(rust_renderer_, lyrics_frame_bytes.data(),
                               lyrics_frame_bytes.size());
+      }
+
+      if (apply_lyrics_overlay_enabled && rust_renderer_ != nullptr &&
+          hub_.lyrics_set_overlay_enabled != nullptr) {
+        hub_.lyrics_set_overlay_enabled(rust_renderer_,
+                                        lyrics_overlay_enabled ? 1u : 0u);
+      }
+
+      if (apply_cover_wall_params && rust_renderer_ != nullptr &&
+          hub_.cover_wall_set_params != nullptr) {
+        hub_.cover_wall_set_params(rust_renderer_, &cover_wall_params);
+      }
+
+      if (cover_wall_tex_op == CoverWallTexOp::kUpload &&
+          rust_renderer_ != nullptr &&
+          hub_.cover_wall_upload_texture != nullptr) {
+        hub_.cover_wall_upload_texture(
+            rust_renderer_, cover_wall_tex_width, cover_wall_tex_height,
+            cover_wall_tex_bytes.data(), cover_wall_tex_bytes.size());
+      } else if (cover_wall_tex_op == CoverWallTexOp::kClear &&
+                 rust_renderer_ != nullptr &&
+                 hub_.cover_wall_clear_texture != nullptr) {
+        hub_.cover_wall_clear_texture(rust_renderer_);
       }
 
       if (run_warmup_step && rust_renderer_ != nullptr) {
@@ -989,6 +1173,14 @@ class RuneGlTextureAndroid {
   bool has_pending_lyrics_frame_ = false;
   std::vector<uint8_t> pending_lyrics_frame_bytes_;
   std::vector<uint8_t> last_lyrics_frame_bytes_;
+  bool has_pending_lyrics_overlay_enabled_ = false;
+  bool pending_lyrics_overlay_enabled_ = false;
+  bool has_pending_cover_wall_params_ = false;
+  CoverWallParams pending_cover_wall_params_{};
+  CoverWallTexOp pending_cover_wall_tex_op_ = CoverWallTexOp::kNone;
+  uint32_t pending_cover_wall_tex_width_ = 0;
+  uint32_t pending_cover_wall_tex_height_ = 0;
+  std::vector<uint8_t> pending_cover_wall_tex_bytes_;
 };
 
 std::mutex g_handles_mutex;
@@ -1181,6 +1373,90 @@ jboolean NativeLyricsSetFrame(JNIEnv* env, jobject /*thiz*/, jlong handle,
   return instance->LyricsSetFrame(std::move(buf)) ? JNI_TRUE : JNI_FALSE;
 }
 
+jboolean NativeLyricsSetOverlayEnabled(JNIEnv* /*env*/, jobject /*thiz*/,
+                                       jlong handle, jboolean enabled) {
+  if (handle == 0) {
+    return JNI_FALSE;
+  }
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  return instance->LyricsSetOverlayEnabled(enabled == JNI_TRUE) ? JNI_TRUE
+                                                                : JNI_FALSE;
+}
+
+jboolean NativeCoverWallSetParams(JNIEnv* env, jobject /*thiz*/, jlong handle,
+                                  jfloatArray floats, jboolean has_time_override,
+                                  jboolean is_dark) {
+  if (handle == 0 || floats == nullptr) {
+    return JNI_FALSE;
+  }
+  const jsize len = env->GetArrayLength(floats);
+  if (len < 26) {
+    return JNI_FALSE;
+  }
+  jfloat f[26];
+  env->GetFloatArrayRegion(floats, 0, 26, f);
+  CoverWallParams params{};
+  params.color_r = f[0];
+  params.color_g = f[1];
+  params.color_b = f[2];
+  params.color2_r = f[3];
+  params.color2_g = f[4];
+  params.color2_b = f[5];
+  params.shadow_r = f[6];
+  params.shadow_g = f[7];
+  params.shadow_b = f[8];
+  params.bg_r = f[9];
+  params.bg_g = f[10];
+  params.bg_b = f[11];
+  params.mult_x = f[12];
+  params.mult_y = f[13];
+  params.hue_deg = f[14];
+  params.brightness = f[15];
+  params.mouse_influence = f[16];
+  params.scale = f[17];
+  params.noise = f[18];
+  params.bw = f[19];
+  params.mouse_x = f[20];
+  params.mouse_y = f[21];
+  params.scrim_from = f[22];
+  params.scrim_to = f[23];
+  params.scrim_radius = f[24];
+  params.time_override = f[25];
+  params.has_time_override = has_time_override == JNI_TRUE ? 1u : 0u;
+  params.is_dark = is_dark == JNI_TRUE ? 1u : 0u;
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  return instance->CoverWallSetParams(params) ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean NativeCoverWallUploadTexture(JNIEnv* env, jobject /*thiz*/,
+                                      jlong handle, jint width, jint height,
+                                      jbyteArray rgba) {
+  if (handle == 0 || rgba == nullptr || width <= 0 || height <= 0) {
+    return JNI_FALSE;
+  }
+  const jsize len = env->GetArrayLength(rgba);
+  if (len <= 0) {
+    return JNI_FALSE;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(len));
+  env->GetByteArrayRegion(rgba, 0, len, reinterpret_cast<jbyte*>(buf.data()));
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  return instance->CoverWallUploadTexture(static_cast<uint32_t>(width),
+                                          static_cast<uint32_t>(height),
+                                          std::move(buf))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+jboolean NativeCoverWallClearTexture(JNIEnv* /*env*/, jobject /*thiz*/,
+                                     jlong handle) {
+  if (handle == 0) {
+    return JNI_FALSE;
+  }
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  return instance->CoverWallClearTexture() ? JNI_TRUE : JNI_FALSE;
+}
+
 void NativeDispose(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
   if (handle == 0) {
     return;
@@ -1219,6 +1495,14 @@ const JNINativeMethod kNativeMethods[] = {
      reinterpret_cast<void*>(&NativeLyricsClear)},
     {"nativeLyricsSetFrame", "(J[B)Z",
      reinterpret_cast<void*>(&NativeLyricsSetFrame)},
+    {"nativeLyricsSetOverlayEnabled", "(JZ)Z",
+     reinterpret_cast<void*>(&NativeLyricsSetOverlayEnabled)},
+    {"nativeCoverWallSetParams", "(J[FZZ)Z",
+     reinterpret_cast<void*>(&NativeCoverWallSetParams)},
+    {"nativeCoverWallUploadTexture", "(JII[B)Z",
+     reinterpret_cast<void*>(&NativeCoverWallUploadTexture)},
+    {"nativeCoverWallClearTexture", "(J)Z",
+     reinterpret_cast<void*>(&NativeCoverWallClearTexture)},
     {"nativeDispose", "(J)V", reinterpret_cast<void*>(&NativeDispose)},
 };
 
@@ -1276,4 +1560,17 @@ rune_gl_android_lyrics_set_frame(int64_t handle, const uint8_t* ptr,
   }
   auto* instance = reinterpret_cast<rune_gl::RuneGlTextureAndroid*>(handle);
   return instance->LyricsSetFrameBytes(ptr, len) ? 0 : -3;
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+rune_gl_android_lyrics_set_overlay_enabled(int64_t handle, uint8_t enabled) {
+  if (handle == 0) {
+    return -1;
+  }
+  std::lock_guard<std::mutex> lock(rune_gl::g_handles_mutex);
+  if (rune_gl::g_live_handles.find(handle) == rune_gl::g_live_handles.end()) {
+    return -2;
+  }
+  auto* instance = reinterpret_cast<rune_gl::RuneGlTextureAndroid*>(handle);
+  return instance->LyricsSetOverlayEnabled(enabled != 0) ? 0 : -3;
 }

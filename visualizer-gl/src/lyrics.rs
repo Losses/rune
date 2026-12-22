@@ -1071,7 +1071,14 @@ impl LyricsGlRenderer {
         }
     }
 
-    /// Render the current lyrics frame into `destination` at `width x height`.
+    /// Returns `true` when a decoded lyric frame is currently installed.
+    #[inline]
+    pub fn has_frame(&self) -> bool {
+        self.current_frame.is_some()
+    }
+
+    /// Render the current lyrics frame into `destination` at `width x height`,
+    /// clearing the target to transparent premultiplied black first.
     ///
     /// # Safety
     /// Caller must guarantee `gl` is bound to a valid current GL/GLES context
@@ -1084,6 +1091,45 @@ impl LyricsGlRenderer {
         width: u32,
         height: u32,
         destination: RenderDestination,
+    ) -> Result<u32> {
+        unsafe { self.render_inner(gl, dialect, empty_vao, width, height, destination, true) }
+    }
+
+    /// Composite the current lyrics frame directly on top of the active scene
+    /// already rendered into `destination` (NO `glClear`), inside the same FBO
+    /// and EGL context so both background and lyrics finish in one swap.
+    ///
+    /// # Safety
+    /// Caller must guarantee `gl` is bound to a valid current GL/GLES context
+    /// and `empty_vao` is a valid VAO on that context. `GlStateGuard` must be held.
+    pub unsafe fn render_overlay(
+        &mut self,
+        gl: &glow::Context,
+        dialect: GlslDialect,
+        empty_vao: VertexArray,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> Result<()> {
+        if self.current_frame.is_none() {
+            return Ok(());
+        }
+        let _ = unsafe {
+            self.render_inner(gl, dialect, empty_vao, width, height, destination, false)
+        }?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_inner(
+        &mut self,
+        gl: &glow::Context,
+        dialect: GlslDialect,
+        empty_vao: VertexArray,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+        clear_target: bool,
     ) -> Result<u32> {
         let width = width.max(2);
         let height = height.max(2);
@@ -1128,12 +1174,15 @@ impl LyricsGlRenderer {
         let prev_blend_dst_a = unsafe { gl.get_parameter_i32(glow::BLEND_DST_ALPHA) } as u32;
         unsafe { gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut prev_clear) };
 
-        // Clear output framebuffer to transparent premultiplied black.
+        // Clear output framebuffer to transparent premultiplied black when
+        // running standalone; preserve background contents in overlay mode.
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
             gl.viewport(0, 0, width as i32, height as i32);
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
+            if clear_target {
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             gl.bind_vertex_array(Some(empty_vao));

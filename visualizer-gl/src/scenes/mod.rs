@@ -31,6 +31,7 @@ pub enum ActiveScene {
     Paperclip,
     ToriiSea,
     Lyrics,
+    CoverWall,
 }
 
 impl ActiveScene {
@@ -55,6 +56,7 @@ impl ActiveScene {
             "paperclip" => Some(Self::Paperclip),
             "toriisea" => Some(Self::ToriiSea),
             "lyrics" => Some(Self::Lyrics),
+            "coverwall" => Some(Self::CoverWall),
             _ => None,
         }
     }
@@ -72,6 +74,7 @@ impl ActiveScene {
             Self::Paperclip => "Paperclip",
             Self::ToriiSea => "Torii Sea",
             Self::Lyrics => "Lyrics",
+            Self::CoverWall => "Cover Wall",
         }
     }
 
@@ -88,6 +91,7 @@ impl ActiveScene {
             Self::Paperclip => "paperclip",
             Self::ToriiSea => "torii-sea",
             Self::Lyrics => "lyrics",
+            Self::CoverWall => "cover-wall",
         }
     }
 }
@@ -206,6 +210,20 @@ mod tests {
             Some(ActiveScene::ToriiSea)
         );
         assert_eq!(ActiveScene::parse("unknown_scene"), None);
+        assert_eq!(
+            ActiveScene::parse("cover_wall"),
+            Some(ActiveScene::CoverWall)
+        );
+        assert_eq!(
+            ActiveScene::parse("Cover Wall"),
+            Some(ActiveScene::CoverWall)
+        );
+        assert_eq!(
+            ActiveScene::parse("builtin:cover-wall"),
+            Some(ActiveScene::CoverWall)
+        );
+        assert_eq!(ActiveScene::CoverWall.slug(), "cover-wall");
+        assert_eq!(ActiveScene::CoverWall.display_name(), "Cover Wall");
     }
 
     #[test]

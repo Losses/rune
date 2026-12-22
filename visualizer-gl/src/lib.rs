@@ -5,6 +5,7 @@
 //! state in-process without serialization overhead.
 
 pub mod cache;
+pub mod cover_wall;
 pub mod covers;
 pub mod fbo;
 pub mod ffi;

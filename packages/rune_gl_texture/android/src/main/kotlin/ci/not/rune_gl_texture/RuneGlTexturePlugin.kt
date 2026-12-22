@@ -65,6 +65,10 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "lyricsRemoveLine" -> handleLyricsRemoveLine(call, result)
             "lyricsClear" -> handleLyricsClear(call, result)
             "lyricsSetFrame" -> handleLyricsSetFrame(call, result)
+            "lyricsSetOverlayEnabled" -> handleLyricsSetOverlayEnabled(call, result)
+            "coverWallSetParams" -> handleCoverWallSetParams(call, result)
+            "coverWallUploadTexture" -> handleCoverWallUploadTexture(call, result)
+            "coverWallClearTexture" -> handleCoverWallClearTexture(call, result)
             "getNativeHandle" -> handleGetNativeHandle(call, result)
             "dispose" -> handleDispose(call, result)
             else -> result.notImplemented()
@@ -356,6 +360,69 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         result.success(nativeLyricsSetFrame(entry.nativeHandle, frame))
     }
 
+    private fun handleLyricsSetOverlayEnabled(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        val enabled = call.argument<Boolean>("enabled")
+        if (textureId == null || enabled == null) {
+            result.error("INVALID_ARGS", "lyricsSetOverlayEnabled requires textureId and enabled", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.success(false)
+            return
+        }
+        result.success(nativeLyricsSetOverlayEnabled(entry.nativeHandle, enabled))
+    }
+
+    private fun handleCoverWallSetParams(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        val floats = call.argument<FloatArray>("floats")
+        val hasTimeOverride = call.argument<Boolean>("hasTimeOverride") ?: false
+        val isDark = call.argument<Boolean>("isDark") ?: true
+        if (textureId == null || floats == null || floats.size < 26) {
+            result.error("INVALID_ARGS", "coverWallSetParams requires textureId and 26-float array", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.success(false)
+            return
+        }
+        result.success(nativeCoverWallSetParams(entry.nativeHandle, floats, hasTimeOverride, isDark))
+    }
+
+    private fun handleCoverWallUploadTexture(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        val width = call.argument<Number>("width")?.toInt()
+        val height = call.argument<Number>("height")?.toInt()
+        val rgba = call.argument<ByteArray>("rgba")
+        if (textureId == null || width == null || height == null || rgba == null) {
+            result.error("INVALID_ARGS", "coverWallUploadTexture requires textureId, width, height, rgba", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.success(false)
+            return
+        }
+        result.success(nativeCoverWallUploadTexture(entry.nativeHandle, width, height, rgba))
+    }
+
+    private fun handleCoverWallClearTexture(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        if (textureId == null) {
+            result.error("INVALID_ARGS", "coverWallClearTexture requires textureId", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.success(false)
+            return
+        }
+        result.success(nativeCoverWallClearTexture(entry.nativeHandle))
+    }
+
     private fun handleGetNativeHandle(call: MethodCall, result: MethodChannel.Result) {
         val textureId = call.argument<Number>("textureId")?.toLong()
         if (textureId == null) {
@@ -420,6 +487,27 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         height: Int,
         rgba: ByteArray,
     ): Boolean
+
+    private external fun nativeLyricsSetOverlayEnabled(
+        handle: Long,
+        enabled: Boolean,
+    ): Boolean
+
+    private external fun nativeCoverWallSetParams(
+        handle: Long,
+        floats: FloatArray,
+        hasTimeOverride: Boolean,
+        isDark: Boolean,
+    ): Boolean
+
+    private external fun nativeCoverWallUploadTexture(
+        handle: Long,
+        width: Int,
+        height: Int,
+        rgba: ByteArray,
+    ): Boolean
+
+    private external fun nativeCoverWallClearTexture(handle: Long): Boolean
 
     private external fun nativeLyricsRemoveLine(handle: Long, lineId: Int): Boolean
 
