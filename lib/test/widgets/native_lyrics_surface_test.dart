@@ -349,4 +349,34 @@ void main() {
       expect(find.text('Fallback lyric line'), findsWidgets);
     },
   );
+
+  test('computeTightLyricLinePhysWidth hugs text run and clamps to viewport', () {
+    // Short line: 100 + 32 padding = 132 logical -> 396 px at 3x DPR (vs 1080).
+    expect(
+      computeTightLyricLinePhysWidth(
+        maxRunWidth: 100.0,
+        maxWidth: 360.0,
+        dpr: 3.0,
+      ),
+      396,
+    );
+    // Wide line clamped to maxWidth.
+    expect(
+      computeTightLyricLinePhysWidth(
+        maxRunWidth: 500.0,
+        maxWidth: 360.0,
+        dpr: 3.0,
+      ),
+      1080,
+    );
+    // Tiny/empty run still produces valid >= 2px dimension.
+    expect(
+      computeTightLyricLinePhysWidth(
+        maxRunWidth: 0.0,
+        maxWidth: 360.0,
+        dpr: 1.0,
+      ),
+      32,
+    );
+  });
 }

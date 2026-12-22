@@ -426,21 +426,36 @@ struct CachedBlur {
     target: AlphaTarget,
     sigma_bits: u32,
     pad_px: f32,
+    used_w: u32,
+    used_h: u32,
 }
 
 #[inline]
 fn blur_cache_matches(
     cached_sigma_bits: u32,
-    cached_w: u32,
-    cached_h: u32,
+    cached_used_w: u32,
+    cached_used_h: u32,
     sigma_px: f32,
     padded_w: u32,
     padded_h: u32,
 ) -> bool {
-    cached_sigma_bits == sigma_px.to_bits() && cached_w == padded_w && cached_h == padded_h
+    cached_sigma_bits == sigma_px.to_bits()
+        && cached_used_w == padded_w
+        && cached_used_h == padded_h
 }
 
-/// Cached lyric line texture entry with optional per-line blurred alpha map.
+#[inline]
+fn line_intersects_viewport(y: f32, height: f32, pad_px: f32, vp_h: f32) -> bool {
+    (y + height + pad_px) >= 0.0 && (y - pad_px) <= vp_h
+}
+
+/// Extract the alpha byte from each premultiplied RGBA8 pixel (`4` bytes/px -> `1` byte/px).
+pub fn extract_alpha_from_rgba(rgba: &[u8]) -> Vec<u8> {
+    rgba.chunks_exact(4).map(|px| px[3]).collect()
+}
+
+/// Cached lyric line texture entry (`GL_R8` alpha-only, 4x smaller than `RGBA8`)
+/// with optional per-line blurred alpha map.
 struct LineTextureSlot {
     texture: Texture,
     width: u32,
@@ -464,12 +479,12 @@ impl LineTextureSlot {
     }
 }
 
-/// Pending premultiplied RGBA8 bitmap upload queued from the C ABI.
+/// Pending single-channel `R8` alpha bitmap upload queued from the C ABI.
 struct PendingUpload {
     line_id: u32,
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    alpha: Vec<u8>,
 }
 
 /// Selects up to `excess` least-recently-used keys from `(id, last_used_frame)`
@@ -571,7 +586,7 @@ float sampleAlphaClamped(vec2 uv) {{
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {{
         return 0.0;
     }}
-    return texture(uLineTex, uv).a;
+    return texture(uLineTex, uv).r;
 }}
 
 void main() {{
@@ -605,18 +620,29 @@ void main() {{
         float glowAlpha = (clamp(uGlowStrength, 0.0, 5.0) / 5.0) * 0.65;
         vec2 texel = radius / safeSize;
         float acc = baseTexA * 0.20;
-        const float kTwoPi = 6.28318530718;
-        // Inner ring (6 taps at 0.55 * radius, weight 0.08 each)
+        // Precomputed unit-circle offsets for inner ring (6 taps at 0.55 * radius)
+        // and outer ring (6 taps at 1.0 * radius, rotated 30 deg).
+        const vec2 kInnerOffsets[6] = vec2[6](
+            vec2( 0.55,        0.0),
+            vec2( 0.275,       0.47631397),
+            vec2(-0.275,       0.47631397),
+            vec2(-0.55,        0.0),
+            vec2(-0.275,      -0.47631397),
+            vec2( 0.275,      -0.47631397)
+        );
+        const vec2 kOuterOffsets[6] = vec2[6](
+            vec2( 0.8660254,   0.5),
+            vec2( 0.0,         1.0),
+            vec2(-0.8660254,   0.5),
+            vec2(-0.8660254,  -0.5),
+            vec2( 0.0,        -1.0),
+            vec2( 0.8660254,  -0.5)
+        );
         for (int i = 0; i < 6; ++i) {{
-            float ang = (float(i) / 6.0) * kTwoPi;
-            vec2 off = vec2(cos(ang), sin(ang)) * texel * 0.55;
-            acc += sampleAlphaClamped(vLocalUv + off) * 0.08;
+            acc += sampleAlphaClamped(vLocalUv + kInnerOffsets[i] * texel) * 0.08;
         }}
-        // Outer ring (6 taps at 1.0 * radius, weight 0.05333 each)
         for (int i = 0; i < 6; ++i) {{
-            float ang = ((float(i) + 0.5) / 6.0) * kTwoPi;
-            vec2 off = vec2(cos(ang), sin(ang)) * texel;
-            acc += sampleAlphaClamped(vLocalUv + off) * 0.0533333;
+            acc += sampleAlphaClamped(vLocalUv + kOuterOffsets[i] * texel) * 0.0533333;
         }}
         float glowA = clamp(acc * glowAlpha * max(hi, 0.25), 0.0, 1.0);
         outA = glyphA + glowA * (1.0 - glyphA);
@@ -766,27 +792,35 @@ impl LyricsGlRenderer {
         }
     }
 
-    /// Queue a premultiplied RGBA8 lyric line bitmap for GPU upload on the next render.
+    /// Queue a lyric line bitmap for GPU upload on the next render.
+    /// Accepts either premultiplied RGBA8 (`width * height * 4` bytes, converted
+    /// to lossless `GL_R8` alpha-only) or packed R8 alpha (`width * height` bytes).
     pub fn queue_upload_line(
         &mut self,
         line_id: u32,
         width: u32,
         height: u32,
-        rgba: &[u8],
+        pixels: &[u8],
     ) -> Result<()> {
         if width == 0 || height == 0 {
             bail!("lyric line bitmap dimensions must be non-zero ({width}x{height})");
         }
-        let expected = (width as usize)
+        let expected_r8 = (width as usize)
             .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| anyhow::anyhow!("lyric line bitmap size overflow"))?;
-        if rgba.len() != expected {
+        let expected_rgba = expected_r8
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("lyric line bitmap size overflow"))?;
+        let alpha = if pixels.len() == expected_r8 {
+            pixels.to_vec()
+        } else if pixels.len() == expected_rgba {
+            extract_alpha_from_rgba(pixels)
+        } else {
             bail!(
-                "lyric line rgba length mismatch: expected {expected} bytes for {width}x{height}, got {}",
-                rgba.len()
+                "lyric line pixel length mismatch: expected {expected_r8} (R8) or {expected_rgba} (RGBA8) bytes for {width}x{height}, got {}",
+                pixels.len()
             );
-        }
+        };
         self.pending_removals.remove(&line_id);
         self.pending_uploads.insert(
             line_id,
@@ -794,7 +828,7 @@ impl LyricsGlRenderer {
                 line_id,
                 width,
                 height,
-                rgba: rgba.to_vec(),
+                alpha,
             },
         );
         Ok(())
@@ -925,7 +959,7 @@ impl LyricsGlRenderer {
         if !self.pending_uploads.is_empty() {
             unsafe {
                 gl.active_texture(glow::TEXTURE0);
-                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             }
             for (_, upload) in self.pending_uploads.drain() {
                 if let Some(slot) = gpu.textures.get_mut(&upload.line_id) {
@@ -943,9 +977,9 @@ impl LyricsGlRenderer {
                                 0,
                                 upload.width as i32,
                                 upload.height as i32,
-                                glow::RGBA,
+                                glow::RED,
                                 glow::UNSIGNED_BYTE,
-                                PixelUnpackData::Slice(Some(&upload.rgba)),
+                                PixelUnpackData::Slice(Some(&upload.alpha)),
                             );
                         }
                     } else {
@@ -953,13 +987,13 @@ impl LyricsGlRenderer {
                             gl.tex_image_2d(
                                 glow::TEXTURE_2D,
                                 0,
-                                glow::RGBA8 as i32,
+                                glow::R8 as i32,
                                 upload.width as i32,
                                 upload.height as i32,
                                 0,
-                                glow::RGBA,
+                                glow::RED,
                                 glow::UNSIGNED_BYTE,
-                                PixelUnpackData::Slice(Some(&upload.rgba)),
+                                PixelUnpackData::Slice(Some(&upload.alpha)),
                             );
                         }
                         slot.width = upload.width;
@@ -1001,13 +1035,13 @@ impl LyricsGlRenderer {
                     gl.tex_image_2d(
                         glow::TEXTURE_2D,
                         0,
-                        glow::RGBA8 as i32,
+                        glow::R8 as i32,
                         upload.width as i32,
                         upload.height as i32,
                         0,
-                        glow::RGBA,
+                        glow::RED,
                         glow::UNSIGNED_BYTE,
-                        PixelUnpackData::Slice(Some(&upload.rgba)),
+                        PixelUnpackData::Slice(Some(&upload.alpha)),
                     );
                 }
                 gpu.textures.insert(
@@ -1111,6 +1145,19 @@ impl LyricsGlRenderer {
             let flip_y_f = if flip_y { 1.0_f32 } else { 0.0_f32 };
             let mut words_buf = [0.0_f32; MAX_WORDS_PER_LINE * 4];
             let mut progress_buf = [0.0_f32; MAX_WORDS_PER_LINE];
+            let mut one_tap = [0.0_f32; MAX_BLUR_RADIUS + 1];
+            one_tap[0] = 1.0;
+
+            // Track bound program and whether the output FBO is currently bound
+            // to skip redundant state changes across visible lines.
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum ActiveProg {
+                None,
+                Sharp,
+                Blur,
+            }
+            let mut active_prog = ActiveProg::None;
+            let mut target_bound = true;
 
             for line in &frame.lines {
                 if line.opacity <= 0.001 || line.width <= 0.0 || line.height <= 0.0 {
@@ -1124,6 +1171,15 @@ impl LyricsGlRenderer {
 
                 let sigma_px = (line.blur_sigma * frame.dpr).max(0.0);
                 if sigma_px <= 0.001 {
+                    let glow_pad = if line.glow_strength > 0.001 {
+                        (line.glow_strength * 2.0 * frame.dpr).ceil().max(0.0)
+                    } else {
+                        0.0
+                    };
+                    if !line_intersects_viewport(line.y, line.height, glow_pad, vp_h) {
+                        continue;
+                    }
+
                     // Sharp / active line pass with word-timed highlight + optional glow.
                     let u = &gpu.sharp_uniforms;
                     let word_count = if line.whole_line() {
@@ -1144,38 +1200,40 @@ impl LyricsGlRenderer {
                         }
                     }
 
-                    // Pad quad slightly when glow is active so glow halos never clip.
-                    let glow_pad = if line.glow_strength > 0.001 {
-                        (line.glow_strength * 2.0 * frame.dpr).ceil().max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let _ = glow_pad; // Keep UV strictly line-local for word sweep precision.
-
                     unsafe {
-                        gl.use_program(Some(gpu.sharp_program));
+                        if !target_bound {
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                            gl.viewport(0, 0, width as i32, height as i32);
+                            gl.enable(glow::BLEND);
+                            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                            target_bound = true;
+                        }
+                        if active_prog != ActiveProg::Sharp {
+                            gl.use_program(Some(gpu.sharp_program));
+                            if let Some(loc) = u.line_tex.as_ref() {
+                                gl.uniform_1_i32(Some(loc), 0);
+                            }
+                            if let Some(loc) = u.viewport.as_ref() {
+                                gl.uniform_2_f32(Some(loc), vp_w, vp_h);
+                            }
+                            if let Some(loc) = u.flip_y.as_ref() {
+                                gl.uniform_1_f32(Some(loc), flip_y_f);
+                            }
+                            if let Some(loc) = u.dpr.as_ref() {
+                                gl.uniform_1_f32(Some(loc), frame.dpr);
+                            }
+                            if let Some(loc) = u.fade_fraction.as_ref() {
+                                gl.uniform_1_f32(Some(loc), frame.fade_fraction);
+                            }
+                            active_prog = ActiveProg::Sharp;
+                        }
                         gl.active_texture(glow::TEXTURE0);
                         gl.bind_texture(glow::TEXTURE_2D, Some(line_tex));
-                        if let Some(loc) = u.line_tex.as_ref() {
-                            gl.uniform_1_i32(Some(loc), 0);
-                        }
                         if let Some(loc) = u.quad_rect.as_ref() {
                             gl.uniform_4_f32(Some(loc), line.x, line.y, line.width, line.height);
                         }
-                        if let Some(loc) = u.viewport.as_ref() {
-                            gl.uniform_2_f32(Some(loc), vp_w, vp_h);
-                        }
-                        if let Some(loc) = u.flip_y.as_ref() {
-                            gl.uniform_1_f32(Some(loc), flip_y_f);
-                        }
                         if let Some(loc) = u.line_size.as_ref() {
                             gl.uniform_2_f32(Some(loc), line.width, line.height);
-                        }
-                        if let Some(loc) = u.dpr.as_ref() {
-                            gl.uniform_1_f32(Some(loc), frame.dpr);
-                        }
-                        if let Some(loc) = u.fade_fraction.as_ref() {
-                            gl.uniform_1_f32(Some(loc), frame.fade_fraction);
                         }
                         if let Some(loc) = u.opacity.as_ref() {
                             gl.uniform_1_f32(Some(loc), line.opacity.clamp(0.0, 1.0));
@@ -1210,6 +1268,9 @@ impl LyricsGlRenderer {
                     // (4x smaller than RGBA8). Settled blurred lines execute only a
                     // single 1-tap composite draw per frame instead of re-blurring.
                     let pad_px = (3.0 * sigma_px).ceil().max(1.0);
+                    if !line_intersects_viewport(line.y, line.height, pad_px, vp_h) {
+                        continue;
+                    }
                     let padded_w_f = line.width + 2.0 * pad_px;
                     let padded_h_f = line.height + 2.0 * pad_px;
                     let padded_w = (padded_w_f.ceil() as u32).max(2);
@@ -1219,8 +1280,8 @@ impl LyricsGlRenderer {
                     let cache_hit = slot.cached_blur.as_ref().is_some_and(|c| {
                         blur_cache_matches(
                             c.sigma_bits,
-                            c.target.width,
-                            c.target.height,
+                            c.used_w,
+                            c.used_h,
                             sigma_px,
                             padded_w,
                             padded_h,
@@ -1247,22 +1308,34 @@ impl LyricsGlRenderer {
                             gpu.scratch_a = Some(unsafe { AlphaTarget::create(gl, new_w, new_h) }?);
                         }
 
-                        // Reuse the existing per-line R8 target if dimensions match.
+                        // Reuse the existing per-line R8 target whenever its capacity fits.
                         let needs_new_target = slot
                             .cached_blur
                             .as_ref()
-                            .is_none_or(|c| c.target.width != padded_w || c.target.height != padded_h);
+                            .is_none_or(|c| c.target.width < padded_w || c.target.height < padded_h);
                         if needs_new_target {
+                            let alloc_w = slot
+                                .cached_blur
+                                .as_ref()
+                                .map_or(padded_w, |c| c.target.width.max(padded_w));
+                            let alloc_h = slot
+                                .cached_blur
+                                .as_ref()
+                                .map_or(padded_h, |c| c.target.height.max(padded_h));
                             unsafe { slot.destroy_blur(gl) };
-                            let target = unsafe { AlphaTarget::create(gl, padded_w, padded_h) }?;
+                            let target = unsafe { AlphaTarget::create(gl, alloc_w, alloc_h) }?;
                             slot.cached_blur = Some(CachedBlur {
                                 target,
                                 sigma_bits: sigma_px.to_bits(),
                                 pad_px,
+                                used_w: padded_w,
+                                used_h: padded_h,
                             });
                         } else if let Some(cached) = slot.cached_blur.as_mut() {
                             cached.sigma_bits = sigma_px.to_bits();
                             cached.pad_px = pad_px;
+                            cached.used_w = padded_w;
+                            cached.used_h = padded_h;
                         }
 
                         let (Some(scratch_a), Some(cached)) =
@@ -1272,21 +1345,30 @@ impl LyricsGlRenderer {
                         };
                         let scratch_w = scratch_a.width as f32;
                         let scratch_h = scratch_a.height as f32;
+                        let cached_w = cached.target.width as f32;
+                        let cached_h = cached.target.height as f32;
                         let (weights, radius, step_px) = compute_gaussian_kernel(sigma_px);
                         let uv_pad_x = pad_px / line.width.max(1.0);
                         let uv_pad_y = pad_px / line.height.max(1.0);
 
                         unsafe {
-                            // Pass 1: Horizontal blur from line_tex (RGBA8 .a) -> scratch_a (R8 .r).
+                            // Pass 1: Horizontal blur from line_tex (R8 .r) -> scratch_a (R8 .r).
                             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scratch_a.fbo));
                             gl.viewport(0, 0, scratch_a.width as i32, scratch_a.height as i32);
                             gl.disable(glow::BLEND);
-                            gl.use_program(Some(gpu.blur_program));
+                            target_bound = false;
+                            if active_prog != ActiveProg::Blur {
+                                gl.use_program(Some(gpu.blur_program));
+                                if let Some(loc) = bu.src_tex.as_ref() {
+                                    gl.uniform_1_i32(Some(loc), 0);
+                                }
+                                if let Some(loc) = bu.fade_fraction.as_ref() {
+                                    gl.uniform_1_f32(Some(loc), frame.fade_fraction);
+                                }
+                                active_prog = ActiveProg::Blur;
+                            }
                             gl.active_texture(glow::TEXTURE0);
                             gl.bind_texture(glow::TEXTURE_2D, Some(line_tex));
-                            if let Some(loc) = bu.src_tex.as_ref() {
-                                gl.uniform_1_i32(Some(loc), 0);
-                            }
                             if let Some(loc) = bu.quad_rect.as_ref() {
                                 gl.uniform_4_f32(Some(loc), 0.0, 0.0, padded_w_f, padded_h_f);
                             }
@@ -1318,7 +1400,7 @@ impl LyricsGlRenderer {
                                 gl.uniform_1_i32(Some(loc), 0);
                             }
                             if let Some(loc) = bu.read_red.as_ref() {
-                                gl.uniform_1_i32(Some(loc), 0);
+                                gl.uniform_1_i32(Some(loc), 1);
                             }
                             if let Some(loc) = bu.output_red.as_ref() {
                                 gl.uniform_1_i32(Some(loc), 1);
@@ -1336,20 +1418,10 @@ impl LyricsGlRenderer {
                             gl.active_texture(glow::TEXTURE0);
                             gl.bind_texture(glow::TEXTURE_2D, Some(scratch_a.texture));
                             if let Some(loc) = bu.quad_rect.as_ref() {
-                                gl.uniform_4_f32(
-                                    Some(loc),
-                                    0.0,
-                                    0.0,
-                                    cached.target.width as f32,
-                                    cached.target.height as f32,
-                                );
+                                gl.uniform_4_f32(Some(loc), 0.0, 0.0, padded_w_f, padded_h_f);
                             }
                             if let Some(loc) = bu.viewport.as_ref() {
-                                gl.uniform_2_f32(
-                                    Some(loc),
-                                    cached.target.width as f32,
-                                    cached.target.height as f32,
-                                );
+                                gl.uniform_2_f32(Some(loc), cached_w, cached_h);
                             }
                             if let Some(loc) = bu.flip_y.as_ref() {
                                 gl.uniform_1_f32(Some(loc), 1.0);
@@ -1386,19 +1458,28 @@ impl LyricsGlRenderer {
                     let Some(cached) = slot.cached_blur.as_ref() else {
                         continue;
                     };
-                    let mut one_tap = [0.0_f32; MAX_BLUR_RADIUS + 1];
-                    one_tap[0] = 1.0;
+                    let cached_uv_max_x = (padded_w_f / cached.target.width as f32).clamp(0.0, 1.0);
+                    let cached_uv_max_y = (padded_h_f / cached.target.height as f32).clamp(0.0, 1.0);
                     unsafe {
-                        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-                        gl.viewport(0, 0, width as i32, height as i32);
-                        gl.enable(glow::BLEND);
-                        gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                        gl.use_program(Some(gpu.blur_program));
+                        if !target_bound {
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                            gl.viewport(0, 0, width as i32, height as i32);
+                            gl.enable(glow::BLEND);
+                            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                            target_bound = true;
+                        }
+                        if active_prog != ActiveProg::Blur {
+                            gl.use_program(Some(gpu.blur_program));
+                            if let Some(loc) = bu.src_tex.as_ref() {
+                                gl.uniform_1_i32(Some(loc), 0);
+                            }
+                            if let Some(loc) = bu.fade_fraction.as_ref() {
+                                gl.uniform_1_f32(Some(loc), frame.fade_fraction);
+                            }
+                            active_prog = ActiveProg::Blur;
+                        }
                         gl.active_texture(glow::TEXTURE0);
                         gl.bind_texture(glow::TEXTURE_2D, Some(cached.target.texture));
-                        if let Some(loc) = bu.src_tex.as_ref() {
-                            gl.uniform_1_i32(Some(loc), 0);
-                        }
                         if let Some(loc) = bu.quad_rect.as_ref() {
                             gl.uniform_4_f32(
                                 Some(loc),
@@ -1418,7 +1499,7 @@ impl LyricsGlRenderer {
                             gl.uniform_2_f32(Some(loc), 0.0, 0.0);
                         }
                         if let Some(loc) = bu.src_uv_max.as_ref() {
-                            gl.uniform_2_f32(Some(loc), 1.0, 1.0);
+                            gl.uniform_2_f32(Some(loc), cached_uv_max_x, cached_uv_max_y);
                         }
                         if let Some(loc) = bu.direction.as_ref() {
                             gl.uniform_2_f32(Some(loc), 0.0, 0.0);
@@ -1440,9 +1521,6 @@ impl LyricsGlRenderer {
                         }
                         if let Some(loc) = bu.output_red.as_ref() {
                             gl.uniform_1_i32(Some(loc), 0);
-                        }
-                        if let Some(loc) = bu.fade_fraction.as_ref() {
-                            gl.uniform_1_f32(Some(loc), frame.fade_fraction);
                         }
                         if let Some(loc) = bu.opacity.as_ref() {
                             gl.uniform_1_f32(Some(loc), line.opacity.clamp(0.0, 1.0));
@@ -1889,5 +1967,43 @@ mod tests {
 
         renderer.set_frame_bytes(&frame).expect("post-clear frame ok");
         assert!(renderer.current_frame.is_some());
+    }
+
+    #[test]
+    fn extract_alpha_from_rgba_matches_channel_3_exactly() {
+        let rgba = [
+            255, 10, 20, 0,
+            255, 255, 255, 128,
+            0, 0, 0, 255,
+            12, 34, 56, 77,
+        ];
+        assert_eq!(extract_alpha_from_rgba(&rgba), vec![0, 128, 255, 77]);
+    }
+
+    #[test]
+    fn queue_upload_line_accepts_rgba8_and_r8_and_rejects_bad_length() {
+        let mut renderer = LyricsGlRenderer::new();
+        let rgba = vec![255u8; 4 * 3 * 4]; // 4x3 RGBA8
+        renderer
+            .queue_upload_line(1, 4, 3, &rgba)
+            .expect("RGBA8 upload accepted");
+        assert_eq!(renderer.pending_uploads[&1].alpha.len(), 12);
+
+        let r8 = vec![180u8; 4 * 3]; // 4x3 R8
+        renderer
+            .queue_upload_line(2, 4, 3, &r8)
+            .expect("R8 upload accepted");
+        assert_eq!(renderer.pending_uploads[&2].alpha, r8);
+
+        assert!(renderer.queue_upload_line(3, 4, 3, &[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn line_intersects_viewport_respects_padding_bounds() {
+        assert!(line_intersects_viewport(100.0, 50.0, 0.0, 800.0));
+        assert!(line_intersects_viewport(-40.0, 30.0, 15.0, 800.0));
+        assert!(!line_intersects_viewport(-60.0, 30.0, 15.0, 800.0));
+        assert!(line_intersects_viewport(810.0, 30.0, 15.0, 800.0));
+        assert!(!line_intersects_viewport(820.0, 30.0, 15.0, 800.0));
     }
 }

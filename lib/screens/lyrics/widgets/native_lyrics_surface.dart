@@ -154,6 +154,21 @@ Uint8List encodeLyricGlFrame({
   return bytes;
 }
 
+/// Computes the tight physical pixel width for a left-aligned lyric line
+/// texture given its widest wrapped text run [maxRunWidth] in logical pixels.
+@visibleForTesting
+int computeTightLyricLinePhysWidth({
+  required double maxRunWidth,
+  required double maxWidth,
+  required double dpr,
+}) {
+  final logicalWidth = (maxRunWidth + _kLinePaddingHorizontal * 2).clamp(
+    2.0,
+    maxWidth < 2.0 ? 2.0 : maxWidth,
+  );
+  return (logicalWidth * dpr).round().clamp(2, 8192);
+}
+
 /// Returns whether native OpenGL lyrics rendering is enabled by default on
 /// the current platform.
 bool get isNativeLyricsSupportedByPlatform =>
@@ -338,6 +353,8 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
   final Set<int> _rasterizingLines = {};
   final Map<int, double> _measuredHeights = {};
   final Map<int, _LineAnimState> _lineAnims = {};
+  final Map<int, String> _cachedLineKeys = {};
+  final Map<int, String> _cachedFullText = {};
 
   int _rasterEpoch = 0;
   double _lastDpr = 0.0;
@@ -487,6 +504,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       _resetRasterCache();
       if (lyricsChanged) {
         _lineAnims.clear();
+        _cachedFullText.clear();
         _hoveredLineIndex = null;
         _contextMenuLineIndex = null;
       }
@@ -516,6 +534,8 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     _rasterizingLines.clear();
     _measuredHeights.clear();
     _lineAnims.clear();
+    _cachedLineKeys.clear();
+    _cachedFullText.clear();
     _lastSentPacket = null;
     _lastSentLen = 0;
     _releaseFfiBuffer();
@@ -538,6 +558,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     _uploadedLines.clear();
     _rasterizingLines.clear();
     _measuredHeights.clear();
+    _cachedLineKeys.clear();
     _lastSentPacket = null;
     _lastSentLen = 0;
     _dirty = true;
@@ -552,11 +573,20 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
   }
 
   void _onInterpolatedTimeChanged() {
-    if (_disposed) return;
-    if (widget.activeLinesSet.isNotEmpty) {
-      _dirty = true;
-      _scheduleFrame();
+    if (_disposed || widget.activeLinesSet.isEmpty) return;
+    // Non-word-timed (single-section) lines never animate with interpolatedTime.
+    var hasActiveWordTimed = false;
+    for (final lineIndex in widget.activeLinesSet) {
+      if (lineIndex >= 0 &&
+          lineIndex < widget.lyrics.length &&
+          widget.lyrics[lineIndex].sections.length > 1) {
+        hasActiveWordTimed = true;
+        break;
+      }
     }
+    if (!hasActiveWordTimed) return;
+    _dirty = true;
+    _scheduleFrame();
   }
 
   void _scheduleFrame() {
@@ -620,9 +650,24 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     _dirty = true;
   }
 
+  String _fullTextForLine(int lineIndex) {
+    final cached = _cachedFullText[lineIndex];
+    if (cached != null) return cached;
+    final text = widget.lyrics[lineIndex].sections
+        .map((s) => s.content)
+        .join();
+    _cachedFullText[lineIndex] = text;
+    return text;
+  }
+
   String _lineKey(int lineIndex, double maxWidth, double fontSize, double dpr) {
-    final sig = widget.lyrics[lineIndex].sections.map((s) => s.content).join();
-    return '$lineIndex|$sig|${fontSize.toStringAsFixed(1)}|${maxWidth.toStringAsFixed(1)}|${dpr.toStringAsFixed(2)}';
+    final cached = _cachedLineKeys[lineIndex];
+    if (cached != null) return cached;
+    final sig = _fullTextForLine(lineIndex);
+    final key =
+        '$lineIndex|$sig|${fontSize.toStringAsFixed(1)}|${maxWidth.toStringAsFixed(1)}|${dpr.toStringAsFixed(2)}';
+    _cachedLineKeys[lineIndex] = key;
+    return key;
   }
 
   double _estimateLineHeight(int lineIndex) {
@@ -714,6 +759,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     double runX = 0.0;
     double runY = 0.0;
     double runHeight = 0.0;
+    double maxRunWidth = 0.0;
 
     for (final section in line.sections) {
       final tp = TextPainter(
@@ -722,6 +768,9 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       )..layout(maxWidth: contentMaxWidth);
 
       if (runX > 0.0 && runX + tp.width > contentMaxWidth) {
+        if (runX > maxRunWidth) {
+          maxRunWidth = runX;
+        }
         runY += runHeight;
         runX = 0.0;
         runHeight = 0.0;
@@ -743,6 +792,9 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       );
 
       runX += tp.width;
+      if (runX > maxRunWidth) {
+        maxRunWidth = runX;
+      }
       if (tp.height > runHeight) {
         runHeight = tp.height;
       }
@@ -750,7 +802,11 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
 
     final totalContentHeight = runY + runHeight;
     final logicalHeight = totalContentHeight + _kLinePaddingVertical * 2;
-    final physW = (maxWidth * dpr).round().clamp(2, 8192);
+    final physW = computeTightLyricLinePhysWidth(
+      maxRunWidth: maxRunWidth,
+      maxWidth: maxWidth,
+      dpr: dpr,
+    );
     final physH = (logicalHeight * dpr).round().clamp(2, 8192);
 
     return _LineLayoutMetrics(
@@ -1070,6 +1126,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
             key: ValueKey(actualIndex),
             lineIndex: actualIndex,
             line: line,
+            fullText: _fullTextForLine(actualIndex),
             height: height,
             isActive: isActive,
             seekCapability: widget.seekCapability,
@@ -1129,6 +1186,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
 class _TransparentLyricOverlayItem extends StatefulWidget {
   final int lineIndex;
   final LyricContentLine line;
+  final String fullText;
   final double height;
   final bool isActive;
   final RequestCapability seekCapability;
@@ -1139,6 +1197,7 @@ class _TransparentLyricOverlayItem extends StatefulWidget {
     super.key,
     required this.lineIndex,
     required this.line,
+    required this.fullText,
     required this.height,
     required this.isActive,
     required this.seekCapability,
@@ -1183,7 +1242,7 @@ class _TransparentLyricOverlayItemState
       ancestor: Navigator.of(context).context.findRenderObject(),
     );
     final s = S.of(context);
-    final text = widget.line.sections.map((sec) => sec.content).join('');
+    final text = widget.fullText;
 
     _contextController.showFlyout(
       position: position,
@@ -1205,7 +1264,7 @@ class _TransparentLyricOverlayItemState
 
   @override
   Widget build(BuildContext context) {
-    final fullText = widget.line.sections.map((s) => s.content).join('');
+    final fullText = widget.fullText;
     final canSeek = widget.seekCapability is RequestCapabilityAvailable;
     final startTime = widget.line.sections.isEmpty
         ? 0

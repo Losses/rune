@@ -471,11 +471,15 @@ class RuneGlTextureAndroid {
     if (egl_display_ != EGL_NO_DISPLAY) {
       if (egl_context_ != EGL_NO_CONTEXT &&
           pbuffer_surface_ != EGL_NO_SURFACE) {
-        eglMakeCurrent(egl_display_, pbuffer_surface_, pbuffer_surface_,
-                       egl_context_);
+        if (current_egl_surface_ != pbuffer_surface_) {
+          eglMakeCurrent(egl_display_, pbuffer_surface_, pbuffer_surface_,
+                         egl_context_);
+          current_egl_surface_ = pbuffer_surface_;
+        }
       } else {
         eglMakeCurrent(egl_display_, EGL_NO_SURFACE, EGL_NO_SURFACE,
                        EGL_NO_CONTEXT);
+        current_egl_surface_ = EGL_NO_SURFACE;
       }
       if (window_surface_ != EGL_NO_SURFACE) {
         eglDestroySurface(egl_display_, window_surface_);
@@ -598,6 +602,7 @@ class RuneGlTextureAndroid {
                           static_cast<unsigned int>(eglGetError()));
       return false;
     }
+    current_egl_surface_ = pbuffer_surface_;
 
     const char* shader_dir =
         options_.shader_dir.empty() ? nullptr : options_.shader_dir.c_str();
@@ -836,9 +841,16 @@ class RuneGlTextureAndroid {
       }
 
       if (run_warmup_step && rust_renderer_ != nullptr) {
-        if (pbuffer_surface_ != EGL_NO_SURFACE &&
-            eglMakeCurrent(egl_display_, pbuffer_surface_, pbuffer_surface_,
-                           egl_context_) == EGL_TRUE) {
+        bool pbuffer_ok = pbuffer_surface_ != EGL_NO_SURFACE;
+        if (pbuffer_ok && current_egl_surface_ != pbuffer_surface_) {
+          pbuffer_ok = eglMakeCurrent(egl_display_, pbuffer_surface_,
+                                      pbuffer_surface_, egl_context_) ==
+                       EGL_TRUE;
+          if (pbuffer_ok) {
+            current_egl_surface_ = pbuffer_surface_;
+          }
+        }
+        if (pbuffer_ok) {
           WarmupProgress progress{};
           if (run_warmup_begin && hub_.warmup_begin != nullptr) {
             hub_.warmup_begin(rust_renderer_, warmup_tier, &progress);
@@ -885,13 +897,17 @@ class RuneGlTextureAndroid {
         continue;
       }
 
-      if (eglMakeCurrent(egl_display_, window_surface_, window_surface_,
-                         egl_context_) != EGL_TRUE) {
-        __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                            "eglMakeCurrent (window) failed (0x%04X); detaching",
-                            static_cast<unsigned int>(eglGetError()));
-        DetachWindowOnRenderThread();
-        continue;
+      if (current_egl_surface_ != window_surface_) {
+        if (eglMakeCurrent(egl_display_, window_surface_, window_surface_,
+                           egl_context_) != EGL_TRUE) {
+          __android_log_print(
+              ANDROID_LOG_WARN, kLogTag,
+              "eglMakeCurrent (window) failed (0x%04X); detaching",
+              static_cast<unsigned int>(eglGetError()));
+          DetachWindowOnRenderThread();
+          continue;
+        }
+        current_egl_surface_ = window_surface_;
       }
 
       const int32_t rc = hub_.render_to_surface(
@@ -940,6 +956,7 @@ class RuneGlTextureAndroid {
   EGLContext egl_context_ = EGL_NO_CONTEXT;
   EGLSurface pbuffer_surface_ = EGL_NO_SURFACE;
   EGLSurface window_surface_ = EGL_NO_SURFACE;
+  EGLSurface current_egl_surface_ = EGL_NO_SURFACE;
   ANativeWindow* active_window_ = nullptr;
 
   std::thread render_thread_;
