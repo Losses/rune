@@ -286,17 +286,21 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                         actionsBuilder: (context) => Row(
                           children: [
                             if (library.added && path != null)
-                              Button(
-                                onPressed: () => _open(path),
-                                child: Text(s.openSharedLibrary),
+                              Flexible(
+                                child: Button(
+                                  onPressed: () => _open(path),
+                                  child: Text(s.openSharedLibrary),
+                                ),
                               )
                             else
-                              Button(
-                                onPressed:
-                                    busy.contains(library.libraryId) || !canAdd
-                                    ? null
-                                    : () => _add(library),
-                                child: Text(s.addSharedLibrary),
+                              Flexible(
+                                child: Button(
+                                  onPressed:
+                                      busy.contains(library.libraryId) || !canAdd
+                                      ? null
+                                      : () => _add(library),
+                                  child: Text(s.addSharedLibrary),
+                                ),
                               ),
                           ],
                         ),

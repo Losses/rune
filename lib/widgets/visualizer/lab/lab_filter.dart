@@ -91,12 +91,12 @@ Future<void> showLabRowsDialog(
   final full = labLayoutOf(context, listen: false).paged;
 
   // On a small screen the dialog fills the window and lays itself out to it, so its
-  // frame only keeps it from getting narrower than 320, not shorter than 480.
+  // frame only keeps it from getting narrower than [dialogMinimumViewportWidth].
   return $showModal<void>(
     staysUsableWhenShrunk: false,
     context,
     (context, close) => ScrollableDialogFrame(
-      minimumHeight: 0,
+      height: DialogFrameHeight.window,
       child: FluentTheme(
         data: theme,
         child: ContentDialog(

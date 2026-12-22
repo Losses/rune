@@ -80,6 +80,7 @@ class SettingsLogPageState extends State<SettingsLogPage> {
         initialIndex: index,
         onClose: () => $close(false),
       ),
+      contentScrolls: true,
       dismissWithEsc: true,
       barrierDismissible: true,
     );

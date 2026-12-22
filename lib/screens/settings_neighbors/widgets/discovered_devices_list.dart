@@ -165,11 +165,13 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList>
                 Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
-                    Button(
-                      onPressed: device.addresses.isEmpty
-                          ? null
-                          : () => widget.onSelected(device),
-                      child: Text(s.pair),
+                    Flexible(
+                      child: Button(
+                        onPressed: device.addresses.isEmpty
+                            ? null
+                            : () => widget.onSelected(device),
+                        child: Text(s.pair),
+                      ),
                     ),
                   ],
                 ),

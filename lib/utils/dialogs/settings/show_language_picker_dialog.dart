@@ -15,6 +15,7 @@ Future<void> showLanguagePickerDialog(BuildContext context) async {
   await $showModal<void>(
     context,
     (context, close) => _LanguagePickerDialog(onClose: () => close(null)),
+    contentScrolls: true,
     barrierDismissible: true,
     dismissWithEsc: true,
   );
