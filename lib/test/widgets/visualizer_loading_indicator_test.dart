@@ -189,8 +189,11 @@ void main() {
         ),
       );
 
-      // Before the 250ms showDelay elapses, the loading overlay does not flash.
+      // Begin loading/resuming a scene so the loading overlay is eligible.
+      controller.waiting.value = true;
       await tester.pump();
+
+      // Before the 250ms showDelay elapses, the loading overlay does not flash.
       expect(find.byType(VisualizerLoadingIndicator), findsNothing);
 
       // Once showDelay elapses, the loading indicator mounts and fades in.
@@ -277,6 +280,211 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump();
       expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'VisualizerSurface hides loading indicator and does not schedule animation '
+    'frames when idle on Cover Wall (scenePath == null, waiting == false)',
+    (tester) async {
+      final controller = VisualizerController();
+      final frameStream =
+          StreamController<RustSignalPack<VisualizerFrameSignal>>.broadcast();
+      final scenesChanged =
+          StreamController<VisualizerScenesChanged>.broadcast();
+      final inputsChanged =
+          StreamController<VisualizerInputsChanged>.broadcast();
+      final scenes = VisualizerScenesProvider.listening(
+        scenesChanged: scenesChanged.stream,
+        store: _MemorySceneStore(),
+        sendScenes: (_) {},
+        inputsChanged: inputsChanged.stream,
+      );
+      final tier = VisualizerTierProvider(autoLoad: false);
+      final visibility = VisualizerVisibilityCoordinator.forTesting(
+        onVisibleChanged: (_) {},
+      );
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await frameStream.close();
+        await scenesChanged.close();
+        await inputsChanged.close();
+        scenes.dispose();
+        tier.dispose();
+        controller.dispose();
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<VisualizerScenesProvider>.value(
+              value: scenes,
+            ),
+            ChangeNotifierProvider<VisualizerTierProvider>.value(value: tier),
+          ],
+          child: FluentApp(
+            locale: const Locale('en'),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: SizedBox(
+              width: 320,
+              height: 180,
+              child: VisualizerSurface(
+                controller: controller,
+                debugFrameStream: frameStream.stream,
+                debugVisibilityCoordinator: visibility,
+                debugSendSignal: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Well past showDelay + fade duration, Cover Wall idle must not mount
+      // the loading indicator or schedule rotating ticker frames.
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      expect(controller.scenePath.value, isNull);
+      expect(controller.waiting.value, isFalse);
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+      expect(find.text('Preparing visualizer...'), findsNothing);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+
+      // Setting a non-CoverWall scenePath while no frame has arrived shows the
+      // loading indicator cleanly.
+      controller.scenePath.value = 'builtin:City Craft';
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'VisualizerSurface stops status polling once idle on Cover Wall and '
+    'restarts when a scene load begins',
+    (tester) async {
+      final controller = VisualizerController();
+      final frameStream =
+          StreamController<RustSignalPack<VisualizerFrameSignal>>.broadcast();
+      final scenesChanged =
+          StreamController<VisualizerScenesChanged>.broadcast();
+      final inputsChanged =
+          StreamController<VisualizerInputsChanged>.broadcast();
+      final scenes = VisualizerScenesProvider.listening(
+        scenesChanged: scenesChanged.stream,
+        store: _MemorySceneStore(),
+        sendScenes: (_) {},
+        inputsChanged: inputsChanged.stream,
+      );
+      final tier = VisualizerTierProvider(autoLoad: false);
+      final visibility = VisualizerVisibilityCoordinator.forTesting(
+        onVisibleChanged: (_) {},
+      );
+
+      var pollCalls = 0;
+      var nextStatus = VisualizerStatusResponse(
+        runtime: VisualizerRuntimeStatusNotRunningYet(),
+        targetFps: 60,
+        measuredFps: 0.0,
+        presetPath: '',
+        presetName: '',
+        presetCount: 0,
+        lastError: null,
+        inputs: VisualizerInputs.none,
+      );
+
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await frameStream.close();
+        await scenesChanged.close();
+        await inputsChanged.close();
+        scenes.dispose();
+        tier.dispose();
+        controller.dispose();
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<VisualizerScenesProvider>.value(
+              value: scenes,
+            ),
+            ChangeNotifierProvider<VisualizerTierProvider>.value(value: tier),
+          ],
+          child: FluentApp(
+            locale: const Locale('en'),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: SizedBox(
+              width: 320,
+              height: 180,
+              child: VisualizerSurface(
+                controller: controller,
+                debugFrameStream: frameStream.stream,
+                debugVisibilityCoordinator: visibility,
+                debugSendSignal: (_) {},
+                debugFetchStatus: () async {
+                  pollCalls += 1;
+                  return nextStatus;
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Wait for post-frame _start() and the first 250ms status poll.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(pollCalls, 1);
+
+      // Subsequent ticks must NOT keep polling while idle on Cover Wall.
+      await tester.pump(const Duration(seconds: 2));
+      expect(pollCalls, 1);
+
+      // Beginning a scene load (waiting = true) restarts status polling.
+      nextStatus = VisualizerStatusResponse(
+        runtime: const VisualizerRuntimeStatusRunning(
+          adapter: 'test',
+          transport: VisualizerTransport.flutterShader,
+        ),
+        targetFps: 60,
+        measuredFps: 60.0,
+        presetPath: 'builtin:City Craft',
+        presetName: 'City Craft',
+        presetCount: 1,
+        lastError: null,
+        inputs: VisualizerInputs.full,
+      );
+      controller.waiting.value = true;
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(pollCalls, 2);
+      expect(controller.scenePath.value, 'builtin:City Craft');
+      expect(controller.waiting.value, isFalse);
+
+      // Returning to NotRunningYet while no scene is waiting stops polling again.
+      nextStatus = VisualizerStatusResponse(
+        runtime: VisualizerRuntimeStatusNotRunningYet(),
+        targetFps: 60,
+        measuredFps: 0.0,
+        presetPath: '',
+        presetName: '',
+        presetCount: 0,
+        lastError: null,
+        inputs: VisualizerInputs.none,
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(pollCalls, 3);
+      expect(controller.scenePath.value, isNull);
+
+      await tester.pump(const Duration(seconds: 1));
+      expect(pollCalls, 3);
     },
   );
 }

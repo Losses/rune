@@ -219,6 +219,10 @@ class VisualizerSurface extends StatefulWidget {
   @visibleForTesting
   final void Function(Object request)? debugSendSignal;
 
+  /// Optional test hook overriding periodic visualizer status polling.
+  @visibleForTesting
+  final Future<VisualizerStatusResponse> Function()? debugFetchStatus;
+
   /// The surfaces mounted right now. The visualizer engine has one PCM tap: a
   /// surface starts and stops it, and the desktop assistant's groove starts it
   /// only while none is mounted (see `AssistantGroove`).
@@ -231,6 +235,7 @@ class VisualizerSurface extends StatefulWidget {
     @visibleForTesting this.debugFrameStream,
     @visibleForTesting this.debugVisibilityCoordinator,
     @visibleForTesting this.debugSendSignal,
+    @visibleForTesting this.debugFetchStatus,
   });
 
   @override
@@ -403,11 +408,30 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     );
     _visible = windowVisible;
     _visibility.registerSurface(windowVisible: windowVisible);
+    _controller.waiting.addListener(_onControllerStateChanged);
+    _controller.scenePath.addListener(_onControllerStateChanged);
     _startStatusPolling();
   }
 
+  bool get _isCoverWallIdle {
+    final path = _controller.scenePath.value;
+    return path == kCoverWallScenePath ||
+        (path == null &&
+            !_controller.waiting.value &&
+            _preparedSceneId == null);
+  }
+
+  void _onControllerStateChanged() {
+    if (_disposed) return;
+    if (!_isCoverWallIdle) {
+      _startStatusPolling();
+    }
+  }
+
   bool get _canPollStatus =>
-      !_disposed && widget.debugSendSignal == null && _visible != false;
+      !_disposed &&
+      (widget.debugFetchStatus != null || widget.debugSendSignal == null) &&
+      _visible != false;
 
   void _startStatusPolling() {
     if (!_canPollStatus || _statusTimer != null) return;
@@ -584,8 +608,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         _ticker.stop();
       }
     } else {
-      if (_controller.scenePath.value != kCoverWallScenePath &&
-          _latestFrame?.isCoverWall != true) {
+      if (!_isCoverWallIdle && _latestFrame?.isCoverWall != true) {
         _startStatusPolling();
       }
       if (_started &&
@@ -607,6 +630,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     VisualizerSurface.active -= 1;
     _visibility.unregisterSurface();
     WidgetsBinding.instance.removeObserver(this);
+    _controller.waiting.removeListener(_onControllerStateChanged);
+    _controller.scenePath.removeListener(_onControllerStateChanged);
     _sleep.cancel();
     _ticker.stop();
     _ticker.dispose();
@@ -685,16 +710,17 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (!_started || _disposed) return;
 
     try {
-      final signal = await awaitResponse(
-        'VisualizerStatusRequest',
-        VisualizerStatusResponse.rustSignalStream,
-        timeout: const Duration(seconds: 1),
-        responseCallId: (response) => response.message.callId?.toInt(),
-        send: (callId) =>
-            VisualizerStatusRequest(callId: callId).sendSignalToRust(),
-      );
+      final status = widget.debugFetchStatus != null
+          ? await widget.debugFetchStatus!()
+          : (await awaitResponse(
+              'VisualizerStatusRequest',
+              VisualizerStatusResponse.rustSignalStream,
+              timeout: const Duration(seconds: 1),
+              responseCallId: (response) => response.message.callId?.toInt(),
+              send: (callId) =>
+                  VisualizerStatusRequest(callId: callId).sendSignalToRust(),
+            )).message;
       if (_disposed || !mounted) return;
-      final status = signal.message;
 
       _scenes.setInputs(status.inputs);
       _updateLabel(status);
@@ -711,6 +737,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           : path != kCoverWallScenePath;
       if (path == kCoverWallScenePath) {
         _clearToCoverWall();
+      } else if (path.isEmpty &&
+          !_controller.waiting.value &&
+          _preparedSceneId == null) {
+        _stopStatusPolling();
       }
     } on TimeoutException {
       // Next tick polls again.
@@ -845,12 +875,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       listenable: Listenable.merge([
         _hasFrame,
         _controller.scenePath,
+        _controller.waiting,
         _controller.problem,
       ]),
       builder: (context, _) {
         final showLoading =
             !_hasFrame.value &&
-            _controller.scenePath.value != kCoverWallScenePath &&
+            !_isCoverWallIdle &&
             _controller.problem.value == null;
         final Widget content = _hasFrame.value
             ? ColoredBox(
