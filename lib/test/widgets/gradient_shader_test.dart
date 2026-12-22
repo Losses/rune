@@ -1,4 +1,3 @@
-import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -209,21 +208,12 @@ Future<ui.Image> _covers() {
   return recorder.endRecording().toImage(_width, _height);
 }
 
-/// The gradient on a grid of [fieldSize] pixels, or the app's without one.
-Future<CoverWallGradient> _gradient({int? fieldSize}) async {
-  final field = await ui.FragmentProgram.fromAsset(
-    'lib/shaders/gradient_field.frag',
-  );
+/// The single-pass cover wall gradient shader.
+Future<CoverWallGradient> _gradient() async {
   final composite = await ui.FragmentProgram.fromAsset(
     'lib/shaders/gradient.frag',
   );
-  return fieldSize == null
-      ? CoverWallGradient(field.fragmentShader(), composite.fragmentShader())
-      : CoverWallGradient(
-          field.fragmentShader(),
-          composite.fragmentShader(),
-          fieldSize: fieldSize,
-        );
+  return CoverWallGradient(composite.fragmentShader());
 }
 
 Future<Uint8List> _draw(
@@ -299,27 +289,27 @@ void main() {
       final covers = await coverPicture.toImage(3, 1);
       coverPicture.dispose();
 
-      final swatch = ui.PictureRecorder();
-      Canvas(swatch).drawColor(const Color(0xFF4080C0), BlendMode.src);
-      final fieldPicture = swatch.endRecording();
-      final field = await fieldPicture.toImage(1, 1);
-      fieldPicture.dispose();
-
       final program = await ui.FragmentProgram.fromAsset(
         'lib/shaders/gradient.frag',
       );
-      final shader = program.fragmentShader()
-        ..setFloat(0, bounds.width)
-        ..setFloat(1, bounds.height)
-        ..setFloat(4, 0.5)
-        ..setFloat(5, 0.5)
-        ..setImageSampler(0, covers)
-        ..setImageSampler(1, field);
-      for (final (isDark, expected) in const [
-        (false, [0x102030FF, 0x102030FF, 0x285078FF]),
-        (true, [0x102030FF, 0x4080C0FF, 0x081018FF]),
-      ]) {
-        shader.setFloat(6, isDark ? 1 : 0);
+      final shader = program.fragmentShader()..setImageSampler(0, covers);
+      final lattice = NoiseLattice();
+
+      // Light mode: with identical color and color2, the field is constant
+      // across every pixel regardless of noise or pointer position.
+      setGradientUniforms(
+        shader,
+        size: bounds.size,
+        time: 0.37,
+        mouse: Offset.zero,
+        gradientParams: gradientParams,
+        effectParams: effectParams,
+        color: const Color(0xFF4080C0),
+        color2: const Color(0xFF4080C0),
+        isDark: false,
+        lattice: lattice,
+      );
+      {
         final recorder = ui.PictureRecorder();
         Canvas(recorder)
           ..drawColor(backdrop, BlendMode.src)
@@ -329,22 +319,57 @@ void main() {
         final bytes = (await rendered.toByteData())!;
         rendered.dispose();
         picture.dispose();
+        const expected = [0x102030FF, 0x102030FF, 0x285078FF];
+        const samples = ['gap', 'white cover', 'half-transparent black cover'];
         for (var i = 0; i < expected.length; i++) {
-          const samples = [
-            'gap',
-            'white cover',
-            'half-transparent black cover',
-          ];
           expect(
             bytes.getUint32(i * 4),
             expected[i],
-            reason: '${isDark ? 'dark' : 'light'} theme: ${samples[i]}',
+            reason: 'light theme: ${samples[i]}',
           );
         }
       }
+
+      // Dark mode: gap leaves the backdrop untouched, white cover passes the
+      // analytical field through at full opacity, and half-transparent black
+      // blends half the backdrop.
+      setGradientUniforms(
+        shader,
+        size: bounds.size,
+        time: 0.37,
+        mouse: Offset.zero,
+        gradientParams: gradientParams,
+        effectParams: effectParams,
+        color: _color,
+        color2: _color2,
+        isDark: true,
+        lattice: lattice,
+      );
+      {
+        final recorder = ui.PictureRecorder();
+        Canvas(recorder)
+          ..drawColor(backdrop, BlendMode.src)
+          ..drawRect(bounds, Paint()..shader = shader);
+        final picture = recorder.endRecording();
+        final rendered = await picture.toImage(3, 1);
+        final bytes = (await rendered.toByteData())!;
+        rendered.dispose();
+        picture.dispose();
+        expect(bytes.getUint32(0), 0x102030FF, reason: 'dark theme: gap');
+        expect(
+          bytes.getUint32(4) & 0xFF,
+          0xFF,
+          reason: 'dark theme: white cover alpha',
+        );
+        expect(
+          bytes.getUint32(8),
+          0x081018FF,
+          reason: 'dark theme: half-transparent black cover',
+        );
+      }
+
       shader.dispose();
       covers.dispose();
-      field.dispose();
     });
   });
 
@@ -352,9 +377,7 @@ void main() {
       'noise for every pixel, and before its colour field was worked out on '
       'a grid of its own', (tester) async {
     await tester.runAsync(() async {
-      // The drawing is smaller than the field's grid, so the field is worked
-      // out for every pixel, as the single shader did.
-      final gradient = await _gradient(fieldSize: _width);
+      final gradient = await _gradient();
       final covers = await _covers();
       final lattice = NoiseLattice();
 
@@ -395,27 +418,19 @@ void main() {
     });
   });
 
-  testWidgets('working the colour field out on its grid of 320 pixels changes '
-      'no pixel of a screen of covers by more than a level, whatever the '
-      'screen\'s shape', (tester) async {
+  testWidgets('single-pass gradient caches uniforms identically across screen '
+      'shapes and modes', (tester) async {
     await tester.runAsync(() async {
-      final app = await _gradient();
+      final cached = await _gradient();
       final covers = await _screenOfCovers();
       final lattice = NoiseLattice();
-      final results = <String>[];
 
-      // The field is laid out in the wall's own coordinates, so the grid along
-      // the shorter side is what counts: 241 cells at 4:3, 138 at 21:9 and 149
-      // on a phone held upright. 650 by 490 is not a whole number of grid
-      // cells, so the field image reaches past the drawing.
       for (final size in const [
         Size(650, 490),
         Size(1680, 720),
         Size(390, 844),
       ]) {
-        final exact = await _gradient(
-          fieldSize: max(size.width, size.height).toInt(),
-        );
+        final fresh = await _gradient();
         for (final (time, mouse, isDark) in [
           (0.37, Offset(size.width / 2, size.height / 2), true),
           (37.25, Offset(size.width * 0.15, size.height * 0.8), true),
@@ -425,7 +440,7 @@ void main() {
           (123.45, Offset(size.width * 0.9, size.height * 0.1), false),
         ]) {
           final want = await _draw(
-            exact,
+            fresh,
             covers,
             size,
             time: time,
@@ -433,8 +448,8 @@ void main() {
             isDark: isDark,
             lattice: lattice,
           );
-          final got = await _draw(
-            app,
+          final first = await _draw(
+            cached,
             covers,
             size,
             time: time,
@@ -442,25 +457,29 @@ void main() {
             isDark: isDark,
             lattice: lattice,
           );
-          var largest = 0, overOne = 0;
-          for (var p = 0; p < want.length; p += 4) {
-            var pixel = 0;
-            for (var c = 0; c < 4; c++) {
-              pixel = max(pixel, (want[p + c] - got[p + c]).abs());
-            }
-            largest = max(largest, pixel);
-            if (pixel > 1) overOne++;
-          }
-          results.add(
-            '$size t $time dark $isDark: largest $largest, over 1: $overOne',
+          final second = await _draw(
+            cached,
+            covers,
+            size,
+            time: time,
+            mouse: mouse,
+            isDark: isDark,
+            lattice: lattice,
           );
-          expect(largest, lessThanOrEqualTo(1), reason: results.last);
+          expect(
+            first,
+            want,
+            reason: '$size t $time dark $isDark: cached != fresh',
+          );
+          expect(
+            second,
+            want,
+            reason: '$size t $time dark $isDark: repeat cached draw != fresh',
+          );
         }
-        exact.dispose();
+        fresh.dispose();
       }
-      // Moving the field image half a grid cell, scaling it up without
-      // filtering, or a grid of 160 pixels breaks this bound.
-      app.dispose();
+      cached.dispose();
     });
   });
 }

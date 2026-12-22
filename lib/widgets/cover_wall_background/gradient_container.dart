@@ -82,7 +82,7 @@ List<double> _buildHueShiftMatrix(double radians) {
 
 final List<double> _hueTurnMatrix = _buildHueShiftMatrix(_hue * pi / 180);
 
-/// Sets the uniforms of lib/shaders/gradient_field.frag for one drawing
+/// Sets the uniforms of lib/shaders/gradient.frag for one drawing
 /// [size] large, at [time], with the pointer at [mouse] in the drawing's
 /// coordinates. [lattice] keeps the noise gradients between drawings.
 void setGradientUniforms(
@@ -158,40 +158,21 @@ void setGradientUniforms(
 /// Draws the cover wall: the covers in grey, tinted by a field of slowly
 /// moving colour.
 ///
-/// The colour field (lib/shaders/gradient_field.frag) is laid out in the
-/// wall's own coordinates and changes over a large part of it, whatever its
-/// size. So it is worked out on a grid at most [fieldSize] pixels along the
-/// wall's longer side, into an image that lib/shaders/gradient.frag scales
-/// back up and lays over the covers, which keep their full resolution. On a
-/// grid of 320 no pixel moves by more than a level of 255, from 21:9 to a phone
-/// held upright (lib/test/widgets/gradient_shader_test.dart), so every platform
-/// draws it so: the GPU works the field out for at most 321 by 321 pixels
-/// instead of every pixel of the wall.
+/// The colour field and cover compositing run in a single direct-to-canvas pass
+/// in lib/shaders/gradient.frag without an intermediate offscreen image.
 class CoverWallGradient {
-  CoverWallGradient(this._field, this._composite, {this.fieldSize = 320});
-
-  static const int defaultFieldSize = 320;
+  CoverWallGradient(this._composite);
 
   static Future<CoverWallGradient> load() async {
-    final (field, composite) = await (
-      ui.FragmentProgram.fromAsset('lib/shaders/gradient_field.frag'),
-      ui.FragmentProgram.fromAsset('lib/shaders/gradient.frag'),
-    ).wait;
-    return CoverWallGradient(
-      field.fragmentShader(),
-      composite.fragmentShader(),
-      fieldSize: defaultFieldSize,
+    final composite = await ui.FragmentProgram.fromAsset(
+      'lib/shaders/gradient.frag',
     );
+    return CoverWallGradient(composite.fragmentShader());
   }
 
-  final ui.FragmentShader _field;
   final ui.FragmentShader _composite;
-  final int fieldSize;
-  late final Paint _fieldPaint = Paint()..shader = _field;
   late final Paint _compositePaint = Paint()..shader = _composite;
 
-  /// The field the last frame drew, kept until the next one replaces it.
-  ui.Image? _lastField;
   Size? _lastSize;
   double? _lastTime;
   Offset? _lastMouse;
@@ -200,15 +181,6 @@ class CoverWallGradient {
   bool? _lastIsDark;
   GradientParams? _lastGradientParams;
   EffectParams? _lastEffectParams;
-  int? _lastWidth;
-  int? _lastHeight;
-
-  Size? _lastCompositeSize;
-  int? _lastCompositeWidth;
-  int? _lastCompositeHeight;
-  double? _lastCompositeCell;
-  bool? _lastCompositeIsDark;
-  ui.Image? _lastCompositeField;
 
   /// Draws [covers] over [size] at [time], with the pointer at [mouse].
   void paint(
@@ -224,20 +196,13 @@ class CoverWallGradient {
     required bool isDark,
     required NoiseLattice lattice,
   }) {
-    final cell = max(1.0, max(size.width, size.height) / fieldSize);
-    final width = (size.width / cell).ceil() + 1;
-    final height = (size.height / cell).ceil() + 1;
-
-    final fieldMatches =
-        _lastField != null &&
+    final uniformsMatch =
         _lastSize == size &&
         _lastTime == time &&
         _lastMouse == mouse &&
         _lastColor == color &&
         _lastColor2 == color2 &&
         _lastIsDark == isDark &&
-        _lastWidth == width &&
-        _lastHeight == height &&
         _lastGradientParams != null &&
         _lastGradientParams!.multX == gradientParams.multX &&
         _lastGradientParams!.multY == gradientParams.multY &&
@@ -248,12 +213,9 @@ class CoverWallGradient {
         _lastEffectParams!.noise == effectParams.noise &&
         _lastEffectParams!.bw == effectParams.bw;
 
-    final ui.Image field;
-    if (fieldMatches) {
-      field = _lastField!;
-    } else {
+    if (!uniformsMatch) {
       setGradientUniforms(
-        _field,
+        _composite,
         size: size,
         time: time,
         mouse: mouse,
@@ -264,25 +226,6 @@ class CoverWallGradient {
         isDark: isDark,
         lattice: lattice,
       );
-      // The field shader reads the coordinates before the scaling and moving, so
-      // pixel i of the small image is the field at i grid cells. The first and
-      // the last pixels sit on the edges of the drawing and beyond, so that
-      // every point of the drawing lies between pixels and is interpolated, and
-      // the field covers the whole image, so no pixel is partly transparent.
-      final recorder = ui.PictureRecorder();
-      Canvas(recorder)
-        ..scale(1 / cell)
-        ..translate(cell / 2, cell / 2)
-        ..drawRect(
-          Rect.fromLTWH(-cell / 2, -cell / 2, width * cell, height * cell),
-          _fieldPaint,
-        );
-      final picture = recorder.endRecording();
-      field = picture.toImageSync(width, height);
-      picture.dispose();
-
-      _lastField?.dispose();
-      _lastField = field;
       _lastSize = size;
       _lastTime = time;
       _lastMouse = mouse;
@@ -291,46 +234,13 @@ class CoverWallGradient {
       _lastIsDark = isDark;
       _lastGradientParams = gradientParams;
       _lastEffectParams = effectParams;
-      _lastWidth = width;
-      _lastHeight = height;
     }
 
-    if (_lastCompositeSize != size ||
-        _lastCompositeWidth != width ||
-        _lastCompositeHeight != height ||
-        _lastCompositeCell != cell) {
-      _composite
-        // resolution
-        ..setFloat(0, size.width)
-        ..setFloat(1, size.height)
-        // u_field_scale
-        ..setFloat(2, size.width / (width * cell))
-        ..setFloat(3, size.height / (height * cell))
-        // u_field_offset
-        ..setFloat(4, 0.5 / width)
-        ..setFloat(5, 0.5 / height);
-      _lastCompositeSize = size;
-      _lastCompositeWidth = width;
-      _lastCompositeHeight = height;
-      _lastCompositeCell = cell;
-    }
-    if (_lastCompositeIsDark != isDark) {
-      // u_is_dark
-      _composite.setFloat(6, isDark ? 1 : 0);
-      _lastCompositeIsDark = isDark;
-    }
     _composite.setImageSampler(0, covers);
-    if (!identical(_lastCompositeField, field)) {
-      _composite.setImageSampler(1, field, filterQuality: FilterQuality.low);
-      _lastCompositeField = field;
-    }
     canvas.drawRect(Offset.zero & size, _compositePaint);
   }
 
   void dispose() {
-    _lastCompositeField = null;
-    _lastField?.dispose();
-    _field.dispose();
     _composite.dispose();
   }
 }
