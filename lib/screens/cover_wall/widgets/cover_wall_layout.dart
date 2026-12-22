@@ -179,16 +179,18 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
               ),
             ] else
               coverArtWall,
-            Container(
-              decoration: BoxDecoration(
-                gradient: fadeRadialGradient(
-                  shadowColor,
-                  from: isDark ? 20 / 255 : 140 / 255,
-                  to: 1,
-                  radius: 1.5,
+            RepaintBoundary(
+              child: Container(
+                decoration: BoxDecoration(
+                  gradient: fadeRadialGradient(
+                    shadowColor,
+                    from: isDark ? 20 / 255 : 140 / 255,
+                    to: 1,
+                    radius: 1.5,
+                  ),
                 ),
+                height: (mainAxisCount * gridSize).toDouble(),
               ),
-              height: (mainAxisCount * gridSize).toDouble(),
             ),
             // In the lab mode a scrim darkens the visualizer, which keeps
             // its place and size behind it.
@@ -234,15 +236,17 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                   opacity: AlwaysStoppedAnimation(1 - value),
                   child: child,
                 ),
-                child: Container(
-                  decoration: BoxDecoration(
-                    gradient: fadeGradient(
-                      isDark
-                          ? shadowColor.withAlpha(200)
-                          : shadowColor.lighten(0.2).withAlpha(220),
+                child: RepaintBoundary(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      gradient: fadeGradient(
+                        isDark
+                            ? shadowColor.withAlpha(200)
+                            : shadowColor.lighten(0.2).withAlpha(220),
+                      ),
                     ),
+                    height: playbackControllerHeight,
                   ),
-                  height: playbackControllerHeight,
                 ),
               ),
             // The controller takes its place in the lab mode.
@@ -257,7 +261,7 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                     child: child,
                   ),
                 ),
-                child: const BackButton(),
+                child: const RepaintBoundary(child: BackButton()),
               ),
             ),
             // A problem of the visualizer, in the corner.

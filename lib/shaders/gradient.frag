@@ -69,13 +69,6 @@ vec3 hueShift(vec3 color, mat3 matrix) {
 // noise
 vec3 fade(vec3 t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
 
-// The gradient at corner (x, y) of the cell whose lower corner is at
-// (cell.x - 1, cell.y - 1), cell being 0 or 1 on each side: the corner one of
-// a, b, c and d (x and y from the cell's lower corner, then up).
-vec3 corner(vec2 cell, vec3 a, vec3 b, vec3 c, vec3 d) {
-    return mix(mix(a, b, cell.x), mix(c, d, cell.x), cell.y);
-}
-
 // Classic Perlin noise at (P, t), with the corner gradients from the lattice
 // uniforms.
 float cnoise(vec2 P, float t) {
@@ -83,26 +76,54 @@ float cnoise(vec2 P, float t) {
     vec3 Pf1 = Pf0 - vec3(1.0);
     vec2 cell = floor(P) + vec2(1.0);
 
-    vec3 g000 = corner(cell, u_lattice0_mm, u_lattice0_om, u_lattice0_mo, u_lattice0_oo);
-    vec3 g100 = corner(cell, u_lattice0_om, u_lattice0_pm, u_lattice0_oo, u_lattice0_po);
-    vec3 g010 = corner(cell, u_lattice0_mo, u_lattice0_oo, u_lattice0_mp, u_lattice0_op);
-    vec3 g110 = corner(cell, u_lattice0_oo, u_lattice0_po, u_lattice0_op, u_lattice0_pp);
-    vec3 g001 = corner(cell, u_lattice1_mm, u_lattice1_om, u_lattice1_mo, u_lattice1_oo);
-    vec3 g101 = corner(cell, u_lattice1_om, u_lattice1_pm, u_lattice1_oo, u_lattice1_po);
-    vec3 g011 = corner(cell, u_lattice1_mo, u_lattice1_oo, u_lattice1_mp, u_lattice1_op);
-    vec3 g111 = corner(cell, u_lattice1_oo, u_lattice1_po, u_lattice1_op, u_lattice1_pp);
+    // cell.x and cell.y are 0 or 1 because scale_uv stays in (-1, 1) while
+    // u_params2.y < 2, so select the 2x2 cell corners directly instead of
+    // blending each corner through nested mix() calls.
+    bool cx = cell.x > 0.5;
+    bool cy = cell.y > 0.5;
+    vec3 g000, g100, g010, g110;
+    vec3 g001, g101, g011, g111;
+    if (cy) {
+        if (cx) {
+            g000 = u_lattice0_oo; g100 = u_lattice0_po;
+            g010 = u_lattice0_op; g110 = u_lattice0_pp;
+            g001 = u_lattice1_oo; g101 = u_lattice1_po;
+            g011 = u_lattice1_op; g111 = u_lattice1_pp;
+        } else {
+            g000 = u_lattice0_mo; g100 = u_lattice0_oo;
+            g010 = u_lattice0_mp; g110 = u_lattice0_op;
+            g001 = u_lattice1_mo; g101 = u_lattice1_oo;
+            g011 = u_lattice1_mp; g111 = u_lattice1_op;
+        }
+    } else {
+        if (cx) {
+            g000 = u_lattice0_om; g100 = u_lattice0_pm;
+            g010 = u_lattice0_oo; g110 = u_lattice0_po;
+            g001 = u_lattice1_om; g101 = u_lattice1_pm;
+            g011 = u_lattice1_oo; g111 = u_lattice1_po;
+        } else {
+            g000 = u_lattice0_mm; g100 = u_lattice0_om;
+            g010 = u_lattice0_mo; g110 = u_lattice0_oo;
+            g001 = u_lattice1_mm; g101 = u_lattice1_om;
+            g011 = u_lattice1_mo; g111 = u_lattice1_oo;
+        }
+    }
 
-    float n000 = dot(g000, Pf0);
-    float n100 = dot(g100, vec3(Pf1.x, Pf0.yz));
-    float n010 = dot(g010, vec3(Pf0.x, Pf1.y, Pf0.z));
-    float n110 = dot(g110, vec3(Pf1.xy, Pf0.z));
-    float n001 = dot(g001, vec3(Pf0.xy, Pf1.z));
-    float n101 = dot(g101, vec3(Pf1.x, Pf0.y, Pf1.z));
-    float n011 = dot(g011, vec3(Pf0.x, Pf1.yz));
-    float n111 = dot(g111, Pf1);
+    vec4 n0 = vec4(
+        dot(g000, Pf0),
+        dot(g100, vec3(Pf1.x, Pf0.yz)),
+        dot(g010, vec3(Pf0.x, Pf1.y, Pf0.z)),
+        dot(g110, vec3(Pf1.xy, Pf0.z))
+    );
+    vec4 n1 = vec4(
+        dot(g001, vec3(Pf0.xy, Pf1.z)),
+        dot(g101, vec3(Pf1.x, Pf0.y, Pf1.z)),
+        dot(g011, vec3(Pf0.x, Pf1.yz)),
+        dot(g111, Pf1)
+    );
 
     vec3 fade_xyz = fade(Pf0);
-    vec4 n_z = mix(vec4(n000, n100, n010, n110), vec4(n001, n101, n011, n111), fade_xyz.z);
+    vec4 n_z = mix(n0, n1, fade_xyz.z);
     vec2 n_yz = mix(n_z.xy, n_z.zw, fade_xyz.y);
     float n_xyz = mix(n_yz.x, n_yz.y, fade_xyz.x);
     return 2.2 * n_xyz;

@@ -6,6 +6,7 @@ import '../../../providers/status.dart';
 import '../../../utils/format_time.dart';
 import '../../../utils/playing_item.dart';
 import '../../../widgets/tile/cover_art.dart';
+import '../../../widgets/router/static_content_snapshot.dart';
 import '../../../widgets/playback_controller/constants/playback_controller_height.dart';
 import '../../../utils/l10n.dart';
 
@@ -37,55 +38,64 @@ class LargeScreenPlayingTrack extends StatelessWidget {
       ),
       builder: (context, p, child) {
         if (p.$6 == null) return Container();
-        return Container(
-          padding: const EdgeInsets.fromLTRB(
-              48, 48, 48, playbackControllerHeight + 48),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            mainAxisAlignment: MainAxisAlignment.start,
-            children: [
-              Container(
-                decoration: BoxDecoration(
-                  border: Border.all(color: Colors.white, width: 4),
-                  boxShadow: axShadow(9),
+        return StaticContentSnapshot(
+          path: '/cover_wall',
+          ignoreRouteAllowlist: true,
+          invalidationKey: p,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(
+              48,
+              48,
+              48,
+              playbackControllerHeight + 48,
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              mainAxisAlignment: MainAxisAlignment.start,
+              children: [
+                Container(
+                  decoration: BoxDecoration(
+                    border: Border.all(color: Colors.white, width: 4),
+                    boxShadow: axShadow(9),
+                  ),
+                  child: CoverArt(
+                    hint: (p.$3, p.$2, 'Total Time ${formatTime(p.$5)}'),
+                    key: p.$1.isNotEmpty ? Key(p.$1.toString()) : null,
+                    path: p.$1,
+                    size: 120,
+                  ),
                 ),
-                child: CoverArt(
-                  hint: (p.$3, p.$2, 'Total Time ${formatTime(p.$5)}'),
-                  key: p.$1.isNotEmpty ? Key(p.$1.toString()) : null,
-                  path: p.$1,
-                  size: 120,
+                const SizedBox(width: 24),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        p.$3.isEmpty ? S.of(context).unknownAlbum : p.$3,
+                        style: typography.bodyLarge?.apply(shadows: shadows),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        p.$4.isEmpty ? S.of(context).unknownTrack : p.$4,
+                        style: typography.subtitle?.apply(shadows: shadows),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        p.$2.isEmpty ? S.of(context).unknownArtist : p.$2,
+                        style: typography.body?.apply(shadows: shadows),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 28),
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(width: 24),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      p.$3.isEmpty ? S.of(context).unknownAlbum : p.$3,
-                      style: typography.bodyLarge?.apply(shadows: shadows),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    Text(
-                      p.$4.isEmpty ? S.of(context).unknownTrack : p.$4,
-                      style: typography.subtitle?.apply(shadows: shadows),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      p.$2.isEmpty ? S.of(context).unknownArtist : p.$2,
-                      style: typography.body?.apply(shadows: shadows),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 28),
-                  ],
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },

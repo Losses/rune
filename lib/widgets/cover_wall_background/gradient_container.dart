@@ -173,14 +173,132 @@ class CoverWallGradient {
   final ui.FragmentShader _composite;
   late final Paint _compositePaint = Paint()..shader = _composite;
 
-  Size? _lastSize;
+  double? _lastInvWidth;
+  double? _lastInvHeight;
   double? _lastTime;
-  Offset? _lastMouse;
+  double? _lastMouseScaledX;
+  double? _lastMouseScaledY;
+  double? _lastMultX;
+  double? _lastMultY;
+  double? _lastBrightness;
+  double? _lastMouseInfluence;
+  double? _lastScale;
+  double? _lastNoise;
+  double? _lastBw;
   Color? _lastColor;
   Color? _lastColor2;
   bool? _lastIsDark;
-  GradientParams? _lastGradientParams;
-  EffectParams? _lastEffectParams;
+  bool _hueTurnUploaded = false;
+  int? _lastLatticeZCell;
+
+  void _updateUniforms({
+    required Size size,
+    required double time,
+    required Offset mouse,
+    required GradientParams gradientParams,
+    required EffectParams effectParams,
+    required Color color,
+    required Color color2,
+    required bool isDark,
+    required NoiseLattice lattice,
+  }) {
+    final invWidth = 1.0 / size.width;
+    final invHeight = 1.0 / size.height;
+    if (invWidth != _lastInvWidth || invHeight != _lastInvHeight) {
+      _composite
+        ..setFloat(0, invWidth)
+        ..setFloat(1, invHeight);
+      _lastInvWidth = invWidth;
+      _lastInvHeight = invHeight;
+    }
+
+    final mouseScaledX = ((mouse.dx * invWidth) - 0.5) * effectParams.scale;
+    final mouseScaledY = ((mouse.dy * invHeight) - 0.5) * effectParams.scale;
+    if (mouseScaledX != _lastMouseScaledX ||
+        mouseScaledY != _lastMouseScaledY) {
+      _composite
+        ..setFloat(3, mouseScaledX)
+        ..setFloat(4, mouseScaledY);
+      _lastMouseScaledX = mouseScaledX;
+      _lastMouseScaledY = mouseScaledY;
+    }
+
+    final brightness =
+        isDark ? gradientParams.brightness : gradientParams.brightness * 2;
+    if (gradientParams.multX != _lastMultX ||
+        gradientParams.multY != _lastMultY ||
+        brightness != _lastBrightness) {
+      _composite
+        ..setFloat(5, gradientParams.multX)
+        ..setFloat(6, gradientParams.multY)
+        ..setFloat(7, _hue)
+        ..setFloat(8, brightness);
+      _lastMultX = gradientParams.multX;
+      _lastMultY = gradientParams.multY;
+      _lastBrightness = brightness;
+    }
+
+    final mouseInfluence =
+        isDark ? effectParams.mouseInfluence : effectParams.mouseInfluence * -1;
+    if (mouseInfluence != _lastMouseInfluence ||
+        effectParams.scale != _lastScale ||
+        effectParams.noise != _lastNoise ||
+        effectParams.bw != _lastBw) {
+      _composite
+        ..setFloat(9, mouseInfluence)
+        ..setFloat(10, effectParams.scale)
+        ..setFloat(11, effectParams.noise)
+        ..setFloat(12, effectParams.bw);
+      _lastMouseInfluence = mouseInfluence;
+      _lastScale = effectParams.scale;
+      _lastNoise = effectParams.noise;
+      _lastBw = effectParams.bw;
+    }
+
+    if (_lastColor != color) {
+      _composite
+        ..setFloat(13, color.r)
+        ..setFloat(14, color.g)
+        ..setFloat(15, color.b);
+      _lastColor = color;
+    }
+
+    if (_lastColor2 != color2) {
+      _composite
+        ..setFloat(16, color2.r)
+        ..setFloat(17, color2.g)
+        ..setFloat(18, color2.b);
+      _lastColor2 = color2;
+    }
+
+    if (_lastIsDark != isDark) {
+      _composite.setFloat(19, isDark ? 1 : 0);
+      _lastIsDark = isDark;
+    }
+
+    if (!_hueTurnUploaded) {
+      for (var i = 0; i < 9; i++) {
+        _composite.setFloat(29 + i, _hueTurnMatrix[i]);
+      }
+      _hueTurnUploaded = true;
+    }
+
+    if (_lastTime != time) {
+      _composite.setFloat(2, time);
+      final shaderTime = asFloat32(time);
+      final sway = sin(shaderTime) * _shaderTau / 30;
+      _writeHueShiftMatrix(_composite, 20, cos(sway), sin(sway));
+      final zCell = shaderTime.floor();
+      if (_lastLatticeZCell != zCell) {
+        final gradients = lattice.at(shaderTime);
+        for (var i = 0; i < gradients.length; i++) {
+          _composite.setFloat(38 + i, gradients[i]);
+        }
+        _lastLatticeZCell = zCell;
+      }
+      _lastTime = time;
+    }
+  }
 
   /// Draws [covers] over [size] at [time], with the pointer at [mouse].
   void paint(
@@ -196,45 +314,17 @@ class CoverWallGradient {
     required bool isDark,
     required NoiseLattice lattice,
   }) {
-    final uniformsMatch =
-        _lastSize == size &&
-        _lastTime == time &&
-        _lastMouse == mouse &&
-        _lastColor == color &&
-        _lastColor2 == color2 &&
-        _lastIsDark == isDark &&
-        _lastGradientParams != null &&
-        _lastGradientParams!.multX == gradientParams.multX &&
-        _lastGradientParams!.multY == gradientParams.multY &&
-        _lastGradientParams!.brightness == gradientParams.brightness &&
-        _lastEffectParams != null &&
-        _lastEffectParams!.mouseInfluence == effectParams.mouseInfluence &&
-        _lastEffectParams!.scale == effectParams.scale &&
-        _lastEffectParams!.noise == effectParams.noise &&
-        _lastEffectParams!.bw == effectParams.bw;
-
-    if (!uniformsMatch) {
-      setGradientUniforms(
-        _composite,
-        size: size,
-        time: time,
-        mouse: mouse,
-        gradientParams: gradientParams,
-        effectParams: effectParams,
-        color: color,
-        color2: color2,
-        isDark: isDark,
-        lattice: lattice,
-      );
-      _lastSize = size;
-      _lastTime = time;
-      _lastMouse = mouse;
-      _lastColor = color;
-      _lastColor2 = color2;
-      _lastIsDark = isDark;
-      _lastGradientParams = gradientParams;
-      _lastEffectParams = effectParams;
-    }
+    _updateUniforms(
+      size: size,
+      time: time,
+      mouse: mouse,
+      gradientParams: gradientParams,
+      effectParams: effectParams,
+      color: color,
+      color2: color2,
+      isDark: isDark,
+      lattice: lattice,
+    );
 
     _composite.setImageSampler(0, covers);
     canvas.drawRect(Offset.zero & size, _compositePaint);
