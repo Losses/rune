@@ -184,6 +184,9 @@ void main() {
       await tester.pump();
       final initialCoverArt = tester.widget<CoverArt>(find.byType(CoverArt));
       double angle() {
+        // CoverArtDisk wraps its Stack in an outer translate/scale Transform
+        // (index 0); the inner Transform.rotate is index 1 (before any
+        // descendant Transforms inside diskChild such as AxPressure).
         final transform = tester
             .widget<Transform>(
               find
@@ -191,7 +194,7 @@ void main() {
                     of: find.byType(CoverArtDisk),
                     matching: find.byType(Transform),
                   )
-                  .first,
+                  .at(1),
             )
             .transform;
         return atan2(transform.entry(1, 0), transform.entry(0, 0));
