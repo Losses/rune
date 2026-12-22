@@ -283,18 +283,20 @@ class _QueueState extends State<Queue> {
           decoration: BoxDecoration(
             color: backgroundColor,
             borderRadius: BorderRadius.circular(4),
-            boxShadow: [
-              BoxShadow(
-                color: theme.shadowColor.withValues(alpha: 0.16 * t),
-                blurRadius: 8 * t,
-                offset: Offset(0, 2 * t),
-              ),
-            ],
+            boxShadow: t <= 0.0
+                ? null
+                : [
+                    BoxShadow(
+                      color: theme.shadowColor.withValues(alpha: 0.16 * t),
+                      blurRadius: 8 * t,
+                      offset: Offset(0, 2 * t),
+                    ),
+                  ],
           ),
           child: child,
         );
       },
-      child: child,
+      child: RepaintBoundary(child: child),
     );
   }
 

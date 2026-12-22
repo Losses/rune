@@ -42,6 +42,7 @@ class RevealEffectController extends ChangeNotifier {
     Map<RenderBox, (Offset, Size)>? viewportCache,
   }) {
     final previousPosition = _localPosition;
+    if (position == null && previousPosition == null) return;
     final context = _widgetKey.currentContext;
     if (position != null && context != null) {
       final renderObject = context.findRenderObject();
@@ -143,7 +144,9 @@ class RevealEffectController extends ChangeNotifier {
 
   notify() {
     _animationUnit.currentFrame = _effectContext.currentFrame;
-    notifyListeners();
+    if (hasListeners) {
+      notifyListeners();
+    }
   }
 
   GlobalKey get widgetKey => _widgetKey;

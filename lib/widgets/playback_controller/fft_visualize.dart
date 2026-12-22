@@ -1,5 +1,6 @@
 import 'dart:math';
 import 'dart:async';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
@@ -124,7 +125,7 @@ double tanh(double angle) {
 /// relayout boundary; layout marks each of them for paint, so the page around
 /// the spectrum would repaint every frame too.
 class FFTBars extends ChangeNotifier {
-  List<double> values = [];
+  List<double> values = Float64List(0);
 
   void changed() => notifyListeners();
 }
@@ -214,16 +215,19 @@ class SpectrumPace {
 
 class FFTVisualizeState extends State<FFTVisualize>
     with SingleTickerProviderStateMixin {
+  static const Duration _idleTimeout = Duration(milliseconds: 168);
+
   final _bars = FFTBars();
   final _pace = SpectrumPace();
   final _sleep = TierTickerSleep();
   SpectrumGlow? _glow;
-  List<double> _targetFftValues = [];
-  List<double> _zeroBuffer = const [];
-  List<double> _mildBuffer = [];
+  List<double> _targetFftValues = const [];
+  Float64List _zeroBuffer = Float64List(0);
+  Float64List _mildBuffer = Float64List(0);
   late final Ticker _ticker = createTicker(_onTick);
   bool _hasData = false;
-  int _lastUpdateTime = 0;
+  bool _dataArrived = false;
+  Duration? _lastUpdateFrameTime;
   final _registry = FFTVisualizerRegistry();
   bool _mildSpectrum = false;
   StreamSubscription? _mildSpectrumSubscription;
@@ -291,7 +295,7 @@ class FFTVisualizeState extends State<FFTVisualize>
       final raw = rustSignal.message.value;
       if (_mildSpectrum) {
         if (_mildBuffer.length != raw.length) {
-          _mildBuffer = List<double>.filled(raw.length, 0.0);
+          _mildBuffer = Float64List(raw.length);
         }
         for (int i = 0; i < raw.length; i++) {
           _mildBuffer[i] = tanh(raw[i]);
@@ -300,7 +304,7 @@ class FFTVisualizeState extends State<FFTVisualize>
       } else {
         _targetFftValues = raw;
       }
-      _lastUpdateTime = DateTime.now().millisecondsSinceEpoch;
+      _dataArrived = true;
       if (!_hasData) {
         _hasData = true;
         if (!_ticker.isTicking) {
@@ -313,6 +317,10 @@ class FFTVisualizeState extends State<FFTVisualize>
 
   void _onTick(Duration elapsed) {
     final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
+    if (_dataArrived) {
+      _dataArrived = false;
+      _lastUpdateFrameTime = frameTime;
+    }
     final targetFps = _cachedTargetFps;
     final refreshRate = _cachedRefreshRate;
     final ticks = _pace.tick(frameTime, targetFps, refreshRate);
@@ -320,8 +328,8 @@ class FFTVisualizeState extends State<FFTVisualize>
       _sleep.untilDue(_ticker, TierFramePace.shared, targetFps, refreshRate);
     }
     if (ticks == null) return;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - _lastUpdateTime > 168) {
+    if (_lastUpdateFrameTime != null &&
+        frameTime - _lastUpdateFrameTime! > _idleTimeout) {
       final current = _bars.values;
       var hasEnergy = false;
       for (int i = 0; i < current.length; i++) {
@@ -341,7 +349,7 @@ class FFTVisualizeState extends State<FFTVisualize>
       }
 
       if (_zeroBuffer.length != current.length) {
-        _zeroBuffer = List<double>.filled(current.length, 0.0);
+        _zeroBuffer = Float64List(current.length);
       }
       _targetFftValues = _zeroBuffer;
       _hasData = false;
@@ -401,7 +409,7 @@ class FFTVisualizeState extends State<FFTVisualize>
 
     var current = _bars.values;
     if (current.length != _targetFftValues.length) {
-      current = _bars.values = List.filled(_targetFftValues.length, 0.0);
+      current = _bars.values = Float64List(_targetFftValues.length);
     }
 
     smoothSpectrumBars(
@@ -465,7 +473,7 @@ class SpectrumGlow {
   int? _lastFirstVisible;
   int? _lastLastVisible;
   Rect? _lastActiveRect;
-  final List<double> _lastHalfHeights = List<double>.filled(maxBars, 0.0);
+  final Float64List _lastHalfHeights = Float64List(maxBars);
 
   /// The clipped local rectangle drawn by the last [paint] call, or null if
   /// nothing was drawn.

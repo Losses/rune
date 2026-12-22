@@ -53,6 +53,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
   // Last update timestamp from the ticker's monotonic clock
   Duration? _lastUpdateTime;
   bool _appPaused = false;
+  bool _tickerEnabled = true;
+  PlaybackStatusProvider? _statusProvider;
+  bool _isPlaying = false;
   static const Duration _minTickInterval = Duration(milliseconds: 33);
 
   static bool _isBackgroundState(AppLifecycleState? state) {
@@ -154,11 +157,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
         return;
       }
 
-      final status = Provider.of<PlaybackStatusProvider>(
-        context,
-        listen: false,
-      ).playbackStatus;
-      final playing = status.state == PlaybackState.playing;
+      final playing = _isPlaying;
       final elapsed = diff.inMicroseconds / Duration.microsecondsPerSecond;
 
       if (playing) {
@@ -244,9 +243,33 @@ class CoverArtDiskState extends State<CoverArtDisk>
     });
   }
 
+  void _syncTicker() {
+    final shouldTick =
+        !_appPaused &&
+        _tickerEnabled &&
+        (!_atRest(_isPlaying) || _isSwitching);
+    if (shouldTick && !_ticker.isTicking) {
+      _ticker.start();
+    } else if (!shouldTick && _ticker.isTicking) {
+      _ticker.stop();
+      _lastUpdateTime = null;
+    }
+  }
+
+  void _handlePlaybackStatusChanged() {
+    final provider = _statusProvider;
+    if (provider == null) return;
+    final playing = provider.playbackStatus.state == PlaybackState.playing;
+    if (playing == _isPlaying) return;
+    _isPlaying = playing;
+    _syncTicker();
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _statusProvider?.removeListener(_handlePlaybackStatusChanged);
+    _statusProvider = null;
     _ticker.dispose();
     _motion.dispose();
     _focusNode.dispose();
@@ -274,6 +297,17 @@ class CoverArtDiskState extends State<CoverArtDisk>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final statusProvider = Provider.of<PlaybackStatusProvider>(
+      context,
+      listen: false,
+    );
+    if (!identical(_statusProvider, statusProvider)) {
+      _statusProvider?.removeListener(_handlePlaybackStatusChanged);
+      _statusProvider = statusProvider;
+      _statusProvider!.addListener(_handlePlaybackStatusChanged);
+    }
+    _isPlaying = _statusProvider!.playbackStatus.state == PlaybackState.playing;
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
     final size = MediaQuery.sizeOf(context);
     final ratio = MediaQuery.devicePixelRatioOf(context);
     if (_viewportSize != null &&
@@ -293,6 +327,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
     }
     _viewportSize = size;
     _pixelRatio = ratio;
+    _syncTicker();
   }
 
   _onPressed() {
@@ -479,17 +514,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
         ? screen.height / 2 + size * 1.2
         : (screen.height / 2) + screen.height / 6;
 
-    final tickerEnabled = TickerMode.valuesOf(context).enabled;
-    final shouldTick =
-        !_appPaused &&
-        tickerEnabled &&
-        (!_atRest(statusData.playing) || _isSwitching);
-    if (shouldTick && !_ticker.isTicking) {
-      _ticker.start();
-    } else if (!shouldTick && _ticker.isTicking) {
-      _ticker.stop();
-      _lastUpdateTime = null;
-    }
+    _isPlaying = statusData.playing;
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    _syncTicker();
 
     Color borderColor;
     List<BoxShadow>? boxShadow;

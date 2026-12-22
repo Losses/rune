@@ -11,12 +11,16 @@ import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../utils/unavailable_menu_entry.dart';
 import '../../widgets/ax_reveal/ax_reveal.dart';
 import '../../widgets/playback_controller/constants/controller_items.dart';
+import '../../providers/full_screen.dart';
+import '../../providers/library_open_state.dart';
 import '../../providers/playing_item_capabilities.dart';
 import '../../providers/request_capabilities.dart';
 import '../../providers/status.dart';
 import '../../providers/router_path.dart';
 import '../../providers/playback_controller.dart';
 import '../../providers/responsive_providers.dart';
+import '../../providers/visualizer_scenes.dart';
+import '../../providers/volume.dart';
 import '../capability_gate.dart';
 import '../rune_clickable.dart';
 import 'next_button.dart';
@@ -30,8 +34,33 @@ class ControllerButtons extends StatefulWidget {
   State<ControllerButtons> createState() => _ControllerButtonsState();
 }
 
+typedef _FlyoutCacheKey = ({
+  Locale locale,
+  String entryIds,
+  bool notReady,
+  PlaybackState state,
+  PlaybackMode? playbackMode,
+  PlayingItem? playingItem,
+  int volumeBucket,
+  bool isRemoteControl,
+  bool showVisualizer,
+  bool isFullScreen,
+  Color accentColor,
+  Brightness brightness,
+  String requestCapabilitiesKey,
+  String lyricCapabilityKey,
+});
+
+String _capabilityKey(RequestCapability capability) => switch (capability) {
+  RequestCapabilityAvailable() => 'available',
+  RequestCapabilityHidden() => 'hidden',
+  RequestCapabilityDisabled(:final reason) => 'disabled:${reason.name}',
+  _ => capability.runtimeType.toString(),
+};
+
 class _ControllerButtonsState extends State<ControllerButtons> {
   Map<String, MenuFlyoutItem> flyoutItems = {};
+  _FlyoutCacheKey? _cachedKey;
   Locale? currentLocale;
 
   @override
@@ -47,14 +76,88 @@ class _ControllerButtonsState extends State<ControllerButtons> {
     }
   }
 
+  _FlyoutCacheKey _buildFlyoutCacheKey(Locale locale) {
+    final controllerProvider = Provider.of<PlaybackControllerProvider>(
+      context,
+      listen: false,
+    );
+    final statusProvider = Provider.of<PlaybackStatusProvider>(
+      context,
+      listen: false,
+    );
+    final volumeProvider = Provider.of<VolumeProvider?>(context, listen: false);
+    final libraryOpenState = Provider.of<LibraryOpenStateProvider?>(
+      context,
+      listen: false,
+    );
+    final visualizerScenes = Provider.of<VisualizerScenesProvider?>(
+      context,
+      listen: false,
+    );
+    final fullScreen = Provider.of<FullScreenProvider?>(context, listen: false);
+    final requestCapabilities = requestCapabilitiesOf(context, listen: false);
+    final theme = FluentTheme.of(context);
+
+    final volume = volumeProvider?.volume ?? 0.0;
+    final volumeBucket = volume > 0.3
+        ? 2
+        : volume > 0
+        ? 1
+        : 0;
+
+    final requestCapabilitiesKey = requestCapabilities == null
+        ? 'none'
+        : [
+            _capabilityKey(requestCapabilities.previousRequest),
+            _capabilityKey(requestCapabilities.playRequest),
+            _capabilityKey(requestCapabilities.pauseRequest),
+            _capabilityKey(requestCapabilities.nextRequest),
+            _capabilityKey(requestCapabilities.volumeRequest),
+            _capabilityKey(requestCapabilities.setPlaybackModeRequest),
+          ].join('|');
+
+    final lyricCapabilityKey = _capabilityKey(
+      playingItemCapability(
+        context,
+        (capabilities) => capabilities.getLyricByTrackIdRequest,
+        listen: false,
+      ),
+    );
+
+    final status = statusProvider.playbackStatus;
+    return (
+      locale: locale,
+      entryIds: controllerProvider.entries.map((entry) => entry.id).join(','),
+      notReady: statusProvider.notReady,
+      state: status.state,
+      playbackMode: status.playbackMode,
+      playingItem: statusProvider.playingItem,
+      volumeBucket: volumeBucket,
+      isRemoteControl: libraryOpenState?.isRemoteControl ?? false,
+      showVisualizer: visualizerScenes?.showVisualizer ?? false,
+      isFullScreen: fullScreen?.isFullScreen ?? false,
+      accentColor: theme.accentColor,
+      brightness: theme.brightness,
+      requestCapabilitiesKey: requestCapabilitiesKey,
+      lyricCapabilityKey: lyricCapabilityKey,
+    );
+  }
+
   Future<void> _fetchFlyoutItems(Locale locale) async {
     currentLocale = locale;
-    final Map<String, MenuFlyoutItem> itemMap = await fetchFlyoutItems(context);
-
-    if (!context.mounted) {
+    final cacheKey = _buildFlyoutCacheKey(locale);
+    if (cacheKey == _cachedKey && flyoutItems.isNotEmpty) {
       return;
     }
 
+    final Map<String, MenuFlyoutItem> itemMap = await fetchFlyoutItems(context);
+
+    if (!mounted) {
+      return;
+    }
+
+    final latestKey = _buildFlyoutCacheKey(locale);
+    _cachedKey = latestKey == cacheKey ? cacheKey : null;
     setState(() {
       flyoutItems = itemMap;
     });
