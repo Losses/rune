@@ -40,6 +40,21 @@ float phi(float z) {
   return 0.5 + 0.5 * erf_approx(z * 0.70710678118);
 }
 
+// Vectorized erf(x), Abramowitz and Stegun 7.1.26, evaluated across 4 lanes.
+vec4 erf_approx4(vec4 x) {
+  vec4 s = sign(x);
+  vec4 a = abs(x);
+  vec4 t = 1.0 / (1.0 + 0.3275911 * a);
+  vec4 y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
+      - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+  return s * y;
+}
+
+// Vectorized standard normal CDF across 4 lanes.
+vec4 phi4(vec4 z) {
+  return 0.5 + 0.5 * erf_approx4(z * 0.70710678118);
+}
+
 void main() {
   // FlutterFragCoord().xy is in the local coordinate space of the canvas
   // drawRect call across Skia and Impeller (ancestor translate, scale, and
@@ -64,52 +79,44 @@ void main() {
   float prevEdgeIdx = -1.0;
 
   if (firstBarF <= lastBarF) {
-    // Bars are organized in 16 runs of 32 (8 vec4 entries each) so chunks
-    // outside [firstBarF, lastBarF] are skipped whole without uniform reads.
-    for (int run = 0; run < 16; run++) {
-      float runFirst = 32.0 * float(run);
-      if (runFirst > lastBarF) {
+    int firstChunk = int(floor(firstBarF * 0.25));
+    int lastChunk = int(floor(lastBarF * 0.25));
+
+    for (int chunk = 0; chunk < 128; chunk++) {
+      if (chunk < firstChunk) {
+        continue;
+      }
+      if (chunk > lastChunk) {
         break;
       }
-      if (runFirst + 31.0 < firstBarF) {
+
+      vec4 h = u_half_heights[chunk];
+      float maxH = max(max(h.x, h.y), max(h.z, h.w));
+      if (maxH <= 0.0 || maxH + reach <= dy) {
         continue;
       }
 
-      for (int entry = 0; entry < 8; entry++) {
-        float first = runFirst + 4.0 * float(entry);
-        if (first > lastBarF) {
-          break;
-        }
-        if (first + 3.0 < firstBarF) {
-          continue;
-        }
-        vec4 halfHeights = u_half_heights[run * 8 + entry];
-
-        for (int k = 0; k < 4; k++) {
-          float i = first + float(k);
-          if (i > lastBarF) {
-            break;
-          }
-          if (i < firstBarF) {
-            continue;
-          }
-          float h = halfHeights[k];
-          if (h <= 0.0 || dy >= h + reach) {
-            continue;
-          }
-          float left = (i - 0.5) * barWidth;
-          float leftPhi = (prevEdgeIdx == i)
-              ? prevPhiX
-              : phi((left - p.x) * invSigma);
-          float rightPhi = phi((left + barWidth - p.x) * invSigma);
-          prevPhiX = rightPhi;
-          prevEdgeIdx = i + 1.0;
-
-          float across = rightPhi - leftPhi;
-          float along = phi((h - dy) * invSigma) - phi((-h - dy) * invSigma);
-          total += across * along;
-        }
+      float first = 4.0 * float(chunk);
+      vec4 idx = vec4(first, first + 1.0, first + 2.0, first + 3.0);
+      vec4 mask = step(vec4(firstBarF), idx) * step(idx, vec4(lastBarF));
+      mask *= step(vec4(dy), h + reach) * vec4(greaterThan(h, vec4(0.0)));
+      if (max(max(mask.x, mask.y), max(mask.z, mask.w)) <= 0.0) {
+        continue;
       }
+
+      float e0 = (first - 0.5) * barWidth;
+      float leftPhi0 = (prevEdgeIdx == first)
+          ? prevPhiX
+          : phi((e0 - p.x) * invSigma);
+      vec4 rightPhi = phi4(
+          (e0 + vec4(1.0, 2.0, 3.0, 4.0) * barWidth - p.x) * invSigma);
+      vec4 leftPhi = vec4(leftPhi0, rightPhi.xyz);
+      prevPhiX = rightPhi.w;
+      prevEdgeIdx = first + 4.0;
+
+      vec4 across = rightPhi - leftPhi;
+      vec4 along = phi4((h - dy) * invSigma) - phi4((-h - dy) * invSigma);
+      total += dot(across * mask, along);
     }
   }
 

@@ -228,6 +228,42 @@ class FFTVisualizeState extends State<FFTVisualize>
   bool _mildSpectrum = false;
   StreamSubscription? _mildSpectrumSubscription;
   StreamSubscription? _fftSubscription;
+  VisualizerTierProvider? _tierProvider;
+  int? _cachedTargetFps;
+  double _cachedRefreshRate = 60;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _cachedRefreshRate = screenRefreshRate(context);
+    VisualizerTierProvider? nextTierProvider;
+    try {
+      nextTierProvider = Provider.of<VisualizerTierProvider>(
+        context,
+        listen: false,
+      );
+    } on ProviderNotFoundException {
+      nextTierProvider = null;
+    }
+    if (!identical(_tierProvider, nextTierProvider)) {
+      _tierProvider?.removeListener(_handleTierChanged);
+      _tierProvider = nextTierProvider;
+      _tierProvider?.addListener(_handleTierChanged);
+    }
+    _handleTierChanged();
+  }
+
+  void _handleTierChanged() {
+    final provider = _tierProvider;
+    if (provider == null) {
+      _cachedTargetFps = null;
+      return;
+    }
+    final tier = provider.effectiveTier;
+    _cachedTargetFps = tier.number <= 1
+        ? TierProfile.forTier(tier).targetFps
+        : null;
+  }
 
   @override
   void initState() {
@@ -275,20 +311,10 @@ class FFTVisualizeState extends State<FFTVisualize>
     });
   }
 
-  /// The frame rate the spectrum keeps to, or null to repaint every tick.
-  int? _targetFps() {
-    try {
-      final tier = context.read<VisualizerTierProvider>().effectiveTier;
-      return tier.number <= 1 ? TierProfile.forTier(tier).targetFps : null;
-    } on ProviderNotFoundException {
-      return null;
-    }
-  }
-
   void _onTick(Duration elapsed) {
     final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
-    final targetFps = _targetFps();
-    final refreshRate = screenRefreshRate(context);
+    final targetFps = _cachedTargetFps;
+    final refreshRate = _cachedRefreshRate;
     final ticks = _pace.tick(frameTime, targetFps, refreshRate);
     if (targetFps != null) {
       _sleep.untilDue(_ticker, TierFramePace.shared, targetFps, refreshRate);
@@ -335,6 +361,7 @@ class FFTVisualizeState extends State<FFTVisualize>
 
   @override
   dispose() {
+    _tierProvider?.removeListener(_handleTierChanged);
     _glow?.dispose();
     _fftSubscription?.cancel();
     _mildSpectrumSubscription?.cancel();

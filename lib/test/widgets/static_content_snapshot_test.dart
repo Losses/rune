@@ -311,6 +311,55 @@ void main() {
     expect(controller.allowSnapshotting, isTrue);
   });
 
+  testWidgets(
+    'ignoreRouteAllowlist snapshots on excluded routes and invalidates on '
+    'invalidationKey changes',
+    (tester) async {
+      final status = _TestPlaybackStatusProvider(
+        initialState: PlaybackState.playing,
+      );
+      addTearDown(status.dispose);
+
+      Widget buildWithKey(Object? key) =>
+          ChangeNotifierProvider<PlaybackStatusProvider>.value(
+            value: status,
+            child: FluentTheme(
+              data: FluentThemeData(brightness: Brightness.light),
+              child: Directionality(
+                textDirection: TextDirection.ltr,
+                child: StaticContentSnapshot(
+                  path: '/lyrics',
+                  ignoreRouteAllowlist: true,
+                  invalidationKey: key,
+                  child: const SizedBox.expand(),
+                ),
+              ),
+            ),
+          );
+
+      await tester.pumpWidget(buildWithKey('track-1'));
+      final controller = _findController(tester);
+      expect(controller.allowSnapshotting, isFalse);
+
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.allowSnapshotting, isTrue);
+
+      // Same invalidationKey keeps snapshot active.
+      await tester.pumpWidget(buildWithKey('track-1'));
+      expect(controller.allowSnapshotting, isTrue);
+
+      // Changing invalidationKey immediately un-snapshots and restarts timer.
+      await tester.pumpWidget(buildWithKey('track-2'));
+      expect(controller.allowSnapshotting, isFalse);
+
+      await tester.pump(const Duration(milliseconds: 499));
+      expect(controller.allowSnapshotting, isFalse);
+
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(controller.allowSnapshotting, isTrue);
+    },
+  );
+
   testWidgets('disposes internal controller and pending timer cleanly', (
     tester,
   ) async {

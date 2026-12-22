@@ -319,7 +319,12 @@ class _RuneRouterFrameImplementationState
                                       ? darkVariantOf(appTheme)
                                       : appTheme,
                                   child: RepaintBoundary(
-                                    child: NavigationBar(path: path),
+                                    child: StaticContentSnapshot(
+                                      path: path,
+                                      ignoreRouteAllowlist: true,
+                                      invalidationKey: path,
+                                      child: NavigationBar(path: path),
+                                    ),
                                   ),
                                 ),
                               );

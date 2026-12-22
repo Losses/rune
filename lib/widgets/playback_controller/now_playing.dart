@@ -1,11 +1,13 @@
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../bindings/bindings.dart';
 import '../../utils/kept_clear.dart';
 import '../../utils/playing_item.dart';
 import '../../widgets/playback_controller/now_playing_track_cover_art_button.dart';
 import '../../providers/status.dart';
 import '../../providers/responsive_providers.dart';
+import '../router/static_content_snapshot.dart';
 
 import 'conrtoller_progress_bar.dart';
 import 'cover_wall_button.dart';
@@ -32,6 +34,24 @@ class NowPlaying extends StatelessWidget {
     final artistStyle = typography.caption?.apply(
       color: theme.inactiveColor.withAlpha(160),
     );
+    final trackKey = context.select<
+      PlaybackStatusProvider,
+      ({
+        String? item,
+        String? title,
+        String? artist,
+        String? coverArtPath,
+        PlaybackState state,
+      })
+    >(
+      (provider) => (
+        item: provider.playbackStatus.item,
+        title: provider.playbackStatus.title,
+        artist: provider.playbackStatus.artist,
+        coverArtPath: provider.playbackStatus.coverArtPath,
+        state: provider.playbackStatus.state,
+      ),
+    );
 
     Widget buildProgress() {
       return Selector<
@@ -51,6 +71,13 @@ class NowPlaying extends StatelessWidget {
       );
     }
 
+    Widget buildCoverArt() => StaticContentSnapshot(
+      path: null,
+      ignoreRouteAllowlist: true,
+      invalidationKey: trackKey,
+      child: const NowPlayingTrackCoverArtButton(size: 48),
+    );
+
     return SizedBox.expand(
       child: Align(
         alignment: miniLayout ? Alignment.centerLeft : Alignment.center,
@@ -58,44 +85,50 @@ class NowPlaying extends StatelessWidget {
             ? Row(
                 children: [
                   SizedBox(width: 16 + keptClear.left),
-                  const NowPlayingTrackCoverArtButton(size: 48),
+                  buildCoverArt(),
                   if (hideProgress) const SizedBox(width: 10),
                   hideProgress
                       ? Expanded(
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 116),
-                            child:
-                                Selector<
-                                  PlaybackStatusProvider,
-                                  ({String title, String artist})
-                                >(
-                                  selector: (_, provider) => (
-                                    title: provider.playbackStatus.title ?? "",
-                                    artist:
-                                        provider.playbackStatus.artist ?? "",
+                            child: StaticContentSnapshot(
+                              path: null,
+                              ignoreRouteAllowlist: true,
+                              invalidationKey: trackKey,
+                              child:
+                                  Selector<
+                                    PlaybackStatusProvider,
+                                    ({String title, String artist})
+                                  >(
+                                    selector: (_, provider) => (
+                                      title:
+                                          provider.playbackStatus.title ?? "",
+                                      artist:
+                                          provider.playbackStatus.artist ?? "",
+                                    ),
+                                    builder: (context, data, _) {
+                                      return Column(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          TrackTitle(
+                                            title: data.title,
+                                            style: typography.body,
+                                            onPressed: showCoverArtWall,
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            data.artist,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: artistStyle,
+                                          ),
+                                        ],
+                                      );
+                                    },
                                   ),
-                                  builder: (context, data, _) {
-                                    return Column(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        TrackTitle(
-                                          title: data.title,
-                                          style: typography.body,
-                                          onPressed: showCoverArtWall,
-                                        ),
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          data.artist,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: artistStyle,
-                                        ),
-                                      ],
-                                    );
-                                  },
-                                ),
+                            ),
                           ),
                         )
                       : buildProgress(),

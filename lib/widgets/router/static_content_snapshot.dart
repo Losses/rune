@@ -38,8 +38,9 @@ bool isEligibleStaticSnapshotRoute(String? path) =>
 ///    route, playback-state, theme, window-size, or DPR change has occurred
 ///    within [settleDelay].
 ///
-/// Any interaction or visual environment change synchronously disables
-/// snapshotting so live rendering resumes immediately without stale frames.
+/// Any interaction, [invalidationKey], or visual environment change
+/// synchronously disables snapshotting so live rendering resumes immediately
+/// without stale frames.
 class StaticContentSnapshot extends StatelessWidget {
   const StaticContentSnapshot({
     super.key,
@@ -47,11 +48,22 @@ class StaticContentSnapshot extends StatelessWidget {
     required this.child,
     this.settleDelay = kStaticContentSnapshotSettleDelay,
     this.controller,
+    this.ignoreRouteAllowlist = false,
+    this.invalidationKey,
   });
 
   final String? path;
   final Widget child;
   final Duration settleDelay;
+
+  /// When true, snapshots regardless of whether [path] is in
+  /// [eligibleStaticSnapshotRoutes] (used for persistent chrome such as
+  /// navigation and playback control bars).
+  final bool ignoreRouteAllowlist;
+
+  /// Optional value whose change immediately invalidates any active snapshot
+  /// and restarts the [settleDelay] timer.
+  final Object? invalidationKey;
 
   /// Optional external controller, primarily for widget tests.
   /// When omitted, the widget creates and disposes its own controller.
@@ -68,6 +80,8 @@ class StaticContentSnapshot extends StatelessWidget {
           isPlaying: isPlaying,
           settleDelay: settleDelay,
           controller: controller,
+          ignoreRouteAllowlist: ignoreRouteAllowlist,
+          invalidationKey: invalidationKey,
           child: innerChild!,
         );
       },
@@ -82,6 +96,8 @@ class _StaticContentSnapshotGate extends StatefulWidget {
     required this.isPlaying,
     required this.settleDelay,
     required this.controller,
+    required this.ignoreRouteAllowlist,
+    required this.invalidationKey,
     required this.child,
   });
 
@@ -89,6 +105,8 @@ class _StaticContentSnapshotGate extends StatefulWidget {
   final bool isPlaying;
   final Duration settleDelay;
   final SnapshotController? controller;
+  final bool ignoreRouteAllowlist;
+  final Object? invalidationKey;
   final Widget child;
 
   @override
@@ -110,7 +128,8 @@ class _StaticContentSnapshotGateState
 
   bool get _canScheduleSnapshot =>
       widget.isPlaying &&
-      isEligibleStaticSnapshotRoute(widget.path) &&
+      (widget.ignoreRouteAllowlist ||
+          isEligibleStaticSnapshotRoute(widget.path)) &&
       _activePointers == 0;
 
   @override
@@ -163,7 +182,9 @@ class _StaticContentSnapshotGateState
     if (oldWidget.path != widget.path ||
         oldWidget.isPlaying != widget.isPlaying ||
         oldWidget.settleDelay != widget.settleDelay ||
-        oldWidget.controller != widget.controller) {
+        oldWidget.controller != widget.controller ||
+        oldWidget.ignoreRouteAllowlist != widget.ignoreRouteAllowlist ||
+        oldWidget.invalidationKey != widget.invalidationKey) {
       _invalidateAndReschedule();
     }
   }
