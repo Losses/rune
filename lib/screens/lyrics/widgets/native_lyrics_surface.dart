@@ -318,6 +318,17 @@ class NativeLyricsSurface extends StatefulWidget {
   final double viewportWidth;
   final double viewportHeight;
 
+  /// When `true`, [controller] and [textureId] are owned by an ancestor
+  /// unified GL surface (e.g. `UnifiedCoverWallGlSurface`). In this mode,
+  /// [NativeLyricsSurface] skips resizing the texture, omits its own
+  /// [Texture] widget, and offsets lyric coordinates into [externalBackdropKey]'s
+  /// coordinate space.
+  final bool usesExternalController;
+
+  /// Optional key attached to the ancestor unified GL surface's [Texture]
+  /// used to offset lyric line coordinates into full-viewport space.
+  final GlobalKey? externalBackdropKey;
+
   const NativeLyricsSurface({
     super.key,
     required this.controller,
@@ -337,6 +348,8 @@ class NativeLyricsSurface extends StatefulWidget {
     required this.initialAlignment,
     required this.viewportWidth,
     required this.viewportHeight,
+    this.usesExternalController = false,
+    this.externalBackdropKey,
   });
 
   @override
@@ -543,6 +556,9 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
   }
 
   void _syncTextureSize(double dpr) {
+    if (widget.usesExternalController) {
+      return;
+    }
     final physW = clampRuneGlDimension((widget.viewportWidth * dpr).round());
     final physH = clampRuneGlDimension((widget.viewportHeight * dpr).round());
     if (physW != _lastPhysW || physH != _lastPhysH) {
@@ -551,6 +567,25 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       unawaited(widget.controller.resize(physW, physH));
       _dirty = true;
     }
+  }
+
+  /// Resolves the logical offset of this surface's top-left corner inside
+  /// [externalBackdropKey]'s coordinate space so lyrics align 1:1 with the
+  /// transparent Flutter overlay inside a shared full-screen GL surface.
+  Offset _computeExternalOffset() {
+    final backdropKey = widget.externalBackdropKey;
+    if (backdropKey == null || !mounted) return Offset.zero;
+    final selfObject = context.findRenderObject();
+    final backdropObject = backdropKey.currentContext?.findRenderObject();
+    if (selfObject is! RenderBox ||
+        backdropObject is! RenderBox ||
+        !selfObject.attached ||
+        !backdropObject.attached ||
+        !selfObject.hasSize ||
+        !backdropObject.hasSize) {
+      return Offset.zero;
+    }
+    return selfObject.localToGlobal(Offset.zero, ancestor: backdropObject);
   }
 
   void _resetRasterCache() {
@@ -918,6 +953,11 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     final nowMicros = _clock.elapsedMicroseconds;
     final dpr = _lastDpr > 0 ? _lastDpr : 1.0;
     final viewportHeight = widget.viewportHeight;
+    final externalOffset = widget.usesExternalController
+        ? _computeExternalOffset()
+        : Offset.zero;
+    final offsetXPhys = externalOffset.dx * dpr;
+    final offsetYPhys = externalOffset.dy * dpr;
     final cT = widget.currentTimeMilliseconds;
     final interpT = widget.interpolatedTime.value;
     final positions = widget.itemPositionsListener.itemPositions.value;
@@ -1007,7 +1047,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
         highlightAlpha = 160.0 / 255.0;
       }
 
-      final yPhys = pos.itemLeadingEdge * viewportHeight * dpr;
+      final yPhys = offsetYPhys + pos.itemLeadingEdge * viewportHeight * dpr;
       final lineWordOffset = wordIndex;
       var lineWordCount = 0;
 
@@ -1049,7 +1089,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       }
 
       data.setUint32(lineOff, lineIndex, Endian.little);
-      data.setFloat32(lineOff + 4, 0.0, Endian.little);
+      data.setFloat32(lineOff + 4, offsetXPhys, Endian.little);
       data.setFloat32(lineOff + 8, yPhys, Endian.little);
       data.setFloat32(lineOff + 12, uploaded.physW.toDouble(), Endian.little);
       data.setFloat32(lineOff + 16, uploaded.physH.toDouble(), Endian.little);
@@ -1169,6 +1209,10 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
             ),
           )
         : overlayList;
+
+    if (widget.usesExternalController) {
+      return wrappedList;
+    }
 
     return Stack(
       children: [

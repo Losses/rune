@@ -16,6 +16,7 @@ import '../../../widgets/visualizer/lab/lab_mode_builder.dart';
 import '../../../widgets/visualizer/lab/lab_overlay.dart';
 import '../../../widgets/cover_wall_background/gradient_container.dart';
 import '../../../widgets/cover_wall_background/cover_wall_background.dart';
+import '../../../widgets/cover_wall_background/unified_cover_wall_gl_surface.dart';
 import '../../../widgets/cover_wall_background/utils/calculate_cover_wall_size.dart';
 import '../../../widgets/playback_controller/constants/playback_controller_height.dart';
 import '../../../providers/responsive_providers.dart';
@@ -114,6 +115,13 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
       (p) => p.showVisualizer,
     );
 
+    final bgColor = isDark
+        ? Colors.black
+        : theme.accentColor.lightest.lighten(0.2);
+    final primaryColor = isDark ? theme.accentColor : theme.accentColor.darkest;
+    final secondaryColor = theme.accentColor.darkest.darken(0.7);
+    final scrimFrom = isDark ? 20 / 255 : 140 / 255;
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final gridSize = calculateCoverWallGridSize(constraints);
@@ -130,8 +138,8 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                 child: GradientContainer(
                   gradientParams: gradientParams,
                   effectParams: effectParams,
-                  color: isDark ? theme.accentColor : theme.accentColor.darkest,
-                  color2: theme.accentColor.darkest.darken(0.7),
+                  color: primaryColor,
+                  color2: secondaryColor,
                   child: const CoverWallBackground(seed: 42, gap: 2),
                 ),
               ),
@@ -139,14 +147,54 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
           ),
         );
 
+        Widget buildWallWithScrim(bool active) => UnifiedCoverWallGlSurface(
+          gradientParams: gradientParams,
+          effectParams: effectParams,
+          color: primaryColor,
+          color2: secondaryColor,
+          shadowColor: shadowColor,
+          backgroundColor: bgColor,
+          isDark: isDark,
+          scrimFrom: scrimFrom,
+          scrimTo: 1.0,
+          scrimRadius: 1.5,
+          seed: 42,
+          gap: 2,
+          enableLyricsOverlay: false,
+          active: active,
+          builder: (context, glHandle) {
+            if (glHandle != null) {
+              return const SizedBox.expand();
+            }
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                coverArtWall,
+                Align(
+                  alignment: Alignment.bottomCenter,
+                  child: RepaintBoundary(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        gradient: fadeRadialGradient(
+                          shadowColor,
+                          from: scrimFrom,
+                          to: 1,
+                          radius: 1.5,
+                        ),
+                      ),
+                      height: (mainAxisCount * gridSize).toDouble(),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+
         final stack = Stack(
           alignment: isMini ? Alignment.centerLeft : Alignment.bottomCenter,
           children: [
-            Container(
-              color: isDark
-                  ? Colors.black
-                  : theme.accentColor.lightest.lighten(0.2),
-            ),
+            Container(color: bgColor),
             if (showVisualizer) ...[
               Positioned.fill(
                 child: VisualizerSurface(controller: _visualizer),
@@ -164,34 +212,34 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                     _visualizer.scenePath,
                     _visualizer.waiting,
                   ]),
-                  builder: (context, child) {
+                  builder: (context, _) {
                     final path = _visualizer.scenePath.value;
                     final wall =
                         path == kCoverWallScenePath ||
                         (path == null && !_visualizer.waiting.value);
                     return AnimatedSwitcher(
                       duration: const Duration(milliseconds: 300),
-                      child: wall ? child : const SizedBox.shrink(),
+                      child: wall
+                          ? buildWallWithScrim(true)
+                          : RepaintBoundary(
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  gradient: fadeRadialGradient(
+                                    shadowColor,
+                                    from: scrimFrom,
+                                    to: 1,
+                                    radius: 1.5,
+                                  ),
+                                ),
+                                height: (mainAxisCount * gridSize).toDouble(),
+                              ),
+                            ),
                     );
                   },
-                  child: coverArtWall,
                 ),
               ),
             ] else
-              coverArtWall,
-            RepaintBoundary(
-              child: Container(
-                decoration: BoxDecoration(
-                  gradient: fadeRadialGradient(
-                    shadowColor,
-                    from: isDark ? 20 / 255 : 140 / 255,
-                    to: 1,
-                    radius: 1.5,
-                  ),
-                ),
-                height: (mainAxisCount * gridSize).toDouble(),
-              ),
-            ),
+              Positioned.fill(child: buildWallWithScrim(true)),
             // In the lab mode a scrim darkens the visualizer, which keeps
             // its place and size behind it.
             Positioned.fill(

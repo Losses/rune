@@ -12,6 +12,7 @@ import '../../../bindings/bindings.dart';
 import '../../../providers/request_capabilities.dart';
 import '../../../providers/responsive_providers.dart';
 import '../../../widgets/capability_gate.dart';
+import '../../../widgets/cover_wall_background/unified_cover_wall_gl_surface.dart';
 
 import 'lyric_line.dart';
 import 'gradient_mask.dart';
@@ -32,6 +33,10 @@ class LyricsDisplay extends StatefulWidget {
   @foundation.visibleForTesting
   final RuneGlTextureController Function()? glControllerFactory;
 
+  /// Optional shared unified GL surface handle. When omitted, [LyricsDisplay]
+  /// automatically reads [UnifiedCoverWallGlScope.maybeOf].
+  final UnifiedCoverWallGlHandle? externalGlHandle;
+
   const LyricsDisplay({
     super.key,
     required this.lyrics,
@@ -40,6 +45,7 @@ class LyricsDisplay extends StatefulWidget {
     required this.interpolatedTime,
     this.enableNativeGl,
     this.glControllerFactory,
+    this.externalGlHandle,
   });
 
   @override
@@ -415,6 +421,44 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
         }
 
         final dpr = MediaQuery.devicePixelRatioOf(context);
+        final externalHandle =
+            widget.externalGlHandle ?? UnifiedCoverWallGlScope.maybeOf(context);
+
+        if (externalHandle != null) {
+          if (_lastConstraints != constraints) {
+            _lastConstraints = constraints;
+            _snapPending = true;
+          }
+          final paddingSize =
+              (isMini ? constraints.maxWidth : constraints.maxHeight) / 2;
+          return SizedBox(
+            key: _viewportKey,
+            width: constraints.maxWidth,
+            height: constraints.maxHeight,
+            child: NativeLyricsSurface(
+              controller: externalHandle.controller,
+              textureId: externalHandle.textureId,
+              usesExternalController: true,
+              externalBackdropKey: externalHandle.backdropKey,
+              lyrics: widget.lyrics,
+              currentTimeMilliseconds: widget.currentTimeMilliseconds,
+              activeLinesSet: _activeLinesSet,
+              interpolatedTime: widget.interpolatedTime,
+              sectionFontSize: sectionFontSize,
+              seekCapability: seekCapability,
+              itemScrollController: _itemScrollController,
+              scrollOffsetController: _scrollOffsetController,
+              itemPositionsListener: _itemPositionsListener,
+              plain: _plain,
+              paddingSize: paddingSize,
+              initialScrollIndex: _targetLines.isEmpty ? 0 : _centreIndex(),
+              initialAlignment: _targetLines.isEmpty ? 0 : 0.5,
+              viewportWidth: constraints.maxWidth,
+              viewportHeight: constraints.maxHeight,
+            ),
+          );
+        }
+
         final nativeController = _nativeController;
         final nativeTextureId = _nativeTextureId;
         if (_nativeGlEnabled &&

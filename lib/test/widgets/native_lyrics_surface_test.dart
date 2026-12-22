@@ -13,6 +13,8 @@ import '../../providers/responsive_providers.dart';
 import '../../screens/lyrics/widgets/lyric_display.dart';
 import '../../screens/lyrics/widgets/lyric_line.dart';
 import '../../screens/lyrics/widgets/native_lyrics_surface.dart';
+import '../../widgets/cover_wall_background/gradient_container.dart';
+import '../../widgets/cover_wall_background/unified_cover_wall_gl_surface.dart';
 
 class _Desktop extends ChangeNotifier implements ResponsiveProvider {
   @override
@@ -37,6 +39,12 @@ class _FakeGlController extends RuneGlTextureController {
   final List<int> uploadedLineIds = [];
   final List<Uint8List> sentFrames = [];
   int clearCalls = 0;
+  int resizeCalls = 0;
+  int setOverlayCalls = 0;
+  bool? lastOverlayEnabled;
+  RuneGlCoverWallParams? lastCoverWallParams;
+  int clearCoverWallTexCalls = 0;
+  int markFrameCalls = 0;
 
   @override
   int? get textureId => _fakeTextureId;
@@ -62,11 +70,37 @@ class _FakeGlController extends RuneGlTextureController {
   }
 
   @override
-  Future<void> resize(int width, int height) async {}
+  Future<void> resize(int width, int height) async {
+    resizeCalls++;
+  }
 
   @override
   Future<void> setScene(String sceneId) async {
     lastScene = sceneId;
+  }
+
+  @override
+  Future<void> markFrameAvailable() async {
+    markFrameCalls++;
+  }
+
+  @override
+  Future<bool> setLyricsOverlayEnabled(bool enabled) async {
+    setOverlayCalls++;
+    lastOverlayEnabled = enabled;
+    return true;
+  }
+
+  @override
+  Future<bool> setCoverWallParams(RuneGlCoverWallParams params) async {
+    lastCoverWallParams = params;
+    return true;
+  }
+
+  @override
+  Future<bool> clearCoverWallTexture() async {
+    clearCoverWallTexCalls++;
+    return true;
   }
 
   @override
@@ -379,4 +413,226 @@ void main() {
       32,
     );
   });
+
+  test('buildCoverWallGlParams maps GradientContainer and scrim defaults 1:1', () {
+    const primary = Color.fromARGB(255, 51, 102, 204);
+    const secondary = Color.fromARGB(255, 13, 31, 64);
+    const shadow = Colors.black;
+    const bg = Colors.black;
+
+    final params = buildCoverWallGlParams(
+      gradientParams: const GradientParams(
+        multX: 2.0,
+        multY: 2.0,
+        brightness: 1.0,
+      ),
+      effectParams: const EffectParams(
+        mouseInfluence: -0.2,
+        scale: 1.25,
+        noise: 1.5,
+        bw: 0.0,
+      ),
+      color: primary,
+      color2: secondary,
+      shadowColor: shadow,
+      backgroundColor: bg,
+      isDark: true,
+      scrimFrom: 170 / 255,
+      scrimTo: 1.0,
+      scrimRadius: 1.5,
+    );
+
+    expect(params.colorR, closeTo(primary.r, 1e-6));
+    expect(params.colorG, closeTo(primary.g, 1e-6));
+    expect(params.colorB, closeTo(primary.b, 1e-6));
+    expect(params.color2R, closeTo(secondary.r, 1e-6));
+    expect(params.hueDeg, 180.0);
+    expect(params.brightness, 1.0);
+    expect(params.mouseInfluence, -0.2);
+    expect(params.scale, 1.25);
+    expect(params.noise, 1.5);
+    expect(params.scrimFrom, closeTo(170 / 255, 1e-6));
+    expect(params.scrimTo, 1.0);
+    expect(params.scrimRadius, 1.5);
+    expect(params.isDark, isTrue);
+  });
+
+  test('computeCoverWallMosaicSize preserves aspect ratio and caps at 2048', () {
+    final phone = computeCoverWallMosaicSize(
+      logicalWidth: 360,
+      logicalHeight: 808,
+      devicePixelRatio: 3.0,
+    );
+    expect(phone.width, 912);
+    expect(phone.height, 2048);
+    expect(phone.scale, closeTo(phone.width / 360, 1e-6));
+
+    final small = computeCoverWallMosaicSize(
+      logicalWidth: 400,
+      logicalHeight: 300,
+      devicePixelRatio: 2.0,
+    );
+    expect(small.width, 800);
+    expect(small.height, 600);
+    expect(small.scale, closeTo(2.0, 1e-6));
+  });
+
+  testWidgets(
+    'UnifiedCoverWallGlSurface shares one EGL context and offsets LyricsDisplay without a second Texture',
+    (tester) async {
+      final semanticsHandle = tester.ensureSemantics();
+      try {
+        final fakeController = _FakeGlController();
+        var factoryCalls = 0;
+        final interpolated = ValueNotifier<double>(500.0);
+        addTearDown(interpolated.dispose);
+
+        final lyrics = [
+          LyricContentLine(
+            startTime: 0,
+            endTime: 3000,
+            sections: [
+              LyricContentLineSection(
+                startTime: 0,
+                endTime: 3000,
+                content: 'Unified line',
+              ),
+            ],
+          ),
+        ];
+
+        await tester.pumpWidget(
+          FluentApp(
+            home: ChangeNotifierProvider<ResponsiveProvider>.value(
+              value: _Desktop(),
+              child: SizedBox(
+                width: 800,
+                height: 600,
+                child: UnifiedCoverWallGlSurface(
+                  gradientParams: const GradientParams(
+                    multX: 2.0,
+                    multY: 2.0,
+                    brightness: 1.0,
+                  ),
+                  effectParams: const EffectParams(
+                    mouseInfluence: -0.2,
+                    scale: 1.25,
+                    noise: 1.5,
+                    bw: 0.0,
+                  ),
+                  color: Colors.blue,
+                  color2: Colors.black,
+                  shadowColor: Colors.black,
+                  backgroundColor: Colors.black,
+                  isDark: true,
+                  scrimFrom: 170 / 255,
+                  enableLyricsOverlay: true,
+                  enableNativeGl: true,
+                  glControllerFactory: () {
+                    factoryCalls++;
+                    return fakeController;
+                  },
+                  loadPaths: () async => const [],
+                  builder: (context, handle) {
+                    if (handle == null) {
+                      return const Text('fallback-active');
+                    }
+                    return Stack(
+                      children: [
+                        Positioned(
+                          left: 200,
+                          top: 60,
+                          width: 600,
+                          height: 540,
+                          child: LyricsDisplay(
+                            lyrics: lyrics,
+                            currentTimeMilliseconds: 500,
+                            activeLines: const [0],
+                            interpolatedTime: interpolated,
+                            enableNativeGl: true,
+                            glControllerFactory: () {
+                              factoryCalls++;
+                              return _FakeGlController();
+                            },
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(factoryCalls, 1);
+        expect(fakeController.lastScene, kUnifiedCoverWallGlSceneId);
+        expect(fakeController.lastOverlayEnabled, isTrue);
+        expect(fakeController.clearCoverWallTexCalls, 1);
+        expect(fakeController.resizeCalls, 0);
+        expect(find.byType(Texture), findsOneWidget);
+        expect(find.byType(NativeLyricsSurface), findsOneWidget);
+        expect(find.text('fallback-active'), findsNothing);
+
+        final lineSemantics = find.bySemanticsLabel('Unified line');
+        expect(lineSemantics, findsOneWidget);
+        expect(
+          tester.getSemantics(lineSemantics).flagsCollection.isSelected,
+          Tristate.isTrue,
+        );
+      } finally {
+        semanticsHandle.dispose();
+      }
+    },
+  );
+
+  testWidgets(
+    'UnifiedCoverWallGlSurface falls back when create throws MissingPluginException',
+    (tester) async {
+      await tester.pumpWidget(
+        FluentApp(
+          home: SizedBox(
+            width: 400,
+            height: 300,
+            child: UnifiedCoverWallGlSurface(
+              gradientParams: const GradientParams(
+                multX: 2.0,
+                multY: 2.0,
+                brightness: 1.0,
+              ),
+              effectParams: const EffectParams(
+                mouseInfluence: -0.2,
+                scale: 1.25,
+                noise: 1.5,
+                bw: 0.0,
+              ),
+              color: Colors.blue,
+              color2: Colors.black,
+              shadowColor: Colors.black,
+              backgroundColor: Colors.black,
+              isDark: true,
+              scrimFrom: 20 / 255,
+              enableNativeGl: true,
+              glControllerFactory: () => _FakeGlController(
+                throwOnCreate: MissingPluginException('missing'),
+              ),
+              loadPaths: () async => const [],
+              builder: (context, handle) => Text(
+                handle == null ? 'flutter-fallback' : 'gl-active',
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(find.byType(Texture), findsNothing);
+      expect(find.text('flutter-fallback'), findsOneWidget);
+    },
+  );
 }
