@@ -930,7 +930,7 @@ void main() {
   });
 
   testWidgets(
-    'the library home drop-down stays open while the window shrinks',
+    'the library home drop-down survives the window shrinking under its menu',
     (tester) async {
       final responsive = await _pumpHarness(
         tester,
@@ -950,10 +950,15 @@ void main() {
       await tester.pumpAndSettle();
       final comboBox = find.byType(ComboBox<LibraryHomeSetting>).first;
       final state = tester.state(comboBox);
+      // The rows only show the option they have, and none has this one.
+      final option = find.text('Oldest').hitTestable();
+      expect(option, findsNothing);
       await tester.tap(comboBox);
       await tester.pumpAndSettle();
+      expect(option, findsOneWidget);
 
-      // The row changes between its two layouts under the open menu.
+      // The row changes between its two layouts under the open menu. Fluent
+      // closes the menu then; the drop-down stays, and opens again.
       tester.view.physicalSize = const Size(278.7, 800);
       responsive.change(DeviceType.zune);
       await tester.pump();
@@ -964,6 +969,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(tester.state(comboBox), same(state));
+      await tester.tap(comboBox);
+      await tester.pumpAndSettle();
+      expect(option, findsOneWidget);
     },
   );
 
