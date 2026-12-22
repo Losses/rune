@@ -134,12 +134,16 @@ class RenderShaderSampler extends RenderProxyBox {
 
 /// Draws a snapshot of its children through [builder] in their place.
 class ShaderSamplerLayer extends OffsetLayer {
-  ui.Picture? _lastPicture;
+  ui.Picture? _cachedShaderPicture;
+  Size _cachedPictureSize = Size.zero;
+  double _cachedPictureDpr = 0;
+  bool _pictureDirty = true;
   ui.Image? _snapshot;
   Size _snapshotSize = Size.zero;
   double _snapshotPixelRatio = 0;
   bool _childPainted = true;
   int _snapshotCount = 0;
+  int _shaderDrawCount = 0;
 
   ShaderSamplerBuilder? builder;
   Size size = Size.zero;
@@ -149,11 +153,21 @@ class ShaderSamplerLayer extends OffsetLayer {
   @visibleForTesting
   int get snapshotCount => _snapshotCount;
 
+  /// Number of times [builder] has recorded a shader picture.
+  @visibleForTesting
+  int get shaderDrawCount => _shaderDrawCount;
+
   /// Draws again at the next frame, even if nothing below changed.
-  void redraw() => markNeedsAddToScene();
+  void redraw() {
+    _pictureDirty = true;
+    markNeedsAddToScene();
+  }
 
   /// The children painted again, so the next drawing takes a new snapshot.
-  void childPainted() => _childPainted = true;
+  void childPainted() {
+    _childPainted = true;
+    _pictureDirty = true;
+  }
 
   /// Whether the children are pictures (or non-offset container layers such as
   /// clips/opacity/filters that contain only pictures). Then they change only
@@ -191,32 +205,54 @@ class ShaderSamplerLayer extends OffsetLayer {
 
   @override
   void dispose() {
-    _lastPicture?.dispose();
+    _cachedShaderPicture?.dispose();
+    _cachedShaderPicture = null;
     _snapshot?.dispose();
+    _snapshot = null;
     super.dispose();
   }
 
   @override
   void addToScene(ui.SceneBuilder builder) {
     final draw = this.builder;
-    if (size.isEmpty || draw == null) return;
+    if (size.isEmpty || draw == null) {
+      _cachedShaderPicture?.dispose();
+      _cachedShaderPicture = null;
+      return;
+    }
+    final childrenArePictures = _childrenArePictures;
     var snapshot = _snapshot;
-    if (snapshot == null ||
+    final snapshotRebuilt =
+        snapshot == null ||
         _childPainted ||
-        !_childrenArePictures ||
+        !childrenArePictures ||
         _snapshotSize != size ||
-        _snapshotPixelRatio != devicePixelRatio) {
+        _snapshotPixelRatio != devicePixelRatio;
+    if (snapshotRebuilt) {
       snapshot?.dispose();
       snapshot = _snapshot = _buildChildScene(offset & size, devicePixelRatio);
       _snapshotSize = size;
       _snapshotPixelRatio = devicePixelRatio;
       _childPainted = false;
     }
-    final recorder = ui.PictureRecorder();
-    draw(snapshot, size, Canvas(recorder));
-    final picture = recorder.endRecording();
-    _lastPicture?.dispose();
-    _lastPicture = picture;
-    builder.addPicture(offset, picture);
+    final needsPicture =
+        _pictureDirty ||
+        snapshotRebuilt ||
+        !childrenArePictures ||
+        _cachedShaderPicture == null ||
+        _cachedPictureSize != size ||
+        _cachedPictureDpr != devicePixelRatio;
+    if (needsPicture) {
+      _shaderDrawCount++;
+      final recorder = ui.PictureRecorder();
+      draw(snapshot, size, Canvas(recorder));
+      final picture = recorder.endRecording();
+      _cachedShaderPicture?.dispose();
+      _cachedShaderPicture = picture;
+      _cachedPictureSize = size;
+      _cachedPictureDpr = devicePixelRatio;
+      _pictureDirty = false;
+    }
+    builder.addPicture(offset, _cachedShaderPicture!);
   }
 }

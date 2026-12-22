@@ -1,8 +1,12 @@
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../widgets/cover_wall_background/gradient_container.dart';
+import '../../widgets/cover_wall_background/gradient_noise.dart';
 import '../../widgets/cover_wall_background/shader_sampler.dart';
 
 // Counts how often the page around the gradient paints.
@@ -189,4 +193,261 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'ShaderSamplerLayer reuses cached picture across sibling repaints and clean addToScene calls',
+    (tester) async {
+      final repaint = ValueNotifier<int>(0);
+      final siblingTick = ValueNotifier<int>(0);
+      addTearDown(repaint.dispose);
+      addTearDown(siblingTick.dispose);
+
+      var builderCalls = 0;
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Row(
+            children: [
+              SizedBox(
+                width: 64,
+                height: 48,
+                child: ShaderSampler(
+                  (image, size, canvas) {
+                    builderCalls++;
+                    canvas.drawImageRect(
+                      image,
+                      Offset.zero &
+                          Size(
+                            image.width.toDouble(),
+                            image.height.toDouble(),
+                          ),
+                      Offset.zero & size,
+                      Paint(),
+                    );
+                  },
+                  repaint: repaint,
+                  child: const ColoredBox(color: Colors.white),
+                ),
+              ),
+              RepaintBoundary(
+                child: ValueListenableBuilder<int>(
+                  valueListenable: siblingTick,
+                  builder: (_, value, _) => ColoredBox(
+                    color: value.isEven ? Colors.red : Colors.blue,
+                    child: const SizedBox(width: 32, height: 32),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final renderSampler = tester.renderObject<RenderShaderSampler>(
+        find.byType(ShaderSampler),
+      );
+      final samplerLayer = renderSampler.debugLayer! as ShaderSamplerLayer;
+      expect(builderCalls, 1);
+      expect(samplerLayer.shaderDrawCount, 1);
+
+      // 10 sibling RepaintBoundary repaints must reuse the cached ui.Picture.
+      for (var i = 1; i <= 10; i++) {
+        siblingTick.value = i;
+        await tester.pump();
+      }
+      expect(builderCalls, 1);
+      expect(samplerLayer.shaderDrawCount, 1);
+
+      // 5 repeated clean addToScene() calls must also reuse it.
+      for (var i = 0; i < 5; i++) {
+        final sb = ui.SceneBuilder();
+        samplerLayer.addToScene(sb);
+        final scene = sb.build();
+        scene.dispose();
+      }
+      expect(builderCalls, 1);
+      expect(samplerLayer.shaderDrawCount, 1);
+
+      // Notifying repaint invalidates once.
+      repaint.value++;
+      await tester.pump();
+      expect(builderCalls, 2);
+      expect(samplerLayer.shaderDrawCount, 2);
+
+      await tester.pumpWidget(const SizedBox());
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'ShaderSamplerLayer cached picture has 0/255 pixel parity at dpr 1.0 and 2.5 with non-zero offset',
+    (tester) async {
+      final gradient = (await tester.runAsync(CoverWallGradient.load))!;
+      addTearDown(gradient.dispose);
+
+      Future<Uint8List> rasterize(
+        void Function(ui.SceneBuilder sb) addLayer,
+        int pixelWidth,
+        int pixelHeight,
+        double dpr,
+      ) async {
+        final sb = ui.SceneBuilder();
+        sb.pushTransform(
+          (Matrix4.diagonal3Values(dpr, dpr, 1)).storage,
+        );
+        addLayer(sb);
+        sb.pop();
+        final scene = sb.build();
+        final image = scene.toImageSync(pixelWidth, pixelHeight);
+        scene.dispose();
+        final bytes = (await tester.runAsync(
+          () => image.toByteData(format: ui.ImageByteFormat.rawRgba),
+        ))!;
+        image.dispose();
+        return bytes.buffer.asUint8List();
+      }
+
+      int maxChannelDiff(Uint8List a, Uint8List b) {
+        expect(a.length, b.length);
+        var maxDiff = 0;
+        for (var i = 0; i < a.length; i++) {
+          final d = (a[i] - b[i]).abs();
+          if (d > maxDiff) maxDiff = d;
+        }
+        return maxDiff;
+      }
+
+      const size = Size(64, 48);
+      const offset = Offset(7, 5);
+      const canvasW = 80;
+      const canvasH = 64;
+      const params = GradientParams();
+      const effects = EffectParams();
+      final lattice = NoiseLattice();
+
+      for (final dpr in [1.0, 2.5]) {
+        final pixelW = (canvasW * dpr).ceil();
+        final pixelH = (canvasH * dpr).ceil();
+
+        // Build a deterministic child picture layer.
+        final childRec = ui.PictureRecorder();
+        final childCanvas = Canvas(childRec);
+        childCanvas.drawRect(
+          Offset.zero & size,
+          Paint()..color = const Color(0xFFCCCCCC),
+        );
+        childCanvas.drawRect(
+          const Rect.fromLTWH(8, 6, 24, 20),
+          Paint()..color = const Color(0xFF336699),
+        );
+        final childPicture = childRec.endRecording();
+
+        // Also build a matching snapshot for direct reference rendering.
+        final refSnapSb = ui.SceneBuilder();
+        refSnapSb.pushTransform(Matrix4.diagonal3Values(dpr, dpr, 1).storage);
+        refSnapSb.addPicture(Offset.zero, childPicture);
+        refSnapSb.pop();
+        final refSnapScene = refSnapSb.build();
+        final refSnapshot = refSnapScene.toImageSync(
+          (dpr * size.width).ceil(),
+          (dpr * size.height).ceil(),
+        );
+        refSnapScene.dispose();
+
+        var shaderTime = 0.25;
+        final layer = ShaderSamplerLayer()
+          ..offset = offset
+          ..size = size
+          ..devicePixelRatio = dpr
+          ..builder = (image, sz, canvas) {
+            gradient.paint(
+              canvas,
+              sz,
+              image,
+              time: shaderTime,
+              mouse: const Offset(12, 9),
+              gradientParams: params,
+              effectParams: effects,
+              color: const Color(0xFF0078D4),
+              color2: const Color(0xFF06121F),
+              isDark: true,
+              lattice: lattice,
+            );
+          };
+        layer.append(PictureLayer(Offset.zero & size)..picture = childPicture);
+
+        // 1. Cache-miss frame at time = 0.25.
+        final missBytes = await rasterize(layer.addToScene, pixelW, pixelH, dpr);
+        expect(layer.shaderDrawCount, 1);
+
+        // 2. Direct reference frame at time = 0.25.
+        final directBytes = await rasterize((sb) {
+          final rec = ui.PictureRecorder();
+          gradient.paint(
+            Canvas(rec),
+            size,
+            refSnapshot,
+            time: 0.25,
+            mouse: const Offset(12, 9),
+            gradientParams: params,
+            effectParams: effects,
+            color: const Color(0xFF0078D4),
+            color2: const Color(0xFF06121F),
+            isDark: true,
+            lattice: lattice,
+          );
+          final pic = rec.endRecording();
+          sb.addPicture(offset, pic);
+          pic.dispose();
+        }, pixelW, pixelH, dpr);
+        expect(maxChannelDiff(missBytes, directBytes), 0);
+
+        // 3. Mutate the shared FragmentShader's uniforms to time = 1.75 directly,
+        // then render a cache-hit frame from the layer without calling redraw().
+        // If FragmentShader snapshots uniforms into ui.Picture, this must still
+        // match time = 0.25 with 0/255 diff!
+        final directUpdatedBytes = await rasterize((sb) {
+          final rec = ui.PictureRecorder();
+          gradient.paint(
+            Canvas(rec),
+            size,
+            refSnapshot,
+            time: 1.75,
+            mouse: const Offset(12, 9),
+            gradientParams: params,
+            effectParams: effects,
+            color: const Color(0xFF0078D4),
+            color2: const Color(0xFF06121F),
+            isDark: true,
+            lattice: lattice,
+          );
+          final pic = rec.endRecording();
+          sb.addPicture(offset, pic);
+          pic.dispose();
+        }, pixelW, pixelH, dpr);
+
+        final hitBytes = await rasterize(layer.addToScene, pixelW, pixelH, dpr);
+        expect(layer.shaderDrawCount, 1);
+        expect(maxChannelDiff(hitBytes, missBytes), 0);
+        expect(maxChannelDiff(hitBytes, directBytes), 0);
+
+        // 4. Mark dirty via redraw() with time = 1.75 and verify new frame updates cleanly.
+        shaderTime = 1.75;
+        layer.redraw();
+        final updatedBytes = await rasterize(
+          layer.addToScene,
+          pixelW,
+          pixelH,
+          dpr,
+        );
+        expect(layer.shaderDrawCount, 2);
+        expect(maxChannelDiff(updatedBytes, directUpdatedBytes), 0);
+        expect(maxChannelDiff(updatedBytes, missBytes), greaterThan(0));
+
+        layer.dispose();
+        refSnapshot.dispose();
+      }
+    },
+  );
 }
