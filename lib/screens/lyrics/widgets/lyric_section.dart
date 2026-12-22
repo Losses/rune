@@ -72,36 +72,21 @@ class _LyricSectionState extends State<LyricSection>
   Animation<double>? _blurAnimation;
   double _targetBlurValue = 0.0;
 
-  Listenable? _mergedListenable;
-  Animation<double>? _cachedBlurAnimation;
-  bool? _cachedIsActive;
-  bool? _cachedWholeLine;
-  ValueListenable<double>? _cachedInterpolatedTime;
-
-  Listenable? _getMergedListenable() {
-    final includeTime = widget.isActive && !widget.wholeLine;
-    final expectedTime = includeTime ? widget.interpolatedTime : null;
-    if (_cachedBlurAnimation == _blurAnimation &&
-        _cachedIsActive == widget.isActive &&
-        _cachedWholeLine == widget.wholeLine &&
-        _cachedInterpolatedTime == expectedTime) {
-      return _mergedListenable;
-    }
-    _cachedBlurAnimation = _blurAnimation;
-    _cachedIsActive = widget.isActive;
-    _cachedWholeLine = widget.wholeLine;
-    _cachedInterpolatedTime = expectedTime;
-
-    final blurAnimation = _blurAnimation;
-    if (blurAnimation != null && expectedTime != null) {
-      _mergedListenable = Listenable.merge([blurAnimation, expectedTime]);
-    } else {
-      _mergedListenable = blurAnimation ?? expectedTime;
-    }
-    return _mergedListenable;
-  }
+  // Holds the clamped 0.0..1.0 sweep progress so words before start (0.0) or
+  // after finish (1.0) never notify or repaint when interpolatedTime ticks.
+  late final ValueNotifier<double> _progressNotifier;
+  ValueListenable<double>? _listeningToTime;
 
   double get _currentBlur => _blurAnimation?.value ?? 0.0;
+
+  @override
+  void initState() {
+    super.initState();
+    _progressNotifier = ValueNotifier<double>(
+      calculateProgress(widget.interpolatedTime.value),
+    );
+    _syncTimeListener();
+  }
 
   @override
   didChangeDependencies() {
@@ -109,6 +94,24 @@ class _LyricSectionState extends State<LyricSection>
     if (widget.isActive) {
       _updateActiveBlur(5.0);
     }
+  }
+
+  void _onInterpolatedTimeChanged() {
+    final nextProgress = calculateProgress(widget.interpolatedTime.value);
+    _progressNotifier.value = nextProgress;
+  }
+
+  void _syncTimeListener() {
+    final shouldListen = widget.isActive && !widget.wholeLine;
+    final desired = shouldListen ? widget.interpolatedTime : null;
+    if (_listeningToTime == desired) return;
+    _listeningToTime?.removeListener(_onInterpolatedTimeChanged);
+    _listeningToTime = desired;
+    _listeningToTime?.addListener(_onInterpolatedTimeChanged);
+  }
+
+  void _syncProgress() {
+    _progressNotifier.value = calculateProgress(widget.interpolatedTime.value);
   }
 
   AnimationController _ensureBlurAnimationController() {
@@ -169,10 +172,15 @@ class _LyricSectionState extends State<LyricSection>
         _updateActiveBlur(5.0);
       }
     }
+    _syncTimeListener();
+    _syncProgress();
   }
 
   @override
   void dispose() {
+    _listeningToTime?.removeListener(_onInterpolatedTimeChanged);
+    _listeningToTime = null;
+    _progressNotifier.dispose();
     _blurAnimationController?.removeStatusListener(_handleBlurAnimationStatus);
     _blurAnimationController?.dispose();
     super.dispose();
@@ -203,74 +211,52 @@ class _LyricSectionState extends State<LyricSection>
             ? 24.0
             : 32.0);
 
-    // Only the active section follows the interpolated time; the others
-    // never repaint with it.
-    final animation = _getMergedListenable();
-    if (animation == null) {
-      return _LyricContent(
-        section: widget.section,
-        progress: calculateProgress(widget.interpolatedTime.value),
-        isActive: widget.isActive,
-        isPassed: widget.isPassed,
-        blur: _currentBlur,
-        fontSize: fontSize,
+    final baseText = _LyricText(
+      content: widget.section.content,
+      fontSize: fontSize,
+      alpha: widget.isPassed ? 255 : 160,
+    );
+
+    final blurAnimation = _blurAnimation;
+    if (blurAnimation == null) {
+      final blur = _currentBlur;
+      final showHighlight = widget.isActive || blur > 0.0;
+      return Stack(
+        children: [
+          baseText,
+          if (showHighlight)
+            _ProgressHighlight(
+              content: widget.section.content,
+              progressListenable: _progressNotifier,
+              fontSize: fontSize,
+              shadows: LyricSection.cachedShadowsForBlur(blur),
+            ),
+        ],
       );
     }
 
+    // Hoist the static base text as `child` so blur animation ticks never
+    // rebuild it, and drive sweep clipping via `_progressNotifier` so
+    // `interpolatedTime` ticks never rebuild widgets at all.
     return AnimatedBuilder(
-      animation: animation,
+      animation: blurAnimation,
+      child: baseText,
       builder: (context, child) {
-        return _LyricContent(
-          section: widget.section,
-          progress: calculateProgress(widget.interpolatedTime.value),
-          isActive: widget.isActive,
-          isPassed: widget.isPassed,
-          blur: _currentBlur,
-          fontSize: fontSize,
+        final blur = _currentBlur;
+        final showHighlight = widget.isActive || blur > 0.0;
+        return Stack(
+          children: [
+            child!,
+            if (showHighlight)
+              _ProgressHighlight(
+                content: widget.section.content,
+                progressListenable: _progressNotifier,
+                fontSize: fontSize,
+                shadows: LyricSection.cachedShadowsForBlur(blur),
+              ),
+          ],
         );
       },
-    );
-  }
-}
-
-class _LyricContent extends StatelessWidget {
-  final LyricContentLineSection section;
-  final double progress;
-  final bool isActive;
-  final bool isPassed;
-  final double blur;
-  final double fontSize;
-
-  const _LyricContent({
-    required this.section,
-    required this.progress,
-    required this.isActive,
-    required this.isPassed,
-    required this.blur,
-    required this.fontSize,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final shadows = (isActive || blur > 0.0)
-        ? LyricSection.cachedShadowsForBlur(blur)
-        : null;
-
-    return Stack(
-      children: [
-        _LyricText(
-          content: section.content,
-          fontSize: fontSize,
-          alpha: isPassed ? 255 : 160,
-        ),
-        if (isActive || blur > 0.0)
-          _ProgressHighlight(
-            content: section.content,
-            progress: progress,
-            fontSize: fontSize,
-            shadows: shadows,
-          ),
-      ],
     );
   }
 }
@@ -302,15 +288,31 @@ class _LyricText extends StatelessWidget {
   }
 }
 
+class _ProgressClipper extends CustomClipper<Rect> {
+  final ValueListenable<double> progress;
+
+  _ProgressClipper(this.progress) : super(reclip: progress);
+
+  @override
+  Rect getClip(Size size) {
+    return Rect.fromLTWH(0.0, 0.0, size.width * progress.value, size.height);
+  }
+
+  @override
+  bool shouldReclip(_ProgressClipper oldClipper) {
+    return oldClipper.progress != progress;
+  }
+}
+
 class _ProgressHighlight extends StatelessWidget {
   final String content;
-  final double progress;
+  final ValueListenable<double> progressListenable;
   final double fontSize;
   final List<Shadow>? shadows;
 
   const _ProgressHighlight({
     required this.content,
-    required this.progress,
+    required this.progressListenable,
     required this.fontSize,
     this.shadows,
   });
@@ -318,16 +320,13 @@ class _ProgressHighlight extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ClipRect(
-      child: Align(
-        alignment: Alignment.centerLeft,
-        widthFactor: progress,
-        child: RepaintBoundary(
-          child: _LyricText(
-            content: content,
-            fontSize: fontSize,
-            alpha: 255,
-            shadows: shadows,
-          ),
+      clipper: _ProgressClipper(progressListenable),
+      child: RepaintBoundary(
+        child: _LyricText(
+          content: content,
+          fontSize: fontSize,
+          alpha: 255,
+          shadows: shadows,
         ),
       ),
     );
