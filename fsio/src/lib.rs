@@ -398,6 +398,11 @@ impl FsIo {
         }
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn from_inner(inner: Arc<dyn FileIo>) -> Self {
+        Self { inner }
+    }
+
     /// Create a read-only WebDAV or S3 filesystem using the supplied runtime.
     /// Its sync methods, and reads of the files it opens, block the calling
     /// thread until that runtime has completed the request, so call them on a

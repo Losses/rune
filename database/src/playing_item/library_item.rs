@@ -105,11 +105,16 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
                     continue;
                 }
 
-                let file_path = fsio.canonicalize_path(
-                    &lib_path
-                        .join(handle.directory.clone())
-                        .join(handle.file_name.clone()),
-                )?;
+                let relative = Path::new(&handle.directory).join(&handle.file_name);
+                let file_path = match fsio.library_path_prefix(&lib_path) {
+                    Some(prefix) => fsio.canonicalize_path(&prefix.join(&relative))?,
+                    None => {
+                        if !fsio.is_file_sync(&relative)? {
+                            continue;
+                        }
+                        relative
+                    }
+                };
 
                 result.insert(handle.item.clone(), file_path);
             }
@@ -208,5 +213,212 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
         get_primary_color_by_cover_art_id(main_db, cover_art_id)
             .await
             .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entities::media_files;
+    use fsio::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
+    use sea_orm::{EntityTrait, Set};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    struct TreeRelativeFsIo {
+        existing_relative: PathBuf,
+        canonicalize_called: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl FileIo for TreeRelativeFsIo {
+        fn name(&self) -> &'static str {
+            "mock-tree-relative"
+        }
+
+        fn storage(&self) -> StorageLocation {
+            StorageLocation::Local
+        }
+
+        fn library_path_prefix<'a>(&self, _root: &'a Path) -> Option<&'a Path> {
+            None
+        }
+
+        fn open(&self, _path: &Path, _open_mode: OpenMode) -> Result<Box<dyn FileStream>, FileIoError> {
+            Err(FileIoError::NotSupported("open".into()))
+        }
+
+        async fn open_async(
+            &self,
+            _path: &Path,
+            _open_mode: OpenMode,
+        ) -> Result<Box<dyn FileStream>, FileIoError> {
+            Err(FileIoError::NotSupported("open_async".into()))
+        }
+
+        fn read(&self, _path: &Path) -> Result<Vec<u8>, FileIoError> {
+            Err(FileIoError::NotSupported("read".into()))
+        }
+
+        fn read_to_string(&self, _path: &Path) -> Result<String, FileIoError> {
+            Err(FileIoError::NotSupported("read_to_string".into()))
+        }
+
+        async fn write(&self, _path: &Path, _contents: &[u8]) -> Result<(), FileIoError> {
+            Err(FileIoError::NotSupported("write".into()))
+        }
+
+        async fn write_string(&self, _path: &Path, _contents: &str) -> Result<(), FileIoError> {
+            Err(FileIoError::NotSupported("write_string".into()))
+        }
+
+        async fn create_dir(&self, _parent: &Path, _name: &str) -> Result<PathBuf, FileIoError> {
+            Err(FileIoError::NotSupported("create_dir".into()))
+        }
+
+        fn create_dir_all(&self, _path: &Path) -> Result<(), FileIoError> {
+            Err(FileIoError::NotSupported("create_dir_all".into()))
+        }
+
+        async fn read_dir(&self, _path: &Path) -> Result<Vec<FsNode>, FileIoError> {
+            Err(FileIoError::NotSupported("read_dir".into()))
+        }
+
+        async fn remove_file(&self, _path: &Path) -> Result<(), FileIoError> {
+            Err(FileIoError::NotSupported("remove_file".into()))
+        }
+
+        async fn remove_dir_all(&self, _path: &Path) -> Result<(), FileIoError> {
+            Err(FileIoError::NotSupported("remove_dir_all".into()))
+        }
+
+        fn walk_dir(
+            &self,
+            _path: &Path,
+            _follow_links: bool,
+            _cancel: Option<&CancellationToken>,
+        ) -> Result<DirWalk, FileIoError> {
+            Err(FileIoError::NotSupported("walk_dir".into()))
+        }
+
+        fn exists(&self, path: &Path) -> Result<bool, FileIoError> {
+            Ok(path == self.existing_relative)
+        }
+
+        async fn is_file(&self, path: &Path) -> Result<bool, FileIoError> {
+            Ok(path == self.existing_relative)
+        }
+
+        fn is_file_sync(&self, path: &Path) -> Result<bool, FileIoError> {
+            Ok(path == self.existing_relative)
+        }
+
+        async fn is_dir(&self, _path: &Path) -> Result<bool, FileIoError> {
+            Ok(false)
+        }
+
+        fn canonicalize_path(&self, _path: &Path) -> Result<PathBuf, FileIoError> {
+            self.canonicalize_called.store(true, Ordering::SeqCst);
+            Err(FileIoError::NotSupported("canonicalize_path".into()))
+        }
+
+        fn canonicalize_path_str(&self, _path: &str) -> Result<PathBuf, FileIoError> {
+            self.canonicalize_called.store(true, Ordering::SeqCst);
+            Err(FileIoError::NotSupported("canonicalize_path_str".into()))
+        }
+
+        fn canonicalize(&self, _path: &Path) -> Result<FsNode, FileIoError> {
+            self.canonicalize_called.store(true, Ordering::SeqCst);
+            Err(FileIoError::NotSupported("canonicalize".into()))
+        }
+
+        fn canonicalize_str(&self, _path: &str) -> Result<FsNode, FileIoError> {
+            self.canonicalize_called.store(true, Ordering::SeqCst);
+            Err(FileIoError::NotSupported("canonicalize_str".into()))
+        }
+
+        fn modified_time(&self, _path: &Path) -> Result<u64, FileIoError> {
+            Err(FileIoError::NotSupported("modified_time".into()))
+        }
+
+        async fn ensure_file(&self, _path: &Path) -> Result<FsNode, FileIoError> {
+            Err(FileIoError::NotSupported("ensure_file".into()))
+        }
+
+        async fn ensure_directory(&self, _path: &Path) -> Result<FsNode, FileIoError> {
+            Err(FileIoError::NotSupported("ensure_directory".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn get_file_path_returns_tree_relative_path_when_prefix_is_none() -> Result<()> {
+        let library_id = Uuid::new_v4();
+        let library = crate::test_fixtures::causal_library::SqlLibrary::new(
+            library_id,
+            Uuid::new_v4(),
+        )
+        .await?;
+
+        let present_uuid = Uuid::new_v4();
+        let missing_uuid = Uuid::new_v4();
+
+        for (uuid, file_name) in [(present_uuid, "song.flac"), (missing_uuid, "missing.flac")] {
+            media_files::Entity::insert(media_files::ActiveModel {
+                file_name: Set(file_name.into()),
+                directory: Set("Artist/Album".into()),
+                extension: Set("flac".into()),
+                file_hash: Set(String::new()),
+                last_modified: Set(String::new()),
+                sample_rate: Set(44100),
+                duration: Set(1.into()),
+                source_uuid: Set(uuid.to_string()),
+                local_available: Set(true),
+                ..Default::default()
+            })
+            .exec(&library.db)
+            .await?;
+        }
+
+        let present_item = PlayingItem::LibraryTrack {
+            library_id,
+            track: present_uuid.to_string(),
+        };
+        let missing_item = PlayingItem::LibraryTrack {
+            library_id,
+            track: missing_uuid.to_string(),
+        };
+
+        let canonicalize_called = Arc::new(AtomicBool::new(false));
+        let fsio = FsIo::from_inner(Arc::new(TreeRelativeFsIo {
+            existing_relative: PathBuf::from("Artist/Album").join("song.flac"),
+            canonicalize_called: Arc::clone(&canonicalize_called),
+        }));
+
+        let lib_path = Path::new("content://com.android.externalstorage.documents/tree/primary%3AMusic");
+        let paths = LibraryItemProcessor
+            .get_file_path(
+                &fsio,
+                lib_path,
+                &library.db,
+                &[present_item.clone(), missing_item.clone()],
+            )
+            .await?;
+
+        assert!(
+            !canonicalize_called.load(Ordering::SeqCst),
+            "canonicalize_path must not be called when library_path_prefix returns None"
+        );
+        assert_eq!(
+            paths.get(&present_item),
+            Some(&PathBuf::from("Artist/Album").join("song.flac"))
+        );
+        assert!(
+            !paths.contains_key(&missing_item),
+            "missing tree-relative file must be skipped"
+        );
+        Ok(())
     }
 }
