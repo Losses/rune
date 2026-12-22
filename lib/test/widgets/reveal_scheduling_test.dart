@@ -85,9 +85,8 @@ void main() {
           ),
         )
         .map((paint) => paint.foregroundPainter)
-        .whereType<RevealEffectPainter>()
-        .single;
-    expect(cleared.mousePosition, isNull);
+        .whereType<RevealEffectPainter>();
+    expect(cleared, isEmpty);
     await tester.pumpWidget(const SizedBox());
     expect(tester.takeException(), isNull);
   });
