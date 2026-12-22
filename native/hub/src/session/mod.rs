@@ -1118,30 +1118,29 @@ impl PlayerSession {
         let stream_audios = self.player.lock().await.stream_audios();
         let stream_feed_chart = Arc::clone(&self.stream_feed_chart);
         let recording_policy = Arc::clone(&self.recording_policy);
-        let (fft_watch_tx, mut fft_watch_rx) = watch::channel::<Option<Vec<f32>>>(None);
+        let fft_slot = Arc::new(StdMutex::new(None::<Vec<f32>>));
+        let fft_notify = Arc::new(Notify::new());
+        let fft_task_slot = Arc::clone(&fft_slot);
+        let fft_task_notify = Arc::clone(&fft_notify);
         let fft_broadcaster = broadcaster.clone();
         let fft_cancel = cancel.clone();
         let fft_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = fft_cancel.cancelled() => return,
-                    changed = fft_watch_rx.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                        let value = {
-                            let borrowed = fft_watch_rx.borrow_and_update();
-                            match borrowed.as_deref() {
-                                Some(values) if !values.is_empty() => Some(values.to_vec()),
-                                _ => None,
-                            }
-                        };
-                        if let Some(value) = value {
+            let _ = fft_cancel
+                .run_until_cancelled(async {
+                    loop {
+                        fft_task_notify.notified().await;
+                        let value = fft_task_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(value) = value
+                            && !value.is_empty()
+                        {
                             fft_broadcaster.broadcast(&RealtimeFFT { value });
                         }
                     }
-                }
-            }
+                })
+                .await;
         });
         let event_task = tokio::spawn(async move {
             let mut item_state = ItemEventState {
@@ -1285,7 +1284,8 @@ impl PlayerSession {
                     }
                     Ok(value) = fft.recv() => {
                         if !value.is_empty() {
-                            let _ = fft_watch_tx.send(Some(value));
+                            *fft_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+                            fft_notify.notify_one();
                         }
                     }
                     Ok(detail) = crash.recv() => broadcaster.broadcast(&CrashResponse { detail }),

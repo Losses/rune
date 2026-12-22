@@ -205,10 +205,13 @@ void main() {
     // Normal mode: moves by kSpectrumLerp per 60 Hz frame.
     final rising = [0.0];
     final falling = [1.0];
-    smoothSpectrumBars(rising, const [1.0], 1.0);
-    smoothSpectrumBars(falling, const [0.0], 1.0);
+    expect(smoothSpectrumBars(rising, const [1.0], 1.0), isTrue);
+    expect(smoothSpectrumBars(falling, const [0.0], 1.0), isTrue);
     expect(rising[0], closeTo(kSpectrumLerp, 1e-12));
     expect(1.0 - falling[0], closeTo(kSpectrumLerp, 1e-12));
+    // Already equal / silent buffers report no change.
+    expect(smoothSpectrumBars(const [0.0, 0.0], const [0.0, 0.0], 1.0), isFalse);
+    expect(tanh(0.0), 0.0);
 
     // Mild mode: slower 60 Hz lerp matching 1.0's mild spectrum setting.
     final mildRising = [0.0];

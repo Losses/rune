@@ -104,6 +104,10 @@ class FFTVisualize extends StatefulWidget {
 }
 
 double tanh(double angle) {
+  if (angle == 0.0) {
+    return 0.0;
+  }
+
   if (angle > 19.1) {
     return 1.0;
   }
@@ -143,7 +147,9 @@ double spectrumStep(double step, num ticks) =>
 
 /// Advances [current] toward [target] in place using frame-rate-independent
 /// exponential smoothing over [framesAt60Hz] 60 Hz frame periods.
-void smoothSpectrumBars(
+///
+/// Returns `true` if any element in [current] changed.
+bool smoothSpectrumBars(
   List<double> current,
   List<double> target,
   double framesAt60Hz, {
@@ -154,9 +160,16 @@ void smoothSpectrumBars(
     framesAt60Hz,
   );
   final count = current.length < target.length ? current.length : target.length;
+  var changed = false;
   for (int i = 0; i < count; i++) {
-    current[i] = current[i] + (target[i] - current[i]) * t;
+    final prev = current[i];
+    final next = prev + (target[i] - prev) * t;
+    if (next != prev) {
+      current[i] = next;
+      changed = true;
+    }
   }
+  return changed;
 }
 
 /// When the spectrum repaints. On T0 and T1 it repaints on the frames the
@@ -355,8 +368,9 @@ class FFTVisualizeState extends State<FFTVisualize>
       _hasData = false;
     }
 
-    _lerpedFftValues(_pace.lastDeltaFrames);
-    _bars.changed();
+    if (_lerpedFftValues(_pace.lastDeltaFrames)) {
+      _bars.changed();
+    }
   }
 
   Future<void> _loadGlow() async {
@@ -404,20 +418,25 @@ class FFTVisualizeState extends State<FFTVisualize>
 
   /// Moves the bars toward the target spectrum using frame-rate-independent
   /// asymmetric attack/release smoothing over [framesAt60Hz] 60 Hz frames.
-  void _lerpedFftValues(double framesAt60Hz) {
-    if (_targetFftValues.isEmpty) return;
+  ///
+  /// Returns `true` if any bar value or length changed.
+  bool _lerpedFftValues(double framesAt60Hz) {
+    if (_targetFftValues.isEmpty) return false;
 
     var current = _bars.values;
+    var resized = false;
     if (current.length != _targetFftValues.length) {
       current = _bars.values = Float64List(_targetFftValues.length);
+      resized = true;
     }
 
-    smoothSpectrumBars(
+    final changed = smoothSpectrumBars(
       current,
       _targetFftValues,
       framesAt60Hz,
       mild: _mildSpectrum,
     );
+    return resized || changed;
   }
 }
 
@@ -473,6 +492,7 @@ class SpectrumGlow {
   int? _lastFirstVisible;
   int? _lastLastVisible;
   Rect? _lastActiveRect;
+  Rect? _cachedActiveRect;
   final Float64List _lastHalfHeights = Float64List(maxBars);
 
   /// The clipped local rectangle drawn by the last [paint] call, or null if
@@ -563,7 +583,15 @@ class SpectrumGlow {
         ..setFloat(_barWindowSlot + 1, lastVisible.toDouble());
     }
 
-    final activeRect = Rect.fromLTRB(left, top, right, bottom);
+    final cached = _cachedActiveRect;
+    final activeRect =
+        (cached != null &&
+            cached.left == left &&
+            cached.top == top &&
+            cached.right == right &&
+            cached.bottom == bottom)
+        ? cached
+        : (_cachedActiveRect = Rect.fromLTRB(left, top, right, bottom));
     _lastActiveRect = activeRect;
     canvas.drawRect(activeRect, _glowPaint);
   }

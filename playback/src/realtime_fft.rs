@@ -518,11 +518,13 @@ impl SpectrumAnalyzer {
 
     /// Computes one 512-point `flame_visualization` frame in `0.0..=1.0` from the current sliding
     /// window, writing into `out` to reuse its allocation across frames.
-    pub(crate) fn compute_into(&mut self, out: &mut Vec<f32>) {
+    ///
+    /// Returns `true` when the computed frame is exact silence (all zeros).
+    pub(crate) fn compute_into(&mut self, out: &mut Vec<f32>) -> bool {
         out.resize(self.fft_size, 0.0);
         if self.ring_filled == 0 {
             out.fill(0.0);
-            return;
+            return true;
         }
 
         // Order samples oldest to newest, zero-padded at the leading edge while the window fills
@@ -570,13 +572,14 @@ impl SpectrumAnalyzer {
 
         if max_value <= SILENCE_EPSILON || !max_value.is_finite() {
             out.fill(0.0);
-            return;
+            return true;
         }
 
         let inv_max = 1.0 / max_value;
         for (dst, &v) in out.iter_mut().zip(self.magnitudes.iter()) {
             *dst = (v * inv_max).clamp(0.0, 1.0);
         }
+        false
     }
 
     #[cfg(test)]
@@ -807,6 +810,7 @@ fn run_worker(
     let mut analyzer = SpectrumAnalyzer::new(DEFAULT_SAMPLE_RATE);
     let mut spectrum_buf = Vec::with_capacity(analyzer.fft_size);
     let mut last_epoch: Option<u64> = None;
+    let mut last_frame_was_silent = false;
 
     let has_subscribers =
         || fft_result_tx.has_receivers() && subscriber_check.as_ref().is_none_or(|check| check());
@@ -833,6 +837,7 @@ fn run_worker(
             if last_epoch != Some(current_epoch) {
                 analyzer.reset();
                 last_epoch = Some(current_epoch);
+                last_frame_was_silent = false;
             }
             #[cfg(test)]
             control.disabled_parked.store(true, Ordering::SeqCst);
@@ -856,6 +861,7 @@ fn run_worker(
         if last_epoch != Some(active_epoch) {
             analyzer.reset();
             last_epoch = Some(active_epoch);
+            last_frame_was_silent = false;
         }
 
         if !has_subscribers() {
@@ -885,6 +891,7 @@ fn run_worker(
                     active_epoch = latest_epoch;
                     analyzer.reset();
                     last_epoch = Some(active_epoch);
+                    last_frame_was_silent = false;
                     ingested = false;
                 }
                 if chunk.epoch != active_epoch {
@@ -902,8 +909,13 @@ fn run_worker(
 
         if ingested && tap.is_enabled() && tap.current_epoch() == active_epoch && has_subscribers()
         {
-            analyzer.compute_into(&mut spectrum_buf);
-            if tap.is_enabled() && tap.current_epoch() == active_epoch && has_subscribers() {
+            let is_silent = analyzer.compute_into(&mut spectrum_buf);
+            if !(is_silent && last_frame_was_silent)
+                && tap.is_enabled()
+                && tap.current_epoch() == active_epoch
+                && has_subscribers()
+            {
+                last_frame_was_silent = is_silent;
                 fft_result_tx.send(SpectrumFrame {
                     epoch: active_epoch,
                     values: std::mem::take(&mut spectrum_buf),
@@ -1629,5 +1641,44 @@ mod tests {
         let pcm = sine_interleaved(440.0, 48_000, 2, 4_096, 0.5);
         let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, pcm)).collect();
         let _ = wait_for_active_flame(&receiver).await;
+    }
+
+    #[tokio::test]
+    async fn consecutive_silent_frames_in_same_epoch_emit_only_once() {
+        let fft = RealTimeFFT::new();
+        let receiver = fft.subscribe();
+        fft.set_enabled(true).unwrap();
+
+        let silence_batch = vec![0.0_f32; 512 * 2];
+        let mut source = fft.wrap_source(pcm_source(2, 48_000, vec![0.0_f32; 512 * 2 * 3]));
+
+        // First silent batch in the epoch emits one all-zero frame.
+        fft.hold_worker();
+        let _: Vec<f32> = source.by_ref().take(silence_batch.len()).collect();
+        fft.release_worker();
+        let first = tokio_time::timeout(DEADLINE, receiver.recv())
+            .await
+            .expect("timed out waiting for initial silence frame")
+            .expect("channel closed");
+        assert!(first.values.iter().all(|&v| v == 0.0));
+        fft.wait_until_idle().await;
+        assert_eq!(fft.emitted_frames(), 1);
+
+        // Second silent batch in the same epoch is suppressed.
+        fft.hold_worker();
+        let ticks_before = fft.completed_ticks();
+        let _: Vec<f32> = source.by_ref().take(silence_batch.len()).collect();
+        fft.release_worker();
+        fft.wait_for_ticks(ticks_before + 1).await;
+        fft.wait_until_idle().await;
+        assert_eq!(fft.emitted_frames(), 1);
+
+        // Non-silent audio in the same epoch resumes emission immediately.
+        fft.hold_worker();
+        let loud = sine_interleaved(440.0, 48_000, 2, 4_096, 0.8);
+        let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, loud)).collect();
+        fft.release_worker();
+        let _ = wait_for_active_flame(&receiver).await;
+        assert_eq!(fft.emitted_frames(), 2);
     }
 }
