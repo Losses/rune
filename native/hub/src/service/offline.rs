@@ -508,6 +508,9 @@ pub(crate) struct ServiceOfflineCache {
     revision: AtomicU64,
     /// Bumped on purge so tasks started before purge do not commit after purge.
     generation: AtomicU64,
+    /// Tracks keys currently being downloaded across any worker sharing this cache so two
+    /// workers never write the same `.part` file concurrently.
+    in_flight: Arc<Mutex<HashSet<String>>>,
     /// When set, all reads fail closed until account scope is explicitly reset.
     revoked: AtomicBool,
     /// Cancelled permanently on close/drop.
@@ -564,6 +567,7 @@ impl ServiceOfflineCache {
             rule_lock: AsyncMutex::new(()),
             revision: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
             revoked: AtomicBool::new(revoked),
             closed,
             epoch_cancel: Mutex::new(epoch_cancel),
@@ -593,6 +597,7 @@ impl ServiceOfflineCache {
             rule_lock: AsyncMutex::new(()),
             revision: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
             revoked: AtomicBool::new(true),
             closed,
             epoch_cancel: Mutex::new(epoch_cancel),
@@ -1394,11 +1399,11 @@ impl ServiceOfflineWorker {
         self.wake.notify_one();
     }
 
-    /// Cancels ongoing downloads permanently without waiting and drops the source reference.
+    /// Cancels this worker permanently without waiting and drops its source reference.
+    /// Does not close the shared `ServiceOfflineCache`, which may still serve other bindings.
     pub(crate) fn cancel(&self) {
         self.cancel.cancel();
         *lock(&self.source) = None;
-        self.cache.cancel();
         self.wake.notify_waiters();
     }
 
@@ -1414,7 +1419,7 @@ impl ServiceOfflineWorker {
     async fn run_loop(self: Arc<Self>) {
         let mut last_seen_revision: Option<u64> = None;
         let mut last_seen_generation: Option<u64> = None;
-        let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let in_flight = Arc::clone(&self.cache.in_flight);
         let retry_state: Arc<Mutex<HashMap<String, (u32, tokio_time::Instant)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let mut handles: HashMap<String, JoinHandle<()>> = HashMap::new();

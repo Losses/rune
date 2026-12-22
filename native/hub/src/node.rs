@@ -2637,7 +2637,9 @@ impl NodeContext {
             None
         };
         if let Some(old) = stale_cache {
-            let _ = old.revoke_and_purge();
+            if old.account_scope() != account_scope {
+                let _ = old.revoke_and_purge();
+            }
             old.cancel();
         }
         let cache = ServiceOfflineCache::open_scoped(root, library_id, account_scope, broadcaster);

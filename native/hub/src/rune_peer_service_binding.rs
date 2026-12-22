@@ -1397,6 +1397,7 @@ impl RunePeerServiceBinding {
             broadcaster,
             offline,
             initial_online,
+            true,
         )
     }
 
@@ -1410,6 +1411,7 @@ impl RunePeerServiceBinding {
         broadcaster: Arc<dyn Broadcaster>,
         offline: Arc<ServiceOfflineCache>,
         initial_online: bool,
+        start_worker: bool,
     ) -> Arc<Self> {
         prepare_service_library_folder(config_dir, library_id);
         let covers = Arc::new(ServiceCoverCache::new(
@@ -1469,7 +1471,7 @@ impl RunePeerServiceBinding {
             info.capabilities.iter().copied().collect();
         let has_browse = capabilities.contains(&RemoteServiceCapability::Browse);
         let has_lyrics = capabilities.contains(&RemoteServiceCapability::Lyrics);
-        if has_browse {
+        if has_browse && start_worker {
             offline_worker.start(Arc::new(PeerServiceOfflineSource {
                 transport: Arc::clone(&transport),
                 reach: Arc::clone(&reach),
@@ -6140,6 +6142,143 @@ mod tests {
         drop(binding);
         assert!(weak_binding.upgrade().is_none());
 
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_cache_survives_temp_binding_drop_and_same_scope_reopen() -> Result<()> {
+        use crate::service::offline::StreamedTrackPayload;
+        let dir = tempfile::tempdir()?;
+        let config_dir = dir.path();
+        let library_id = Uuid::new_v4();
+        let remote_library_id = Uuid::new_v4();
+        let (node, own_fp, _own_cert, own_key) = setup_client_node(config_dir).await?;
+        let scope = peer_account_scope("peer-shared-fp", remote_library_id);
+        let info = RemoteServiceInfo {
+            capabilities: vec![RemoteServiceCapability::Browse],
+            service_name: None,
+        };
+        let make_transport = || {
+            Arc::new(PeerServiceTransport::new(
+                "peer-shared-fp".into(),
+                remote_library_id,
+                own_fp.clone(),
+                own_key.clone(),
+                config_dir.to_path_buf(),
+                Arc::clone(&node.cert_validator),
+                node.sync_tokens.clone(),
+            ))
+        };
+
+        let ui_cache = node.open_or_reuse_offline_cache(
+            config_dir,
+            library_id,
+            scope.clone(),
+            Arc::clone(&node.gui_broadcaster),
+        );
+        let ui_binding = RunePeerServiceBinding::new_with_cache(
+            library_id,
+            remote_library_id,
+            make_transport(),
+            &info,
+            config_dir,
+            Arc::clone(&node.gui_broadcaster),
+            Arc::clone(&ui_cache),
+            false,
+            true,
+        );
+        ui_cache.set_rule(
+            vec![("lib::track".into(), "svc:keep".into())],
+            None,
+            true,
+            vec!["svc:keep".into()],
+            false,
+            &HashSet::new(),
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = Router::new().route(
+            "/a",
+            get(|| async {
+                Response::builder()
+                    .status(AxumStatus::OK)
+                    .header(axum_header::CONTENT_TYPE, "audio/mpeg")
+                    .header(axum_header::CONTENT_LENGTH, "16")
+                    .body(Body::from(vec![6u8; 16]))
+                    .unwrap()
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/a"))
+            .send()
+            .await?;
+        ui_cache
+            .commit_streamed_track(
+                "svc:keep",
+                resp,
+                StreamedTrackPayload {
+                    summary: OfflineTrackSummary {
+                        title: "Keep".into(),
+                        artist: "A".into(),
+                        album: "B".into(),
+                        duration: 60.0,
+                        track_number: 1,
+                    },
+                    preferred_ext: Some("mp3".into()),
+                    cover_key: None,
+                    cover_bytes: None,
+                    lyrics: None,
+                },
+                ui_cache.generation(),
+                &CancellationToken::new(),
+            )
+            .await?;
+        srv.abort();
+
+        // A temporary background binding reuses the same cache without starting a worker.
+        let temp_cache = node.open_or_reuse_offline_cache(
+            config_dir,
+            library_id,
+            scope.clone(),
+            Arc::clone(&node.gui_broadcaster),
+        );
+        assert!(Arc::ptr_eq(&ui_cache, &temp_cache));
+        let temp_binding = RunePeerServiceBinding::new_with_cache(
+            library_id,
+            remote_library_id,
+            make_transport(),
+            &info,
+            config_dir,
+            Arc::clone(&node.gui_broadcaster),
+            temp_cache,
+            false,
+            false,
+        );
+        assert!(temp_binding.offline_worker.source_is_none());
+        drop(temp_binding);
+
+        // Dropping the temporary binding must NOT close or revoke the UI binding's shared cache.
+        assert!(!ui_binding.offline.is_closed());
+        assert!(!ui_binding.offline.is_revoked());
+        assert!(ui_binding.offline.is_cached("svc:keep"));
+
+        // Re-opening a closed same-scope cache must NOT purge cached audio on disk.
+        ui_cache.cancel();
+        let reopened = node.open_or_reuse_offline_cache(
+            config_dir,
+            library_id,
+            scope,
+            Arc::clone(&node.gui_broadcaster),
+        );
+        assert!(!reopened.is_closed());
+        assert!(!reopened.is_revoked());
+        assert!(reopened.is_cached("svc:keep"));
+
+        drop(ui_binding);
         node.shutdown().await?;
         Ok(())
     }

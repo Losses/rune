@@ -2628,6 +2628,7 @@ async fn open_subsonic_record(
             Arc::clone(node.visualizer()),
             offline,
             true,
+            true,
         )
     });
     if kept_probe.is_none() {
@@ -2797,6 +2798,7 @@ async fn build_peer_service_binding(
     library_id: Uuid,
     owner_fingerprint: &str,
     remote_library_id: Uuid,
+    start_worker: bool,
 ) -> Result<Arc<crate::rune_peer_service_binding::RunePeerServiceBinding>> {
     // Strictly fail closed if the peer fingerprint is no longer trusted.
     let hosts = node
@@ -2882,10 +2884,13 @@ async fn build_peer_service_binding(
         Arc::clone(&node.gui_broadcaster),
         offline,
         initial_online,
+        start_worker,
     );
     // Register cover cache and offline worker so removal cancels both before deleting files.
     node.register_cover_cache(library_id, &binding.covers);
-    node.register_offline_worker(library_id, &binding.offline_worker);
+    if start_worker {
+        node.register_offline_worker(library_id, &binding.offline_worker);
+    }
     Ok(binding)
 }
 
@@ -2914,6 +2919,7 @@ async fn peer_service_binding_from_record(
         library_id,
         owner_fingerprint,
         remote_library_id,
+        false,
     ))
     .await
     .map_err(peer_service_audio_error)
@@ -2948,6 +2954,7 @@ async fn open_peer_service_record(
         library_id,
         owner_fingerprint,
         remote_library_id,
+        true,
     ))
     .await
     .map_err(|error| (remote_open_failure(&error), error))?;
@@ -3079,13 +3086,13 @@ async fn subsonic_binding_from_record(
         Arc::clone(node.visualizer()),
         offline,
         initial_online,
+        false,
     ));
     if initial_online {
         binding.keep_probe();
     }
-    // Register the cover cache and offline worker so both are cancelled when the library is removed.
+    // Register the cover cache so removal cancels it before deleting files.
     node.register_cover_cache(library_id, &binding.covers);
-    node.register_offline_worker(library_id, &binding.offline_worker);
     Ok(binding)
 }
 

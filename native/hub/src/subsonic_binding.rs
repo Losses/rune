@@ -838,6 +838,7 @@ impl SubsonicBinding {
             visualizer,
             offline,
             initial_online,
+            true,
         )
     }
 
@@ -852,6 +853,7 @@ impl SubsonicBinding {
         visualizer: Arc<Visualizer>,
         offline: Arc<ServiceOfflineCache>,
         initial_online: bool,
+        start_worker: bool,
     ) -> Self {
         prepare_service_library_folder(&config_dir, library_id);
         let client = Arc::new(client);
@@ -898,7 +900,7 @@ impl SubsonicBinding {
                 worker.wake();
             }
         }));
-        if play_on_this_device {
+        if play_on_this_device && start_worker {
             let snapshot_probe = Arc::clone(&probe_state);
             offline_worker.start(Arc::new(SubsonicOfflineSource {
                 client: Arc::clone(&client),
@@ -2005,10 +2007,17 @@ impl ServiceBinding for SubsonicBinding {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
-        } else if self.offline.is_revoked()
-            && let Err(error) = self.offline.reset_account_scope(new_scope)
-        {
-            log::warn!("Could not reset revoked offline cache after Subsonic sign-in: {error}");
+        } else if self.offline.is_revoked() {
+            match self.offline.reset_account_scope(new_scope) {
+                Ok(()) => {
+                    self.reach.mark_online();
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Could not reset revoked offline cache after Subsonic sign-in: {error}"
+                    );
+                }
+            }
         }
     }
 
