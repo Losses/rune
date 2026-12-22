@@ -108,17 +108,16 @@ double tanh(double angle) {
     return 0.0;
   }
 
-  if (angle > 19.1) {
+  if (angle > 20.0) {
     return 1.0;
   }
 
-  if (angle < -19.1) {
+  if (angle < -20.0) {
     return -1.0;
   }
 
-  var e1 = exp(angle);
-  var e2 = exp(-angle);
-  return (e1 - e2) / (e1 + e2);
+  final e2x = exp(2.0 * angle);
+  return (e2x - 1.0) / (e2x + 1.0);
 }
 
 /// The bars the spectrum shows, changed every frame while music plays.
@@ -145,6 +144,26 @@ const double kMildSpectrumLerp = 0.08;
 double spectrumStep(double step, num ticks) =>
     ticks == 1 ? step : 1 - pow(1 - step, ticks).toDouble();
 
+double? _lastNormalFramesAt60Hz;
+double _lastNormalSpectrumStep = 0.0;
+double? _lastMildFramesAt60Hz;
+double _lastMildSpectrumStep = 0.0;
+
+double _cachedSpectrumStep(bool mild, double framesAt60Hz) {
+  if (mild) {
+    if (_lastMildFramesAt60Hz != framesAt60Hz) {
+      _lastMildFramesAt60Hz = framesAt60Hz;
+      _lastMildSpectrumStep = spectrumStep(kMildSpectrumLerp, framesAt60Hz);
+    }
+    return _lastMildSpectrumStep;
+  }
+  if (_lastNormalFramesAt60Hz != framesAt60Hz) {
+    _lastNormalFramesAt60Hz = framesAt60Hz;
+    _lastNormalSpectrumStep = spectrumStep(kSpectrumLerp, framesAt60Hz);
+  }
+  return _lastNormalSpectrumStep;
+}
+
 /// Advances [current] toward [target] in place using frame-rate-independent
 /// exponential smoothing over [framesAt60Hz] 60 Hz frame periods.
 ///
@@ -155,10 +174,7 @@ bool smoothSpectrumBars(
   double framesAt60Hz, {
   bool mild = false,
 }) {
-  final t = spectrumStep(
-    mild ? kMildSpectrumLerp : kSpectrumLerp,
-    framesAt60Hz,
-  );
+  final t = _cachedSpectrumStep(mild, framesAt60Hz);
   final count = current.length < target.length ? current.length : target.length;
   var changed = false;
   for (int i = 0; i < count; i++) {

@@ -43,6 +43,14 @@ class LyricSection extends StatefulWidget {
   static List<Shadow>? cachedShadowsForBlur(double blur) {
     final glowAlpha = (blur / 5.0).clamp(0.0, 1.0);
     if (glowAlpha <= 0.0) return null;
+    if (blur * 4.0 != (blur * 4.0).roundToDouble()) {
+      return List<Shadow>.unmodifiable([
+        Shadow(
+          color: Colors.white.withValues(alpha: glowAlpha * 0.65),
+          blurRadius: blur * 2.0,
+        ),
+      ]);
+    }
     final cached = _LyricSectionState._shadowCache.remove(blur);
     if (cached != null) {
       _LyricSectionState._shadowCache[blur] = cached;

@@ -59,6 +59,9 @@ class _LyricLineState extends State<LyricLine> with TickerProviderStateMixin {
       AlwaysStoppedAnimation<double>(5.0);
 
   static ImageFilter _cachedBlurFilter(double blur) {
+    if (blur * 4.0 != (blur * 4.0).roundToDouble()) {
+      return ImageFilter.blur(sigmaX: blur, sigmaY: blur);
+    }
     final cached = _blurFilterCache.remove(blur);
     if (cached != null) {
       _blurFilterCache[blur] = cached;
@@ -336,33 +339,35 @@ class _LyricLineState extends State<LyricLine> with TickerProviderStateMixin {
                   ? _zeroGlowAnimation
                   : AlwaysStoppedAnimation<double>(_targetGlow)));
 
-    Widget content = Container(
-      key: _contentKey,
-      padding: const EdgeInsets.symmetric(vertical: 10.0, horizontal: 16.0),
-      child: widget.isStatic
-          ? Wrap(
-              children: widget.sections.indexed.map((section) {
-                return SimpleLyricSection(
-                  key: ValueKey(section.$1),
-                  section: section.$2,
-                  isPassed: widget.isPassed,
-                );
-              }).toList(),
-            )
-          : Wrap(
-              children: widget.sections.indexed.map((section) {
-                return LyricSection(
-                  key: ValueKey(section.$1),
-                  section: section.$2,
-                  interpolatedTime: widget.interpolatedTime,
-                  isActive: widget.isActive,
-                  isPassed: widget.isPassed,
-                  fontSize: sectionFontSize,
-                  glowAnimation: glowAnimation,
-                  wholeLine: widget.sections.length == 1,
-                );
-              }).toList(),
-            ),
+    Widget content = RepaintBoundary(
+      child: Container(
+        key: _contentKey,
+        padding: const EdgeInsets.symmetric(vertical: 10.0, horizontal: 16.0),
+        child: widget.isStatic
+            ? Wrap(
+                children: widget.sections.indexed.map((section) {
+                  return SimpleLyricSection(
+                    key: ValueKey(section.$1),
+                    section: section.$2,
+                    isPassed: widget.isPassed,
+                  );
+                }).toList(),
+              )
+            : Wrap(
+                children: widget.sections.indexed.map((section) {
+                  return LyricSection(
+                    key: ValueKey(section.$1),
+                    section: section.$2,
+                    interpolatedTime: widget.interpolatedTime,
+                    isActive: widget.isActive,
+                    isPassed: widget.isPassed,
+                    fontSize: sectionFontSize,
+                    glowAnimation: glowAnimation,
+                    wholeLine: widget.sections.length == 1,
+                  );
+                }).toList(),
+              ),
+      ),
     );
 
     final opacityAnimation = _opacityAnimation;
@@ -434,7 +439,7 @@ class _LyricLineState extends State<LyricLine> with TickerProviderStateMixin {
             onMiddleClick: (_) => {},
             contextAttachKey: _contextAttachKey,
             contextController: _contextController,
-            child: RepaintBoundary(child: content),
+            child: content,
           ),
         ),
       ),

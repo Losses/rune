@@ -6,6 +6,8 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../bindings/bincode/bincode.dart';
+import '../../bindings/signals/signals.dart';
 import '../../widgets/playback_controller/fft_visualize.dart';
 import '../../widgets/visualizer/engine/tier_frame_pace.dart';
 
@@ -427,5 +429,45 @@ void main() {
       ),
     );
     expect(glow.lastActiveRect, isNull);
+  });
+
+  test('tanh matches reference formula across full domain', () {
+    const samples = [
+      -25.0,
+      -20.0,
+      -19.1,
+      -5.0,
+      -1.0,
+      -0.25,
+      -1e-6,
+      0.0,
+      1e-6,
+      0.25,
+      1.0,
+      5.0,
+      19.1,
+      20.0,
+      25.0,
+    ];
+    for (final x in samples) {
+      final expected = x == 0.0
+          ? 0.0
+          : (x > 19.1 ? 1.0 : (x < -19.1 ? -1.0 : (exp(x) - exp(-x)) / (exp(x) + exp(-x))));
+      expect(tanh(x), closeTo(expected, 1e-12), reason: 'tanh($x)');
+    }
+  });
+
+  test('TraitHelpers.deserializeVectorF32 returns Float32List with exact values', () {
+    final input = Float32List.fromList([0.0, 0.25, -1.5, 3.1415927, 42.0, 1e-4]);
+    final serializer = BincodeSerializer();
+    TraitHelpers.serializeVectorF32(input, serializer);
+    final deserializer = BincodeDeserializer(serializer.bytes);
+    final output = TraitHelpers.deserializeVectorF32(deserializer);
+
+    expect(output, isA<Float32List>());
+    expect(output.length, input.length);
+    final outBytes = (output as Float32List).buffer.asUint8List();
+    final inBytes = input.buffer.asUint8List();
+    expect(outBytes, orderedEquals(inBytes));
   });
 }

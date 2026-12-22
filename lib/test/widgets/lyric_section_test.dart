@@ -282,6 +282,15 @@ void main() {
       expect(inactiveSections[0].glowAnimation!.value, 0.0);
       // Settled line keeps its ImageFiltered blur without an active AnimatedBuilder.
       expect(find.byType(ImageFiltered), findsOneWidget);
+      // RepaintBoundary sits inside ImageFiltered so blur/fade animations do
+      // not invalidate the text subtree boundary.
+      expect(
+        find.descendant(
+          of: find.byType(ImageFiltered),
+          matching: find.byType(RepaintBoundary),
+        ),
+        findsWidgets,
+      );
       expect(
         find.descendant(
           of: find.byType(LyricLine),
@@ -291,4 +300,17 @@ void main() {
       );
     },
   );
+
+  test('LyricSection.cachedShadowsForBlur caches 0.25-quantized steps only', () {
+    final q1 = LyricSection.cachedShadowsForBlur(2.5);
+    final q2 = LyricSection.cachedShadowsForBlur(2.5);
+    expect(identical(q1, q2), isTrue);
+    expect(q1!.single.blurRadius, 5.0);
+
+    final u1 = LyricSection.cachedShadowsForBlur(2.37);
+    final u2 = LyricSection.cachedShadowsForBlur(2.37);
+    expect(identical(u1, u2), isFalse);
+    expect(u1!.single.blurRadius, closeTo(4.74, 1e-12));
+    expect(LyricSection.cachedShadowsForBlur(0.0), isNull);
+  });
 }
