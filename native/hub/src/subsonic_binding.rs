@@ -614,6 +614,18 @@ where
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+enum SubsonicOfflineStreamError {
+    #[error("Subsonic stream unreachable")]
+    Unreachable,
+    #[error("Subsonic stream credentials rejected")]
+    CredentialsRejected,
+    #[error("Subsonic stream track gone")]
+    TrackGone,
+    #[error("Subsonic stream rejected")]
+    Rejected,
+}
+
 struct SubsonicOfflineSource {
     client: Arc<SubsonicClient>,
     probe: Arc<dyn Fn() -> SubsonicProbe + Send + Sync>,
@@ -644,12 +656,19 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
                     response
                 }
                 Err(error) => {
-                    if matches!(error, StreamError::Unreachable) {
-                        self.reach.mark_offline();
-                    } else if matches!(error, StreamError::CredentialsRejected) {
-                        let _ = self.offline.purge();
-                    }
-                    return Err(anyhow::anyhow!("Subsonic stream failed: {error:?}"));
+                    let typed = match error {
+                        StreamError::Unreachable => {
+                            self.reach.mark_offline();
+                            SubsonicOfflineStreamError::Unreachable
+                        }
+                        StreamError::CredentialsRejected => {
+                            let _ = self.offline.purge();
+                            SubsonicOfflineStreamError::CredentialsRejected
+                        }
+                        StreamError::TrackGone => SubsonicOfflineStreamError::TrackGone,
+                        StreamError::Rejected => SubsonicOfflineStreamError::Rejected,
+                    };
+                    return Err(Error::new(typed));
                 }
             };
             Ok(OfflineDownloadItem {
@@ -717,8 +736,15 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
             matches!(
                 cause.downcast_ref::<SubsonicError>(),
                 Some(SubsonicError::Transport(_))
+            ) || matches!(
+                cause.downcast_ref::<SubsonicOfflineStreamError>(),
+                Some(SubsonicOfflineStreamError::Unreachable)
             )
         })
+    }
+
+    fn is_online(&self) -> bool {
+        self.reach.is_online()
     }
 }
 
@@ -860,15 +886,56 @@ impl SubsonicBinding {
         }
     }
 
+    /// Replaces session-interned integer IDs in offline rule queries with stable remote
+    /// Subsonic IDs so rules remain identifiable across restarts.
+    pub(crate) fn canonicalize_rule_queries(
+        &self,
+        queries: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        queries
+            .iter()
+            .map(|(op, param)| {
+                let kind = match op.as_str() {
+                    "lib::playlist" => Some(SubsonicIdKind::Playlist),
+                    "lib::album" => Some(SubsonicIdKind::Album),
+                    "lib::artist" => Some(SubsonicIdKind::Artist),
+                    "lib::track" => Some(SubsonicIdKind::Track),
+                    _ => None,
+                };
+                let resolved = kind
+                    .and_then(|kind| {
+                        param
+                            .trim()
+                            .parse::<i32>()
+                            .ok()
+                            .and_then(|id| catalog.ids.resolve(kind, id).ok())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| param.clone());
+                (op.clone(), resolved)
+            })
+            .collect()
+    }
+
+    fn handle_rule_error(&self, error: SubsonicError) -> anyhow::Error {
+        if matches!(error, SubsonicError::Transport(_)) {
+            self.reach.mark_offline();
+        } else if is_subsonic_auth_rejection(&error) {
+            let _ = self.offline.purge();
+        }
+        error.into()
+    }
+
     async fn resolve_rule_tracks(
         &self,
         queries: &[(String, String)],
         _mix_id: Option<i32>,
     ) -> Result<Vec<String>> {
         let mut songs: Vec<SubsonicSong> = Vec::new();
-        let mut col_playlist: Option<(i32, String)> = None;
-        let mut col_album: Option<(i32, String)> = None;
-        let mut col_artist: Option<(i32, String)> = None;
+        let mut col_playlist: Option<(i32, String, String)> = None;
+        let mut col_album: Option<(i32, String, String)> = None;
+        let mut col_artist: Option<(i32, String, String)> = None;
 
         if queries.len() == 1 {
             let (op, param) = &queries[0];
@@ -884,16 +951,19 @@ impl SubsonicBinding {
                             .map(str::to_owned)
                             .unwrap_or_else(|| trimmed.to_owned())
                     };
-                    let detail = self.client.playlist(&remote_id).await.map_err(|e| {
-                        if matches!(e, SubsonicError::Transport(_)) {
-                            self.reach.mark_offline();
-                        }
-                        e
-                    })?;
+                    let detail = self
+                        .client
+                        .playlist(&remote_id)
+                        .await
+                        .map_err(|e| self.handle_rule_error(e))?;
                     self.reach.mark_online();
-                    if let Ok(id) = trimmed.parse::<i32>() {
-                        col_playlist = Some((id, detail.name));
-                    }
+                    let local_id = {
+                        let mut cat = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+                        cat.ids
+                            .intern(SubsonicIdKind::Playlist, &remote_id)
+                            .unwrap_or_else(|_| trimmed.parse::<i32>().unwrap_or(1))
+                    };
+                    col_playlist = Some((local_id, remote_id, detail.name));
                     songs = detail.songs;
                 }
                 "lib::album" => {
@@ -906,16 +976,19 @@ impl SubsonicBinding {
                             .map(str::to_owned)
                             .unwrap_or_else(|| trimmed.to_owned())
                     };
-                    let detail = self.client.album(&remote_id).await.map_err(|e| {
-                        if matches!(e, SubsonicError::Transport(_)) {
-                            self.reach.mark_offline();
-                        }
-                        e
-                    })?;
+                    let detail = self
+                        .client
+                        .album(&remote_id)
+                        .await
+                        .map_err(|e| self.handle_rule_error(e))?;
                     self.reach.mark_online();
-                    if let Ok(id) = trimmed.parse::<i32>() {
-                        col_album = Some((id, detail.name));
-                    }
+                    let local_id = {
+                        let mut cat = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+                        cat.ids
+                            .intern(SubsonicIdKind::Album, &remote_id)
+                            .unwrap_or_else(|_| trimmed.parse::<i32>().unwrap_or(1))
+                    };
+                    col_album = Some((local_id, remote_id, detail.name));
                     songs = detail.songs;
                 }
                 "lib::artist" => {
@@ -928,29 +1001,43 @@ impl SubsonicBinding {
                             .map(str::to_owned)
                             .unwrap_or_else(|| trimmed.to_owned())
                     };
-                    let detail = self.client.artist(&remote_id).await.map_err(|e| {
-                        if matches!(e, SubsonicError::Transport(_)) {
-                            self.reach.mark_offline();
-                        }
-                        e
-                    })?;
+                    let detail = self
+                        .client
+                        .artist(&remote_id)
+                        .await
+                        .map_err(|e| self.handle_rule_error(e))?;
                     self.reach.mark_online();
-                    if let Ok(id) = trimmed.parse::<i32>() {
-                        col_artist = Some((id, detail.name));
-                    }
+                    let local_id = {
+                        let mut cat = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+                        cat.ids
+                            .intern(SubsonicIdKind::Artist, &remote_id)
+                            .unwrap_or_else(|_| trimmed.parse::<i32>().unwrap_or(1))
+                    };
+                    col_artist = Some((local_id, remote_id, detail.name));
                     for album in detail.albums {
-                        if let Ok(album_detail) = self.client.album(&album.id).await {
-                            songs.extend(album_detail.songs);
-                        }
+                        let album_detail = self
+                            .client
+                            .album(&album.id)
+                            .await
+                            .map_err(|e| self.handle_rule_error(e))?;
+                        songs.extend(album_detail.songs);
                     }
                 }
                 "lib::track" => {
-                    let song = self.client.song(trimmed).await.map_err(|e| {
-                        if matches!(e, SubsonicError::Transport(_)) {
-                            self.reach.mark_offline();
-                        }
-                        e
-                    })?;
+                    let remote_id = {
+                        let cat = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+                        trimmed
+                            .parse::<i32>()
+                            .ok()
+                            .and_then(|id| cat.ids.resolve(SubsonicIdKind::Track, id).ok())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| trimmed.to_owned())
+                    };
+                    let song = self
+                        .client
+                        .song(&remote_id)
+                        .await
+                        .map_err(|e| self.handle_rule_error(e))?;
                     self.reach.mark_online();
                     songs.push(song);
                 }
@@ -965,12 +1052,7 @@ impl SubsonicBinding {
                             },
                         )
                         .await
-                        .map_err(|e| {
-                            if matches!(e, SubsonicError::Transport(_)) {
-                                self.reach.mark_offline();
-                            }
-                            e
-                        })?;
+                        .map_err(|e| self.handle_rule_error(e))?;
                     self.reach.mark_online();
                     songs = results.songs;
                 }
@@ -987,12 +1069,7 @@ impl SubsonicBinding {
                     },
                 )
                 .await
-                .map_err(|e| {
-                    if matches!(e, SubsonicError::Transport(_)) {
-                        self.reach.mark_offline();
-                    }
-                    e
-                })?;
+                .map_err(|e| self.handle_rule_error(e))?;
             self.reach.mark_online();
             songs = results.songs;
         }
@@ -1035,23 +1112,26 @@ impl SubsonicBinding {
             for track in snapshot_tracks {
                 catalog.upsert_track(track);
             }
-            if let Some((id, name)) = col_playlist {
+            if let Some((id, remote_id, name)) = col_playlist {
                 catalog.upsert_playlist(OfflineCollectionRecord {
                     id,
+                    remote_id: Some(remote_id),
                     name,
                     track_keys: track_keys.clone(),
                 });
             }
-            if let Some((id, name)) = col_album {
+            if let Some((id, remote_id, name)) = col_album {
                 catalog.upsert_album(OfflineCollectionRecord {
                     id,
+                    remote_id: Some(remote_id),
                     name,
                     track_keys: track_keys.clone(),
                 });
             }
-            if let Some((id, name)) = col_artist {
+            if let Some((id, remote_id, name)) = col_artist {
                 catalog.upsert_artist(OfflineCollectionRecord {
                     id,
+                    remote_id: Some(remote_id),
                     name,
                     track_keys: track_keys.clone(),
                 });
@@ -1799,6 +1879,7 @@ impl ServiceBinding for SubsonicBinding {
             return None;
         }
         Some(Box::pin(async move {
+            let queries = self.canonicalize_rule_queries(&queries);
             let track_keys = if enabled {
                 self.resolve_rule_tracks(&queries, mix_id).await?
             } else {
@@ -3539,7 +3620,7 @@ mod visualizer_feed_tests {
                 user: "alice".into(),
                 password: "pw".into(),
             },
-            reqwest::Client::new(),
+            Client::new(),
         );
         let probe = subsonic::SubsonicProbe {
             api_version: "1.16.1".into(),
@@ -3567,7 +3648,7 @@ mod visualizer_feed_tests {
                     user: "alice".into(),
                     password: "pw".into(),
                 },
-                reqwest::Client::new(),
+                Client::new(),
             ),
             probe,
             root.path().to_path_buf(),
@@ -3632,5 +3713,259 @@ mod visualizer_feed_tests {
         });
         assert!(!binding.offline.is_cached("track-1"));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn subsonic_canonicalizes_interned_rule_ids_and_browses_cached_collections_offline() {
+        use crate::messages::{
+            FetchAllPlaylistsRequest, FetchMediaFilesRequest, FetchPlaylistOccurrencesRequest,
+        };
+        use crate::service::ServiceBinding;
+        use crate::subsonic_translate::{
+            fetch_all_playlists_request, fetch_media_files_request,
+            fetch_playlist_occurrences_request,
+        };
+        use axum::Json;
+        use serde_json::json;
+        use std::collections::HashSet;
+
+        let app = Router::new()
+            .route(
+                "/rest/getSong.view",
+                get(|| async {
+                    Json(json!({
+                        "subsonic-response": {
+                            "status": "ok",
+                            "version": "1.16.1",
+                            "song": {
+                                "id": "remote-song-9",
+                                "title": "Cached Song",
+                                "artist": "Artist A",
+                                "album": "Album A",
+                                "duration": 120,
+                                "suffix": "mp3",
+                                "size": 16
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/rest/getPlaylist.view",
+                get(|| async {
+                    Json(json!({
+                        "subsonic-response": {
+                            "status": "ok",
+                            "version": "1.16.1",
+                            "playlist": {
+                                "id": "remote-pl-42",
+                                "name": "Offline Mix",
+                                "entry": [{
+                                    "id": "remote-song-9",
+                                    "title": "Cached Song",
+                                    "artist": "Artist A",
+                                    "album": "Album A",
+                                    "duration": 120,
+                                    "suffix": "mp3",
+                                    "size": 16
+                                }]
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/rest/stream.view",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "audio/mpeg"), ("content-length", "16")],
+                        vec![2u8; 16],
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let root = TempDir::new().unwrap();
+        let lib_id = Uuid::new_v4();
+        let probe = subsonic::SubsonicProbe {
+            api_version: "1.16.1".into(),
+            open_subsonic: false,
+            server_type: None,
+            server_version: None,
+            extensions: Vec::new(),
+            roles: subsonic::SubsonicRoles::default(),
+            roles_known: true,
+        };
+        let make_binding = || {
+            SubsonicBinding::new(
+                SubsonicClient::new(
+                    Url::parse(&format!("http://{addr}")).unwrap(),
+                    SubsonicCredentials::Password {
+                        user: "alice".into(),
+                        password: "pw".into(),
+                    },
+                    Client::new(),
+                ),
+                probe.clone(),
+                root.path().to_path_buf(),
+                lib_id,
+                true,
+                Arc::new(Signals::default()),
+                Arc::new(Visualizer::new()),
+            )
+        };
+
+        let binding = make_binding();
+        let pl_int = binding
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(super::SubsonicIdKind::Playlist, "remote-pl-42")
+            .unwrap();
+        let track_int = binding
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(super::SubsonicIdKind::Track, "remote-song-9")
+            .unwrap();
+
+        // Set rule using session-interned integer IDs; stored rule must carry stable remote ID.
+        binding
+            .set_download_rule(
+                vec![("lib::playlist".into(), pl_int.to_string())],
+                None,
+                true,
+                false,
+                HashSet::new(),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        wait_until("playlist track cached", || async {
+            Ok(binding.offline.is_cached("remote-song-9").then_some(()))
+        })
+        .await
+        .unwrap();
+        let _ = binding
+            .set_download_rule(
+                vec![("lib::track".into(), track_int.to_string())],
+                None,
+                true,
+                false,
+                HashSet::new(),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+
+        // Offline browse returns cached playlist, occurrences, and media files.
+        server.abort();
+        binding.reach.mark_offline();
+        let pls =
+            fetch_all_playlists_request(&binding, &FetchAllPlaylistsRequest { call_id: None })
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(pls.playlists.len(), 1);
+        assert_eq!(pls.playlists[0].name, "Offline Mix");
+
+        let occ = fetch_playlist_occurrences_request(
+            &binding,
+            &FetchPlaylistOccurrencesRequest {
+                request_id: "r1".into(),
+                playlist_id: pls.playlists[0].id,
+                after: None,
+                page_size: 20,
+                bake_cover_arts: false,
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(occ.entries.len(), 1);
+        assert_eq!(occ.entries[0].track_uuid, "remote-song-9");
+
+        let files = fetch_media_files_request(
+            &binding,
+            &FetchMediaFilesRequest {
+                cursor: 0,
+                page_size: 20,
+                bake_cover_arts: false,
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(files.media_files.len(), 1);
+        drop(binding);
+
+        // Simulate restart with different session-interned IDs; disabling rules still matches
+        // the persisted remote IDs and deletes the cached file.
+        let restarted = make_binding();
+        let _dummy = restarted
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(super::SubsonicIdKind::Playlist, "other-pl")
+            .unwrap();
+        let new_pl_int = restarted
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(super::SubsonicIdKind::Playlist, "remote-pl-42")
+            .unwrap();
+        let _dummy_t = restarted
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(super::SubsonicIdKind::Track, "other-track")
+            .unwrap();
+        let new_track_int = restarted
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(super::SubsonicIdKind::Track, "remote-song-9")
+            .unwrap();
+        assert_ne!(new_pl_int, pl_int);
+        assert_ne!(new_track_int, track_int);
+
+        restarted
+            .set_download_rule(
+                vec![("lib::playlist".into(), new_pl_int.to_string())],
+                None,
+                false,
+                true,
+                HashSet::new(),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        // Still kept while track rule is enabled.
+        assert!(restarted.offline.is_cached("remote-song-9"));
+        restarted
+            .set_download_rule(
+                vec![("lib::track".into(), new_track_int.to_string())],
+                None,
+                false,
+                true,
+                HashSet::new(),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(!restarted.offline.is_cached("remote-song-9"));
     }
 }

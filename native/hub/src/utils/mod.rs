@@ -107,6 +107,7 @@ use crate::request_owner::Implementation;
 use crate::server::ServerManager;
 use crate::service::ServiceBinding;
 use crate::service::lists::delete_kept_lists;
+use crate::service::offline::{ServiceOfflineCache, offline_cache_root};
 use crate::service::registry::VerifiedSignIn;
 use crate::subsonic_binding::SubsonicBinding;
 use subsonic::{SubsonicClient, SubsonicCredentials, SubsonicError, SubsonicServerError};
@@ -2642,6 +2643,7 @@ fn check_subsonic_server(node: &Arc<NodeContext>, binding: &Arc<SubsonicBinding>
         };
         let Ok(probed) = probed else {
             log::info!("The Subsonic server did not answer its check in time");
+            binding.reach.mark_offline();
             return;
         };
         if binding.take_check(probed)
@@ -2807,7 +2809,16 @@ async fn build_peer_service_binding(
                 None => return Err(error),
             }
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            if matches!(
+                error.downcast_ref::<RemoteConnectError>(),
+                Some(RemoteConnectError::NotAuthorized)
+            ) {
+                let offline_root = offline_cache_root(config_dir, library_id);
+                let _ = ServiceOfflineCache::purge_dir(&offline_root);
+            }
+            return Err(error);
+        }
     };
     let binding = crate::rune_peer_service_binding::RunePeerServiceBinding::new_with_reach(
         library_id,

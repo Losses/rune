@@ -1166,6 +1166,7 @@ impl BoundedCoverTokens {
 struct PeerServiceOfflineSource {
     transport: Arc<PeerServiceTransport>,
     reach: Arc<ServiceReach>,
+    offline: Arc<ServiceOfflineCache>,
     has_lyrics: bool,
 }
 
@@ -1180,6 +1181,13 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                 Err(err) => {
                     if is_remote_unreachable_error(&err) {
                         self.reach.mark_offline();
+                    } else if matches!(
+                        err.downcast_ref::<ExpectedRequestError>(),
+                        Some(ExpectedRequestError::RemoteOpenFailed {
+                            kind: LibraryOpenErrorKind::RemoteNotAuthorized
+                        })
+                    ) {
+                        let _ = self.offline.purge();
                     }
                     return Err(err);
                 }
@@ -1194,6 +1202,7 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                     return Err(Error::new(RemoteConnectError::Unreachable).context(msg));
                 }
                 Err(PeerStreamError::AccessRevoked) => {
+                    let _ = self.offline.purge();
                     return Err(Error::new(RemoteConnectError::NotAuthorized));
                 }
                 Err(PeerStreamError::TrackGone) => {
@@ -1251,6 +1260,10 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
 
     fn is_unreachable_error(&self, error: &Error) -> bool {
         is_remote_unreachable_error(error)
+    }
+
+    fn is_online(&self) -> bool {
+        self.reach.is_online()
     }
 }
 
@@ -1325,15 +1338,36 @@ impl RunePeerServiceBinding {
         let reach = ServiceReach::new(broadcaster, initial_online);
         let probe_transport = Arc::clone(&transport);
         let probe_worker = Arc::clone(&offline_worker);
+        let probe_offline = Arc::clone(&offline);
+        let probe_config_dir = config_dir.to_path_buf();
         reach.set_probe(Arc::new(move || {
             let transport = Arc::clone(&probe_transport);
             let worker = Arc::clone(&probe_worker);
+            let offline = Arc::clone(&probe_offline);
+            let config_dir = probe_config_dir.clone();
             Box::pin(async move {
-                let ok = transport.service_info().await.is_ok();
-                if ok {
-                    worker.wake();
+                match transport.service_info().await {
+                    Ok(info) => {
+                        keep_peer_service_info(
+                            &config_dir,
+                            library_id,
+                            &transport.owner_fingerprint,
+                            transport.remote_library_id,
+                            info,
+                        );
+                        worker.wake();
+                        true
+                    }
+                    Err(error) => {
+                        if matches!(
+                            error.downcast_ref::<RemoteConnectError>(),
+                            Some(RemoteConnectError::NotAuthorized)
+                        ) {
+                            let _ = offline.purge();
+                        }
+                        false
+                    }
                 }
-                ok
             })
         }));
         let capabilities: HashSet<RemoteServiceCapability> =
@@ -1342,6 +1376,7 @@ impl RunePeerServiceBinding {
         offline_worker.start(Arc::new(PeerServiceOfflineSource {
             transport: Arc::clone(&transport),
             reach: Arc::clone(&reach),
+            offline: Arc::clone(&offline),
             has_lyrics,
         }));
         if !initial_online {
@@ -1606,6 +1641,7 @@ impl RunePeerServiceBinding {
                 .unwrap_or_else(|| format!("Mix {id}"));
             col_mix = Some(OfflineCollectionRecord {
                 id,
+                remote_id: None,
                 name,
                 track_keys: track_keys.clone(),
             });
@@ -1625,6 +1661,7 @@ impl RunePeerServiceBinding {
                             .unwrap_or_else(|| format!("Playlist {id}"));
                         col_playlist = Some(OfflineCollectionRecord {
                             id,
+                            remote_id: None,
                             name,
                             track_keys: track_keys.clone(),
                         });
@@ -1641,6 +1678,7 @@ impl RunePeerServiceBinding {
                             .unwrap_or_else(|| format!("Mix {id}"));
                         col_mix = Some(OfflineCollectionRecord {
                             id,
+                            remote_id: None,
                             name,
                             track_keys: track_keys.clone(),
                         });
@@ -1661,6 +1699,7 @@ impl RunePeerServiceBinding {
                             .unwrap_or_else(|| format!("Album {id}"));
                         col_album = Some(OfflineCollectionRecord {
                             id,
+                            remote_id: None,
                             name,
                             track_keys: track_keys.clone(),
                         });
@@ -1681,6 +1720,7 @@ impl RunePeerServiceBinding {
                             .unwrap_or_else(|| format!("Artist {id}"));
                         col_artist = Some(OfflineCollectionRecord {
                             id,
+                            remote_id: None,
                             name,
                             track_keys: track_keys.clone(),
                         });
@@ -1838,6 +1878,10 @@ impl RunePeerServiceBinding {
             if let Ok(mut known) = self.known_covers.lock() {
                 known.insert(token.clone());
             }
+            if let Some(path) = self.offline.cover_path_for_key(&token) {
+                covers.push(path);
+                continue;
+            }
             match self.covers.cached_path(&token).await {
                 Ok(Some(path)) => covers.push(path),
                 _ => {
@@ -1847,8 +1891,8 @@ impl RunePeerServiceBinding {
         }
     }
 
-    /// Replace server-issued cover tokens in `cover_art_map` with local `ServiceCoverCache` paths,
-    /// scheduling asynchronous downloads for covers not yet cached on disk.
+    /// Replace server-issued cover tokens in `cover_art_map` with fixed offline covers or local
+    /// `ServiceCoverCache` paths, scheduling asynchronous downloads for covers not yet cached.
     async fn materialize_cover_map(&self, cover_art_map: &mut HashMap<i32, String>) {
         let entries: Vec<(i32, String)> = cover_art_map.drain().collect();
         for (id, cover_token) in entries {
@@ -1857,6 +1901,10 @@ impl RunePeerServiceBinding {
             }
             if let Ok(mut known) = self.known_covers.lock() {
                 known.insert(cover_token.clone());
+            }
+            if let Some(path) = self.offline.cover_path_for_key(&cover_token) {
+                cover_art_map.insert(id, path);
+                continue;
             }
             match self.covers.cached_path(&cover_token).await {
                 Ok(Some(path)) => {
@@ -2565,6 +2613,101 @@ async fn forward_fetch_all_playlists(
     })
 }
 
+async fn forward_get_playlist_by_id(
+    binding: &RunePeerServiceBinding,
+    request: &GetPlaylistByIdRequest,
+) -> Result<GetPlaylistByIdResponse> {
+    if binding.reach.is_online() {
+        match binding.call_ws_tracked(request).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if !is_remote_unreachable_error(&err) => return Err(err),
+            Err(_) => {}
+        }
+    }
+    let snapshot = binding.offline.catalog_snapshot();
+    let playlist = snapshot
+        .playlists
+        .iter()
+        .find(|p| p.id == request.playlist_id)
+        .ok_or(ExpectedRequestError::Unavailable {
+            what: "offline playlist",
+        })?;
+    Ok(GetPlaylistByIdResponse {
+        playlist: Playlist {
+            id: playlist.id,
+            name: playlist.name.clone(),
+            group: collection_group_title(&playlist.name),
+        },
+        call_id: request.call_id,
+    })
+}
+
+async fn forward_get_mix_by_id(
+    binding: &RunePeerServiceBinding,
+    request: &GetMixByIdRequest,
+) -> Result<GetMixByIdResponse> {
+    if binding.reach.is_online() {
+        match binding.call_ws_tracked(request).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if !is_remote_unreachable_error(&err) => return Err(err),
+            Err(_) => {}
+        }
+    }
+    let snapshot = binding.offline.catalog_snapshot();
+    let mix = snapshot
+        .mixes
+        .iter()
+        .find(|m| m.id == request.mix_id)
+        .ok_or(ExpectedRequestError::Unavailable {
+            what: "offline mix",
+        })?;
+    Ok(GetMixByIdResponse {
+        mix: Mix {
+            id: mix.id,
+            name: mix.name.clone(),
+            group: collection_group_title(&mix.name),
+            locked: true,
+            mode: None,
+        },
+        call_id: request.call_id,
+    })
+}
+
+async fn forward_fetch_mix_queries(
+    binding: &RunePeerServiceBinding,
+    request: &FetchMixQueriesRequest,
+) -> Result<FetchMixQueriesResponse> {
+    if binding.reach.is_online() {
+        match binding.call_ws_tracked(request).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if !is_remote_unreachable_error(&err) => return Err(err),
+            Err(_) => {}
+        }
+    }
+    let snapshot = binding.offline.catalog_snapshot();
+    let queries =
+        snapshot
+            .mix_queries
+            .get(&request.mix_id)
+            .ok_or(ExpectedRequestError::Unavailable {
+                what: "offline mix queries",
+            })?;
+    Ok(FetchMixQueriesResponse {
+        result: queries
+            .iter()
+            .enumerate()
+            .map(|(idx, (operator, parameter))| StoredMixQuery {
+                clause_id: format!("offline:{}:{idx}", request.mix_id),
+                operator: operator.clone(),
+                parameter: parameter.clone(),
+                target_uuid: None,
+                available: true,
+            })
+            .collect(),
+        call_id: request.call_id,
+    })
+}
+
 async fn forward_fetch_all_mixes(
     binding: &RunePeerServiceBinding,
     request: &FetchAllMixesRequest,
@@ -2798,9 +2941,23 @@ async fn forward_resolve_mix_query(
         .into_iter()
         .filter(|key| binding.offline.is_cached(key))
         .collect();
-    let start_index = (request.hint_position >= 0)
-        .then_some(request.hint_position as u32)
-        .filter(|&p| (p as usize) < matched.len());
+    let initial_index = request.initial_playback_item.as_ref().and_then(|item| {
+        if let PlayingItemRef::LibraryTrack { library_id, track } = item
+            && Uuid::parse_str(library_id).ok() == Some(binding.library_id)
+        {
+            matched
+                .iter()
+                .position(|key| key == track)
+                .map(|idx| idx as u32)
+        } else {
+            None
+        }
+    });
+    let start_index = initial_index.or_else(|| {
+        (request.hint_position >= 0)
+            .then_some(request.hint_position as u32)
+            .filter(|&p| (p as usize) < matched.len())
+    });
     let playing_items = matched
         .into_iter()
         .map(|track| PlayingItemRef::LibraryTrack {
@@ -2990,7 +3147,7 @@ peer_service_requests! {
         ResolveMixQueryRequest (Browse) => forward_resolve_mix_query as translate_resolve_mix_query_request,
         ComplexQueryRequest (Browse) => forward_complex_query as translate_complex_query_request,
         FetchAllPlaylistsRequest (PlaylistsRead) => forward_fetch_all_playlists as translate_fetch_all_playlists_request,
-        GetPlaylistByIdRequest (PlaylistsRead) => forward_plain as translate_get_playlist_by_id_request,
+        GetPlaylistByIdRequest (PlaylistsRead) => forward_get_playlist_by_id as translate_get_playlist_by_id_request,
         FetchPlaylistOccurrencesRequest (PlaylistsRead) => forward_fetch_playlist_occurrences as translate_fetch_playlist_occurrences_request,
         CreatePlaylistRequest (PlaylistsWrite) => forward_plain as translate_create_playlist_request,
         UpdatePlaylistRequest (PlaylistsWrite) => forward_plain as translate_update_playlist_request,
@@ -2999,8 +3156,8 @@ peer_service_requests! {
         ReorderPlaylistItemPositionRequest (PlaylistsWrite) => forward_plain as translate_reorder_playlist_item_position_request,
         RemoveItemFromPlaylistRequest (PlaylistsWrite) => forward_plain as translate_remove_item_from_playlist_request,
         FetchAllMixesRequest (MixesRead) => forward_fetch_all_mixes as translate_fetch_all_mixes_request,
-        GetMixByIdRequest (MixesRead) => forward_plain as translate_get_mix_by_id_request,
-        FetchMixQueriesRequest (MixesRead) => forward_plain as translate_fetch_mix_queries_request,
+        GetMixByIdRequest (MixesRead) => forward_get_mix_by_id as translate_get_mix_by_id_request,
+        FetchMixQueriesRequest (MixesRead) => forward_fetch_mix_queries as translate_fetch_mix_queries_request,
         CreateMixRequest (MixesWrite) => forward_plain as translate_create_mix_request,
         UpdateMixRequest (MixesWrite) => forward_plain as translate_update_mix_request,
         RemoveMixRequest (MixesWrite) => forward_plain as translate_remove_mix_request,
@@ -5312,6 +5469,184 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_service_offline_playlist_detail_resolve_start_index_and_not_authorized_purge()
+    -> Result<()> {
+        use crate::service::offline::StreamedTrackPayload;
+        let dir = tempfile::tempdir()?;
+        let library_id = Uuid::new_v4();
+        let remote_library_id = Uuid::new_v4();
+        let config_dir = dir.path();
+        let (node, own_fp, _own_cert, own_key) = setup_client_node(config_dir).await?;
+        let transport = Arc::new(PeerServiceTransport::new(
+            "peer-fp".into(),
+            remote_library_id,
+            own_fp,
+            own_key,
+            config_dir.to_path_buf(),
+            Arc::clone(&node.cert_validator),
+            node.sync_tokens.clone(),
+        ));
+        let info = RemoteServiceInfo {
+            capabilities: vec![
+                RemoteServiceCapability::Browse,
+                RemoteServiceCapability::PlaylistsRead,
+                RemoteServiceCapability::MixesRead,
+            ],
+            service_name: None,
+        };
+        let binding = RunePeerServiceBinding::new_with_reach(
+            library_id,
+            remote_library_id,
+            transport,
+            &info,
+            config_dir,
+            Arc::clone(&node.gui_broadcaster),
+            false,
+        );
+
+        // Seed snapshot with a playlist containing 3 tracks where only #1 and #3 are cached.
+        let offline_root = offline_cache_root(config_dir, library_id);
+        let cache = &binding.offline;
+        cache.set_rule(
+            vec![("lib::playlist".into(), "7".into())],
+            None,
+            true,
+            vec!["svc:1".into(), "svc:2".into(), "svc:3".into()],
+            false,
+            &HashSet::new(),
+        )?;
+        cache.update_catalog(|cat| {
+            for (k, t) in [("svc:1", "One"), ("svc:2", "Two"), ("svc:3", "Three")] {
+                cat.upsert_track(OfflineCatalogTrack {
+                    track_key: k.into(),
+                    summary: OfflineTrackSummary {
+                        title: t.into(),
+                        artist: "A".into(),
+                        album: "B".into(),
+                        duration: 100.0,
+                        track_number: 1,
+                    },
+                    cover_key: None,
+                });
+            }
+            cat.upsert_playlist(OfflineCollectionRecord {
+                id: 7,
+                remote_id: None,
+                name: "Offline List".into(),
+                track_keys: vec!["svc:1".into(), "svc:2".into(), "svc:3".into()],
+            });
+            cat.upsert_mix(OfflineCollectionRecord {
+                id: 9,
+                remote_id: None,
+                name: "Offline Mix".into(),
+                track_keys: vec!["svc:1".into(), "svc:3".into()],
+            });
+            cat.mix_queries
+                .insert(9, vec![("lib::playlist".into(), "7".into())]);
+        })?;
+        // Write cached audio files for svc:1 and svc:3 via real local HTTP server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = Router::new().route(
+            "/a",
+            get(|| async {
+                Response::builder()
+                    .status(AxumStatus::OK)
+                    .header(axum_header::CONTENT_TYPE, "audio/mpeg")
+                    .header(axum_header::CONTENT_LENGTH, "16")
+                    .body(Body::from(vec![4u8; 16]))
+                    .unwrap()
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let http = reqwest::Client::new();
+        for key in ["svc:1", "svc:3"] {
+            let resp = http.get(format!("http://{addr}/a")).send().await?;
+            cache
+                .commit_streamed_track(
+                    key,
+                    resp,
+                    StreamedTrackPayload {
+                        summary: OfflineTrackSummary {
+                            title: key.into(),
+                            artist: "A".into(),
+                            album: "B".into(),
+                            duration: 100.0,
+                            track_number: 1,
+                        },
+                        preferred_ext: Some("mp3".into()),
+                        cover_key: None,
+                        cover_bytes: None,
+                        lyrics: None,
+                    },
+                    cache.generation(),
+                    &CancellationToken::new(),
+                )
+                .await?;
+        }
+        srv.abort();
+
+        // Offline GetPlaylistById, GetMixById, FetchMixQueries succeed from snapshot.
+        let pl = binding
+            .translate_get_playlist_by_id_request(&GetPlaylistByIdRequest {
+                playlist_id: 7,
+                call_id: None,
+            })
+            .await?
+            .context("offline playlist response")?;
+        assert_eq!(pl.playlist.name, "Offline List");
+        let mix = binding
+            .translate_get_mix_by_id_request(&GetMixByIdRequest {
+                mix_id: 9,
+                call_id: None,
+            })
+            .await?
+            .context("offline mix response")?;
+        assert_eq!(mix.mix.name, "Offline Mix");
+        let queries = binding
+            .translate_fetch_mix_queries_request(&FetchMixQueriesRequest {
+                mix_id: 9,
+                call_id: None,
+            })
+            .await?
+            .context("offline mix queries response")?;
+        assert_eq!(queries.result.len(), 1);
+        assert_eq!(queries.result[0].operator, "lib::playlist");
+
+        // ResolveMixQuery offline positions start_index at initial_playback_item inside cached subset.
+        let resolved = binding
+            .translate_resolve_mix_query_request(&ResolveMixQueryRequest {
+                queries: vec![MixQuery {
+                    operator: "lib::playlist".into(),
+                    parameter: "7".into(),
+                }],
+                hint_position: 0,
+                initial_playback_item: Some(PlayingItemRef::LibraryTrack {
+                    library_id: library_id.to_string(),
+                    track: "svc:3".into(),
+                }),
+                instantly_play: true,
+                fallback_playing_items: vec![],
+                excluded: ExcludedItems { items: vec![] },
+                call_id: None,
+            })
+            .await?
+            .context("offline resolve response")?;
+        assert_eq!(resolved.playing_items.len(), 2);
+        assert_eq!(resolved.start_index, Some(1));
+
+        // purge_dir removes offline cache directory on authorization revocation.
+        assert!(offline_root.exists());
+        ServiceOfflineCache::purge_dir(&offline_root)?;
+        assert!(!offline_root.exists());
 
         node.shutdown().await?;
         Ok(())

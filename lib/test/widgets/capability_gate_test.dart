@@ -53,6 +53,7 @@ RequestCapabilities snapshot({
     addRemoteLibraryRequest: capability,
     getSyncSettingsRequest: capability,
     setSyncSettingsRequest: capability,
+    setUiVisibilityRequest: capability,
     setDownloadRuleRequest: capability,
     removeDownloadRuleRequest: capability,
     testLibraryInitializedRequest: capability,

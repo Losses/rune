@@ -194,6 +194,8 @@ pub(crate) struct OfflineCatalogTrack {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OfflineCollectionRecord {
     pub(crate) id: i32,
+    #[serde(default)]
+    pub(crate) remote_id: Option<String>,
     pub(crate) name: String,
     pub(crate) track_keys: Vec<String>,
 }
@@ -297,6 +299,11 @@ impl OfflineCatalogSnapshot {
                 "lib::track" => {
                     if self.tracks.contains_key(trimmed) {
                         matched.insert(trimmed.to_owned());
+                    } else if let Ok(id) = trimmed.parse::<i32>()
+                        && id > 0
+                        && let Some(key) = self.tracks.keys().nth((id - 1) as usize)
+                    {
+                        matched.insert(key.clone());
                     }
                 }
                 "lib::all" => {
@@ -691,6 +698,15 @@ impl ServiceOfflineCache {
         removed_any
     }
 
+    /// Removes an offline cache directory when authorization is revoked before a binding opens.
+    pub(crate) fn purge_dir(root: &Path) -> Result<()> {
+        match fs::remove_dir_all(root) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Cancels in-flight downloads for the current epoch, clears state, and deletes `offline/`.
     pub(crate) fn purge(&self) -> Result<()> {
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -703,11 +719,7 @@ impl ServiceOfflineCache {
         let _ = next_gen;
         *lock(&self.state) = OfflineStateFile::default();
         self.revision.fetch_add(1, Ordering::Release);
-        match fs::remove_dir_all(&self.root) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        Self::purge_dir(&self.root)?;
         self.notify_changed();
         Ok(())
     }
@@ -742,8 +754,9 @@ impl ServiceOfflineCache {
         let part_path = audio_dir.join(format!("{hash}.{ext}.part"));
         let final_path = audio_dir.join(format!("{hash}.{ext}"));
 
-        // Create private directories under the I/O lock after checking cancellation/generation.
-        {
+        // Create private directories and the `.part` file atomically under the I/O lock after
+        // checking cancellation, generation, and rule selection.
+        let part_file = {
             let _io = lock(&self.io_lock);
             if self.closed.is_cancelled()
                 || cancel.is_cancelled()
@@ -759,66 +772,43 @@ impl ServiceOfflineCache {
             }
             create_private_dir(&self.root)?;
             create_private_dir(&audio_dir)?;
-        }
-
-        let part_file = create_private_file(&part_path)?;
+            create_private_file(&part_path)?
+        };
+        let mut part_guard = PartFileGuard::new(part_path.clone());
         let mut writer =
             BufWriter::with_capacity(STREAM_BUF_CAPACITY, tokio_fs::File::from_std(part_file));
         let mut stream = response.bytes_stream();
         let mut written: u64 = 0;
 
-        let write_result: Result<()> = async {
-            while let Some(chunk) = stream.next().await {
-                if self.closed.is_cancelled()
-                    || cancel.is_cancelled()
-                    || self.generation.load(Ordering::Acquire) != generation
-                {
-                    bail!("offline download cancelled");
-                }
-                let chunk = chunk.context("failed reading audio stream chunk")?;
-                writer
-                    .write_all(&chunk)
-                    .await
-                    .context("failed writing audio chunk")?;
-                written = written.saturating_add(chunk.len() as u64);
-            }
-            writer.flush().await.context("failed flushing audio file")?;
-            let inner = writer.into_inner();
-            inner.sync_all().await.ok();
-            if written == 0 {
-                bail!("downloaded audio stream was empty");
-            }
-            if let Some(expected) = expected_len
-                && written != expected
+        while let Some(chunk) = stream.next().await {
+            if self.closed.is_cancelled()
+                || cancel.is_cancelled()
+                || self.generation.load(Ordering::Acquire) != generation
             {
-                bail!(
-                    "downloaded audio size mismatch: expected {expected} bytes, got {written} bytes"
-                );
+                bail!("offline download cancelled");
             }
-            Ok(())
+            let chunk = chunk.context("failed reading audio stream chunk")?;
+            writer
+                .write_all(&chunk)
+                .await
+                .context("failed writing audio chunk")?;
+            written = written.saturating_add(chunk.len() as u64);
         }
-        .await;
-
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&part_path);
-            return Err(error);
+        writer.flush().await.context("failed flushing audio file")?;
+        let inner = writer.into_inner();
+        inner.sync_all().await.ok();
+        if written == 0 {
+            bail!("downloaded audio stream was empty");
         }
-
-        // Best-effort fixed offline cover saved outside ServiceCoverCache's LRU eviction.
-        let cover_rel_path = match (&cover_key, cover_bytes) {
-            (Some(key), Some(bytes)) if !bytes.is_empty() && bytes.len() <= MAX_COVER_BYTES => self
-                .write_offline_cover(key, &bytes, generation, cancel)
-                .ok()
-                .flatten(),
-            (Some(key), _) => {
-                let rel = format!("covers/{}.img", sha256_hex(key));
-                self.root.join(&rel).is_file().then_some(rel)
-            }
-            (None, _) => None,
-        };
+        if let Some(expected) = expected_len
+            && written != expected
+        {
+            bail!("downloaded audio size mismatch: expected {expected} bytes, got {written} bytes");
+        }
 
         // Re-check cancellation, generation, and rule selection under the I/O lock right before
-        // committing the renamed audio file and state.json.
+        // committing the cover, renamed audio file, and state.json together so cleanup/purge
+        // cannot race with cover writes or commits.
         let committed = {
             let _io = lock(&self.io_lock);
             if self.closed.is_cancelled()
@@ -826,10 +816,22 @@ impl ServiceOfflineCache {
                 || self.generation.load(Ordering::Acquire) != generation
                 || !self.is_track_selected(track_key)
             {
-                let _ = fs::remove_file(&part_path);
                 return Ok(false);
             }
+            let cover_rel_path = match (&cover_key, cover_bytes) {
+                (Some(key), Some(bytes)) if !bytes.is_empty() && bytes.len() <= MAX_COVER_BYTES => {
+                    self.write_offline_cover_unlocked(key, &bytes)
+                        .ok()
+                        .flatten()
+                }
+                (Some(key), _) => {
+                    let rel = format!("covers/{}.img", sha256_hex(key));
+                    self.root.join(&rel).is_file().then_some(rel)
+                }
+                (None, _) => None,
+            };
             fs::rename(&part_path, &final_path).context("failed committing offline audio file")?;
+            part_guard.disarm();
             let snapshot = {
                 let mut guard = lock(&self.state);
                 guard.catalog.upsert_track(OfflineCatalogTrack {
@@ -862,12 +864,10 @@ impl ServiceOfflineCache {
         Ok(committed)
     }
 
-    fn write_offline_cover(
+    fn write_offline_cover_unlocked(
         &self,
         cover_key: &str,
         bytes: &[u8],
-        generation: u64,
-        cancel: &CancellationToken,
     ) -> Result<Option<String>> {
         if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
             return Ok(None);
@@ -878,13 +878,6 @@ impl ServiceOfflineCache {
         let final_path = covers_dir.join(format!("{hash}.img"));
         let rel = format!("covers/{hash}.img");
 
-        let _io = lock(&self.io_lock);
-        if self.closed.is_cancelled()
-            || cancel.is_cancelled()
-            || self.generation.load(Ordering::Acquire) != generation
-        {
-            return Ok(None);
-        }
         create_private_dir(&self.root)?;
         create_private_dir(&covers_dir)?;
         let written = (|| -> io::Result<()> {
@@ -963,6 +956,54 @@ pub(crate) trait OfflineDownloadSource: Send + Sync + 'static {
     fn is_unreachable_error(&self, _error: &anyhow::Error) -> bool {
         false
     }
+
+    fn is_online(&self) -> bool {
+        true
+    }
+}
+
+/// Default exponential retry backoff schedule for failed per-track offline downloads.
+const DEFAULT_RETRY_BACKOFF: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+];
+
+/// Deletes an uncommitted `.part` file on drop (including future cancellation).
+struct PartFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Ensures an in-flight track key is always released even on cancel, purge, or abort.
+struct InFlightGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        lock(&self.set).remove(&self.key);
+    }
 }
 
 /// Revision-driven background download worker capped at 2 concurrent streaming downloads.
@@ -973,10 +1014,18 @@ pub(crate) struct ServiceOfflineWorker {
     source: Mutex<Option<Arc<dyn OfflineDownloadSource>>>,
     task: AsyncMutex<Option<JoinHandle<()>>>,
     active_downloads: Arc<Semaphore>,
+    retry_backoff: Vec<Duration>,
 }
 
 impl ServiceOfflineWorker {
     pub(crate) fn new(cache: Arc<ServiceOfflineCache>) -> Arc<Self> {
+        Self::with_retry_backoff(cache, DEFAULT_RETRY_BACKOFF.to_vec())
+    }
+
+    pub(crate) fn with_retry_backoff(
+        cache: Arc<ServiceOfflineCache>,
+        retry_backoff: Vec<Duration>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             cache,
             wake: Arc::new(Notify::new()),
@@ -984,6 +1033,7 @@ impl ServiceOfflineWorker {
             source: Mutex::new(None),
             task: AsyncMutex::new(None),
             active_downloads: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
+            retry_backoff,
         })
     }
 
@@ -1029,7 +1079,11 @@ impl ServiceOfflineWorker {
 
     async fn run_loop(self: Arc<Self>) {
         let mut last_seen_revision: Option<u64> = None;
+        let mut last_seen_generation: Option<u64> = None;
+        let mut was_online = false;
         let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let retry_state: Arc<Mutex<HashMap<String, (u32, tokio_time::Instant)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let mut handles: HashMap<String, JoinHandle<()>> = HashMap::new();
 
         loop {
@@ -1041,18 +1095,37 @@ impl ServiceOfflineWorker {
 
             let source = lock(&self.source).clone();
             let current_rev = self.cache.revision();
-            let should_scan = last_seen_revision != Some(current_rev);
+            let current_gen = self.cache.generation();
+            let online = source.as_ref().is_some_and(|s| s.is_online());
+            if last_seen_revision != Some(current_rev)
+                || last_seen_generation != Some(current_gen)
+                || (!was_online && online)
+            {
+                lock(&retry_state).clear();
+                last_seen_revision = Some(current_rev);
+                last_seen_generation = Some(current_gen);
+            }
+            was_online = online;
 
-            if let Some(source) = source {
+            let mut next_sleep = Duration::from_secs(30);
+
+            if let Some(source) = source
+                && online
+            {
+                let now = tokio_time::Instant::now();
                 let pending = self.cache.pending_tracks();
-                if should_scan {
-                    last_seen_revision = Some(current_rev);
-                }
                 for track_key in pending {
-                    if self.cancel.is_cancelled() || self.cache.is_closed() {
+                    if self.cancel.is_cancelled() || self.cache.is_closed() || !source.is_online() {
                         break;
                     }
                     if handles.contains_key(&track_key) {
+                        continue;
+                    }
+                    if let Some((_, retry_at)) = lock(&retry_state).get(&track_key).copied()
+                        && retry_at > now
+                    {
+                        let remaining = retry_at.saturating_duration_since(now);
+                        next_sleep = next_sleep.min(remaining);
                         continue;
                     }
                     let Ok(permit) = Arc::clone(&self.active_downloads).try_acquire_owned() else {
@@ -1068,9 +1141,15 @@ impl ServiceOfflineWorker {
                     let generation = cache.generation();
                     let wake = Arc::clone(&self.wake);
                     let in_flight_clone = Arc::clone(&in_flight);
+                    let retry_state_clone = Arc::clone(&retry_state);
+                    let backoff = self.retry_backoff.clone();
                     let key_for_task = track_key.clone();
                     let handle = tokio::spawn(async move {
                         let _permit = permit;
+                        let _in_flight_guard = InFlightGuard {
+                            set: in_flight_clone,
+                            key: key_for_task.clone(),
+                        };
                         let cancelled = || {
                             worker_cancel.is_cancelled()
                                 || epoch_cancel.is_cancelled()
@@ -1081,11 +1160,11 @@ impl ServiceOfflineWorker {
                             let outcome = tokio::select! {
                                 _ = worker_cancel.cancelled() => {
                                     task_cancel.cancel();
-                                    return;
+                                    None
                                 }
                                 _ = epoch_cancel.cancelled() => {
                                     task_cancel.cancel();
-                                    return;
+                                    None
                                 }
                                 res = download_one(
                                     &cache,
@@ -1093,18 +1172,47 @@ impl ServiceOfflineWorker {
                                     &key_for_task,
                                     generation,
                                     &task_cancel,
-                                ) => res,
+                                ) => Some(res),
                             };
-                            if let Err(error) = outcome
-                                && !source.is_unreachable_error(&error)
-                            {
-                                log::warn!(
-                                    "Offline download failed for track {key_for_task}: {error:#}"
-                                );
+                            match outcome {
+                                Some(Ok(())) => {
+                                    lock(&retry_state_clone).remove(&key_for_task);
+                                    wake.notify_one();
+                                }
+                                Some(Err(error)) => {
+                                    if !source.is_unreachable_error(&error) {
+                                        log::warn!(
+                                            "Offline download failed for track {key_for_task}: {error:#}"
+                                        );
+                                    }
+                                    if cache.generation() == generation && !cancelled() {
+                                        let mut retries = lock(&retry_state_clone);
+                                        let attempts = retries
+                                            .get(&key_for_task)
+                                            .map_or(0u32, |(count, _)| *count);
+                                        let delay = backoff
+                                            .get(
+                                                (attempts as usize)
+                                                    .min(backoff.len().saturating_sub(1)),
+                                            )
+                                            .copied()
+                                            .unwrap_or(Duration::from_secs(300));
+                                        retries.insert(
+                                            key_for_task.clone(),
+                                            (
+                                                attempts.saturating_add(1),
+                                                tokio_time::Instant::now() + delay,
+                                            ),
+                                        );
+                                    }
+                                }
+                                None => {
+                                    // Cancelled or purged: release guard cleanly and notify loop
+                                    // so replacement rules in the new epoch run promptly.
+                                    wake.notify_one();
+                                }
                             }
                         }
-                        lock(&in_flight_clone).remove(&key_for_task);
-                        wake.notify_one();
                     });
                     handles.insert(track_key, handle);
                 }
@@ -1114,7 +1222,7 @@ impl ServiceOfflineWorker {
             tokio::select! {
                 _ = self.cancel.cancelled() => break,
                 _ = wait_for_wake => {}
-                _ = tokio_time::sleep(Duration::from_secs(30)) => {}
+                _ = tokio_time::sleep(next_sleep) => {}
             }
         }
 
@@ -1442,7 +1550,7 @@ mod tests {
             }
             let header = b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
             sock.write_all(header).await.unwrap();
-            sock.write_all(&vec![1u8; 40]).await.unwrap();
+            sock.write_all(&[1u8; 40]).await.unwrap();
             let _ = sock.shutdown().await;
         });
 
@@ -1670,5 +1778,298 @@ mod tests {
         .expect("reach must recover to online");
         assert!(probes.load(Ordering::Acquire) >= 2);
         assert_eq!(broadcaster.0.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn purge_releases_in_flight_so_track_can_download_again() {
+        use tokio::sync::Notify;
+
+        struct GateSource {
+            attempt: AtomicUsize,
+            entered: Notify,
+            release: Notify,
+            url: String,
+        }
+
+        impl OfflineDownloadSource for GateSource {
+            fn open_track<'a>(
+                &'a self,
+                _track_key: &'a str,
+            ) -> BoxFuture<'a, Result<OfflineDownloadItem>> {
+                Box::pin(async move {
+                    let n = self.attempt.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n == 1 {
+                        self.entered.notify_one();
+                        self.release.notified().await;
+                    }
+                    let response = reqwest::Client::new().get(&self.url).send().await?;
+                    Ok(OfflineDownloadItem {
+                        summary: summary("Retry Track"),
+                        preferred_ext: Some("mp3".into()),
+                        cover_key: None,
+                        response,
+                    })
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/audio",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(axum_header::CONTENT_TYPE, "audio/mpeg")
+                    .header(axum_header::CONTENT_LENGTH, "16")
+                    .body(Body::from(vec![3u8; 16]))
+                    .unwrap()
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = TempDir::new().unwrap();
+        let cache = ServiceOfflineCache::open(
+            dir.path().join("offline"),
+            Uuid::new_v4(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        let worker = ServiceOfflineWorker::with_retry_backoff(
+            Arc::clone(&cache),
+            vec![Duration::from_millis(50)],
+        );
+        let source = Arc::new(GateSource {
+            attempt: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release: Notify::new(),
+            url: format!("http://{addr}/audio"),
+        });
+        cache
+            .set_rule(
+                vec![("lib::track".into(), "svc:gate".into())],
+                None,
+                true,
+                vec!["svc:gate".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        worker.start(Arc::clone(&source) as Arc<dyn OfflineDownloadSource>);
+
+        // Wait until attempt 1 is blocked inside open_track (holding in_flight).
+        tokio_time::timeout(Duration::from_secs(2), source.entered.notified())
+            .await
+            .expect("first download must enter open_track");
+
+        // Purge cancels epoch 0 while track is in flight.
+        cache.purge().unwrap();
+
+        // Re-selecting the same track in epoch 1 must not be stuck behind leaked in_flight.
+        cache
+            .set_rule(
+                vec![("lib::track".into(), "svc:gate".into())],
+                None,
+                true,
+                vec!["svc:gate".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        worker.wake();
+
+        tokio_time::timeout(Duration::from_secs(3), async {
+            while !cache.is_cached("svc:gate") {
+                tokio_time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("track must re-download after purge cancelled in-flight task");
+        assert!(source.attempt.load(Ordering::Acquire) >= 2);
+        worker.close_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn worker_respects_offline_state_and_failure_backoff() {
+        struct FlakySource {
+            online: AtomicBool,
+            attempts: AtomicUsize,
+        }
+
+        impl OfflineDownloadSource for FlakySource {
+            fn open_track<'a>(
+                &'a self,
+                _track_key: &'a str,
+            ) -> BoxFuture<'a, Result<OfflineDownloadItem>> {
+                Box::pin(async move {
+                    self.attempts.fetch_add(1, Ordering::AcqRel);
+                    bail!("transient 500")
+                })
+            }
+
+            fn is_online(&self) -> bool {
+                self.online.load(Ordering::Acquire)
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let cache = ServiceOfflineCache::open(
+            dir.path().join("offline"),
+            Uuid::new_v4(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        let worker = ServiceOfflineWorker::with_retry_backoff(
+            Arc::clone(&cache),
+            vec![Duration::from_secs(60)],
+        );
+        let source = Arc::new(FlakySource {
+            online: AtomicBool::new(false),
+            attempts: AtomicUsize::new(0),
+        });
+        cache
+            .set_rule(
+                vec![("lib::track".into(), "svc:flaky".into())],
+                None,
+                true,
+                vec!["svc:flaky".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        worker.start(Arc::clone(&source) as Arc<dyn OfflineDownloadSource>);
+
+        // Offline: zero downloads dispatched even on repeated wakes.
+        worker.wake();
+        tokio_time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(source.attempts.load(Ordering::Acquire), 0);
+
+        // Online: attempts once and backs off without hot-looping.
+        source.online.store(true, Ordering::Release);
+        worker.wake();
+        tokio_time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            source.attempts.load(Ordering::Acquire),
+            1,
+            "failed track must respect backoff and not hot-spin"
+        );
+        worker.close_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_commit_streamed_track_leaves_no_part_file() {
+        use futures::stream;
+        use tokio::sync::Notify;
+
+        let chunk_sent = Arc::new(Notify::new());
+        let chunk_sent_route = Arc::clone(&chunk_sent);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/slow",
+            get(move || {
+                let notify = Arc::clone(&chunk_sent_route);
+                async move {
+                    let s = stream::unfold((0u8, notify), |(step, notify)| async move {
+                        if step == 0 {
+                            notify.notify_one();
+                            Some((Ok::<_, io::Error>(&b"abcd"[..]), (1, notify)))
+                        } else {
+                            tokio_time::sleep(Duration::from_secs(10)).await;
+                            None
+                        }
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(axum_header::CONTENT_TYPE, "audio/mpeg")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let cache = ServiceOfflineCache::open(
+            root.clone(),
+            Uuid::new_v4(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        cache
+            .set_rule(
+                vec![("lib::track".into(), "svc:slow".into())],
+                None,
+                true,
+                vec!["svc:slow".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/slow"))
+            .send()
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_wait = cancel.clone();
+        let fut = cache.commit_streamed_track(
+            "svc:slow",
+            resp,
+            StreamedTrackPayload {
+                summary: summary("Slow"),
+                preferred_ext: None,
+                cover_key: None,
+                cover_bytes: None,
+                lyrics: None,
+            },
+            cache.generation(),
+            &cancel_wait,
+        );
+        tokio::select! {
+            _ = fut => panic!("slow stream should have been dropped before finishing"),
+            _ = async {
+                chunk_sent.notified().await;
+                tokio_time::sleep(Duration::from_millis(40)).await;
+            } => {}
+        }
+        assert!(!cache.is_cached("svc:slow"));
+        let audio_entries: Vec<_> = fs::read_dir(root.join("audio"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            audio_entries.is_empty(),
+            "dropping commit_streamed_track must remove .part file, found {audio_entries:?}"
+        );
+    }
+
+    #[test]
+    fn matching_track_keys_supports_exact_and_synthetic_1_based_id() {
+        let mut snap = OfflineCatalogSnapshot::default();
+        snap.upsert_track(OfflineCatalogTrack {
+            track_key: "svc:alpha".into(),
+            summary: summary("Alpha"),
+            cover_key: None,
+        });
+        snap.upsert_track(OfflineCatalogTrack {
+            track_key: "svc:beta".into(),
+            summary: summary("Beta"),
+            cover_key: None,
+        });
+        assert_eq!(
+            snap.matching_track_keys(&[("lib::track".into(), "svc:beta".into())]),
+            vec!["svc:beta".to_owned()]
+        );
+        assert_eq!(
+            snap.matching_track_keys(&[("lib::track".into(), "1".into())]),
+            vec!["svc:alpha".to_owned()]
+        );
+        assert_eq!(
+            snap.matching_track_keys(&[("lib::track".into(), "2".into())]),
+            vec!["svc:beta".to_owned()]
+        );
     }
 }

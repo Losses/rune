@@ -2604,6 +2604,7 @@ impl NodeContext {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if removing.contains(&library_id) {
+                worker.cancel();
                 return;
             }
         }
