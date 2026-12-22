@@ -142,14 +142,22 @@ void main() {
       expect(find.text('00:04'), findsOneWidget);
       expect(find.text('-00:10'), findsOneWidget);
 
-      // The time-label Row is wrapped in a RepaintBoundary.
+      // The time-label Row is not wrapped in an extra RepaintBoundary inside
+      // CoverArtPageProgressBar so it does not create a composited overlay
+      // texture over the gradient shader.
       final timeRow = find.ancestor(
         of: find.text('00:04'),
         matching: find.byType(Row),
       );
       expect(
-        find.ancestor(of: timeRow, matching: find.byType(RepaintBoundary)),
-        findsAtLeastNWidgets(1),
+        find.descendant(
+          of: find.byType(CoverArtPageProgressBar),
+          matching: find.ancestor(
+            of: timeRow,
+            matching: find.byType(RepaintBoundary),
+          ),
+        ),
+        findsNothing,
       );
     },
   );

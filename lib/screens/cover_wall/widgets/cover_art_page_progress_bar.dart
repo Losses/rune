@@ -72,20 +72,18 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
           offset: const Offset(0, -24),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: RepaintBoundary(
-              child: Selector<PlaybackStatusProvider, double>(
-                selector: (_, p) => p.playbackStatus.duration,
-                builder: (_, duration, _) {
-                  return _CoverArtPageTimeLabels(
-                    progressNotifier: provider.progressNotifier,
-                    duration: duration,
-                    style: typography.caption?.apply(
-                      shadows: widget.shadows,
-                      fontSizeFactor: 0.9,
-                    ),
-                  );
-                },
-              ),
+            child: Selector<PlaybackStatusProvider, double>(
+              selector: (_, p) => p.playbackStatus.duration,
+              builder: (_, duration, _) {
+                return _CoverArtPageTimeLabels(
+                  progressNotifier: provider.progressNotifier,
+                  duration: duration,
+                  style: typography.caption?.apply(
+                    shadows: widget.shadows,
+                    fontSizeFactor: 0.9,
+                  ),
+                );
+              },
             ),
           ),
         ),

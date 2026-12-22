@@ -135,7 +135,7 @@ void main() {
     // Five 40ms steps = 200ms => +0.020 time units.
     expect(state.currentTime - startTime, closeTo(0.02, 0.002));
 
-    // Unmount while the sleep timer is active; no pending timers may remain.
+    // Unmount cleanly while the ticker is active.
     await tester.pumpWidget(const SizedBox());
     expect(tester.takeException(), isNull);
   });

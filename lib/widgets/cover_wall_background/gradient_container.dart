@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:math';
 import 'dart:ui' as ui;
 
@@ -410,7 +409,6 @@ class GradientContainerState extends State<GradientContainer>
 
   static const Duration _minFrameInterval = Duration(milliseconds: 33);
   Duration? _lastFrameTimeStamp;
-  Timer? _sleepTimer;
   double _currentTime = 0.0;
   bool _appPaused = false;
   bool _tickerEnabled = true;
@@ -428,30 +426,13 @@ class GradientContainerState extends State<GradientContainer>
 
   bool get _shouldAnimate => _gradientLoaded && !_appPaused && _tickerEnabled;
 
-  void _cancelSleep() {
-    _sleepTimer?.cancel();
-    _sleepTimer = null;
-  }
-
-  void _sleepUntilNextFrame(Duration wait) {
-    _ticker.stop();
-    _cancelSleep();
-    _sleepTimer = Timer(wait, () {
-      _sleepTimer = null;
-      if (mounted && _shouldAnimate && !_ticker.isActive) {
-        _ticker.start();
-      }
-    });
-  }
-
   void _syncTicker() {
     if (_shouldAnimate) {
-      if (!_ticker.isActive && _sleepTimer == null) {
+      if (!_ticker.isActive) {
         _lastFrameTimeStamp = null;
         _ticker.start();
       }
     } else {
-      _cancelSleep();
       if (_ticker.isActive) {
         _ticker.stop();
       }
@@ -498,19 +479,16 @@ class GradientContainerState extends State<GradientContainer>
     final lastFrameTime = _lastFrameTimeStamp;
     if (lastFrameTime == null) {
       _lastFrameTimeStamp = frameTime;
-      _sleepUntilNextFrame(_minFrameInterval);
       return;
     }
 
     final delta = frameTime - lastFrameTime;
     if (delta < Duration.zero) {
       _lastFrameTimeStamp = frameTime;
-      _sleepUntilNextFrame(_minFrameInterval);
       return;
     }
 
     if (delta < _minFrameInterval) {
-      _sleepUntilNextFrame(_minFrameInterval - delta);
       return;
     }
 
@@ -518,7 +496,6 @@ class GradientContainerState extends State<GradientContainer>
     // A tenth of a unit each second.
     _currentTime += delta.inMicroseconds / Duration.microsecondsPerSecond / 10;
     _time.value = _currentTime;
-    _sleepUntilNextFrame(_minFrameInterval);
   }
 
   void _updateMousePosition(PointerEvent event) {
@@ -532,7 +509,6 @@ class GradientContainerState extends State<GradientContainer>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _cancelSleep();
     _ticker.dispose();
     WidgetsBinding.instance.pointerRouter.removeGlobalRoute(
       _updateMousePosition,
