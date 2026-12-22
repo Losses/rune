@@ -398,6 +398,7 @@ async fn hosted_by(
             remote.cancellation.cancel();
             None
         }
+        Ok(Ok(Some(ServiceTarget::LocalFile(_)))) => None,
         Ok(Ok(_)) => None,
         Ok(Err(error)) => {
             debug!("Could not tell whether host {host} plays {item}: {error:?}");
@@ -2201,6 +2202,13 @@ impl PlayerInternal {
                                 },
                             };
                             match resolver.resolve_service(item).await? {
+                                ServiceTarget::LocalFile(path) => {
+                                    let source =
+                                        open_local_source(fsio, path.clone()).await.with_context(
+                                            || format!("Failed to open file: {path:?}"),
+                                        )?;
+                                    Ok((source.into(), path, resolved_item.clone()))
+                                }
                                 ServiceTarget::Stream(remote) => {
                                     let (source, path) = open_service_stream(remote).await?;
                                     Ok((source.into(), path, resolved_item.clone()))

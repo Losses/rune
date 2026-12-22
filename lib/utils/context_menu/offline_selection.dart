@@ -13,18 +13,20 @@ import '../api/request_failure.dart';
 import '../l10n.dart';
 import '../dialogs/information/error.dart';
 
-/// Offline selection applies only to replica libraries whose remote tracks can
-/// be kept locally via download rules, when the hub advertises support.
+/// Offline selection applies to replica and streaming service libraries whose
+/// remote tracks can be kept locally via download rules, when the hub
+/// advertises support.
 bool supportsOfflineSelection(BuildContext context) {
   final record = context.read<LibraryOpenStateProvider>().openRecord;
   return record != null &&
-      record.kind is LibraryRecordKindSummaryReplica &&
+      (record.kind is LibraryRecordKindSummaryReplica ||
+          record.kind is LibraryRecordKindSummarySubsonic ||
+          record.kind is LibraryRecordKindSummaryRunePeerService) &&
       capabilityForRequest(
-            context,
-            (capabilities) => capabilities.setDownloadRuleRequest,
-            listen: false,
-          )
-          is RequestCapabilityAvailable;
+        context,
+        (capabilities) => capabilities.setDownloadRuleRequest,
+        listen: false,
+      ) is RequestCapabilityAvailable;
 }
 
 MenuFlyoutSubItem offlineSelectionMenu(

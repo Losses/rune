@@ -16,8 +16,8 @@ use subsonic::{
 use crate::TypedRequest;
 use crate::macros::{RequestSlots, RequestTranslator};
 use crate::messages::{
-    AddItemToPlaylistRequest, AddItemToPlaylistResponse, Album, Artist, AudioAvailability,
-    AudioOrigin, CastPreflightRequest, Collection, CollectionGroup, CollectionGroupSummary,
+    AddItemToPlaylistRequest, AddItemToPlaylistResponse, Album, Artist, AudioOrigin,
+    CastPreflightRequest, Collection, CollectionGroup, CollectionGroupSummary,
     CollectionGroupSummaryResponse, CollectionType, ComplexQueryRequest, ComplexQueryResponse,
     CreatePlaylistRequest, CreatePlaylistResponse, FetchAllPlaylistsRequest,
     FetchAllPlaylistsResponse, FetchCollectionByIdsRequest, FetchCollectionByIdsResponse,
@@ -33,15 +33,16 @@ use crate::messages::{
     MediaFileSummary, MixQueryRequest, MixQueryResponse, MovePlaylistItemRequest, NextRequest,
     PauseRequest, PlayRequest, PlaybackMode, PlayingItemRef, Playlist, PlaylistOperateMode,
     PlaylistRevisionRequest, PlaylistRevisionResponse, PreviousRequest, RefreshSessionRequest,
-    RemoveItemFromPlaylistRequest, RemoveItemFromPlaylistResponse, RemovePlaylistRequest,
-    RemovePlaylistResponse, RemoveRequest, ReorderPlaylistItemPositionRequest,
-    ReorderPlaylistItemPositionResponse, ResolveMixQueryRequest, ResolveMixQueryResponse,
-    SearchCollectionSummaryRequest, SearchCollectionSummaryResponse, SearchForRequest,
-    SearchForResponse, SearchMediaFileSummaryRequest, SearchMediaFileSummaryResponse, SeekRequest,
+    RemoveDownloadRuleRequest, RemoveItemFromPlaylistRequest, RemoveItemFromPlaylistResponse,
+    RemovePlaylistRequest, RemovePlaylistResponse, RemoveRequest,
+    ReorderPlaylistItemPositionRequest, ReorderPlaylistItemPositionResponse,
+    ResolveMixQueryRequest, ResolveMixQueryResponse, SearchCollectionSummaryRequest,
+    SearchCollectionSummaryResponse, SearchForRequest, SearchForResponse,
+    SearchMediaFileSummaryRequest, SearchMediaFileSummaryResponse, SeekRequest,
     SessionSnapshotRequest, SessionSnapshotResponse, SetAdaptiveSwitchingEnabledRequest,
-    SetLikedRequest, SetLikedResponse, SetPlaybackModeRequest, SetRealtimeFFTEnabledRequest,
-    SwitchRequest, TakeBackHandoffBlockRequest, UpdatePlaylistRequest, UpdatePlaylistResponse,
-    VolumeRequest, VolumeResponse,
+    SetDownloadRuleRequest, SetLikedRequest, SetLikedResponse, SetPlaybackModeRequest,
+    SetRealtimeFFTEnabledRequest, SwitchRequest, TakeBackHandoffBlockRequest,
+    UpdatePlaylistRequest, UpdatePlaylistResponse, VolumeRequest, VolumeResponse,
 };
 use crate::request_error::ExpectedRequestError;
 use crate::rpc::{RequestTranslationFuture, Slot, UnsupportedReason};
@@ -116,35 +117,8 @@ pub(crate) async fn get_liked_request(
     }))
 }
 
-pub(crate) async fn get_lyric_request(
-    binding: &SubsonicBinding,
-    request: &GetLyricByTrackIdRequest,
-) -> Result<Option<GetLyricByTrackIdResponse>> {
-    let track = subsonic_track_id(binding, request.item.as_ref())?;
-    let song = binding
-        .client
-        .song(&track)
-        .await
-        .map_err(|error| subsonic_request_error(binding, error))?;
-    binding.remember_song(&track, song.clone());
-    let needs_extension = binding
-        .probe()
-        .extensions
-        .iter()
-        .any(|(name, _)| name == "songLyrics");
-    let lyrics = if needs_extension {
-        binding
-            .client
-            .lyrics_by_song_id(&track)
-            .await
-            .map_err(|error| subsonic_request_error(binding, error))?
-    } else {
-        binding
-            .client
-            .lyrics(song.artist.as_deref().unwrap_or_default(), &song.title)
-            .await
-            .map_err(|error| subsonic_request_error(binding, error))?
-    };
+/// Converts a Subsonic lyrics response into Rune's `LyricContentLine` list.
+pub(crate) fn subsonic_lyrics_to_lines(lyrics: subsonic::SubsonicLyrics) -> Vec<LyricContentLine> {
     let mut lines = Vec::new();
     if let Some(lyric) = lyrics
         .synced_lyrics
@@ -204,6 +178,76 @@ pub(crate) async fn get_lyric_request(
                 .collect();
         }
     }
+    lines
+}
+
+pub(crate) async fn get_lyric_request(
+    binding: &SubsonicBinding,
+    request: &GetLyricByTrackIdRequest,
+) -> Result<Option<GetLyricByTrackIdResponse>> {
+    let track = subsonic_track_id(binding, request.item.as_ref())?;
+    if !binding.reach.is_online()
+        && let Some(lines) = binding.offline.lyrics_for_track(&track)
+    {
+        return Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
+            item,
+            lines,
+            call_id: request.call_id,
+        }));
+    }
+    let song = match binding.client.song(&track).await {
+        Ok(song) => {
+            binding.reach.mark_online();
+            song
+        }
+        Err(error) => {
+            if matches!(error, SubsonicError::Transport(_))
+                && let Some(lines) = binding.offline.lyrics_for_track(&track)
+            {
+                binding.reach.mark_offline();
+                return Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
+                    item,
+                    lines,
+                    call_id: request.call_id,
+                }));
+            }
+            return Err(subsonic_request_error(binding, error));
+        }
+    };
+    binding.remember_song(&track, song.clone());
+    let needs_extension = binding
+        .probe()
+        .extensions
+        .iter()
+        .any(|(name, _)| name == "songLyrics");
+    let lyrics_res = if needs_extension {
+        binding.client.lyrics_by_song_id(&track).await
+    } else {
+        binding
+            .client
+            .lyrics(song.artist.as_deref().unwrap_or_default(), &song.title)
+            .await
+    };
+    let lyrics = match lyrics_res {
+        Ok(lyrics) => {
+            binding.reach.mark_online();
+            lyrics
+        }
+        Err(error) => {
+            if matches!(error, SubsonicError::Transport(_))
+                && let Some(lines) = binding.offline.lyrics_for_track(&track)
+            {
+                binding.reach.mark_offline();
+                return Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
+                    item,
+                    lines,
+                    call_id: request.call_id,
+                }));
+            }
+            return Err(subsonic_request_error(binding, error));
+        }
+    };
+    let lines = subsonic_lyrics_to_lines(lyrics);
     Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
         item,
         lines,
@@ -753,9 +797,6 @@ fn media_file_from_song(
     Ok(subsonic_media_file(binding, id, cover_art_id, song))
 }
 
-/// Subsonic tracks stream from the server: playable here, not stored here.
-const SUBSONIC_AUDIO_AVAILABILITY: AudioAvailability = AudioAvailability::RemoteOnly;
-
 /// The `MediaFile` for a Subsonic song whose ids are already interned.
 fn subsonic_media_file(
     binding: &SubsonicBinding,
@@ -774,7 +815,7 @@ fn subsonic_media_file(
         duration: f64::from(song.duration.unwrap_or_default()),
         cover_art_id,
         track_number: song.track.and_then(|number| i32::try_from(number).ok()),
-        audio_availability: SUBSONIC_AUDIO_AVAILABILITY,
+        audio_availability: binding.availability_for_track(&song.id),
         audio_origin: AudioOrigin::Remote,
     }
 }
@@ -952,7 +993,7 @@ pub(crate) async fn search_media_file_summary_request(
                 id,
                 name: song.title,
                 cover_art_id,
-                audio_availability: SUBSONIC_AUDIO_AVAILABILITY,
+                audio_availability: binding.availability_for_track(&song.id),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2634,6 +2675,9 @@ fn sign_in_required(binding: &SubsonicBinding) -> anyhow::Error {
 fn subsonic_request_error(binding: &SubsonicBinding, error: SubsonicError) -> anyhow::Error {
     match error {
         SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => {
+            if matches!(error, SubsonicError::Transport(_)) {
+                binding.reach.mark_offline();
+            }
             ExpectedRequestError::Unavailable {
                 what: "Subsonic server",
             }
@@ -2650,7 +2694,10 @@ fn subsonic_request_error(binding: &SubsonicBinding, error: SubsonicError) -> an
                 | SubsonicServerError::NotAuthorized
                 | SubsonicServerError::InvalidApiKey,
             ..
-        } => sign_in_required(binding),
+        } => {
+            let _ = binding.offline.purge();
+            sign_in_required(binding)
+        }
         SubsonicError::Server {
             kind: SubsonicServerError::NotFound,
             ..
@@ -2723,7 +2770,10 @@ macro_rules! subsonic_requests {
         }
 
         impl RequestSlots {
-            pub(crate) fn subsonic(probe: &subsonic::SubsonicProbe) -> Self {
+            pub(crate) fn subsonic(
+                probe: &subsonic::SubsonicProbe,
+                play_on_this_device: bool,
+            ) -> Self {
                 let mut slots = Self::unimplemented();
                 let player_reason = if probe.roles_known && probe.roles.jukebox_role {
                     UnsupportedReason::NotImplemented
@@ -2733,6 +2783,10 @@ macro_rules! subsonic_requests {
                 $(slots.set::<$player_request>(Slot::Unsupported { reason: player_reason });)*
                 if probe.roles_known && probe.roles.jukebox_role {
                     $(slots.set::<$jukebox_request>(Slot::Translate);)*
+                }
+                if play_on_this_device {
+                    slots.set::<SetDownloadRuleRequest>(Slot::Native);
+                    slots.set::<RemoveDownloadRuleRequest>(Slot::Native);
                 }
                 $(slots.set::<$request>(Slot::Translate);)*
                 $(slots.set::<$native_request>(Slot::Native);)*
@@ -4149,15 +4203,18 @@ mod tests {
 
     #[test]
     fn subsonic_playlist_capabilities_support_only_expressible_playlist_requests() {
-        let slots = RequestSlots::subsonic(&SubsonicProbe {
-            api_version: "1.16.1".into(),
-            open_subsonic: false,
-            server_type: None,
-            server_version: None,
-            extensions: Vec::new(),
-            roles: SubsonicRoles::default(),
-            roles_known: true,
-        });
+        let slots = RequestSlots::subsonic(
+            &SubsonicProbe {
+                api_version: "1.16.1".into(),
+                open_subsonic: false,
+                server_type: None,
+                server_version: None,
+                extensions: Vec::new(),
+                roles: SubsonicRoles::default(),
+                roles_known: true,
+            },
+            true,
+        );
         for slot in [
             FetchAllPlaylistsRequest::slot(&slots),
             GetPlaylistByIdRequest::slot(&slots),
@@ -4365,7 +4422,7 @@ mod tests {
     #[tokio::test]
     async fn subsonic_likes_and_lyrics_translate_and_reject_cross_library_items() {
         let root = TempDir::new().unwrap();
-        let (mut binding, server) = mock_subsonic(&root, false).await;
+        let (binding, server) = mock_subsonic(&root, false).await;
         let item = PlayingItemRef::LibraryTrack {
             library_id: binding.library_id.to_string(),
             track: "song-1".into(),
@@ -4459,7 +4516,7 @@ mod tests {
 
         binding
             .probe
-            .get_mut()
+            .lock()
             .unwrap()
             .extensions
             .push(("songLyrics".into(), vec![1]));
@@ -4491,7 +4548,7 @@ mod tests {
         .unwrap();
         assert_eq!(lyrics.lines[0].start_time, 0);
         assert_eq!(lyrics.lines[0].sections[0].content, "extension plain text");
-        binding.probe.get_mut().unwrap().extensions.clear();
+        binding.probe.lock().unwrap().extensions.clear();
         let lyrics = get_lyric_request(
             &binding,
             &GetLyricByTrackIdRequest {
@@ -4522,15 +4579,18 @@ mod tests {
 
     #[test]
     fn subsonic_likes_and_lyrics_capabilities_are_supported_without_extensions() {
-        let slots = RequestSlots::subsonic(&SubsonicProbe {
-            api_version: "1.16.1".into(),
-            open_subsonic: false,
-            server_type: None,
-            server_version: None,
-            extensions: Vec::new(),
-            roles: SubsonicRoles::default(),
-            roles_known: true,
-        });
+        let slots = RequestSlots::subsonic(
+            &SubsonicProbe {
+                api_version: "1.16.1".into(),
+                open_subsonic: false,
+                server_type: None,
+                server_version: None,
+                extensions: Vec::new(),
+                roles: SubsonicRoles::default(),
+                roles_known: true,
+            },
+            true,
+        );
         assert_eq!(SetLikedRequest::slot(&slots), Slot::Native);
         assert_eq!(GetLikedRequest::slot(&slots), Slot::Native);
         // Lyrics are routed by item, as likes are: the open library leaves an item of another
@@ -4544,15 +4604,18 @@ mod tests {
 
     #[test]
     fn subsonic_track_and_summary_capabilities_exclude_directory_tree() {
-        let slots = RequestSlots::subsonic(&SubsonicProbe {
-            api_version: "1.16.1".into(),
-            open_subsonic: false,
-            server_type: None,
-            server_version: None,
-            extensions: Vec::new(),
-            roles: SubsonicRoles::default(),
-            roles_known: true,
-        });
+        let slots = RequestSlots::subsonic(
+            &SubsonicProbe {
+                api_version: "1.16.1".into(),
+                open_subsonic: false,
+                server_type: None,
+                server_version: None,
+                extensions: Vec::new(),
+                roles: SubsonicRoles::default(),
+                roles_known: true,
+            },
+            true,
+        );
         for slot in [
             FetchMediaFilesRequest::slot(&slots),
             GetMediaFilesCountRequest::slot(&slots),
@@ -4872,7 +4935,7 @@ mod tests {
             mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
         let library = binding.library_id;
         assert_eq!(
-            ResolveMixQueryRequest::slot(&RequestSlots::subsonic(&binding.probe())),
+            ResolveMixQueryRequest::slot(&RequestSlots::subsonic(&binding.probe(), true)),
             Slot::Translate
         );
 
@@ -5110,7 +5173,7 @@ mod tests {
             mock_subsonic_mode(&root, true, SubsonicOpenMode::RemoteControl).await;
         let library = binding.library_id;
         set_mock_jukebox(&server, &["track-a"], Some(0), false, 0);
-        let slots = RequestSlots::subsonic(&binding.probe());
+        let slots = RequestSlots::subsonic(&binding.probe(), false);
         assert_eq!(ResolveMixQueryRequest::slot(&slots), Slot::Translate);
         assert_eq!(PlaylistRevisionRequest::slot(&slots), Slot::Translate);
         assert_eq!(LoadResolvedItemsRequest::slot(&slots), Slot::Translate);
@@ -5496,7 +5559,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         let (binding, server) = mock_subsonic(&root, false).await;
         assert_eq!(
-            ComplexQueryRequest::slot(&RequestSlots::subsonic(&binding.probe())),
+            ComplexQueryRequest::slot(&RequestSlots::subsonic(&binding.probe(), true)),
             Slot::Translate
         );
         server
@@ -6146,7 +6209,7 @@ mod tests {
             },
             roles_known: true,
         };
-        let slots = RequestSlots::subsonic(&probe);
+        let slots = RequestSlots::subsonic(&probe, false);
         assert_eq!(PlayRequest::slot(&slots), Slot::Translate);
         assert_eq!(PauseRequest::slot(&slots), Slot::Translate);
         assert_eq!(NextRequest::slot(&slots), Slot::Translate);
@@ -6747,7 +6810,7 @@ mod tests {
     async fn no_role_keeps_player_calls_unsupported_and_makes_no_jukebox_request() {
         let root = TempDir::new().unwrap();
         let (binding, server) = mock_subsonic(&root, false).await;
-        let slots = RequestSlots::subsonic(&binding.probe());
+        let slots = RequestSlots::subsonic(&binding.probe(), true);
         for slot in [
             PlayRequest::slot(&slots),
             PauseRequest::slot(&slots),

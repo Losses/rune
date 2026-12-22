@@ -1,5 +1,6 @@
 use crate::node::NodeContext;
 use crate::request_error::ExpectedRequestError;
+use crate::rpc::UnsupportedReason;
 use crate::{
     Session, Signal,
     library_pool::LibraryHandle,
@@ -72,19 +73,41 @@ impl Signal for SetDownloadRuleRequest {
         _: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
+        let queries: Vec<(String, String)> = request
+            .queries
+            .iter()
+            .map(|q| (q.operator.clone(), q.parameter.clone()))
+            .collect();
+        if let Some(binding) = p.node.current_service_binding()? {
+            let protected = p
+                .node
+                .own_player_service_queue_for_library(binding.library_id())
+                .await
+                .unwrap_or_default();
+            let Some(future) = binding.set_download_rule(
+                queries,
+                request.mix_id,
+                request.enabled,
+                request.delete_unselected_files,
+                protected,
+            ) else {
+                return Err(ExpectedRequestError::Unsupported {
+                    request: "SetDownloadRuleRequest",
+                    reason: UnsupportedReason::NotImplemented,
+                }
+                .into());
+            };
+            let rule_id = future.await?;
+            return Ok(Some(Self::Response {
+                call_id: None,
+                request_id: request.request_id.clone(),
+                rule_id,
+            }));
+        }
         let library = require_library(p.library.clone())?;
         let mut rules = library.download_rules.lock().await;
-        let rule_id = set_download_rule(
-            &library.main_db,
-            request
-                .queries
-                .iter()
-                .map(|q| (q.operator.clone(), q.parameter.clone()))
-                .collect(),
-            request.mix_id,
-            request.enabled,
-        )
-        .await?;
+        let rule_id =
+            set_download_rule(&library.main_db, queries, request.mix_id, request.enabled).await?;
         rules.changed();
         if !request.enabled && request.delete_unselected_files {
             p.cleanup(&library).await?;
@@ -112,6 +135,29 @@ impl Signal for RemoveDownloadRuleRequest {
         _: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
+        if let Some(binding) = p.node.current_service_binding()? {
+            let protected = p
+                .node
+                .own_player_service_queue_for_library(binding.library_id())
+                .await
+                .unwrap_or_default();
+            let Some(future) = binding.remove_download_rule(
+                &request.rule_id,
+                request.delete_unselected_files,
+                protected,
+            ) else {
+                return Err(ExpectedRequestError::Unsupported {
+                    request: "RemoveDownloadRuleRequest",
+                    reason: UnsupportedReason::NotImplemented,
+                }
+                .into());
+            };
+            future.await?;
+            return Ok(Some(Self::Response {
+                call_id: None,
+                request_id: request.request_id.clone(),
+            }));
+        }
         let library = require_library(p.library.clone())?;
         let mut rules = library.download_rules.lock().await;
         remove_download_rule(&library.main_db, &request.rule_id).await?;

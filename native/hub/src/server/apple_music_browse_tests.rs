@@ -3440,15 +3440,18 @@ async fn lyrics_and_colors_go_to_the_library_each_item_belongs_to() -> Result<()
 
 /// A Subsonic library's slots, as a real binding gets them from a server that has no jukebox.
 fn subsonic_slots() -> RequestSlots {
-    RequestSlots::subsonic(&subsonic::SubsonicProbe {
-        api_version: "1.16.1".into(),
-        open_subsonic: false,
-        server_type: None,
-        server_version: None,
-        extensions: Vec::new(),
-        roles: subsonic::SubsonicRoles::default(),
-        roles_known: true,
-    })
+    RequestSlots::subsonic(
+        &subsonic::SubsonicProbe {
+            api_version: "1.16.1".into(),
+            open_subsonic: false,
+            server_type: None,
+            server_version: None,
+            extensions: Vec::new(),
+            roles: subsonic::SubsonicRoles::default(),
+            roles_known: true,
+        },
+        true,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

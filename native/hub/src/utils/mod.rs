@@ -2593,8 +2593,9 @@ async fn open_subsonic_record(
     if kept_probe.is_none() {
         binding.keep_probe();
     }
-    // Register the cover cache so it can be cancelled when the library is removed
+    // Register the cover cache and offline worker so both are cancelled when the library is removed.
     node.register_cover_cache(library_id, &binding.covers);
+    node.register_offline_worker(library_id, &binding.offline_worker);
     // Like the local and remote paths, the opened library gets its own UI and GUI
     // listeners; attaching it releases the previous library's.
     let mut params = node
@@ -2756,6 +2757,16 @@ async fn build_peer_service_binding(
     owner_fingerprint: &str,
     remote_library_id: Uuid,
 ) -> Result<Arc<crate::rune_peer_service_binding::RunePeerServiceBinding>> {
+    // Strictly fail closed if the peer fingerprint is no longer trusted.
+    let hosts = node
+        .cert_validator
+        .read()
+        .await
+        .get_hosts_for_fingerprint(owner_fingerprint)
+        .await;
+    if hosts.is_empty() {
+        return Err(Error::new(RemoteConnectError::UntrustedEndpoint));
+    }
     let config_dir = Path::new(&*node.config_path);
     let alias = crate::server::get_or_generate_alias(config_dir).await?;
     let (own_fingerprint, _, private_key) =
@@ -2769,17 +2780,47 @@ async fn build_peer_service_binding(
         Arc::clone(&node.cert_validator),
         node.sync_tokens.clone(),
     ));
-    let info = transport.service_info().await?;
-    let binding = crate::rune_peer_service_binding::RunePeerServiceBinding::new(
+    let (info, initial_online) = match transport.service_info().await {
+        Ok(info) => {
+            crate::rune_peer_service_binding::keep_peer_service_info(
+                config_dir,
+                library_id,
+                owner_fingerprint,
+                remote_library_id,
+                info.clone(),
+            );
+            (info, true)
+        }
+        Err(error)
+            if matches!(
+                error.downcast_ref::<RemoteConnectError>(),
+                Some(RemoteConnectError::Unreachable)
+            ) =>
+        {
+            match crate::rune_peer_service_binding::kept_peer_service_info(
+                config_dir,
+                library_id,
+                owner_fingerprint,
+                remote_library_id,
+            ) {
+                Some(kept) => (kept, false),
+                None => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    let binding = crate::rune_peer_service_binding::RunePeerServiceBinding::new_with_reach(
         library_id,
         remote_library_id,
         transport,
         &info,
         config_dir,
         Arc::clone(&node.gui_broadcaster),
+        initial_online,
     );
-    // Register the cover cache so it can be cancelled when the library is removed.
+    // Register cover cache and offline worker so removal cancels both before deleting files.
     node.register_cover_cache(library_id, &binding.covers);
+    node.register_offline_worker(library_id, &binding.offline_worker);
     Ok(binding)
 }
 
@@ -2897,6 +2938,7 @@ async fn subsonic_binding_from_record(
     let endpoint = Url::parse(endpoint).map_err(|error| {
         Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
     })?;
+    let username = credential.username.clone();
     let client = SubsonicClient::new(
         endpoint,
         SubsonicCredentials::Password {
@@ -2907,37 +2949,59 @@ async fn subsonic_binding_from_record(
             Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
         })?,
     );
-    let probe = tokio_time::timeout(Duration::from_secs(10), client.probe())
-        .await
-        .map_err(|error| {
-            Error::new(RemoteAudioError::unreachable(format!(
-                "Subsonic server timeout: {error:#}"
-            )))
-        })?
-        .map_err(|error| match error {
-            SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => Error::new(
-                RemoteAudioError::unreachable(format!("Subsonic server unreachable: {error:#}")),
-            ),
-            SubsonicError::Server {
-                kind:
-                    SubsonicServerError::WrongCredentials
-                    | SubsonicServerError::NotAuthorized
-                    | SubsonicServerError::InvalidApiKey,
-                ..
-            } => Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}")),
-            _ => Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}")),
-        })?;
-    let binding = Arc::new(SubsonicBinding::new(
+    let config_dir = Path::new(&*node.config_path);
+    let kept_probe = SubsonicBinding::kept_probe(config_dir, library_id, &username);
+    let (probe, initial_online) =
+        match tokio_time::timeout(Duration::from_secs(10), client.probe()).await {
+            Ok(Ok(probe)) => (probe, true),
+            Ok(Err(error)) if crate::subsonic_binding::is_subsonic_auth_rejection(&error) => {
+                return Err(
+                    Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
+                );
+            }
+            Ok(Err(error @ SubsonicError::Transport(_))) => match kept_probe {
+                Some(probe) => (probe, false),
+                None => {
+                    return Err(Error::new(RemoteAudioError::unreachable(format!(
+                        "Subsonic server unreachable: {error:#}"
+                    ))));
+                }
+            },
+            Err(error) => match kept_probe {
+                Some(probe) => (probe, false),
+                None => {
+                    return Err(Error::new(RemoteAudioError::unreachable(format!(
+                        "Subsonic server timeout: {error:#}"
+                    ))));
+                }
+            },
+            Ok(Err(error @ SubsonicError::HttpStatus(_))) => {
+                return Err(Error::new(RemoteAudioError::unreachable(format!(
+                    "Subsonic server unreachable: {error:#}"
+                ))));
+            }
+            Ok(Err(error)) => {
+                return Err(
+                    Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+                );
+            }
+        };
+    let binding = Arc::new(SubsonicBinding::new_with_reach(
         client,
         probe,
-        Path::new(&*node.config_path).to_path_buf(),
+        config_dir.to_path_buf(),
         library_id,
         mode == SubsonicOpenMode::PlayOnThisDevice,
         Arc::clone(&node.gui_broadcaster),
         Arc::clone(node.visualizer()),
+        initial_online,
     ));
-    // Register the cover cache so it can be cancelled when the library is removed
+    if initial_online {
+        binding.keep_probe();
+    }
+    // Register the cover cache and offline worker so both are cancelled when the library is removed.
     node.register_cover_cache(library_id, &binding.covers);
+    node.register_offline_worker(library_id, &binding.offline_worker);
     Ok(binding)
 }
 

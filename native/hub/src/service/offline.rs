@@ -1,0 +1,1674 @@
+//! Generic offline download cache, streaming download worker, and reachability tracking for
+//! streaming service libraries.
+//!
+//! Files live under `<config>/service-libraries/<library_id>/offline/` so removing the library
+//! cleans them up automatically. All directories and files are created private to the owner
+//! via [`crate::service::store::{create_private_dir, create_private_file}`].
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use database::playing_item::PlayingItemMetadataSummary;
+use futures::StreamExt;
+use futures::future::BoxFuture;
+use playback::player::PlayingItem;
+use reqwest::header;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::fs as tokio_fs;
+use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::task::JoinHandle;
+use tokio::time as tokio_time;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::messages::{LibraryContentChanged, LyricContentLine};
+use crate::service::covers::MAX_COVER_BYTES;
+use crate::service::folder::service_library_folder;
+use crate::service::store::{create_private_dir, create_private_file};
+use crate::utils::Broadcaster;
+
+/// On-disk state format version.
+pub(crate) const OFFLINE_STATE_FORMAT: u32 = 1;
+
+/// Maximum concurrent streaming audio downloads.
+const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+
+/// Streaming buffer size for writing audio chunks to disk.
+const STREAM_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Window used to coalesce `LibraryContentChanged` notifications.
+const CHANGE_COALESCE_WINDOW: Duration = Duration::from_millis(400);
+
+/// Default reconnect probe backoff schedule when a service is offline.
+const DEFAULT_PROBE_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Computes lowercase hex SHA-256 of `key` for safe, collision-free cache filenames.
+pub(crate) fn sha256_hex(key: &str) -> String {
+    let digest = Sha256::digest(key.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Folder holding the offline cache of `library_id`.
+pub(crate) fn offline_cache_root(config_dir: &Path, library_id: Uuid) -> PathBuf {
+    service_library_folder(config_dir, library_id).join("offline")
+}
+
+/// Sanitizes a preferred audio file extension to lowercase ASCII alphanumerics.
+pub(crate) fn sanitize_extension(raw: Option<&str>) -> Option<String> {
+    let ext = raw?.trim().trim_start_matches('.').to_ascii_lowercase();
+    if ext.is_empty() || ext.len() > 10 || ext == "audio" {
+        return None;
+    }
+    if ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(ext)
+    } else {
+        None
+    }
+}
+
+/// Infers an audio file extension from an HTTP `Content-Type` header value.
+pub(crate) fn extension_from_content_type(content_type: Option<&str>) -> Option<String> {
+    let mime = content_type?.split(';').next()?.trim().to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => "m4a",
+        "audio/aac" | "audio/aacp" => "aac",
+        "audio/ogg" | "application/ogg" => "ogg",
+        "audio/opus" => "opus",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/webm" => "webm",
+        "audio/ape" | "audio/x-ape" => "ape",
+        "audio/x-wavpack" => "wv",
+        _ => return None,
+    };
+    Some(ext.to_owned())
+}
+
+/// Picks the best audio extension from metadata or HTTP headers.
+pub(crate) fn choose_audio_extension(
+    preferred: Option<&str>,
+    content_type: Option<&str>,
+) -> String {
+    sanitize_extension(preferred)
+        .or_else(|| extension_from_content_type(content_type))
+        .unwrap_or_else(|| "audio".to_owned())
+}
+
+/// Persisted offline selection rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OfflineDownloadRule {
+    pub(crate) rule_id: String,
+    pub(crate) queries: Vec<(String, String)>,
+    pub(crate) mix_id: Option<i32>,
+    pub(crate) enabled: bool,
+    pub(crate) track_keys: Vec<String>,
+    pub(crate) resolved_at: i64,
+}
+
+/// Persisted track metadata summary independent of `PlayingItem` enum serialization.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OfflineTrackSummary {
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: String,
+    pub(crate) duration: f64,
+    pub(crate) track_number: i32,
+}
+
+impl OfflineTrackSummary {
+    pub(crate) fn to_playing_item_summary(
+        &self,
+        library_id: Uuid,
+        track_key: &str,
+    ) -> PlayingItemMetadataSummary {
+        PlayingItemMetadataSummary {
+            item: PlayingItem::LibraryTrack {
+                library_id,
+                track: track_key.to_owned(),
+            },
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            title: self.title.clone(),
+            duration: self.duration,
+            track_number: self.track_number,
+        }
+    }
+}
+
+/// Persisted entry for a single downloaded track.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OfflineTrackEntry {
+    pub(crate) track_key: String,
+    pub(crate) rel_audio_path: String,
+    pub(crate) ext: String,
+    pub(crate) size_bytes: u64,
+    pub(crate) summary: OfflineTrackSummary,
+    #[serde(default)]
+    pub(crate) cover_key: Option<String>,
+    #[serde(default)]
+    pub(crate) cover_rel_path: Option<String>,
+    #[serde(default)]
+    pub(crate) lyrics: Option<Vec<LyricContentLine>>,
+    pub(crate) cached_at: i64,
+}
+
+/// Lightweight track record kept in [`OfflineCatalogSnapshot`] for offline browsing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OfflineCatalogTrack {
+    pub(crate) track_key: String,
+    pub(crate) summary: OfflineTrackSummary,
+    #[serde(default)]
+    pub(crate) cover_key: Option<String>,
+}
+
+/// Lightweight collection (playlist / mix / album / artist) kept for offline browsing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OfflineCollectionRecord {
+    pub(crate) id: i32,
+    pub(crate) name: String,
+    pub(crate) track_keys: Vec<String>,
+}
+
+/// Offline-browsable catalogue snapshot associated with downloaded/selected rules.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OfflineCatalogSnapshot {
+    #[serde(default)]
+    pub(crate) tracks: BTreeMap<String, OfflineCatalogTrack>,
+    #[serde(default)]
+    pub(crate) playlists: Vec<OfflineCollectionRecord>,
+    #[serde(default)]
+    pub(crate) mixes: Vec<OfflineCollectionRecord>,
+    #[serde(default)]
+    pub(crate) albums: Vec<OfflineCollectionRecord>,
+    #[serde(default)]
+    pub(crate) artists: Vec<OfflineCollectionRecord>,
+    #[serde(default)]
+    pub(crate) mix_queries: BTreeMap<i32, Vec<(String, String)>>,
+}
+
+impl OfflineCatalogSnapshot {
+    /// Records or updates a track in the snapshot.
+    pub(crate) fn upsert_track(&mut self, track: OfflineCatalogTrack) {
+        self.tracks.insert(track.track_key.clone(), track);
+    }
+
+    /// Inserts or replaces a playlist record.
+    pub(crate) fn upsert_playlist(&mut self, record: OfflineCollectionRecord) {
+        upsert_collection(&mut self.playlists, record);
+    }
+
+    /// Inserts or replaces a mix record.
+    pub(crate) fn upsert_mix(&mut self, record: OfflineCollectionRecord) {
+        upsert_collection(&mut self.mixes, record);
+    }
+
+    /// Inserts or replaces an album record.
+    pub(crate) fn upsert_album(&mut self, record: OfflineCollectionRecord) {
+        upsert_collection(&mut self.albums, record);
+    }
+
+    /// Inserts or replaces an artist record.
+    pub(crate) fn upsert_artist(&mut self, record: OfflineCollectionRecord) {
+        upsert_collection(&mut self.artists, record);
+    }
+
+    /// Filters tracks matching Rune `MixQuery` `(operator, parameter)` pairs.
+    /// Returns all snapshot tracks when `queries` is empty.
+    pub(crate) fn matching_track_keys(&self, queries: &[(String, String)]) -> Vec<String> {
+        if queries.is_empty() {
+            return self.tracks.keys().cloned().collect();
+        }
+        let mut allowed: Option<BTreeSet<String>> = None;
+        for (op, param) in queries {
+            let trimmed = param.trim();
+            let mut matched = BTreeSet::new();
+            match op.as_str() {
+                "lib::playlist" => {
+                    if let Ok(id) = trimmed.parse::<i32>()
+                        && let Some(col) = self.playlists.iter().find(|c| c.id == id)
+                    {
+                        matched.extend(col.track_keys.iter().cloned());
+                    }
+                }
+                "lib::mix" => {
+                    if let Ok(id) = trimmed.parse::<i32>() {
+                        if let Some(col) = self.mixes.iter().find(|c| c.id == id) {
+                            matched.extend(col.track_keys.iter().cloned());
+                        } else if let Some(inner) = self.mix_queries.get(&id) {
+                            matched.extend(self.matching_track_keys(inner));
+                        }
+                    }
+                }
+                "lib::album" => {
+                    if let Ok(id) = trimmed.parse::<i32>() {
+                        if let Some(col) = self.albums.iter().find(|c| c.id == id) {
+                            matched.extend(col.track_keys.iter().cloned());
+                        }
+                    } else {
+                        for track in self.tracks.values() {
+                            if track.summary.album.eq_ignore_ascii_case(trimmed) {
+                                matched.insert(track.track_key.clone());
+                            }
+                        }
+                    }
+                }
+                "lib::artist" => {
+                    if let Ok(id) = trimmed.parse::<i32>() {
+                        if let Some(col) = self.artists.iter().find(|c| c.id == id) {
+                            matched.extend(col.track_keys.iter().cloned());
+                        }
+                    } else {
+                        for track in self.tracks.values() {
+                            if track.summary.artist.eq_ignore_ascii_case(trimmed) {
+                                matched.insert(track.track_key.clone());
+                            }
+                        }
+                    }
+                }
+                "lib::track" => {
+                    if self.tracks.contains_key(trimmed) {
+                        matched.insert(trimmed.to_owned());
+                    }
+                }
+                "lib::all" => {
+                    matched.extend(self.tracks.keys().cloned());
+                }
+                _ => {
+                    let needle = trimmed.to_ascii_lowercase();
+                    for track in self.tracks.values() {
+                        if needle.is_empty()
+                            || track.summary.title.to_ascii_lowercase().contains(&needle)
+                            || track.summary.artist.to_ascii_lowercase().contains(&needle)
+                            || track.summary.album.to_ascii_lowercase().contains(&needle)
+                            || track.track_key == trimmed
+                        {
+                            matched.insert(track.track_key.clone());
+                        }
+                    }
+                }
+            }
+            allowed = Some(match allowed {
+                None => matched,
+                Some(prev) => prev.intersection(&matched).cloned().collect(),
+            });
+        }
+        allowed.into_iter().flatten().collect()
+    }
+}
+
+fn upsert_collection(target: &mut Vec<OfflineCollectionRecord>, record: OfflineCollectionRecord) {
+    if let Some(existing) = target.iter_mut().find(|item| item.id == record.id) {
+        *existing = record;
+    } else {
+        target.push(record);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct OfflineStateFile {
+    format: u32,
+    #[serde(default)]
+    rules: Vec<OfflineDownloadRule>,
+    #[serde(default)]
+    tracks: BTreeMap<String, OfflineTrackEntry>,
+    #[serde(default)]
+    catalog: OfflineCatalogSnapshot,
+}
+
+impl Default for OfflineStateFile {
+    fn default() -> Self {
+        Self {
+            format: OFFLINE_STATE_FORMAT,
+            rules: Vec::new(),
+            tracks: BTreeMap::new(),
+            catalog: OfflineCatalogSnapshot::default(),
+        }
+    }
+}
+
+/// Persistent offline cache for a single streaming service library.
+pub(crate) struct ServiceOfflineCache {
+    root: PathBuf,
+    library_id: Uuid,
+    broadcaster: Arc<dyn Broadcaster>,
+    change_pending: Arc<AtomicBool>,
+    state: Mutex<OfflineStateFile>,
+    /// Protects disk writes, renames, cleanup, and purge so state and files stay consistent.
+    io_lock: Mutex<()>,
+    /// Bumped on every rule update or purge so in-flight workers can drop stale commits.
+    revision: AtomicU64,
+    /// Bumped on purge so tasks started before purge do not commit after purge.
+    generation: AtomicU64,
+    /// Cancelled permanently on close/drop.
+    closed: CancellationToken,
+    /// Active purge-scoped cancellation token; swapped on `purge()`.
+    epoch_cancel: Mutex<CancellationToken>,
+}
+
+impl ServiceOfflineCache {
+    /// Opens (or initializes) the offline cache in `root` and removes leftover `.part`/`.tmp`
+    /// files under `audio/` and `covers/`.
+    pub(crate) fn open(
+        root: PathBuf,
+        library_id: Uuid,
+        broadcaster: Arc<dyn Broadcaster>,
+    ) -> Arc<Self> {
+        let state = load_state(&root.join("state.json")).unwrap_or_default();
+        cleanup_orphan_temps(&root.join("audio"));
+        cleanup_orphan_temps(&root.join("covers"));
+        let closed = CancellationToken::new();
+        let epoch_cancel = closed.child_token();
+        Arc::new(Self {
+            root,
+            library_id,
+            broadcaster,
+            change_pending: Arc::new(AtomicBool::new(false)),
+            state: Mutex::new(state),
+            io_lock: Mutex::new(()),
+            revision: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            closed,
+            epoch_cancel: Mutex::new(epoch_cancel),
+        })
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn epoch_token(&self) -> CancellationToken {
+        lock(&self.epoch_cancel).clone()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+    }
+
+    /// Cancels all ongoing work for this cache permanently.
+    pub(crate) fn cancel(&self) {
+        self.closed.cancel();
+        lock(&self.epoch_cancel).cancel();
+    }
+
+    /// Returns the absolute audio path if `track_key` is cached and its file exists on disk.
+    pub(crate) fn audio_path(&self, track_key: &str) -> Option<PathBuf> {
+        let rel = lock(&self.state)
+            .tracks
+            .get(track_key)
+            .map(|entry| entry.rel_audio_path.clone())?;
+        let full = self.root.join(rel);
+        full.is_file().then_some(full)
+    }
+
+    /// Returns whether `track_key` currently has a cached audio file on disk.
+    pub(crate) fn is_cached(&self, track_key: &str) -> bool {
+        self.audio_path(track_key).is_some()
+    }
+
+    /// Returns the fixed offline cover path for `track_key`, if cached on disk.
+    pub(crate) fn cover_path_for_track(&self, track_key: &str) -> Option<String> {
+        let rel = lock(&self.state)
+            .tracks
+            .get(track_key)
+            .and_then(|entry| entry.cover_rel_path.clone())?;
+        let full = self.root.join(rel);
+        full.is_file().then(|| full.to_string_lossy().into_owned())
+    }
+
+    /// Returns the fixed offline cover path for `cover_key`, if cached on disk.
+    pub(crate) fn cover_path_for_key(&self, cover_key: &str) -> Option<String> {
+        let full = self
+            .root
+            .join("covers")
+            .join(format!("{}.img", sha256_hex(cover_key)));
+        full.is_file().then(|| full.to_string_lossy().into_owned())
+    }
+
+    /// Returns cached lyrics for `track_key`, if stored.
+    pub(crate) fn lyrics_for_track(&self, track_key: &str) -> Option<Vec<LyricContentLine>> {
+        lock(&self.state)
+            .tracks
+            .get(track_key)
+            .and_then(|entry| entry.lyrics.clone())
+    }
+
+    /// Returns cached track summary for `track_key` from either downloaded entries or the
+    /// catalogue snapshot.
+    pub(crate) fn summary_for_track(&self, track_key: &str) -> Option<PlayingItemMetadataSummary> {
+        let guard = lock(&self.state);
+        if let Some(entry) = guard.tracks.get(track_key) {
+            return Some(
+                entry
+                    .summary
+                    .to_playing_item_summary(self.library_id, track_key),
+            );
+        }
+        guard.catalog.tracks.get(track_key).map(|t| {
+            t.summary
+                .to_playing_item_summary(self.library_id, track_key)
+        })
+    }
+
+    /// Returns a clone of the current offline rules.
+    #[cfg(test)]
+    pub(crate) fn rules(&self) -> Vec<OfflineDownloadRule> {
+        lock(&self.state).rules.clone()
+    }
+
+    /// Returns a clone of the offline catalogue snapshot.
+    pub(crate) fn catalog_snapshot(&self) -> OfflineCatalogSnapshot {
+        lock(&self.state).catalog.clone()
+    }
+
+    /// Updates the offline catalogue snapshot via `f` and persists `state.json`.
+    pub(crate) fn update_catalog<F>(&self, f: F) -> Result<()>
+    where
+        F: FnOnce(&mut OfflineCatalogSnapshot),
+    {
+        let _io = lock(&self.io_lock);
+        if self.closed.is_cancelled() {
+            return Ok(());
+        }
+        let snapshot = {
+            let mut guard = lock(&self.state);
+            f(&mut guard.catalog);
+            guard.clone()
+        };
+        save_state_atomically(&self.root, &snapshot)
+    }
+
+    /// Returns whether `track_key` is selected by at least one enabled rule.
+    pub(crate) fn is_track_selected(&self, track_key: &str) -> bool {
+        lock(&self.state)
+            .rules
+            .iter()
+            .any(|rule| rule.enabled && rule.track_keys.iter().any(|k| k == track_key))
+    }
+
+    /// Returns deduplicated track keys selected by enabled rules that are not yet cached on disk.
+    pub(crate) fn pending_tracks(&self) -> Vec<String> {
+        let guard = lock(&self.state);
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        for rule in &guard.rules {
+            if !rule.enabled {
+                continue;
+            }
+            for key in &rule.track_keys {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let cached = guard
+                    .tracks
+                    .get(key)
+                    .is_some_and(|entry| self.root.join(&entry.rel_audio_path).is_file());
+                if !cached {
+                    pending.push(key.clone());
+                }
+            }
+        }
+        pending
+    }
+
+    /// Creates or updates a download rule matching `(queries, mix_id)`.
+    /// When `!enabled && delete_unselected_files`, removes audio and unreferenced covers not
+    /// selected by any remaining enabled rule and not present in `protected_tracks`.
+    pub(crate) fn set_rule(
+        &self,
+        queries: Vec<(String, String)>,
+        mix_id: Option<i32>,
+        enabled: bool,
+        track_keys: Vec<String>,
+        delete_unselected_files: bool,
+        protected_tracks: &HashSet<String>,
+    ) -> Result<String> {
+        let _io = lock(&self.io_lock);
+        if self.closed.is_cancelled() {
+            bail!("offline cache is closed");
+        }
+        let mut deduped = Vec::with_capacity(track_keys.len());
+        let mut seen = HashSet::with_capacity(track_keys.len());
+        for key in track_keys {
+            if !key.is_empty() && seen.insert(key.clone()) {
+                deduped.push(key);
+            }
+        }
+        let now = now_unix_secs();
+        let (rule_id, snapshot, removed_any) = {
+            let mut guard = lock(&self.state);
+            let rule_id = if let Some(existing) = guard
+                .rules
+                .iter_mut()
+                .find(|r| r.queries == queries && r.mix_id == mix_id)
+            {
+                existing.enabled = enabled;
+                if enabled || !deduped.is_empty() {
+                    existing.track_keys = deduped;
+                }
+                existing.resolved_at = now;
+                existing.rule_id.clone()
+            } else {
+                let rule_id = Uuid::new_v4().to_string();
+                guard.rules.push(OfflineDownloadRule {
+                    rule_id: rule_id.clone(),
+                    queries,
+                    mix_id,
+                    enabled,
+                    track_keys: deduped,
+                    resolved_at: now,
+                });
+                rule_id
+            };
+            let removed_any = if !enabled && delete_unselected_files {
+                self.cleanup_unselected_inner(&mut guard, protected_tracks)
+            } else {
+                false
+            };
+            (rule_id, guard.clone(), removed_any)
+        };
+        save_state_atomically(&self.root, &snapshot)?;
+        self.revision.fetch_add(1, Ordering::Release);
+        if removed_any {
+            self.notify_changed();
+        }
+        Ok(rule_id)
+    }
+
+    /// Removes the rule identified by `rule_id`.
+    /// When `delete_unselected_files`, removes audio and unreferenced covers not selected by any
+    /// remaining enabled rule and not present in `protected_tracks`.
+    pub(crate) fn remove_rule(
+        &self,
+        rule_id: &str,
+        delete_unselected_files: bool,
+        protected_tracks: &HashSet<String>,
+    ) -> Result<()> {
+        let _io = lock(&self.io_lock);
+        if self.closed.is_cancelled() {
+            bail!("offline cache is closed");
+        }
+        let (snapshot, removed_any) = {
+            let mut guard = lock(&self.state);
+            guard.rules.retain(|r| r.rule_id != rule_id);
+            let removed_any = if delete_unselected_files {
+                self.cleanup_unselected_inner(&mut guard, protected_tracks)
+            } else {
+                false
+            };
+            (guard.clone(), removed_any)
+        };
+        save_state_atomically(&self.root, &snapshot)?;
+        self.revision.fetch_add(1, Ordering::Release);
+        if removed_any {
+            self.notify_changed();
+        }
+        Ok(())
+    }
+
+    fn cleanup_unselected_inner(
+        &self,
+        state: &mut OfflineStateFile,
+        protected_tracks: &HashSet<String>,
+    ) -> bool {
+        let selected: HashSet<String> = state
+            .rules
+            .iter()
+            .filter(|rule| rule.enabled)
+            .flat_map(|rule| rule.track_keys.iter().cloned())
+            .collect();
+        let to_remove: Vec<String> = state
+            .tracks
+            .keys()
+            .filter(|key| !selected.contains(*key) && !protected_tracks.contains(*key))
+            .cloned()
+            .collect();
+        let mut removed_any = false;
+        for key in to_remove {
+            if let Some(entry) = state.tracks.remove(&key) {
+                let path = self.root.join(&entry.rel_audio_path);
+                if let Err(error) = fs::remove_file(&path)
+                    && error.kind() != ErrorKind::NotFound
+                {
+                    log::warn!(
+                        "Could not remove unselected offline audio {}: {error}",
+                        path.display()
+                    );
+                }
+                removed_any = true;
+            }
+        }
+        let referenced_covers: HashSet<String> = state
+            .tracks
+            .values()
+            .filter_map(|entry| entry.cover_rel_path.clone())
+            .collect();
+        let covers_dir = self.root.join("covers");
+        if let Ok(entries) = fs::read_dir(&covers_dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                if !file_name.ends_with(".img") {
+                    continue;
+                }
+                let rel = format!("covers/{file_name}");
+                if !referenced_covers.contains(&rel) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        removed_any
+    }
+
+    /// Cancels in-flight downloads for the current epoch, clears state, and deletes `offline/`.
+    pub(crate) fn purge(&self) -> Result<()> {
+        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut token = lock(&self.epoch_cancel);
+            token.cancel();
+            *token = self.closed.child_token();
+        }
+        let _io = lock(&self.io_lock);
+        let _ = next_gen;
+        *lock(&self.state) = OfflineStateFile::default();
+        self.revision.fetch_add(1, Ordering::Release);
+        match fs::remove_dir_all(&self.root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.notify_changed();
+        Ok(())
+    }
+
+    /// Streams `response` into `audio/<sha256(track_key)>.<ext>.part`, validates `Content-Length`
+    /// when present, and atomically commits the file and entry if not cancelled and still selected.
+    pub(crate) async fn commit_streamed_track(
+        self: &Arc<Self>,
+        track_key: &str,
+        response: reqwest::Response,
+        payload: StreamedTrackPayload,
+        generation: u64,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let StreamedTrackPayload {
+            summary,
+            preferred_ext,
+            cover_key,
+            cover_bytes,
+            lyrics,
+        } = payload;
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let expected_len = response.content_length();
+        let ext = choose_audio_extension(preferred_ext.as_deref(), content_type.as_deref());
+        let hash = sha256_hex(track_key);
+        let rel_audio_path = format!("audio/{hash}.{ext}");
+        let audio_dir = self.root.join("audio");
+        let part_path = audio_dir.join(format!("{hash}.{ext}.part"));
+        let final_path = audio_dir.join(format!("{hash}.{ext}"));
+
+        // Create private directories under the I/O lock after checking cancellation/generation.
+        {
+            let _io = lock(&self.io_lock);
+            if self.closed.is_cancelled()
+                || cancel.is_cancelled()
+                || self.generation.load(Ordering::Acquire) != generation
+                || !self.is_track_selected(track_key)
+            {
+                return Ok(false);
+            }
+            if let Some(parent) = self.root.parent()
+                && !parent.exists()
+            {
+                return Ok(false);
+            }
+            create_private_dir(&self.root)?;
+            create_private_dir(&audio_dir)?;
+        }
+
+        let part_file = create_private_file(&part_path)?;
+        let mut writer =
+            BufWriter::with_capacity(STREAM_BUF_CAPACITY, tokio_fs::File::from_std(part_file));
+        let mut stream = response.bytes_stream();
+        let mut written: u64 = 0;
+
+        let write_result: Result<()> = async {
+            while let Some(chunk) = stream.next().await {
+                if self.closed.is_cancelled()
+                    || cancel.is_cancelled()
+                    || self.generation.load(Ordering::Acquire) != generation
+                {
+                    bail!("offline download cancelled");
+                }
+                let chunk = chunk.context("failed reading audio stream chunk")?;
+                writer
+                    .write_all(&chunk)
+                    .await
+                    .context("failed writing audio chunk")?;
+                written = written.saturating_add(chunk.len() as u64);
+            }
+            writer.flush().await.context("failed flushing audio file")?;
+            let inner = writer.into_inner();
+            inner.sync_all().await.ok();
+            if written == 0 {
+                bail!("downloaded audio stream was empty");
+            }
+            if let Some(expected) = expected_len
+                && written != expected
+            {
+                bail!(
+                    "downloaded audio size mismatch: expected {expected} bytes, got {written} bytes"
+                );
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&part_path);
+            return Err(error);
+        }
+
+        // Best-effort fixed offline cover saved outside ServiceCoverCache's LRU eviction.
+        let cover_rel_path = match (&cover_key, cover_bytes) {
+            (Some(key), Some(bytes)) if !bytes.is_empty() && bytes.len() <= MAX_COVER_BYTES => self
+                .write_offline_cover(key, &bytes, generation, cancel)
+                .ok()
+                .flatten(),
+            (Some(key), _) => {
+                let rel = format!("covers/{}.img", sha256_hex(key));
+                self.root.join(&rel).is_file().then_some(rel)
+            }
+            (None, _) => None,
+        };
+
+        // Re-check cancellation, generation, and rule selection under the I/O lock right before
+        // committing the renamed audio file and state.json.
+        let committed = {
+            let _io = lock(&self.io_lock);
+            if self.closed.is_cancelled()
+                || cancel.is_cancelled()
+                || self.generation.load(Ordering::Acquire) != generation
+                || !self.is_track_selected(track_key)
+            {
+                let _ = fs::remove_file(&part_path);
+                return Ok(false);
+            }
+            fs::rename(&part_path, &final_path).context("failed committing offline audio file")?;
+            let snapshot = {
+                let mut guard = lock(&self.state);
+                guard.catalog.upsert_track(OfflineCatalogTrack {
+                    track_key: track_key.to_owned(),
+                    summary: summary.clone(),
+                    cover_key: cover_key.clone(),
+                });
+                guard.tracks.insert(
+                    track_key.to_owned(),
+                    OfflineTrackEntry {
+                        track_key: track_key.to_owned(),
+                        rel_audio_path,
+                        ext,
+                        size_bytes: written,
+                        summary,
+                        cover_key,
+                        cover_rel_path,
+                        lyrics,
+                        cached_at: now_unix_secs(),
+                    },
+                );
+                guard.clone()
+            };
+            save_state_atomically(&self.root, &snapshot)?;
+            true
+        };
+        if committed {
+            self.notify_changed();
+        }
+        Ok(committed)
+    }
+
+    fn write_offline_cover(
+        &self,
+        cover_key: &str,
+        bytes: &[u8],
+        generation: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>> {
+        if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+            return Ok(None);
+        }
+        let hash = sha256_hex(cover_key);
+        let covers_dir = self.root.join("covers");
+        let part_path = covers_dir.join(format!("{hash}.img.part"));
+        let final_path = covers_dir.join(format!("{hash}.img"));
+        let rel = format!("covers/{hash}.img");
+
+        let _io = lock(&self.io_lock);
+        if self.closed.is_cancelled()
+            || cancel.is_cancelled()
+            || self.generation.load(Ordering::Acquire) != generation
+        {
+            return Ok(None);
+        }
+        create_private_dir(&self.root)?;
+        create_private_dir(&covers_dir)?;
+        let written = (|| -> io::Result<()> {
+            let mut file = create_private_file(&part_path)?;
+            file.write_all(bytes)?;
+            file.sync_all().ok();
+            fs::rename(&part_path, &final_path)
+        })();
+        if let Err(error) = written {
+            let _ = fs::remove_file(&part_path);
+            return Err(error.into());
+        }
+        Ok(Some(rel))
+    }
+
+    /// Coalesced broadcast of `LibraryContentChanged`.
+    pub(crate) fn notify_changed(&self) {
+        if self
+            .change_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pending = Arc::clone(&self.change_pending);
+        let broadcaster = Arc::clone(&self.broadcaster);
+        if tokio::runtime::Handle::try_current().is_err() {
+            pending.store(false, Ordering::Release);
+            broadcaster.broadcast(&LibraryContentChanged {
+                path: String::new(),
+            });
+            return;
+        }
+        tokio::spawn(async move {
+            tokio_time::sleep(CHANGE_COALESCE_WINDOW).await;
+            pending.store(false, Ordering::Release);
+            broadcaster.broadcast(&LibraryContentChanged {
+                path: String::new(),
+            });
+        });
+    }
+}
+
+/// Metadata and optional sidecar payloads committed alongside a streamed audio file.
+pub(crate) struct StreamedTrackPayload {
+    pub(crate) summary: OfflineTrackSummary,
+    pub(crate) preferred_ext: Option<String>,
+    pub(crate) cover_key: Option<String>,
+    pub(crate) cover_bytes: Option<Vec<u8>>,
+    pub(crate) lyrics: Option<Vec<LyricContentLine>>,
+}
+
+/// Metadata supplied by a service binding before streaming a track to disk.
+pub(crate) struct OfflineDownloadItem {
+    pub(crate) summary: OfflineTrackSummary,
+    pub(crate) preferred_ext: Option<String>,
+    pub(crate) cover_key: Option<String>,
+    pub(crate) response: reqwest::Response,
+}
+
+/// Service-specific adapter invoked by [`ServiceOfflineWorker`].
+pub(crate) trait OfflineDownloadSource: Send + Sync + 'static {
+    fn open_track<'a>(&'a self, track_key: &'a str) -> BoxFuture<'a, Result<OfflineDownloadItem>>;
+
+    fn fetch_cover<'a>(&'a self, _cover_key: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch_lyrics<'a>(
+        &'a self,
+        _track_key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<LyricContentLine>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn is_unreachable_error(&self, _error: &anyhow::Error) -> bool {
+        false
+    }
+}
+
+/// Revision-driven background download worker capped at 2 concurrent streaming downloads.
+pub(crate) struct ServiceOfflineWorker {
+    cache: Arc<ServiceOfflineCache>,
+    wake: Arc<Notify>,
+    cancel: CancellationToken,
+    source: Mutex<Option<Arc<dyn OfflineDownloadSource>>>,
+    task: AsyncMutex<Option<JoinHandle<()>>>,
+    active_downloads: Arc<Semaphore>,
+}
+
+impl ServiceOfflineWorker {
+    pub(crate) fn new(cache: Arc<ServiceOfflineCache>) -> Arc<Self> {
+        Arc::new(Self {
+            cache,
+            wake: Arc::new(Notify::new()),
+            cancel: CancellationToken::new(),
+            source: Mutex::new(None),
+            task: AsyncMutex::new(None),
+            active_downloads: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
+        })
+    }
+
+    /// Attaches the download source and starts the background supervisor loop if not yet started.
+    pub(crate) fn start(self: &Arc<Self>, source: Arc<dyn OfflineDownloadSource>) {
+        *lock(&self.source) = Some(source);
+        if self.cancel.is_cancelled() || self.cache.is_closed() {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if let Ok(mut guard) = self.task.try_lock()
+            && guard.is_none()
+        {
+            let worker = Arc::clone(self);
+            *guard = Some(tokio::spawn(async move {
+                worker.run_loop().await;
+            }));
+        }
+    }
+
+    /// Ensures the worker wakes up and processes pending rule items.
+    pub(crate) fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Cancels ongoing downloads permanently without waiting.
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+        self.cache.cancel();
+        self.wake.notify_waiters();
+    }
+
+    /// Cancels ongoing downloads and awaits completion of the supervisor and active tasks.
+    pub(crate) async fn close_and_wait(&self) {
+        self.cancel();
+        let handle = self.task.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+
+    async fn run_loop(self: Arc<Self>) {
+        let mut last_seen_revision: Option<u64> = None;
+        let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let mut handles: HashMap<String, JoinHandle<()>> = HashMap::new();
+
+        loop {
+            if self.cancel.is_cancelled() || self.cache.is_closed() {
+                break;
+            }
+            // Reap finished per-track tasks.
+            handles.retain(|_, handle| !handle.is_finished());
+
+            let source = lock(&self.source).clone();
+            let current_rev = self.cache.revision();
+            let should_scan = last_seen_revision != Some(current_rev);
+
+            if let Some(source) = source {
+                let pending = self.cache.pending_tracks();
+                if should_scan {
+                    last_seen_revision = Some(current_rev);
+                }
+                for track_key in pending {
+                    if self.cancel.is_cancelled() || self.cache.is_closed() {
+                        break;
+                    }
+                    if handles.contains_key(&track_key) {
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&self.active_downloads).try_acquire_owned() else {
+                        break;
+                    };
+                    if !lock(&in_flight).insert(track_key.clone()) {
+                        continue;
+                    }
+                    let cache = Arc::clone(&self.cache);
+                    let source = Arc::clone(&source);
+                    let worker_cancel = self.cancel.clone();
+                    let epoch_cancel = cache.epoch_token();
+                    let generation = cache.generation();
+                    let wake = Arc::clone(&self.wake);
+                    let in_flight_clone = Arc::clone(&in_flight);
+                    let key_for_task = track_key.clone();
+                    let handle = tokio::spawn(async move {
+                        let _permit = permit;
+                        let cancelled = || {
+                            worker_cancel.is_cancelled()
+                                || epoch_cancel.is_cancelled()
+                                || cache.is_closed()
+                        };
+                        if !cancelled() && cache.is_track_selected(&key_for_task) {
+                            let task_cancel = epoch_cancel.child_token();
+                            let outcome = tokio::select! {
+                                _ = worker_cancel.cancelled() => {
+                                    task_cancel.cancel();
+                                    return;
+                                }
+                                _ = epoch_cancel.cancelled() => {
+                                    task_cancel.cancel();
+                                    return;
+                                }
+                                res = download_one(
+                                    &cache,
+                                    source.as_ref(),
+                                    &key_for_task,
+                                    generation,
+                                    &task_cancel,
+                                ) => res,
+                            };
+                            if let Err(error) = outcome
+                                && !source.is_unreachable_error(&error)
+                            {
+                                log::warn!(
+                                    "Offline download failed for track {key_for_task}: {error:#}"
+                                );
+                            }
+                        }
+                        lock(&in_flight_clone).remove(&key_for_task);
+                        wake.notify_one();
+                    });
+                    handles.insert(track_key, handle);
+                }
+            }
+
+            let wait_for_wake = self.wake.notified();
+            tokio::select! {
+                _ = self.cancel.cancelled() => break,
+                _ = wait_for_wake => {}
+                _ = tokio_time::sleep(Duration::from_secs(30)) => {}
+            }
+        }
+
+        for (_, handle) in handles {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for ServiceOfflineWorker {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+async fn download_one(
+    cache: &Arc<ServiceOfflineCache>,
+    source: &dyn OfflineDownloadSource,
+    track_key: &str,
+    generation: u64,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let item = source.open_track(track_key).await?;
+    let cover_bytes = match item.cover_key.as_deref() {
+        Some(cover_key) => {
+            if cache.cover_path_for_key(cover_key).is_some() {
+                None
+            } else {
+                source.fetch_cover(cover_key).await.ok()
+            }
+        }
+        None => None,
+    };
+    let lyrics = source.fetch_lyrics(track_key).await.ok().flatten();
+    cache
+        .commit_streamed_track(
+            track_key,
+            item.response,
+            StreamedTrackPayload {
+                summary: item.summary,
+                preferred_ext: item.preferred_ext,
+                cover_key: item.cover_key,
+                cover_bytes,
+                lyrics,
+            },
+            generation,
+            cancel,
+        )
+        .await?;
+    Ok(())
+}
+
+type ProbeFn = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
+
+/// Service-owned reachability tracker (`Online` / `Offline`) without forging a platform host.
+pub(crate) struct ServiceReach {
+    online: AtomicBool,
+    broadcaster: Arc<dyn Broadcaster>,
+    probe: Mutex<Option<ProbeFn>>,
+    probe_backoff: Vec<Duration>,
+    probe_cancel: Mutex<Option<CancellationToken>>,
+    closed: CancellationToken,
+}
+
+impl ServiceReach {
+    /// Creates a new reachability tracker starting in `initial_online`.
+    pub(crate) fn new(broadcaster: Arc<dyn Broadcaster>, initial_online: bool) -> Arc<Self> {
+        Arc::new(Self {
+            online: AtomicBool::new(initial_online),
+            broadcaster,
+            probe: Mutex::new(None),
+            probe_backoff: DEFAULT_PROBE_BACKOFF.to_vec(),
+            probe_cancel: Mutex::new(None),
+            closed: CancellationToken::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backoff(
+        broadcaster: Arc<dyn Broadcaster>,
+        initial_online: bool,
+        backoff: Vec<Duration>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            online: AtomicBool::new(initial_online),
+            broadcaster,
+            probe: Mutex::new(None),
+            probe_backoff: backoff,
+            probe_cancel: Mutex::new(None),
+            closed: CancellationToken::new(),
+        })
+    }
+
+    /// Sets the low-frequency probe invoked while offline to detect reconnection.
+    pub(crate) fn set_probe(&self, probe: ProbeFn) {
+        *lock(&self.probe) = Some(probe);
+    }
+
+    /// Whether the service is currently reachable.
+    pub(crate) fn is_online(&self) -> bool {
+        self.online.load(Ordering::Acquire)
+    }
+
+    /// Marks the service online. Broadcasts `LibraryContentChanged` and stops probing on
+    /// transition from offline to online.
+    pub(crate) fn mark_online(&self) -> bool {
+        let was_online = self.online.swap(true, Ordering::AcqRel);
+        if !was_online {
+            if let Some(cancel) = lock(&self.probe_cancel).take() {
+                cancel.cancel();
+            }
+            self.broadcaster.broadcast(&LibraryContentChanged {
+                path: String::new(),
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Marks the service offline and starts the cancellable reconnect probe loop if not running.
+    pub(crate) fn mark_offline(self: &Arc<Self>) -> bool {
+        let was_online = self.online.swap(false, Ordering::AcqRel);
+        self.ensure_probe_running();
+        if was_online {
+            self.broadcaster.broadcast(&LibraryContentChanged {
+                path: String::new(),
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Ensures the reconnect probe loop is running when initialized in offline state.
+    pub(crate) fn ensure_probe_running(self: &Arc<Self>) {
+        if self.closed.is_cancelled() || self.is_online() {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let probe = match lock(&self.probe).clone() {
+            Some(probe) => probe,
+            None => return,
+        };
+        let mut guard = lock(&self.probe_cancel);
+        if guard.as_ref().is_some_and(|t| !t.is_cancelled()) {
+            return;
+        }
+        let cancel = self.closed.child_token();
+        *guard = Some(cancel.clone());
+        let reach = Arc::clone(self);
+        let backoff = self.probe_backoff.clone();
+        tokio::spawn(async move {
+            let mut step = 0usize;
+            loop {
+                let delay = backoff
+                    .get(step.min(backoff.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(Duration::from_secs(60));
+                step = step.saturating_add(1);
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio_time::sleep(delay) => {}
+                }
+                if cancel.is_cancelled() || reach.is_online() {
+                    break;
+                }
+                if (probe)().await {
+                    reach.mark_online();
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Stops any active reconnect probe immediately.
+    pub(crate) fn close(&self) {
+        self.closed.cancel();
+        if let Some(cancel) = lock(&self.probe_cancel).take() {
+            cancel.cancel();
+        }
+    }
+}
+
+impl Drop for ServiceReach {
+    fn drop(&mut self) {
+        self.closed.cancel();
+    }
+}
+
+fn load_state(path: &Path) -> Option<OfflineStateFile> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return None,
+        Err(error) => {
+            log::warn!(
+                "Could not read offline cache state {}: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    match serde_json::from_slice::<OfflineStateFile>(&bytes) {
+        Ok(state) if state.format == OFFLINE_STATE_FORMAT => Some(state),
+        Ok(state) => {
+            log::info!(
+                "Ignoring offline cache state of unsupported format {}",
+                state.format
+            );
+            None
+        }
+        Err(error) => {
+            log::warn!("Ignoring unreadable offline cache state: {error}");
+            None
+        }
+    }
+}
+
+fn save_state_atomically(root: &Path, state: &OfflineStateFile) -> Result<()> {
+    create_private_dir(root)?;
+    let bytes = serde_json::to_vec(state).context("failed encoding offline cache state")?;
+    let path = root.join("state.json");
+    let temporary = root.join(format!(".state.json.{}.tmp", Uuid::new_v4().simple()));
+    let written = (|| -> io::Result<()> {
+        let mut file = create_private_file(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all().ok();
+        fs::rename(&temporary, &path)
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn cleanup_orphan_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".part") || name.ends_with(".tmp") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        body::Body,
+        http::{StatusCode, header as axum_header},
+        response::Response,
+        routing::get,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    #[derive(Default)]
+    struct CountingBroadcaster(AtomicUsize);
+
+    impl Broadcaster for CountingBroadcaster {
+        fn broadcast(&self, _message: &dyn crate::utils::RinfRustSignal) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn summary(title: &str) -> OfflineTrackSummary {
+        OfflineTrackSummary {
+            title: title.to_owned(),
+            artist: "Test Artist".to_owned(),
+            album: "Test Album".to_owned(),
+            duration: 180.0,
+            track_number: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_cleans_orphan_part_and_tmp_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        fs::create_dir_all(root.join("audio")).unwrap();
+        fs::create_dir_all(root.join("covers")).unwrap();
+        fs::write(root.join("audio/a.mp3.part"), b"partial").unwrap();
+        fs::write(root.join("audio/b.flac"), b"kept").unwrap();
+        fs::write(root.join("covers/c.img.part"), b"partial").unwrap();
+        fs::write(root.join("covers/d.img.tmp"), b"temp").unwrap();
+        fs::write(root.join("covers/e.img"), b"kept").unwrap();
+
+        let _cache = ServiceOfflineCache::open(
+            root.clone(),
+            Uuid::new_v4(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        assert!(!root.join("audio/a.mp3.part").exists());
+        assert!(root.join("audio/b.flac").exists());
+        assert!(!root.join("covers/c.img.part").exists());
+        assert!(!root.join("covers/d.img.tmp").exists());
+        assert!(root.join("covers/e.img").exists());
+    }
+
+    #[tokio::test]
+    async fn commit_streamed_track_rejects_content_length_mismatch_and_persists_valid_file() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // Serve a genuine truncated HTTP/1.1 response over TCP (40 of 100 advertised bytes).
+        let trunc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_addr = trunc_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let (mut sock, _) = trunc_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let mut req = Vec::new();
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let header = b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+            sock.write_all(header).await.unwrap();
+            sock.write_all(&vec![1u8; 40]).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/ok",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(axum_header::CONTENT_TYPE, "audio/mpeg")
+                    .header(axum_header::CONTENT_LENGTH, "64")
+                    .body(Body::from(vec![7u8; 64]))
+                    .unwrap()
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let library_id = Uuid::new_v4();
+        let cache = ServiceOfflineCache::open(
+            root.clone(),
+            library_id,
+            Arc::new(CountingBroadcaster::default()),
+        );
+        cache
+            .set_rule(
+                vec![("lib::playlist".into(), "1".into())],
+                None,
+                true,
+                vec!["svc:1".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let cancel = CancellationToken::new();
+        let resp_bad = client
+            .get(format!("http://{trunc_addr}/truncated"))
+            .send()
+            .await
+            .unwrap();
+        let err = cache
+            .commit_streamed_track(
+                "svc:1",
+                resp_bad,
+                StreamedTrackPayload {
+                    summary: summary("Track 1"),
+                    preferred_ext: None,
+                    cover_key: None,
+                    cover_bytes: None,
+                    lyrics: None,
+                },
+                cache.generation(),
+                &cancel,
+            )
+            .await;
+        assert!(err.is_err(), "truncated response must fail");
+        assert!(!cache.is_cached("svc:1"));
+        assert!(
+            fs::read_dir(root.join("audio")).unwrap().next().is_none(),
+            ".part file must be removed after truncation"
+        );
+
+        let resp_ok = client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .unwrap();
+        let committed = cache
+            .commit_streamed_track(
+                "svc:1",
+                resp_ok,
+                StreamedTrackPayload {
+                    summary: summary("Track 1"),
+                    preferred_ext: None,
+                    cover_key: Some("cover-1".into()),
+                    cover_bytes: Some(vec![9u8; 12]),
+                    lyrics: None,
+                },
+                cache.generation(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(committed);
+        assert!(cache.is_cached("svc:1"));
+        let audio = cache.audio_path("svc:1").unwrap();
+        assert_eq!(audio.extension().and_then(|e| e.to_str()), Some("mp3"));
+        assert_eq!(fs::read(&audio).unwrap(), vec![7u8; 64]);
+        assert!(cache.cover_path_for_track("svc:1").is_some());
+
+        // Re-opening from disk restores rules, tracks, and cover paths.
+        drop(cache);
+        let reopened =
+            ServiceOfflineCache::open(root, library_id, Arc::new(CountingBroadcaster::default()));
+        assert!(reopened.is_cached("svc:1"));
+        assert_eq!(reopened.rules().len(), 1);
+        assert_eq!(
+            reopened.summary_for_track("svc:1").unwrap().title,
+            "Track 1"
+        );
+        assert!(reopened.cover_path_for_track("svc:1").is_some());
+    }
+
+    #[tokio::test]
+    async fn disabling_or_removing_rules_respects_overlap_and_protected_queue() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let library_id = Uuid::new_v4();
+        let cache = ServiceOfflineCache::open(
+            root.clone(),
+            library_id,
+            Arc::new(CountingBroadcaster::default()),
+        );
+        fs::create_dir_all(root.join("audio")).unwrap();
+        fs::create_dir_all(root.join("covers")).unwrap();
+
+        let seed = |key: &str, cover: &str| {
+            let hash = sha256_hex(key);
+            let audio_rel = format!("audio/{hash}.mp3");
+            let cover_rel = format!("covers/{}.img", sha256_hex(cover));
+            fs::write(root.join(&audio_rel), b"audio").unwrap();
+            fs::write(root.join(&cover_rel), b"cover").unwrap();
+            let mut state = lock(&cache.state);
+            state.tracks.insert(
+                key.to_owned(),
+                OfflineTrackEntry {
+                    track_key: key.to_owned(),
+                    rel_audio_path: audio_rel,
+                    ext: "mp3".into(),
+                    size_bytes: 5,
+                    summary: summary(key),
+                    cover_key: Some(cover.to_owned()),
+                    cover_rel_path: Some(cover_rel),
+                    lyrics: None,
+                    cached_at: 1,
+                },
+            );
+        };
+        seed("track-shared", "cov-shared");
+        seed("track-queued", "cov-queued");
+        seed("track-drop", "cov-drop");
+
+        let r1 = cache
+            .set_rule(
+                vec![("lib::playlist".into(), "1".into())],
+                None,
+                true,
+                vec![
+                    "track-shared".into(),
+                    "track-queued".into(),
+                    "track-drop".into(),
+                ],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let _r2 = cache
+            .set_rule(
+                vec![("lib::playlist".into(), "2".into())],
+                None,
+                true,
+                vec!["track-shared".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+
+        // Duplicate set_rule reuses rule id.
+        let r1_again = cache
+            .set_rule(
+                vec![("lib::playlist".into(), "1".into())],
+                None,
+                false,
+                vec![],
+                true,
+                &HashSet::from(["track-queued".to_owned()]),
+            )
+            .unwrap();
+        assert_eq!(r1, r1_again);
+        assert!(cache.is_cached("track-shared"));
+        assert!(cache.is_cached("track-queued"));
+        assert!(!cache.is_cached("track-drop"));
+        assert!(cache.cover_path_for_key("cov-shared").is_some());
+        assert!(cache.cover_path_for_key("cov-queued").is_some());
+        assert!(cache.cover_path_for_key("cov-drop").is_none());
+
+        // Removing r1 with empty protected tracks now cleans track-queued, still keeps shared.
+        cache.remove_rule(&r1, true, &HashSet::new()).unwrap();
+        assert!(cache.is_cached("track-shared"));
+        assert!(!cache.is_cached("track-queued"));
+    }
+
+    #[tokio::test]
+    async fn service_reach_transitions_and_recovers_via_probe() {
+        let broadcaster = Arc::new(CountingBroadcaster::default());
+        let reach = ServiceReach::with_backoff(
+            Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
+            true,
+            vec![Duration::from_millis(15), Duration::from_millis(30)],
+        );
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probes_clone = Arc::clone(&probes);
+        reach.set_probe(Arc::new(move || {
+            let n = probes_clone.fetch_add(1, Ordering::AcqRel) + 1;
+            Box::pin(async move { n >= 2 })
+        }));
+
+        assert!(reach.is_online());
+        assert!(reach.mark_offline());
+        assert!(!reach.is_online());
+        assert_eq!(broadcaster.0.load(Ordering::Acquire), 1);
+
+        tokio_time::timeout(Duration::from_secs(2), async {
+            while !reach.is_online() {
+                tokio_time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reach must recover to online");
+        assert!(probes.load(Ordering::Acquire) >= 2);
+        assert_eq!(broadcaster.0.load(Ordering::Acquire), 2);
+    }
+}

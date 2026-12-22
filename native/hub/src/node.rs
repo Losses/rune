@@ -61,6 +61,7 @@ use crate::service::{
     ServiceBinding,
     covers::ServiceCoverCache,
     lrclib::OnlineLyrics,
+    offline::ServiceOfflineWorker,
     registry::{ServiceRegistry, ServiceSetup, keep_service_records_on_this_device},
     station_covers::StationCoverCache,
 };
@@ -355,8 +356,10 @@ pub struct NodeContext {
     pending_handoff_rollbacks: Mutex<HashMap<String, Vec<PlayerHandoffBlockId>>>,
     /// Weak references to service cover caches for cleanup when removing libraries.
     cover_caches: Arc<StdMutex<HashMap<Uuid, Vec<Weak<ServiceCoverCache>>>>>,
+    /// Weak references to service offline download workers for cleanup when removing libraries.
+    offline_workers: Arc<StdMutex<HashMap<Uuid, Vec<Weak<ServiceOfflineWorker>>>>>,
     /// Libraries currently being removed. A binding created during removal must not
-    /// register a cover cache that can write after the library is deleted.
+    /// register a cover cache or offline worker that can write after the library is deleted.
     removing_libraries: Arc<StdMutex<HashSet<Uuid>>>,
 }
 
@@ -806,6 +809,7 @@ impl NodeContext {
             handoff_blocks: Mutex::new(HashMap::new()),
             pending_handoff_rollbacks: Mutex::new(HashMap::new()),
             cover_caches: Arc::new(StdMutex::new(HashMap::new())),
+            offline_workers: Arc::new(StdMutex::new(HashMap::new())),
             removing_libraries: Arc::new(StdMutex::new(HashSet::new())),
         });
         let policy = node.access_policy.clone();
@@ -1224,6 +1228,14 @@ impl NodeContext {
     /// player.
     pub async fn own_player_queue_for_library(&self, library_id: Uuid) -> Result<Vec<i32>> {
         self.session()?.queue_for_library(library_id).await
+    }
+
+    /// Track keys of streaming service library `library_id` in this device's own player queue.
+    pub async fn own_player_service_queue_for_library(
+        &self,
+        library_id: Uuid,
+    ) -> Result<HashSet<String>> {
+        self.session()?.service_queue_for_library(library_id).await
     }
 
     async fn require_attached_renderer(self: &Arc<Self>, id: Uuid) -> Result<Arc<RendererLink>> {
@@ -2051,6 +2063,21 @@ impl NodeContext {
         Ok((generation, Arc::clone(&params.main_token)))
     }
 
+    /// The binding of the service library currently open in the UI, if any.
+    pub(crate) fn current_service_binding(&self) -> Result<Option<Arc<dyn ServiceBinding>>> {
+        let ui = self
+            .ui_library
+            .lock()
+            .map_err(|_| anyhow::anyhow!("UI library lock poisoned"))?;
+        Ok(match &*ui {
+            UiLibrary::Open(OpenLibraryState {
+                catalog: LibraryBinding::Service(binding),
+                ..
+            }) => Some(Arc::clone(binding)),
+            _ => None,
+        })
+    }
+
     /// The binding of the service library `library_id` when it is the UI's open library.
     pub(crate) fn service_binding(
         &self,
@@ -2565,9 +2592,34 @@ impl NodeContext {
             .push(Arc::downgrade(cache));
     }
 
-    /// Cancel cover downloads for a library and wait for them to complete.
+    /// Register a service offline worker for tracking and cancellation on library removal.
+    pub(crate) fn register_offline_worker(
+        &self,
+        library_id: Uuid,
+        worker: &Arc<ServiceOfflineWorker>,
+    ) {
+        {
+            let removing = self
+                .removing_libraries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if removing.contains(&library_id) {
+                return;
+            }
+        }
+        let mut workers = self
+            .offline_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        workers
+            .entry(library_id)
+            .or_default()
+            .push(Arc::downgrade(worker));
+    }
+
+    /// Cancel cover and offline downloads for a library and wait for them to complete.
     pub(crate) async fn cancel_cover_downloads_for_library(&self, library_id: Uuid) {
-        // Mark library as being removed so new bindings don't register caches
+        // Mark library as being removed so new bindings don't register caches or workers.
         {
             let mut removing = self
                 .removing_libraries
@@ -2576,7 +2628,6 @@ impl NodeContext {
             removing.insert(library_id);
         }
 
-        // Get all caches for this library and filter out expired ones
         let caches_to_cancel = {
             let caches = self.cover_caches.lock().unwrap_or_else(|e| e.into_inner());
             caches
@@ -2588,13 +2639,28 @@ impl NodeContext {
                 })
                 .unwrap_or_default()
         };
+        let workers_to_cancel = {
+            let workers = self
+                .offline_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            workers
+                .get(&library_id)
+                .map(|vec| {
+                    vec.iter()
+                        .filter_map(|weak| weak.upgrade())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
 
-        // Cancel and wait for downloads for each live cache
+        for worker in workers_to_cancel {
+            worker.close_and_wait().await;
+        }
         for cache in caches_to_cancel {
             cache.close_and_wait_downloads().await;
         }
 
-        // Remove from tracking
         {
             let mut removing = self
                 .removing_libraries

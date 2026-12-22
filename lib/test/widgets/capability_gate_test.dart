@@ -748,7 +748,62 @@ void main() {
   });
 
   testWidgets(
-    'offline selection is hidden for local, opendal, and remote-control libraries',
+    'offline selection supports Subsonic and peer service libraries when capability is available',
+    (tester) async {
+      final changes = StreamController<RequestCapabilities>();
+      final provider = RequestCapabilitiesProvider(
+        changes: changes.stream,
+        initial: snapshot(setDownloadRule: const RequestCapabilityHidden()),
+      );
+      addTearDown(provider.dispose);
+      addTearDown(changes.close);
+
+      for (final kind in const [
+        LibraryRecordKindSummarySubsonic(
+          endpoint: 'https://music.example',
+          account: 'listener',
+        ),
+        LibraryRecordKindSummaryRunePeerService(
+          libraryId: 'remote-library-id',
+          ownerFingerprint: 'owner-fp',
+        ),
+      ]) {
+        changes.add(snapshot(setDownloadRule: const RequestCapabilityHidden()));
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<RequestCapabilitiesProvider>.value(
+                value: provider,
+              ),
+              ChangeNotifierProvider<LibraryOpenStateProvider>(
+                create: (_) => _LibraryOpenStateProvider(
+                  openRecord: LibraryRecordSummary(
+                    shareSync: false,
+                    recordId: 'service-record',
+                    alias: 'Service Music',
+                    kind: kind,
+                  ),
+                ),
+              ),
+            ],
+            child: const SizedBox(key: Key('menu-host')),
+          ),
+        );
+        await tester.pump();
+        bool offered() => supportsOfflineSelection(
+          tester.element(find.byKey(const Key('menu-host'))),
+        );
+        expect(offered(), isFalse);
+
+        changes.add(snapshot());
+        await tester.pump();
+        expect(offered(), isTrue);
+      }
+    },
+  );
+
+  testWidgets(
+    'offline selection is hidden for local, opendal, apple music, and remote-control libraries',
     (tester) async {
       final provider = RequestCapabilitiesProvider(
         changes: const Stream.empty(),
@@ -764,6 +819,7 @@ void main() {
           endpoint: 'https://dav.example.com',
           root: '/music',
         ),
+        LibraryRecordKindSummaryAppleMusic(),
         LibraryRecordKindSummaryRemoteControl(fingerprint: 'peer-fp'),
       ]) {
         await tester.pumpWidget(

@@ -498,6 +498,8 @@ pub struct LibraryPlaybackSource {
 
 /// How a track of a streaming service plays.
 pub enum ServiceTarget {
+    /// From a file already stored on this device.
+    LocalFile(PathBuf),
     /// From audio that this player decodes.
     Stream(RemoteAudioSource),
     /// By a platform host, which never hands over the audio.

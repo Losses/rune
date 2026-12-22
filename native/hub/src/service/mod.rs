@@ -8,6 +8,7 @@ pub(crate) mod ids;
 pub(crate) mod lists;
 pub(crate) mod lrclib;
 pub(crate) mod mixes;
+pub(crate) mod offline;
 pub(crate) mod online_lyrics;
 pub(crate) mod positional_occurrences;
 pub(crate) mod reach;
@@ -18,6 +19,7 @@ pub(crate) mod rune_playlists;
 pub(crate) mod station_covers;
 pub(crate) mod store;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -188,6 +190,30 @@ pub(crate) trait ServiceBinding: RequestTranslator + Send + Sync {
     /// lists the binding keeps, on disk too; one of the same account keeps them. A service that
     /// does not sign in with a kept credential has nothing to renew.
     fn renew_sign_in(&self, _credential: &Credential) {}
+
+    /// Adds or updates a device-local offline download rule for this service library.
+    /// Returns `None` when the service does not support offline download rules.
+    fn set_download_rule<'a>(
+        &'a self,
+        _queries: Vec<(String, String)>,
+        _mix_id: Option<i32>,
+        _enabled: bool,
+        _delete_unselected_files: bool,
+        _protected_tracks: HashSet<String>,
+    ) -> Option<ServiceFuture<'a, String>> {
+        None
+    }
+
+    /// Removes a device-local offline download rule for this service library.
+    /// Returns `None` when the service does not support offline download rules.
+    fn remove_download_rule<'a>(
+        &'a self,
+        _rule_id: &'a str,
+        _delete_unselected_files: bool,
+        _protected_tracks: HashSet<String>,
+    ) -> Option<ServiceFuture<'a, ()>> {
+        None
+    }
 
     /// Stops the background work done for this library while it was open in the UI. The hub
     /// calls it only when it closes the UI's library: the UI closes, another UI attaches, or
