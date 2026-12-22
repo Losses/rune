@@ -114,4 +114,29 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('the gradient advances time at 0.1/s and disposes cleanly', (
+    tester,
+  ) async {
+    await tester.pumpWidget(_page(shown: true));
+    await _loadShader(tester);
+    final state = tester.state<GradientContainerState>(
+      find.byType(GradientContainer),
+    );
+    await tester.pump(const Duration(milliseconds: 35));
+    final startTime = state.currentTime;
+
+    for (var i = 0; i < 5; i++) {
+      await tester.binding.delayed(const Duration(milliseconds: 40));
+      expect(tester.binding.hasScheduledFrame, isTrue);
+      await tester.pump();
+    }
+
+    // Five 40ms steps = 200ms => +0.020 time units.
+    expect(state.currentTime - startTime, closeTo(0.02, 0.002));
+
+    // Unmount while the sleep timer is active; no pending timers may remain.
+    await tester.pumpWidget(const SizedBox());
+    expect(tester.takeException(), isNull);
+  });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 import 'dart:ui' as ui;
 
@@ -190,6 +191,7 @@ class CoverWallGradient {
   bool? _lastIsDark;
   bool _hueTurnUploaded = false;
   int? _lastLatticeZCell;
+  ui.Image? _lastCovers;
 
   void _updateUniforms({
     required Size size,
@@ -326,11 +328,15 @@ class CoverWallGradient {
       lattice: lattice,
     );
 
-    _composite.setImageSampler(0, covers);
+    if (!identical(_lastCovers, covers)) {
+      _composite.setImageSampler(0, covers);
+      _lastCovers = covers;
+    }
     canvas.drawRect(Offset.zero & size, _compositePaint);
   }
 
   void dispose() {
+    _lastCovers = null;
     _composite.dispose();
   }
 }
@@ -403,12 +409,16 @@ class GradientContainerState extends State<GradientContainer>
   final GlobalKey _containerKey = GlobalKey();
 
   static const Duration _minFrameInterval = Duration(milliseconds: 33);
-  Duration? _lastElapsed;
-  Duration? _lastTickElapsed;
+  Duration? _lastFrameTimeStamp;
+  Timer? _sleepTimer;
   double _currentTime = 0.0;
   bool _appPaused = false;
   bool _tickerEnabled = true;
   bool _gradientLoaded = false;
+
+  /// Exposed for tests verifying that `_time` keeps advancing at the same rate.
+  @visibleForTesting
+  double get currentTime => _currentTime;
 
   static bool _isBackgroundState(AppLifecycleState? state) {
     return state == AppLifecycleState.paused ||
@@ -418,17 +428,34 @@ class GradientContainerState extends State<GradientContainer>
 
   bool get _shouldAnimate => _gradientLoaded && !_appPaused && _tickerEnabled;
 
-  void _syncTicker() {
-    if (_shouldAnimate) {
-      if (!_ticker.isActive) {
-        _lastElapsed = null;
-        _lastTickElapsed = null;
+  void _cancelSleep() {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+  }
+
+  void _sleepUntilNextFrame(Duration wait) {
+    _ticker.stop();
+    _cancelSleep();
+    _sleepTimer = Timer(wait, () {
+      _sleepTimer = null;
+      if (mounted && _shouldAnimate && !_ticker.isActive) {
         _ticker.start();
       }
-    } else if (_ticker.isActive) {
-      _ticker.stop();
-      _lastElapsed = null;
-      _lastTickElapsed = null;
+    });
+  }
+
+  void _syncTicker() {
+    if (_shouldAnimate) {
+      if (!_ticker.isActive && _sleepTimer == null) {
+        _lastFrameTimeStamp = null;
+        _ticker.start();
+      }
+    } else {
+      _cancelSleep();
+      if (_ticker.isActive) {
+        _ticker.stop();
+      }
+      _lastFrameTimeStamp = null;
     }
   }
 
@@ -467,22 +494,31 @@ class GradientContainerState extends State<GradientContainer>
   }
 
   void _onTick(Duration elapsed) {
-    if (_lastElapsed == null || _lastTickElapsed == null) {
-      _lastElapsed = elapsed;
-      _lastTickElapsed = elapsed;
+    final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
+    final lastFrameTime = _lastFrameTimeStamp;
+    if (lastFrameTime == null) {
+      _lastFrameTimeStamp = frameTime;
+      _sleepUntilNextFrame(_minFrameInterval);
       return;
     }
 
-    if (elapsed - _lastTickElapsed! < _minFrameInterval) {
+    final delta = frameTime - lastFrameTime;
+    if (delta < Duration.zero) {
+      _lastFrameTimeStamp = frameTime;
+      _sleepUntilNextFrame(_minFrameInterval);
       return;
     }
 
-    final delta = elapsed - _lastElapsed!;
-    _lastElapsed = elapsed;
-    _lastTickElapsed = elapsed;
+    if (delta < _minFrameInterval) {
+      _sleepUntilNextFrame(_minFrameInterval - delta);
+      return;
+    }
+
+    _lastFrameTimeStamp = frameTime;
     // A tenth of a unit each second.
     _currentTime += delta.inMicroseconds / Duration.microsecondsPerSecond / 10;
     _time.value = _currentTime;
+    _sleepUntilNextFrame(_minFrameInterval);
   }
 
   void _updateMousePosition(PointerEvent event) {
@@ -496,6 +532,7 @@ class GradientContainerState extends State<GradientContainer>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _cancelSleep();
     _ticker.dispose();
     WidgetsBinding.instance.pointerRouter.removeGlobalRoute(
       _updateMousePosition,
@@ -524,9 +561,10 @@ class GradientContainerState extends State<GradientContainer>
 
         return ShaderSampler(
           (ui.Image image, Size size, Canvas canvas) {
-            final renderBox =
-                _containerKey.currentContext?.findRenderObject() as RenderBox?;
             final globalMousePosition = _globalMousePosition.value;
+            final renderBox = globalMousePosition != null
+                ? _containerKey.currentContext?.findRenderObject() as RenderBox?
+                : null;
             final mousePosition =
                 globalMousePosition != null && renderBox != null
                 ? renderBox.globalToLocal(globalMousePosition)

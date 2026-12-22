@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
@@ -33,23 +34,23 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
       children: [
         Expanded(
           child: RepaintBoundary(
-            child: Selector<
-              PlaybackStatusProvider,
-              ({double duration, bool canSeek})
-            >(
-              selector: (_, p) {
-                final s = p.playbackStatus;
-                return (duration: s.duration, canSeek: s.canSeek);
-              },
-              builder: (selectorContext, meta, _) {
-                return ValueListenableBuilder<
-                  ({double progressSeconds, double progressPercentage})
-                >(
-                  valueListenable: provider.progressNotifier,
-                  builder: (valueContext, progress, _) {
-                    return CapabilityGate(
-                      capability: seekCapability,
-                      child: withLabMarkers(
+            child: CapabilityGate(
+              capability: seekCapability,
+              child: Selector<
+                PlaybackStatusProvider,
+                ({double duration, bool canSeek})
+              >(
+                selector: (_, p) {
+                  final s = p.playbackStatus;
+                  return (duration: s.duration, canSeek: s.canSeek);
+                },
+                builder: (selectorContext, meta, _) {
+                  return ValueListenableBuilder<
+                    ({double progressSeconds, double progressPercentage})
+                  >(
+                    valueListenable: provider.progressNotifier,
+                    builder: (valueContext, progress, _) {
+                      return withLabMarkers(
                         valueContext,
                         duration: meta.duration,
                         slider: Slider(
@@ -59,11 +60,11 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
                               : null,
                           style: const SliderThemeData(useThumbBall: false),
                         ),
-                      ),
-                    );
-                  },
-                );
-              },
+                      );
+                    },
+                  );
+                },
+              ),
             ),
           ),
         ),
@@ -71,38 +72,103 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
           offset: const Offset(0, -24),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: Selector<PlaybackStatusProvider, double>(
-              selector: (_, p) => p.playbackStatus.duration,
-              builder: (_, duration, _) {
-                return ValueListenableBuilder<
-                  ({double progressSeconds, double progressPercentage})
-                >(
-                  valueListenable: provider.progressNotifier,
-                  builder: (_, progress, _) {
-                    return Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          formatTime(progress.progressSeconds),
-                          style: typography.caption?.apply(
-                            shadows: widget.shadows,
-                            fontSizeFactor: 0.9,
-                          ),
-                        ),
-                        Text(
-                          '-${formatTime(duration - progress.progressSeconds)}',
-                          style: typography.caption?.apply(
-                            shadows: widget.shadows,
-                            fontSizeFactor: 0.9,
-                          ),
-                        ),
-                      ],
-                    );
-                  },
-                );
-              },
+            child: RepaintBoundary(
+              child: Selector<PlaybackStatusProvider, double>(
+                selector: (_, p) => p.playbackStatus.duration,
+                builder: (_, duration, _) {
+                  return _CoverArtPageTimeLabels(
+                    progressNotifier: provider.progressNotifier,
+                    duration: duration,
+                    style: typography.caption?.apply(
+                      shadows: widget.shadows,
+                      fontSizeFactor: 0.9,
+                    ),
+                  );
+                },
+              ),
             ),
           ),
+        ),
+      ],
+    );
+  }
+}
+
+class _CoverArtPageTimeLabels extends StatefulWidget {
+  final ValueListenable<({double progressSeconds, double progressPercentage})>
+  progressNotifier;
+  final double duration;
+  final TextStyle? style;
+
+  const _CoverArtPageTimeLabels({
+    required this.progressNotifier,
+    required this.duration,
+    required this.style,
+  });
+
+  @override
+  State<_CoverArtPageTimeLabels> createState() =>
+      _CoverArtPageTimeLabelsState();
+}
+
+class _CoverArtPageTimeLabelsState extends State<_CoverArtPageTimeLabels> {
+  late int _elapsedSeconds;
+  late int _remainingSeconds;
+
+  void _syncFromNotifier() {
+    final progressSeconds = widget.progressNotifier.value.progressSeconds;
+    _elapsedSeconds = progressSeconds.floor();
+    _remainingSeconds = (widget.duration - progressSeconds).floor();
+  }
+
+  void _onProgressChanged() {
+    final progressSeconds = widget.progressNotifier.value.progressSeconds;
+    final nextElapsed = progressSeconds.floor();
+    final nextRemaining = (widget.duration - progressSeconds).floor();
+    if (nextElapsed == _elapsedSeconds && nextRemaining == _remainingSeconds) {
+      return;
+    }
+    setState(() {
+      _elapsedSeconds = nextElapsed;
+      _remainingSeconds = nextRemaining;
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFromNotifier();
+    widget.progressNotifier.addListener(_onProgressChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _CoverArtPageTimeLabels oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.progressNotifier != widget.progressNotifier) {
+      oldWidget.progressNotifier.removeListener(_onProgressChanged);
+      widget.progressNotifier.addListener(_onProgressChanged);
+    }
+    _syncFromNotifier();
+  }
+
+  @override
+  void dispose() {
+    widget.progressNotifier.removeListener(_onProgressChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          formatTime(_elapsedSeconds.toDouble()),
+          style: widget.style,
+        ),
+        Text(
+          '-${formatTime(_remainingSeconds.toDouble())}',
+          style: widget.style,
         ),
       ],
     );
