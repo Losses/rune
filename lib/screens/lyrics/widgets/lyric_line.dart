@@ -27,6 +27,13 @@ class LyricLine extends StatefulWidget {
   final bool isPassed;
   final bool isStatic;
 
+  /// Optional seek capability hoisted from [LyricsDisplay] to avoid querying
+  /// providers on every line build.
+  final RequestCapability? seekCapability;
+
+  /// Optional precomputed section font size hoisted from [LyricsDisplay].
+  final double? sectionFontSize;
+
   const LyricLine({
     super.key,
     required this.sections,
@@ -35,16 +42,21 @@ class LyricLine extends StatefulWidget {
     required this.isActive,
     required this.isPassed,
     required this.isStatic,
+    this.seekCapability,
+    this.sectionFontSize,
   });
 
   @override
   State<LyricLine> createState() => _LyricLineState();
 }
 
-class _LyricLineState extends State<LyricLine>
-    with SingleTickerProviderStateMixin {
+class _LyricLineState extends State<LyricLine> with TickerProviderStateMixin {
   static final Map<double, ImageFilter> _blurFilterCache = {};
   static const int _maxBlurFilterCacheEntries = 32;
+  static const AlwaysStoppedAnimation<double> _zeroGlowAnimation =
+      AlwaysStoppedAnimation<double>(0.0);
+  static const AlwaysStoppedAnimation<double> _activeGlowAnimation =
+      AlwaysStoppedAnimation<double>(5.0);
 
   static ImageFilter _cachedBlurFilter(double blur) {
     final cached = _blurFilterCache.remove(blur);
@@ -66,11 +78,17 @@ class _LyricLineState extends State<LyricLine>
   Animation<double>? _opacityAnimation;
   double _targetBlur = 0.0;
   double _targetOpacity = 1.0;
+
+  AnimationController? _glowAnimationController;
+  Animation<double>? _glowAnimation;
+  double _targetGlow = 0.0;
+
   bool _isHovered = false;
   bool _contextMenuIsOpen = false;
 
   double get _currentBlur => _blurAnimation?.value ?? _targetBlur;
   double get _currentOpacity => _opacityAnimation?.value ?? _targetOpacity;
+  double get _currentGlow => _glowAnimation?.value ?? _targetGlow;
 
   final _contextController = RouterAwareFlyoutController();
   final _contextAttachKey = GlobalKey();
@@ -82,6 +100,9 @@ class _LyricLineState extends State<LyricLine>
     super.initState();
     _targetBlur = _currentTargetBlur();
     _targetOpacity = _currentTargetOpacity();
+    if (!widget.isStatic && widget.isActive) {
+      _updateGlowAnimation(5.0);
+    }
 
     _contextController.controller.addListener(_handleContextControllerUpdate);
   }
@@ -93,12 +114,66 @@ class _LyricLineState extends State<LyricLine>
       duration: const Duration(milliseconds: 500),
       vsync: this,
     );
+    controller.addStatusListener(_handleAnimationStatus);
     _animationController = controller;
     _curvedAnimation = CurvedAnimation(
       parent: controller,
       curve: Curves.easeInOut,
     );
     return controller;
+  }
+
+  void _handleAnimationStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed &&
+        (_blurAnimation != null ||
+            (_opacityAnimation != null && _targetOpacity == 1.0))) {
+      if (!mounted) return;
+      setState(() {
+        _blurAnimation = null;
+        if (_targetOpacity == 1.0) {
+          _opacityAnimation = null;
+        }
+      });
+    }
+  }
+
+  AnimationController _ensureGlowAnimationController() {
+    final existing = _glowAnimationController;
+    if (existing != null) return existing;
+    final controller = AnimationController(
+      duration: const Duration(milliseconds: 500),
+      vsync: this,
+    );
+    controller.addStatusListener(_handleGlowAnimationStatus);
+    _glowAnimationController = controller;
+    return controller;
+  }
+
+  void _handleGlowAnimationStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && _glowAnimation != null) {
+      if (!mounted) return;
+      setState(() {
+        _glowAnimation = null;
+      });
+    }
+  }
+
+  void _updateGlowAnimation(double targetGlow) {
+    if (targetGlow == _targetGlow) return;
+    final startGlow = _currentGlow;
+    if (targetGlow == startGlow) {
+      _targetGlow = targetGlow;
+      _glowAnimation = null;
+      return;
+    }
+
+    _targetGlow = targetGlow;
+    final controller = _ensureGlowAnimationController();
+    _glowAnimation = Tween<double>(
+      begin: startGlow,
+      end: _targetGlow,
+    ).animate(controller);
+    controller.forward(from: 0.0);
   }
 
   @override
@@ -108,6 +183,10 @@ class _LyricLineState extends State<LyricLine>
         oldWidget.isActive != widget.isActive ||
         oldWidget.isPassed != widget.isPassed) {
       _updateAnimations();
+    }
+    if (oldWidget.isActive != widget.isActive ||
+        (oldWidget.isStatic && !widget.isStatic && widget.isActive)) {
+      _updateGlowAnimation(widget.isActive ? 5.0 : 0.0);
     }
   }
 
@@ -217,6 +296,9 @@ class _LyricLineState extends State<LyricLine>
 
   @override
   void dispose() {
+    _glowAnimationController?.removeStatusListener(_handleGlowAnimationStatus);
+    _glowAnimationController?.dispose();
+    _animationController?.removeStatusListener(_handleAnimationStatus);
     _curvedAnimation?.dispose();
     _animationController?.dispose();
     _contextController.controller.removeListener(
@@ -228,16 +310,31 @@ class _LyricLineState extends State<LyricLine>
 
   @override
   Widget build(BuildContext context) {
-    final seekCapability = capabilityForRequest(
-      context,
-      (capabilities) => capabilities.seekRequest,
-    );
-    final responsive = widget.isStatic
-        ? null
-        : Provider.of<ResponsiveProvider?>(context);
-    final sectionFontSize = responsive == null
-        ? null
-        : (responsive.smallerOrEqualTo(DeviceType.zune, false) ? 24.0 : 32.0);
+    final seekCapability =
+        widget.seekCapability ??
+        capabilityForRequest(
+          context,
+          (capabilities) => capabilities.seekRequest,
+        );
+    final double? sectionFontSize;
+    if (widget.isStatic) {
+      sectionFontSize = null;
+    } else if (widget.sectionFontSize != null) {
+      sectionFontSize = widget.sectionFontSize;
+    } else {
+      final responsive = Provider.of<ResponsiveProvider?>(context);
+      sectionFontSize = responsive == null
+          ? null
+          : (responsive.smallerOrEqualTo(DeviceType.zune, false) ? 24.0 : 32.0);
+    }
+
+    final glowAnimation =
+        _glowAnimation ??
+        (_targetGlow == 5.0
+            ? _activeGlowAnimation
+            : (_targetGlow == 0.0
+                  ? _zeroGlowAnimation
+                  : AlwaysStoppedAnimation<double>(_targetGlow)));
 
     Widget content = Container(
       key: _contentKey,
@@ -261,6 +358,7 @@ class _LyricLineState extends State<LyricLine>
                   isActive: widget.isActive,
                   isPassed: widget.isPassed,
                   fontSize: sectionFontSize,
+                  glowAnimation: glowAnimation,
                   wholeLine: widget.sections.length == 1,
                 );
               }).toList(),

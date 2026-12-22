@@ -17,6 +17,10 @@ class LyricSection extends StatefulWidget {
   /// avoid querying [ResponsiveProvider] for every word/section.
   final double? fontSize;
 
+  /// Optional shared glow animation hoisted from the parent [LyricLine] to
+  /// avoid allocating one [AnimationController] per word/section.
+  final Animation<double>? glowAnimation;
+
   /// The section is the whole line: the lyrics are timed by line, not by word,
   /// so the line lights up at once instead of being swept, which would also
   /// sweep every wrapped row at the same time.
@@ -29,6 +33,7 @@ class LyricSection extends StatefulWidget {
     required this.isActive,
     required this.isPassed,
     this.fontSize,
+    this.glowAnimation,
     this.wholeLine = false,
   });
 
@@ -91,7 +96,7 @@ class _LyricSectionState extends State<LyricSection>
   @override
   didChangeDependencies() {
     super.didChangeDependencies();
-    if (widget.isActive) {
+    if (widget.glowAnimation == null && widget.isActive) {
       _updateActiveBlur(5.0);
     }
   }
@@ -165,7 +170,7 @@ class _LyricSectionState extends State<LyricSection>
   void didUpdateWidget(LyricSection oldWidget) {
     super.didUpdateWidget(oldWidget);
 
-    if (widget.isActive != oldWidget.isActive) {
+    if (widget.glowAnimation == null && widget.isActive != oldWidget.isActive) {
       if (!widget.isActive) {
         _updateActiveBlur(0.0);
       } else {
@@ -217,9 +222,10 @@ class _LyricSectionState extends State<LyricSection>
       alpha: widget.isPassed ? 255 : 160,
     );
 
-    final blurAnimation = _blurAnimation;
-    if (blurAnimation == null) {
-      final blur = _currentBlur;
+    final blurAnimation = widget.glowAnimation ?? _blurAnimation;
+    if (blurAnimation == null ||
+        blurAnimation is AlwaysStoppedAnimation<double>) {
+      final blur = blurAnimation?.value ?? _currentBlur;
       final showHighlight = widget.isActive || blur > 0.0;
       return Stack(
         children: [
@@ -242,7 +248,7 @@ class _LyricSectionState extends State<LyricSection>
       animation: blurAnimation,
       child: baseText,
       builder: (context, child) {
-        final blur = _currentBlur;
+        final blur = blurAnimation.value;
         final showHighlight = widget.isActive || blur > 0.0;
         return Stack(
           children: [

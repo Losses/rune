@@ -297,7 +297,13 @@ class _RenderViewportGradientMaskItem extends RenderProxyBox {
     );
   }
 
+  bool _isOutsideViewport(_ViewportGeometry geometry) {
+    return geometry.bottom + _bleed <= 0 ||
+        geometry.top - _bleed >= geometry.viewportHeight;
+  }
+
   bool _intersectsFadeBand(_ViewportGeometry geometry) {
+    if (_isOutsideViewport(geometry)) return false;
     final solidTop = geometry.viewportHeight * (_percentage / 100.0);
     final solidBottom =
         geometry.viewportHeight * ((100.0 - _percentage) / 100.0);
@@ -389,17 +395,50 @@ class _RenderViewportGradientMaskItem extends RenderProxyBox {
       return;
     }
 
+    // Clamp the inflated mask rect to the visible viewport bounds so offscreen
+    // ShaderMaskLayer surfaces are minimal while keeping shader coordinates
+    // aligned to the viewport origin.
+    final clampedLeft = (geometry.left - _bleed).clamp(
+      0.0,
+      geometry.viewportWidth,
+    );
+    final clampedTop = (geometry.top - _bleed).clamp(
+      0.0,
+      geometry.viewportHeight,
+    );
+    final clampedRight = (geometry.left + size.width + _bleed).clamp(
+      0.0,
+      geometry.viewportWidth,
+    );
+    final clampedBottom = (geometry.top + size.height + _bleed).clamp(
+      0.0,
+      geometry.viewportHeight,
+    );
+
+    if (clampedRight <= clampedLeft || clampedBottom <= clampedTop) {
+      _needsMask = false;
+      layer = null;
+      context.paintChild(child, offset);
+      return;
+    }
+
     _needsMask = true;
-    // ShaderMaskLayer evaluates its shader relative to maskRect.topLeft,
-    // which is inflated by _bleed above/left of the child's origin.
+    final dx = offset.dx - geometry.left;
+    final dy = offset.dy - geometry.top;
+    final maskRect = Rect.fromLTRB(
+      dx + clampedLeft,
+      dy + clampedTop,
+      dx + clampedRight,
+      dy + clampedBottom,
+    );
+    // ShaderMaskLayer evaluates its shader relative to maskRect.topLeft.
     final shaderBounds = Rect.fromLTWH(
-      _bleed - geometry.left,
-      _bleed - geometry.top,
+      -clampedLeft,
+      -clampedTop,
       geometry.viewportWidth,
       geometry.viewportHeight,
     );
     final shader = _getOrCreateShader(shaderBounds);
-    final maskRect = (offset & size).inflate(_bleed);
 
     final existingLayer = layer;
     final maskLayer = existingLayer is ShaderMaskLayer

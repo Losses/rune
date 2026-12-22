@@ -86,9 +86,16 @@ class _LyricsPageState extends State<LyricsPage>
   PlayingItem? _cachedDisplayItem;
   List<LyricContentLine>? _cachedDisplayLyrics;
   bool? _cachedDisplayIsBandOrDock;
+  bool? _cachedDisplayIsPlaying;
+  bool? _cachedDisplayHasWordTimed;
+  int _cachedDisplayValidFromMs = 0;
+  int _cachedDisplayValidUntilMs = 0;
   List<int> _cachedDisplayActiveLines = const [];
   int _cachedDisplayNextUpcoming = -1;
   List<int> _cachedDisplayLineStates = const [];
+
+  static const int _minValidTimeMs = -0x3fffffff;
+  static const int _maxValidTimeMs = 0x3fffffff;
 
   static bool _isBackgroundState(AppLifecycleState? state) {
     return state == AppLifecycleState.paused ||
@@ -392,11 +399,140 @@ class _LyricsPageState extends State<LyricsPage>
     return blurBucket | (isPassed ? 16 : 0) | (isStatic ? 32 : 0);
   }
 
+  static int _computeBlurBucket(int timeDiff) {
+    if (timeDiff >= 5000) return 12;
+    if (timeDiff <= 0) return 0;
+    return ((timeDiff / 5000.0) * 3.0 * 4).round();
+  }
+
+  /// Computes the maximal half-open interval `[validFromMs, validUntilMs)`
+  /// around [t] during which `activeLines`, `nextUpcoming`, `isPassed`,
+  /// `isStatic`, and every line's quantized blur bucket remain identical.
+  static ({int fromMs, int untilMs}) _computeValidInterval(
+    List<LyricContentLine> lyrics,
+    int t,
+  ) {
+    var fromMs = _minValidTimeMs;
+    var untilMs = _maxValidTimeMs;
+
+    void clampLower(int bound) {
+      if (bound > fromMs) fromMs = bound;
+    }
+
+    void clampUpper(int bound) {
+      if (bound < untilMs) untilMs = bound;
+    }
+
+    for (final line in lyrics) {
+      final lineStart = line.startTime;
+      final lineEnd = line.endTime;
+
+      // Active / passed transitions.
+      final bool isActive;
+      if (lineStart == lineEnd) {
+        if (t < lineStart) {
+          clampUpper(lineStart);
+          isActive = false;
+        } else if (t == lineStart) {
+          clampLower(lineStart);
+          clampUpper(lineStart + 1);
+          isActive = true;
+        } else {
+          clampLower(lineStart + 1);
+          isActive = false;
+        }
+      } else {
+        if (t < lineStart) {
+          clampUpper(lineStart);
+          isActive = false;
+        } else if (t < lineEnd) {
+          clampLower(lineStart);
+          clampUpper(lineEnd);
+          isActive = true;
+        } else {
+          clampLower(lineEnd);
+          isActive = false;
+        }
+      }
+
+      // isStatic = lineEnd + 500 < t || lineStart - 500 > t.
+      final staticBefore = lineStart - 500;
+      if (t < staticBefore) {
+        clampUpper(staticBefore);
+      } else {
+        clampLower(staticBefore);
+      }
+      final staticAfter = lineEnd + 501;
+      if (t < staticAfter) {
+        clampUpper(staticAfter);
+      } else {
+        clampLower(staticAfter);
+      }
+
+      if (!isActive) {
+        final secStart = line.sections.isEmpty
+            ? 0
+            : line.sections.first.startTime;
+        final secEnd = line.sections.isEmpty
+            ? secStart
+            : line.sections.last.endTime;
+        final isPassed = lineEnd <= t;
+        final timeDiff = isPassed ? t - secEnd : secStart - t;
+        final b = _computeBlurBucket(timeDiff);
+
+        var minDiff = b == 0
+            ? _minValidTimeMs
+            : ((b - 0.5) * (5000.0 / 12.0)).floor();
+        if (b > 0) {
+          while (minDiff < timeDiff && _computeBlurBucket(minDiff) < b) {
+            minDiff++;
+          }
+          while (minDiff > 0 && _computeBlurBucket(minDiff - 1) == b) {
+            minDiff--;
+          }
+        }
+        var maxDiff = b == 12
+            ? _maxValidTimeMs
+            : ((b + 0.5) * (5000.0 / 12.0)).ceil();
+        if (b < 12) {
+          while (maxDiff > timeDiff && _computeBlurBucket(maxDiff - 1) > b) {
+            maxDiff--;
+          }
+          while (maxDiff <= 5000 && _computeBlurBucket(maxDiff) == b) {
+            maxDiff++;
+          }
+        }
+
+        if (isPassed) {
+          if (b > 0) clampLower(secEnd + minDiff);
+          if (b < 12) clampUpper(secEnd + maxDiff);
+        } else {
+          if (b > 0) clampUpper(secStart - minDiff + 1);
+          if (b < 12) clampLower(secStart - maxDiff + 1);
+        }
+      }
+    }
+
+    return (fromMs: fromMs, untilMs: untilMs);
+  }
+
   Widget _buildCachedDisplay({
     required List<LyricContentLine> lyrics,
     required int currentTimeMilliseconds,
     required bool isBandOrDock,
   }) {
+    final cached = _cachedDisplay;
+    if (cached != null &&
+        _cachedDisplayItem == _cachedPlayingItem &&
+        identical(_cachedDisplayLyrics, lyrics) &&
+        _cachedDisplayIsBandOrDock == isBandOrDock &&
+        _cachedDisplayIsPlaying == _isPlaying &&
+        _cachedDisplayHasWordTimed == _hasWordTimedLyrics &&
+        currentTimeMilliseconds >= _cachedDisplayValidFromMs &&
+        currentTimeMilliseconds < _cachedDisplayValidUntilMs) {
+      return cached;
+    }
+
     final activeLines = _computeActiveLines(lyrics, currentTimeMilliseconds);
     final nextUpcoming = _computeNextUpcomingLine(
       lyrics,
@@ -404,12 +540,13 @@ class _LyricsPageState extends State<LyricsPage>
       currentTimeMilliseconds,
     );
 
-    final cached = _cachedDisplay;
     var canReuse =
         cached != null &&
         _cachedDisplayItem == _cachedPlayingItem &&
         identical(_cachedDisplayLyrics, lyrics) &&
         _cachedDisplayIsBandOrDock == isBandOrDock &&
+        _cachedDisplayIsPlaying == _isPlaying &&
+        _cachedDisplayHasWordTimed == _hasWordTimedLyrics &&
         _cachedDisplayNextUpcoming == nextUpcoming &&
         _cachedDisplayActiveLines.length == activeLines.length &&
         _cachedDisplayLineStates.length == lyrics.length;
@@ -441,6 +578,10 @@ class _LyricsPageState extends State<LyricsPage>
       }
     }
 
+    final interval = _computeValidInterval(lyrics, currentTimeMilliseconds);
+    _cachedDisplayValidFromMs = interval.fromMs;
+    _cachedDisplayValidUntilMs = interval.untilMs;
+
     if (canReuse) return cached!;
 
     final lineStates = List<int>.filled(lyrics.length, 0);
@@ -468,6 +609,8 @@ class _LyricsPageState extends State<LyricsPage>
     _cachedDisplayItem = _cachedPlayingItem;
     _cachedDisplayLyrics = lyrics;
     _cachedDisplayIsBandOrDock = isBandOrDock;
+    _cachedDisplayIsPlaying = _isPlaying;
+    _cachedDisplayHasWordTimed = _hasWordTimedLyrics;
     _cachedDisplayActiveLines = activeLines;
     _cachedDisplayNextUpcoming = nextUpcoming;
     _cachedDisplayLineStates = lineStates;

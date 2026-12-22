@@ -3,6 +3,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../bindings/bindings.dart';
+import '../../providers/request_capabilities.dart';
+import '../../screens/lyrics/widgets/lyric_line.dart';
 import '../../screens/lyrics/widgets/lyric_section.dart';
 
 Widget _wrap(Widget child) {
@@ -171,6 +173,121 @@ void main() {
       expect(
         (finishedClip.clipper as CustomClipper<Rect>).getClip(finishedClip.size),
         Rect.fromLTWH(0, 0, finishedClip.size.width, finishedClip.size.height),
+      );
+    },
+  );
+
+  testWidgets(
+    'LyricLine shares one glow animation, settles to AlwaysStoppedAnimation, clears blur animation, and keeps per-word RepaintBoundary',
+    (tester) async {
+      final time = ValueNotifier<double>(500.0);
+      addTearDown(time.dispose);
+
+      const sections = [
+        LyricContentLineSection(startTime: 0, endTime: 1000, content: 'One '),
+        LyricContentLineSection(startTime: 1000, endTime: 2000, content: 'Two'),
+      ];
+
+      await tester.pumpWidget(
+        _wrap(
+          LyricLine(
+            sections: sections,
+            currentTimeMilliseconds: 500,
+            interpolatedTime: time,
+            isActive: true,
+            isPassed: false,
+            isStatic: false,
+            seekCapability: const RequestCapabilityAvailable(),
+            sectionFontSize: 32.0,
+          ),
+        ),
+      );
+
+      // While animating in, both sections share the exact same glow Animation.
+      final activeSections = tester
+          .widgetList<LyricSection>(find.byType(LyricSection))
+          .toList();
+      expect(activeSections.length, 2);
+      expect(activeSections[0].glowAnimation, isNotNull);
+      expect(
+        identical(activeSections[0].glowAnimation, activeSections[1].glowAnimation),
+        isTrue,
+      );
+      expect(
+        activeSections[0].glowAnimation,
+        isNot(isA<AlwaysStoppedAnimation<double>>()),
+      );
+
+      // Per-word RepaintBoundary inside ClipRect (_ProgressHighlight) is intact.
+      expect(
+        find.descendant(
+          of: find.byType(ClipRect),
+          matching: find.byType(RepaintBoundary),
+        ),
+        findsNWidgets(2),
+      );
+
+      // After 600ms, the glow animation settles to AlwaysStoppedAnimation(5.0)
+      // and per-word AnimatedBuilder is skipped.
+      await tester.pump(const Duration(milliseconds: 600));
+      final settledSections = tester
+          .widgetList<LyricSection>(find.byType(LyricSection))
+          .toList();
+      expect(
+        settledSections[0].glowAnimation,
+        isA<AlwaysStoppedAnimation<double>>(),
+      );
+      expect(settledSections[0].glowAnimation!.value, 5.0);
+      expect(
+        find.descendant(
+          of: find.byType(LyricSection),
+          matching: find.byType(AnimatedBuilder),
+        ),
+        findsNothing,
+      );
+
+      // Transition to inactive far past end time so blur animates to 3.0 and then settles.
+      await tester.pumpWidget(
+        _wrap(
+          LyricLine(
+            sections: sections,
+            currentTimeMilliseconds: 10000,
+            interpolatedTime: time,
+            isActive: false,
+            isPassed: true,
+            isStatic: false,
+            seekCapability: const RequestCapabilityAvailable(),
+            sectionFontSize: 32.0,
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        find.descendant(
+          of: find.byType(LyricLine),
+          matching: find.byType(AnimatedBuilder),
+        ),
+        findsWidgets,
+      );
+
+      // After 600ms, both glow and blur animations settle cleanly.
+      await tester.pump(const Duration(milliseconds: 600));
+      final inactiveSections = tester
+          .widgetList<LyricSection>(find.byType(LyricSection))
+          .toList();
+      expect(
+        inactiveSections[0].glowAnimation,
+        isA<AlwaysStoppedAnimation<double>>(),
+      );
+      expect(inactiveSections[0].glowAnimation!.value, 0.0);
+      // Settled line keeps its ImageFiltered blur without an active AnimatedBuilder.
+      expect(find.byType(ImageFiltered), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(LyricLine),
+          matching: find.byType(AnimatedBuilder),
+        ),
+        findsNothing,
       );
     },
   );

@@ -361,4 +361,111 @@ void main() {
       expect(_countShaderMaskLayers(restoredLayer), 0);
     },
   );
+
+  testWidgets(
+    'off-viewport items release ShaderMaskLayer and partially visible items clamp maskRect to viewport',
+    (tester) async {
+      final viewportKey = GlobalKey();
+      final aboveKey = GlobalKey();
+      final partialTopKey = GlobalKey();
+      final belowKey = GlobalKey();
+
+      await tester.pumpWidget(
+        _wrap(
+          ViewportGradientMaskScope(
+            viewportKey: viewportKey,
+            percentage: 30,
+            bleed: 32,
+            child: SizedBox(
+              key: viewportKey,
+              width: 200,
+              height: 400,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  // Completely above viewport: bottom (-40) + bleed (32) = -8 <= 0.
+                  Positioned(
+                    top: -100,
+                    left: 0,
+                    child: RepaintBoundary(
+                      key: aboveKey,
+                      child: ViewportGradientMaskItem(
+                        child: _buildItem(
+                          color: const Color(0xFF42A5F5),
+                          height: 60,
+                        ),
+                      ),
+                    ),
+                  ),
+                  // Partially inside top fade band: y=-20..40 inside 200x400 viewport.
+                  Positioned(
+                    top: -20,
+                    left: 0,
+                    child: RepaintBoundary(
+                      key: partialTopKey,
+                      child: ViewportGradientMaskItem(
+                        child: _buildItem(
+                          color: const Color(0xFFEF5350),
+                          height: 60,
+                        ),
+                      ),
+                    ),
+                  ),
+                  // Completely below viewport: top (440) - bleed (32) = 408 >= 400.
+                  Positioned(
+                    top: 440,
+                    left: 0,
+                    child: RepaintBoundary(
+                      key: belowKey,
+                      child: ViewportGradientMaskItem(
+                        child: _buildItem(
+                          color: const Color(0xFF66BB6A),
+                          height: 60,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final aboveLayer =
+          (aboveKey.currentContext!.findRenderObject()! as RenderRepaintBoundary)
+              .debugLayer;
+      final partialTopLayer =
+          (partialTopKey.currentContext!.findRenderObject()!
+                  as RenderRepaintBoundary)
+              .debugLayer;
+      final belowLayer =
+          (belowKey.currentContext!.findRenderObject()! as RenderRepaintBoundary)
+              .debugLayer;
+
+      expect(_countShaderMaskLayers(aboveLayer), 0);
+      expect(_countShaderMaskLayers(belowLayer), 0);
+      expect(_countShaderMaskLayers(partialTopLayer), 1);
+
+      // Find the ShaderMaskLayer and verify its maskRect is clamped to the viewport
+      // horizontally (width == 200, not 264) and vertically (top == 20 in child coords
+      // corresponding to viewport y == 0, bottom == 92 corresponding to viewport y == 72).
+      ShaderMaskLayer? findMask(Layer? root) {
+        if (root is ShaderMaskLayer) return root;
+        if (root is ContainerLayer) {
+          var child = root.firstChild;
+          while (child != null) {
+            final found = findMask(child);
+            if (found != null) return found;
+            child = child.nextSibling;
+          }
+        }
+        return null;
+      }
+
+      final maskLayer = findMask(partialTopLayer)!;
+      expect(maskLayer.maskRect, const Rect.fromLTRB(0, 20, 200, 92));
+    },
+  );
 }

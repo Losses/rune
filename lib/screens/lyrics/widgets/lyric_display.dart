@@ -6,7 +6,9 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import '../../../bindings/bindings.dart';
+import '../../../providers/request_capabilities.dart';
 import '../../../providers/responsive_providers.dart';
+import '../../../widgets/capability_gate.dart';
 
 import 'lyric_line.dart';
 import 'gradient_mask.dart';
@@ -203,7 +205,12 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
     return average.round() + 1;
   }
 
-  Widget _buildLyricsList(BoxConstraints constraints, bool isMini) {
+  Widget _buildLyricsList(
+    BoxConstraints constraints,
+    bool isMini,
+    RequestCapability seekCapability,
+    double sectionFontSize,
+  ) {
     if (_lastConstraints != constraints) {
       _lastConstraints = constraints;
       _snapPending = true;
@@ -242,6 +249,8 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
               isActive: _activeLinesSet.contains(actualIndex),
               isPassed: eT <= cT,
               isStatic: eT + 500 < cT || sT - 500 > cT,
+              seekCapability: seekCapability,
+              sectionFontSize: sectionFontSize,
             ),
           );
         },
@@ -279,6 +288,12 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
   Widget build(BuildContext context) {
     final r = Provider.of<ResponsiveProvider>(context);
     final isMini = r.smallerOrEqualTo(DeviceType.dock, false);
+    final sectionFontSize =
+        r.smallerOrEqualTo(DeviceType.zune, false) ? 24.0 : 32.0;
+    final seekCapability = capabilityForRequest(
+      context,
+      (capabilities) => capabilities.seekRequest,
+    );
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -299,7 +314,12 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
             key: _viewportKey,
             width: constraints.maxWidth,
             height: constraints.maxHeight,
-            child: _buildLyricsList(constraints, isMini),
+            child: _buildLyricsList(
+              constraints,
+              isMini,
+              seekCapability,
+              sectionFontSize,
+            ),
           ),
         );
       },
