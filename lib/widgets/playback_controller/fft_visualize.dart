@@ -477,10 +477,16 @@ class SpectrumGlow {
     if (lastVisible > count - 1) lastVisible = count - 1;
     if (firstVisible > lastVisible) return;
 
+    // Scan the tallest visible bar and upload only changed half-heights in
+    // one pass over the visible window.
     var tallest = 0.0;
     for (int i = firstVisible; i <= lastVisible; i++) {
       final halfHeight = (values[i] * halfSizeHeight).abs();
       if (halfHeight > tallest) tallest = halfHeight;
+      if (halfHeight != _lastHalfHeights[i]) {
+        _lastHalfHeights[i] = halfHeight;
+        _glowShader.setFloat(i, halfHeight);
+      }
     }
     if (tallest == 0) return;
 
@@ -491,15 +497,6 @@ class SpectrumGlow {
       if (clip.bottom < bottom) bottom = clip.bottom;
     }
     if (top >= bottom) return;
-
-    // Upload only changed half-heights within the visible bar window.
-    for (int i = firstVisible; i <= lastVisible; i++) {
-      final halfHeight = (values[i] * halfSizeHeight).abs();
-      if (halfHeight != _lastHalfHeights[i]) {
-        _lastHalfHeights[i] = halfHeight;
-        _glowShader.setFloat(i, halfHeight);
-      }
-    }
 
     if (_lastColor != color) {
       _lastColor = color;

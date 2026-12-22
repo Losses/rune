@@ -79,19 +79,16 @@ class PlaybackControllerState extends State<PlaybackController> {
                         0.0,
                         1.0,
                       ),
-                    // The spectrum redraws every frame while music plays;
-                    // without a boundary of its own, each redraw repaints the
-                    // whole page behind it (the cover wall, its shader, the
-                    // scene).
+                    // FFTVisualize already wraps its CustomPaint in an inner
+                    // RepaintBoundary so each frame repaints only the spectrum
+                    // layer without repainting the page behind it.
                     child: IgnorePointer(
-                      child: RepaintBoundary(
-                        child: FFTVisualize(
-                          alignment: Alignment.lerp(
-                            Alignment.topCenter,
-                            Alignment.bottomCenter,
-                            lab,
-                          )!,
-                        ),
+                      child: FFTVisualize(
+                        alignment: Alignment.lerp(
+                          Alignment.topCenter,
+                          Alignment.bottomCenter,
+                          lab,
+                        )!,
                       ),
                     ),
                   ),
@@ -99,8 +96,8 @@ class PlaybackControllerState extends State<PlaybackController> {
               ),
             ),
           ),
-          if (!largeLayout) const NowPlaying(),
-          const ControllerButtons(),
+          if (!largeLayout) const RepaintBoundary(child: NowPlaying()),
+          const RepaintBoundary(child: ControllerButtons()),
         ],
       ),
     );

@@ -175,9 +175,11 @@ class _RuneRouterFrameImplementationState
 
     final mainContent = KeyedSubtree(
       key: _mainContentKey,
-      child: FocusTraversalOrder(
-        order: const NumericFocusOrder(2),
-        child: widget.child,
+      child: RepaintBoundary(
+        child: FocusTraversalOrder(
+          order: const NumericFocusOrder(2),
+          child: widget.child,
+        ),
       ),
     );
 
@@ -315,7 +317,9 @@ class _RuneRouterFrameImplementationState
                                   data: cosmosDarkChrome
                                       ? darkVariantOf(appTheme)
                                       : appTheme,
-                                  child: NavigationBar(path: path),
+                                  child: RepaintBoundary(
+                                    child: NavigationBar(path: path),
+                                  ),
                                 ),
                               );
                             }
