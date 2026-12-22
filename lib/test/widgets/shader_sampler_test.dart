@@ -50,8 +50,14 @@ class _Harness {
   final images = <ui.Image>[];
   final childKey = GlobalKey<_ChildState>();
 
-  Widget build({bool layeredChild = false}) {
-    final Widget child = _Child(key: childKey);
+  Widget build({bool layeredChild = false, bool clippedChild = false}) {
+    Widget child = _Child(key: childKey);
+    if (layeredChild) {
+      child = RepaintBoundary(child: child);
+    }
+    if (clippedChild) {
+      child = ClipRect(child: child);
+    }
     return Directionality(
       textDirection: TextDirection.ltr,
       child: Center(
@@ -66,7 +72,7 @@ class _Harness {
                   canvas.drawImage(image, Offset.zero, Paint());
                 },
                 repaint: repaint,
-                child: layeredChild ? RepaintBoundary(child: child) : child,
+                child: child,
               ),
             ),
           ),
@@ -122,6 +128,57 @@ void main() {
     final harness = _Harness();
     addTearDown(harness.repaint.dispose);
     await tester.pumpWidget(harness.build(layeredChild: true));
+
+    harness.repaint.fire();
+    await tester.pump();
+    harness.repaint.fire();
+    await tester.pump();
+    final last = harness.images.length - 1;
+    expect(identical(harness.images[last], harness.images[last - 1]), isFalse);
+  });
+
+  testWidgets('a clipped picture child reuses the snapshot until it paints again', (
+    tester,
+  ) async {
+    final harness = _Harness();
+    addTearDown(harness.repaint.dispose);
+    await tester.pumpWidget(harness.build(clippedChild: true));
+
+    final renderSampler = tester.renderObject<RenderShaderSampler>(
+      find.byType(ShaderSampler),
+    );
+    final samplerLayer = renderSampler.debugLayer! as ShaderSamplerLayer;
+    expect(samplerLayer.childrenArePictures, isTrue);
+    expect(samplerLayer.snapshotCount, 1);
+
+    for (var i = 0; i < 5; i++) {
+      harness.repaint.fire();
+      await tester.pump();
+    }
+    expect(samplerLayer.snapshotCount, 1);
+    final last = harness.images.length - 1;
+    expect(identical(harness.images[last], harness.images.first), isTrue);
+
+    harness.childKey.currentState!.change();
+    await tester.pump();
+    expect(samplerLayer.snapshotCount, 2);
+    expect(identical(harness.images.last, harness.images[last]), isFalse);
+  });
+
+  testWidgets('a repaint boundary inside a clip is taken for each drawing', (
+    tester,
+  ) async {
+    final harness = _Harness();
+    addTearDown(harness.repaint.dispose);
+    await tester.pumpWidget(
+      harness.build(layeredChild: true, clippedChild: true),
+    );
+
+    final renderSampler = tester.renderObject<RenderShaderSampler>(
+      find.byType(ShaderSampler),
+    );
+    final samplerLayer = renderSampler.debugLayer! as ShaderSamplerLayer;
+    expect(samplerLayer.childrenArePictures, isFalse);
 
     harness.repaint.fire();
     await tester.pump();

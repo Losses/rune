@@ -139,10 +139,15 @@ class ShaderSamplerLayer extends OffsetLayer {
   Size _snapshotSize = Size.zero;
   double _snapshotPixelRatio = 0;
   bool _childPainted = true;
+  int _snapshotCount = 0;
 
   ShaderSamplerBuilder? builder;
   Size size = Size.zero;
   double devicePixelRatio = 1.0;
+
+  /// Number of times the child scene has been rasterized into a snapshot.
+  @visibleForTesting
+  int get snapshotCount => _snapshotCount;
 
   /// Draws again at the next frame, even if nothing below changed.
   void redraw() => markNeedsAddToScene();
@@ -150,16 +155,29 @@ class ShaderSamplerLayer extends OffsetLayer {
   /// The children painted again, so the next drawing takes a new snapshot.
   void childPainted() => _childPainted = true;
 
-  /// Whether the children are pictures alone. Then they change only when the
-  /// sampler paints them again; a layer of their own can change by itself.
-  bool get _childrenArePictures {
-    for (Layer? child = firstChild; child != null; child = child.nextSibling) {
-      if (child is! PictureLayer) return false;
+  /// Whether the children are pictures (or non-offset container layers such as
+  /// clips/opacity/filters that contain only pictures). Then they change only
+  /// when the sampler paints them again; an [OffsetLayer] (e.g. a nested
+  /// [RepaintBoundary]) can repaint by itself without notifying here.
+  static bool _onlyPictures(Layer? first) {
+    for (Layer? child = first; child != null; child = child.nextSibling) {
+      if (child is PictureLayer) continue;
+      if (child is ContainerLayer && child is! OffsetLayer) {
+        if (!_onlyPictures(child.firstChild)) return false;
+        continue;
+      }
+      return false;
     }
     return true;
   }
 
+  bool get _childrenArePictures => _onlyPictures(firstChild);
+
+  @visibleForTesting
+  bool get childrenArePictures => _childrenArePictures;
+
   ui.Image _buildChildScene(Rect bounds, double pixelRatio) {
+    _snapshotCount++;
     final sceneBuilder = ui.SceneBuilder();
     final transform = Matrix4.diagonal3Values(pixelRatio, pixelRatio, 1);
     sceneBuilder.pushTransform(transform.storage);

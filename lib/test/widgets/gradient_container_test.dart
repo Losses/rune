@@ -139,4 +139,54 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('the gradient captures a clipped child snapshot once across ticks', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      FluentTheme(
+        data: FluentThemeData(brightness: Brightness.dark),
+        child: const Directionality(
+          textDirection: TextDirection.ltr,
+          child: TickerMode(
+            enabled: true,
+            child: Center(
+              child: SizedBox(
+                width: 64,
+                height: 48,
+                child: GradientContainer(
+                  gradientParams: GradientParams(),
+                  effectParams: EffectParams(),
+                  color: Colors.white,
+                  color2: Colors.black,
+                  child: ClipRect(child: ColoredBox(color: Colors.white)),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await _loadShader(tester);
+    await tester.pump(const Duration(milliseconds: 35));
+
+    final renderSampler = tester.renderObject<RenderShaderSampler>(
+      find.byType(ShaderSampler),
+    );
+    final samplerLayer = renderSampler.debugLayer! as ShaderSamplerLayer;
+    expect(samplerLayer.childrenArePictures, isTrue);
+    final initialSnapshots = samplerLayer.snapshotCount;
+    expect(initialSnapshots, 1);
+
+    for (var i = 0; i < 5; i++) {
+      await tester.binding.delayed(const Duration(milliseconds: 40));
+      expect(tester.binding.hasScheduledFrame, isTrue);
+      await tester.pump();
+    }
+
+    expect(samplerLayer.snapshotCount, initialSnapshots);
+
+    await tester.pumpWidget(const SizedBox());
+    expect(tester.takeException(), isNull);
+  });
 }
