@@ -35,6 +35,7 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
       ScrollOffsetController();
   final ItemPositionsListener _itemPositionsListener =
       ItemPositionsListener.create();
+  final GlobalKey _viewportKey = GlobalKey();
   BoxConstraints? _lastConstraints;
   late bool _plain = _hasOnlyUntimedLines();
 
@@ -233,13 +234,15 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
           final sT = line.startTime;
           final cT = widget.currentTimeMilliseconds;
 
-          return LyricLine(
-            sections: line.sections,
-            currentTimeMilliseconds: cT,
-            interpolatedTime: widget.interpolatedTime,
-            isActive: _activeLinesSet.contains(actualIndex),
-            isPassed: eT <= cT,
-            isStatic: eT + 500 < cT || sT - 500 > cT,
+          return ViewportGradientMaskItem(
+            child: LyricLine(
+              sections: line.sections,
+              currentTimeMilliseconds: cT,
+              interpolatedTime: widget.interpolatedTime,
+              isActive: _activeLinesSet.contains(actualIndex),
+              isPassed: eT <= cT,
+              isStatic: eT + 500 < cT || sT - 500 > cT,
+            ),
           );
         },
       ),
@@ -289,8 +292,15 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
           return const SizedBox.shrink();
         }
 
-        return GradientMask(
-          child: _buildLyricsList(constraints, isMini),
+        return ViewportGradientMaskScope(
+          viewportKey: _viewportKey,
+          scrollListenable: _itemPositionsListener.itemPositions,
+          child: SizedBox(
+            key: _viewportKey,
+            width: constraints.maxWidth,
+            height: constraints.maxHeight,
+            child: _buildLyricsList(constraints, isMini),
+          ),
         );
       },
     );
