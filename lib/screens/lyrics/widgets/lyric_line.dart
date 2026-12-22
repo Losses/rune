@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/api/seek_absolute.dart';
 import '../../../providers/request_capabilities.dart';
+import '../../../providers/responsive_providers.dart';
 import '../../../providers/status.dart';
 import '../../../utils/router/router_aware_flyout_controller.dart';
 import '../../../widgets/context_menu_wrapper.dart';
@@ -46,8 +47,11 @@ class _LyricLineState extends State<LyricLine>
   static const int _maxBlurFilterCacheEntries = 32;
 
   static ImageFilter _cachedBlurFilter(double blur) {
-    final cached = _blurFilterCache[blur];
-    if (cached != null) return cached;
+    final cached = _blurFilterCache.remove(blur);
+    if (cached != null) {
+      _blurFilterCache[blur] = cached;
+      return cached;
+    }
     if (_blurFilterCache.length >= _maxBlurFilterCacheEntries) {
       _blurFilterCache.remove(_blurFilterCache.keys.first);
     }
@@ -56,13 +60,17 @@ class _LyricLineState extends State<LyricLine>
     return filter;
   }
 
-  late AnimationController _animationController;
-  late Animation<double> _blurAnimation;
-  late Animation<double> _opacityAnimation;
+  AnimationController? _animationController;
+  CurvedAnimation? _curvedAnimation;
+  Animation<double>? _blurAnimation;
+  Animation<double>? _opacityAnimation;
   double _targetBlur = 0.0;
   double _targetOpacity = 1.0;
   bool _isHovered = false;
   bool _contextMenuIsOpen = false;
+
+  double get _currentBlur => _blurAnimation?.value ?? _targetBlur;
+  double get _currentOpacity => _opacityAnimation?.value ?? _targetOpacity;
 
   final _contextController = RouterAwareFlyoutController();
   final _contextAttachKey = GlobalKey();
@@ -72,28 +80,25 @@ class _LyricLineState extends State<LyricLine>
   @override
   void initState() {
     super.initState();
-    _animationController = AnimationController(
+    _targetBlur = _currentTargetBlur();
+    _targetOpacity = _currentTargetOpacity();
+
+    _contextController.controller.addListener(_handleContextControllerUpdate);
+  }
+
+  AnimationController _ensureAnimationController() {
+    final existing = _animationController;
+    if (existing != null) return existing;
+    final controller = AnimationController(
       duration: const Duration(milliseconds: 500),
       vsync: this,
     );
-    _targetBlur = _currentTargetBlur();
-    _targetOpacity = _currentTargetOpacity();
-    _blurAnimation = Tween<double>(begin: _targetBlur, end: _targetBlur)
-        .animate(
-          CurvedAnimation(
-            parent: _animationController,
-            curve: Curves.easeInOut,
-          ),
-        );
-    _opacityAnimation =
-        Tween<double>(begin: _targetOpacity, end: _targetOpacity).animate(
-          CurvedAnimation(
-            parent: _animationController,
-            curve: Curves.easeInOut,
-          ),
-        );
-
-    _contextController.controller.addListener(_handleContextControllerUpdate);
+    _animationController = controller;
+    _curvedAnimation = CurvedAnimation(
+      parent: controller,
+      curve: Curves.easeInOut,
+    );
+    return controller;
   }
 
   @override
@@ -108,7 +113,9 @@ class _LyricLineState extends State<LyricLine>
 
   void _handleContextControllerUpdate() {
     _contextMenuIsOpen = _contextController.isOpen;
-    _updateAnimations();
+    if (_updateAnimations() && mounted) {
+      setState(() {});
+    }
   }
 
   double _currentTargetBlur() =>
@@ -117,37 +124,36 @@ class _LyricLineState extends State<LyricLine>
   double _currentTargetOpacity() =>
       _isHovered || _contextMenuIsOpen ? 0.9 : 1.0;
 
-  void _updateAnimations() {
+  bool _updateAnimations() {
     final targetBlur = _currentTargetBlur();
     final targetOpacity = _currentTargetOpacity();
 
     // Restarting the animation on every position update would keep it stuck
     // at its eased start.
-    if (targetBlur == _targetBlur && targetOpacity == _targetOpacity) return;
+    if (targetBlur == _targetBlur && targetOpacity == _targetOpacity) {
+      return false;
+    }
 
+    final startBlur = _currentBlur;
+    final startOpacity = _currentOpacity;
     _targetBlur = targetBlur;
     _targetOpacity = targetOpacity;
 
-    _blurAnimation =
-        Tween<double>(begin: _blurAnimation.value, end: _targetBlur).animate(
-          CurvedAnimation(
-            parent: _animationController,
-            curve: Curves.easeInOut,
-          ),
-        );
+    final controller = _ensureAnimationController();
+    final curved = _curvedAnimation!;
 
-    _opacityAnimation =
-        Tween<double>(
-          begin: _opacityAnimation.value,
-          end: _targetOpacity,
-        ).animate(
-          CurvedAnimation(
-            parent: _animationController,
-            curve: Curves.easeInOut,
-          ),
-        );
+    _blurAnimation = Tween<double>(
+      begin: startBlur,
+      end: _targetBlur,
+    ).animate(curved);
 
-    _animationController.forward(from: 0.0);
+    _opacityAnimation = Tween<double>(
+      begin: startOpacity,
+      end: _targetOpacity,
+    ).animate(curved);
+
+    controller.forward(from: 0.0);
+    return true;
   }
 
   int get _startTime =>
@@ -166,8 +172,10 @@ class _LyricLineState extends State<LyricLine>
         ? widget.currentTimeMilliseconds - endTime
         : startTime - widget.currentTimeMilliseconds;
 
-    final maxTimeDiff = 5000.0;
-    final blur = (timeDiff.clamp(0, maxTimeDiff) / maxTimeDiff) * 3.0;
+    const maxTimeDiff = 5000.0;
+    if (timeDiff <= 0) return 0.0;
+    if (timeDiff >= maxTimeDiff) return 3.0;
+    final blur = (timeDiff / maxTimeDiff) * 3.0;
 
     // Quantized so a slowly growing blur does not restart the animation on
     // every position update.
@@ -209,7 +217,8 @@ class _LyricLineState extends State<LyricLine>
 
   @override
   void dispose() {
-    _animationController.dispose();
+    _curvedAnimation?.dispose();
+    _animationController?.dispose();
     _contextController.controller.removeListener(
       _handleContextControllerUpdate,
     );
@@ -223,6 +232,74 @@ class _LyricLineState extends State<LyricLine>
       context,
       (capabilities) => capabilities.seekRequest,
     );
+    final responsive = widget.isStatic
+        ? null
+        : Provider.of<ResponsiveProvider?>(context);
+    final sectionFontSize = responsive == null
+        ? null
+        : (responsive.smallerOrEqualTo(DeviceType.zune, false) ? 24.0 : 32.0);
+
+    Widget content = Container(
+      key: _contentKey,
+      padding: const EdgeInsets.symmetric(vertical: 10.0, horizontal: 16.0),
+      child: widget.isStatic
+          ? Wrap(
+              children: widget.sections.indexed.map((section) {
+                return SimpleLyricSection(
+                  key: ValueKey(section.$1),
+                  section: section.$2,
+                  isPassed: widget.isPassed,
+                );
+              }).toList(),
+            )
+          : Wrap(
+              children: widget.sections.indexed.map((section) {
+                return LyricSection(
+                  key: ValueKey(section.$1),
+                  section: section.$2,
+                  interpolatedTime: widget.interpolatedTime,
+                  isActive: widget.isActive,
+                  isPassed: widget.isPassed,
+                  fontSize: sectionFontSize,
+                  wholeLine: widget.sections.length == 1,
+                );
+              }).toList(),
+            ),
+    );
+
+    final opacityAnimation = _opacityAnimation;
+    final needsFade =
+        opacityAnimation != null &&
+        (_targetOpacity != 1.0 || opacityAnimation.value != 1.0);
+    if (needsFade) {
+      content = FadeTransition(opacity: opacityAnimation, child: content);
+    }
+
+    final blurAnimation = _blurAnimation;
+    if (blurAnimation == null) {
+      if (_targetBlur > 0.001) {
+        content = ImageFiltered(
+          imageFilter: _cachedBlurFilter(_targetBlur),
+          child: content,
+        );
+      }
+    } else {
+      content = AnimatedBuilder(
+        animation: blurAnimation,
+        builder: (context, child) {
+          final blur = blurAnimation.value;
+          if (blur > 0.001) {
+            return ImageFiltered(
+              imageFilter: _cachedBlurFilter(blur),
+              child: child,
+            );
+          }
+          return child!;
+        },
+        child: content,
+      );
+    }
+
     return Tooltip(
       message: seekCapability is RequestCapabilityDisabled
           ? capabilityReasonText(context, seekCapability.reason)
@@ -259,53 +336,7 @@ class _LyricLineState extends State<LyricLine>
             onMiddleClick: (_) => {},
             contextAttachKey: _contextAttachKey,
             contextController: _contextController,
-            child: RepaintBoundary(
-              child: AnimatedBuilder(
-                animation: _blurAnimation,
-                builder: (context, child) {
-                  final blur = _blurAnimation.value;
-                  if (blur > 0.001) {
-                    return ImageFiltered(
-                      imageFilter: _cachedBlurFilter(blur),
-                      child: child,
-                    );
-                  }
-                  return child!;
-                },
-                child: FadeTransition(
-                  opacity: _opacityAnimation,
-                  child: Container(
-                    key: _contentKey,
-                    padding: const EdgeInsets.symmetric(
-                      vertical: 10.0,
-                      horizontal: 16.0,
-                    ),
-                    child: widget.isStatic
-                        ? Wrap(
-                            children: widget.sections.indexed.map((section) {
-                              return SimpleLyricSection(
-                                key: ValueKey(section.$1),
-                                section: section.$2,
-                                isPassed: widget.isPassed,
-                              );
-                            }).toList(),
-                          )
-                        : Wrap(
-                            children: widget.sections.indexed.map((section) {
-                              return LyricSection(
-                                key: ValueKey(section.$1),
-                                section: section.$2,
-                                interpolatedTime: widget.interpolatedTime,
-                                isActive: widget.isActive,
-                                isPassed: widget.isPassed,
-                                wholeLine: widget.sections.length == 1,
-                              );
-                            }).toList(),
-                          ),
-                  ),
-                ),
-              ),
-            ),
+            child: RepaintBoundary(child: content),
           ),
         ),
       ),

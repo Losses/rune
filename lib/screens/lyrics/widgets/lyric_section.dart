@@ -1,4 +1,4 @@
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, visibleForTesting;
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -13,6 +13,10 @@ class LyricSection extends StatefulWidget {
   final bool isActive;
   final bool isPassed;
 
+  /// Optional precomputed font size hoisted from the parent [LyricLine] to
+  /// avoid querying [ResponsiveProvider] for every word/section.
+  final double? fontSize;
+
   /// The section is the whole line: the lyrics are timed by line, not by word,
   /// so the line lights up at once instead of being swept, which would also
   /// sweep every wrapped row at the same time.
@@ -24,8 +28,36 @@ class LyricSection extends StatefulWidget {
     required this.interpolatedTime,
     required this.isActive,
     required this.isPassed,
+    this.fontSize,
     this.wholeLine = false,
   });
+
+  /// Returns a cached unmodifiable glow shadow list for [blur], keeping the
+  /// full `blurRadius: blur * 2.0` (`maxBlurRadius = 10.0`).
+  @visibleForTesting
+  static List<Shadow>? cachedShadowsForBlur(double blur) {
+    final glowAlpha = (blur / 5.0).clamp(0.0, 1.0);
+    if (glowAlpha <= 0.0) return null;
+    final cached = _LyricSectionState._shadowCache.remove(blur);
+    if (cached != null) {
+      _LyricSectionState._shadowCache[blur] = cached;
+      return cached;
+    }
+    if (_LyricSectionState._shadowCache.length >=
+        _LyricSectionState._maxShadowCacheEntries) {
+      _LyricSectionState._shadowCache.remove(
+        _LyricSectionState._shadowCache.keys.first,
+      );
+    }
+    final shadows = List<Shadow>.unmodifiable([
+      Shadow(
+        color: Colors.white.withValues(alpha: glowAlpha * 0.65),
+        blurRadius: blur * 2.0,
+      ),
+    ]);
+    _LyricSectionState._shadowCache[blur] = shadows;
+    return shadows;
+  }
 
   @override
   State<LyricSection> createState() => _LyricSectionState();
@@ -33,6 +65,9 @@ class LyricSection extends StatefulWidget {
 
 class _LyricSectionState extends State<LyricSection>
     with TickerProviderStateMixin {
+  static final Map<double, List<Shadow>> _shadowCache = {};
+  static const int _maxShadowCacheEntries = 32;
+
   AnimationController? _blurAnimationController;
   Animation<double>? _blurAnimation;
   double _targetBlurValue = 0.0;
@@ -83,15 +118,21 @@ class _LyricSectionState extends State<LyricSection>
       duration: const Duration(milliseconds: 500),
       vsync: this,
     );
+    controller.addStatusListener(_handleBlurAnimationStatus);
     _blurAnimationController = controller;
-    _blurAnimation = Tween<double>(
-      begin: 0,
-      end: 0,
-    ).animate(CurvedAnimation(
-      parent: controller,
-      curve: Curves.linear,
-    ));
     return controller;
+  }
+
+  void _handleBlurAnimationStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed &&
+        !widget.isActive &&
+        _targetBlurValue == 0.0 &&
+        _blurAnimation != null) {
+      if (!mounted) return;
+      setState(() {
+        _blurAnimation = null;
+      });
+    }
   }
 
   void _updateActiveBlur(double targetBlur) {
@@ -110,10 +151,7 @@ class _LyricSectionState extends State<LyricSection>
     _blurAnimation = Tween<double>(
       begin: currentBlur,
       end: targetBlur,
-    ).animate(CurvedAnimation(
-      parent: controller,
-      curve: Curves.linear,
-    ));
+    ).animate(controller);
 
     // Reset the animation controller to its initial state
     controller.reset();
@@ -135,6 +173,7 @@ class _LyricSectionState extends State<LyricSection>
 
   @override
   void dispose() {
+    _blurAnimationController?.removeStatusListener(_handleBlurAnimationStatus);
     _blurAnimationController?.dispose();
     super.dispose();
   }
@@ -155,8 +194,14 @@ class _LyricSectionState extends State<LyricSection>
 
   @override
   Widget build(BuildContext context) {
-    final r = Provider.of<ResponsiveProvider>(context);
-    final fontSize = r.smallerOrEqualTo(DeviceType.zune, false) ? 24.0 : 32.0;
+    final fontSize =
+        widget.fontSize ??
+        (Provider.of<ResponsiveProvider>(context).smallerOrEqualTo(
+              DeviceType.zune,
+              false,
+            )
+            ? 24.0
+            : 32.0);
 
     // Only the active section follows the interpolated time; the others
     // never repaint with it.
@@ -207,14 +252,8 @@ class _LyricContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final glowAlpha = (blur / 5.0).clamp(0.0, 1.0);
-    final shadows = (isActive || blur > 0.0) && glowAlpha > 0.0
-        ? [
-            Shadow(
-              color: Colors.white.withValues(alpha: glowAlpha * 0.65),
-              blurRadius: blur * 2.0,
-            ),
-          ]
+    final shadows = (isActive || blur > 0.0)
+        ? LyricSection.cachedShadowsForBlur(blur)
         : null;
 
     return Stack(
@@ -282,11 +321,13 @@ class _ProgressHighlight extends StatelessWidget {
       child: Align(
         alignment: Alignment.centerLeft,
         widthFactor: progress,
-        child: _LyricText(
-          content: content,
-          fontSize: fontSize,
-          alpha: 255,
-          shadows: shadows,
+        child: RepaintBoundary(
+          child: _LyricText(
+            content: content,
+            fontSize: fontSize,
+            alpha: 255,
+            shadows: shadows,
+          ),
         ),
       ),
     );

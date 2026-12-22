@@ -77,6 +77,18 @@ class _LyricsPageState extends State<LyricsPage>
   double _durationMs = 0;
   bool _isPlaying = false;
   bool _appPaused = false;
+  bool _tickerEnabled = true;
+  bool _hasWordTimedLyrics = false;
+
+  // Cached display widget to skip rebuilding LyricsLayoutDisplay/LyricsDisplay
+  // on 100ms ticks when no visible line state or blur bucket changed.
+  Widget? _cachedDisplay;
+  PlayingItem? _cachedDisplayItem;
+  List<LyricContentLine>? _cachedDisplayLyrics;
+  bool? _cachedDisplayIsBandOrDock;
+  List<int> _cachedDisplayActiveLines = const [];
+  int _cachedDisplayNextUpcoming = -1;
+  List<int> _cachedDisplayLineStates = const [];
 
   static bool _isBackgroundState(AppLifecycleState? state) {
     return state == AppLifecycleState.paused ||
@@ -84,11 +96,14 @@ class _LyricsPageState extends State<LyricsPage>
         state == AppLifecycleState.detached;
   }
 
-  bool get _hasWordTimedLyrics =>
-      _rawLyrics.any((line) => line.sections.length > 1);
+  void _setRawLyrics(List<LyricContentLine> lyrics) {
+    _rawLyrics = lyrics;
+    _hasWordTimedLyrics = lyrics.any((line) => line.sections.length > 1);
+  }
 
   void _updateTickerState() {
-    final shouldRun = _isPlaying && _hasWordTimedLyrics && !_appPaused;
+    final shouldRun =
+        _isPlaying && _hasWordTimedLyrics && !_appPaused && _tickerEnabled;
     if (shouldRun && !_ticker.isActive) {
       _ticker.start();
     } else if (!shouldRun && _ticker.isActive) {
@@ -144,6 +159,10 @@ class _LyricsPageState extends State<LyricsPage>
   void didChangeDependencies() {
     super.didChangeDependencies();
 
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    final tickerEnabledChanged = tickerEnabled != _tickerEnabled;
+    _tickerEnabled = tickerEnabled;
+
     final status = Provider.of<PlaybackStatusProvider>(context, listen: false);
     if (_listeningToStatus && !identical(status, playbackStatus)) {
       playbackStatus.removeListener(_handlePlaybackStatusUpdate);
@@ -166,6 +185,13 @@ class _LyricsPageState extends State<LyricsPage>
       _listeningToStatus = true;
     }
     _handlePlaybackStatusUpdate();
+    if (tickerEnabledChanged) {
+      if (tickerEnabled) {
+        _anchorMicros = _clock.elapsedMicroseconds;
+        _syncInterpolatedTime();
+      }
+      _updateTickerState();
+    }
   }
 
   @override
@@ -188,6 +214,11 @@ class _LyricsPageState extends State<LyricsPage>
     // Never go backwards between real updates.
     if (time > _interpolatedTime.value) {
       _interpolatedTime.value = time;
+    }
+
+    if (elapsedMs >= _maxInterpolationLeadMs ||
+        (_durationMs > 0 && time >= _durationMs)) {
+      _ticker.stop();
     }
   }
 
@@ -255,14 +286,14 @@ class _LyricsPageState extends State<LyricsPage>
 
   void _startLyricLoad(PlayingItem? item) {
     setState(() {
-      _rawLyrics = [];
+      _setRawLyrics(const []);
       _updateTickerState();
       final load = ++_lyricLoad;
       final future = (widget.loadLyrics ?? getLyricByTrackId)(item).then((
         lyrics,
       ) {
         if (mounted && load == _lyricLoad) {
-          _rawLyrics = lyrics;
+          _setRawLyrics(lyrics);
           _updateTickerState();
         }
         return lyrics;
@@ -291,7 +322,7 @@ class _LyricsPageState extends State<LyricsPage>
         _startLyricLoad(item);
       } else {
         setState(() {
-          _rawLyrics = [];
+          _setRawLyrics(const []);
           _updateTickerState();
           ++_lyricLoad;
           // Only an item whose library answers about its lyrics is asked: the
@@ -317,6 +348,130 @@ class _LyricsPageState extends State<LyricsPage>
       if (isActive) activeLines.add(index);
     }
     return activeLines;
+  }
+
+  int _computeNextUpcomingLine(
+    List<LyricContentLine> normalizedLyrics,
+    List<int> activeLines,
+    int currentTimeMilliseconds,
+  ) {
+    if (activeLines.isNotEmpty) return -1;
+    for (final (index, line) in normalizedLyrics.indexed) {
+      if (line.startTime > currentTimeMilliseconds) return index;
+    }
+    return -1;
+  }
+
+  int _computeLineVisualState(
+    LyricContentLine line,
+    int currentTimeMilliseconds,
+    bool isActive,
+  ) {
+    final startTime = line.sections.isEmpty ? 0 : line.sections.first.startTime;
+    final endTime = line.sections.isEmpty
+        ? startTime
+        : line.sections.last.endTime;
+    final isPassed = line.endTime <= currentTimeMilliseconds;
+    final isStatic =
+        line.endTime + 500 < currentTimeMilliseconds ||
+        line.startTime - 500 > currentTimeMilliseconds;
+
+    int blurBucket = 0;
+    if (!isActive) {
+      final timeDiff = isPassed
+          ? currentTimeMilliseconds - endTime
+          : startTime - currentTimeMilliseconds;
+      const maxTimeDiff = 5000.0;
+      if (timeDiff >= maxTimeDiff) {
+        blurBucket = 12;
+      } else if (timeDiff > 0) {
+        blurBucket = ((timeDiff / maxTimeDiff) * 3.0 * 4).round();
+      }
+    }
+
+    return blurBucket | (isPassed ? 16 : 0) | (isStatic ? 32 : 0);
+  }
+
+  Widget _buildCachedDisplay({
+    required List<LyricContentLine> lyrics,
+    required int currentTimeMilliseconds,
+    required bool isBandOrDock,
+  }) {
+    final activeLines = _computeActiveLines(lyrics, currentTimeMilliseconds);
+    final nextUpcoming = _computeNextUpcomingLine(
+      lyrics,
+      activeLines,
+      currentTimeMilliseconds,
+    );
+
+    final cached = _cachedDisplay;
+    var canReuse =
+        cached != null &&
+        _cachedDisplayItem == _cachedPlayingItem &&
+        identical(_cachedDisplayLyrics, lyrics) &&
+        _cachedDisplayIsBandOrDock == isBandOrDock &&
+        _cachedDisplayNextUpcoming == nextUpcoming &&
+        _cachedDisplayActiveLines.length == activeLines.length &&
+        _cachedDisplayLineStates.length == lyrics.length;
+
+    if (canReuse) {
+      for (var i = 0; i < activeLines.length; i++) {
+        if (_cachedDisplayActiveLines[i] != activeLines[i]) {
+          canReuse = false;
+          break;
+        }
+      }
+    }
+
+    if (canReuse) {
+      var activeIdx = 0;
+      for (var i = 0; i < lyrics.length; i++) {
+        final isActive =
+            activeIdx < activeLines.length && activeLines[activeIdx] == i;
+        if (isActive) activeIdx++;
+        if (_computeLineVisualState(
+              lyrics[i],
+              currentTimeMilliseconds,
+              isActive,
+            ) !=
+            _cachedDisplayLineStates[i]) {
+          canReuse = false;
+          break;
+        }
+      }
+    }
+
+    if (canReuse) return cached!;
+
+    final lineStates = List<int>.filled(lyrics.length, 0);
+    var activeIdx = 0;
+    for (var i = 0; i < lyrics.length; i++) {
+      final isActive =
+          activeIdx < activeLines.length && activeLines[activeIdx] == i;
+      if (isActive) activeIdx++;
+      lineStates[i] = _computeLineVisualState(
+        lyrics[i],
+        currentTimeMilliseconds,
+        isActive,
+      );
+    }
+
+    final display = LyricsLayoutDisplay(
+      item: _cachedPlayingItem,
+      lyrics: lyrics,
+      currentTimeMilliseconds: currentTimeMilliseconds,
+      activeLines: activeLines,
+      interpolatedTime: _interpolatedTime,
+      rotateForMini: isBandOrDock,
+    );
+    _cachedDisplay = display;
+    _cachedDisplayItem = _cachedPlayingItem;
+    _cachedDisplayLyrics = lyrics;
+    _cachedDisplayIsBandOrDock = isBandOrDock;
+    _cachedDisplayActiveLines = activeLines;
+    _cachedDisplayNextUpcoming = nextUpcoming;
+    _cachedDisplayLineStates = lineStates;
+    return display;
   }
 
   @override
@@ -350,18 +505,10 @@ class _LyricsPageState extends State<LyricsPage>
                 builder: (context, progress, _) {
                   final currentTimeMilliseconds =
                       (progress.progressSeconds * 1000).round();
-                  final activeLines = _computeActiveLines(
-                    trackMeta.lyrics,
-                    currentTimeMilliseconds,
-                  );
-
-                  return LyricsLayoutDisplay(
-                    item: _cachedPlayingItem,
+                  return _buildCachedDisplay(
                     lyrics: trackMeta.lyrics,
                     currentTimeMilliseconds: currentTimeMilliseconds,
-                    activeLines: activeLines,
-                    interpolatedTime: _interpolatedTime,
-                    rotateForMini: isBandOrDock,
+                    isBandOrDock: isBandOrDock,
                   );
                 },
               );

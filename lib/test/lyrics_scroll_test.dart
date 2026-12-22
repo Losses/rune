@@ -1,20 +1,90 @@
+import 'dart:async';
+
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
 import '../bindings/bindings.dart';
 import '../providers/responsive_providers.dart';
+import '../providers/status.dart';
 import '../screens/lyrics/band_screen_lyrics.dart';
+import '../screens/lyrics/lyrics.dart';
 import '../screens/lyrics/widgets/lyric_display.dart';
 import '../screens/lyrics/widgets/lyric_line.dart';
+import '../screens/lyrics/widgets/lyric_section.dart';
 import '../utils/playing_item.dart';
+
+class _FakePlaybackStatusProvider extends ChangeNotifier
+    implements PlaybackStatusProvider {
+  _FakePlaybackStatusProvider() {
+    playbackStatus.state = PlaybackState.playing;
+    playbackStatus.duration = 10.0;
+    playbackStatus.progressSeconds = 1.0;
+    playbackStatus.progressPercentage = 0.1;
+    playbackStatus.ready = true;
+    _progressNotifier.value = (progressSeconds: 1.0, progressPercentage: 0.1);
+  }
+
+  @override
+  final PlaybackStatusState playbackStatus = PlaybackStatusState();
+
+  final ValueNotifier<({double progressSeconds, double progressPercentage})>
+  _progressNotifier = ValueNotifier((
+    progressSeconds: 0.0,
+    progressPercentage: 0.0,
+  ));
+
+  @override
+  PlayingItem? get playingItem => const PlayingItem.inLibrary(1);
+
+  @override
+  ValueNotifier<({double progressSeconds, double progressPercentage})>
+  get progressNotifier => _progressNotifier;
+
+  void emitProgress(double seconds) {
+    playbackStatus.progressSeconds = seconds;
+    playbackStatus.progressPercentage = seconds / playbackStatus.duration;
+    _progressNotifier.value = (
+      progressSeconds: seconds,
+      progressPercentage: playbackStatus.progressPercentage,
+    );
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _progressNotifier.dispose();
+    super.dispose();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _Desktop extends ChangeNotifier implements ResponsiveProvider {
   @override
   bool smallerOrEqualTo(DeviceType deviceType, [bool autoOrientation = true]) =>
       false;
+
+  @override
+  DeviceType getActiveDeviceType(List<DeviceType> deviceTypes) =>
+      DeviceType.desktop;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Band extends ChangeNotifier implements ResponsiveProvider {
+  @override
+  bool smallerOrEqualTo(DeviceType deviceType, [bool autoOrientation = true]) =>
+      deviceType == DeviceType.band || deviceType == DeviceType.dock;
+
+  @override
+  DeviceType getActiveDeviceType(List<DeviceType> deviceTypes) =>
+      DeviceType.band;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -314,5 +384,84 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('Line 2'), findsOneWidget);
+  });
+
+  test(
+    'LyricSection caches glow shadows losslessly with full blurRadius 10.0',
+    () {
+      expect(LyricSection.cachedShadowsForBlur(0.0), isNull);
+
+      final first = LyricSection.cachedShadowsForBlur(5.0);
+      final second = LyricSection.cachedShadowsForBlur(5.0);
+      expect(first, isNotNull);
+      expect(identical(first, second), isTrue);
+      expect(first!.single.blurRadius, 10.0);
+      expect(first.single.color.a, closeTo(0.65, 1e-6));
+
+      final mid = LyricSection.cachedShadowsForBlur(2.5);
+      expect(mid, isNotNull);
+      expect(identical(first, mid), isFalse);
+      expect(mid!.single.blurRadius, 5.0);
+      expect(mid.single.color.a, closeTo(0.325, 1e-6));
+    },
+  );
+
+  testWidgets('LyricsPage stops interpolation ticker when TickerMode is false', (
+    tester,
+  ) async {
+    final sizes = ScreenSizeProvider.withWriter(null, (_) async {});
+    addTearDown(sizes.dispose);
+    final status = _FakePlaybackStatusProvider();
+    addTearDown(status.dispose);
+    final onlineUpdates = StreamController<bool>.broadcast();
+    addTearDown(() => unawaited(onlineUpdates.close()));
+
+    final wordTimedLyrics = [
+      LyricContentLine(
+        startTime: 0,
+        endTime: 5000,
+        sections: [
+          LyricContentLineSection(startTime: 0, endTime: 2500, content: 'One '),
+          LyricContentLineSection(
+            startTime: 2500,
+            endTime: 5000,
+            content: 'Two',
+          ),
+        ],
+      ),
+    ];
+
+    Widget buildHost({required bool tickerEnabled}) {
+      return MultiProvider(
+        providers: [
+          ChangeNotifierProvider<ScreenSizeProvider>.value(value: sizes),
+          ChangeNotifierProvider<ResponsiveProvider>.value(value: _Band()),
+          ChangeNotifierProvider<PlaybackStatusProvider>.value(value: status),
+        ],
+        child: TickerMode(
+          enabled: tickerEnabled,
+          child: FluentApp(
+            home: LyricsPage(
+              loadLyrics: (_) async => wordTimedLyrics,
+              onlineLyricsUpdates: onlineUpdates.stream,
+            ),
+          ),
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildHost(tickerEnabled: true));
+    await tester.pump();
+    // Let any initial route/section blur animation finish so only LyricsPage's
+    // interpolation ticker is active below.
+    await tester.pump(const Duration(milliseconds: 600));
+    status.emitProgress(1.2);
+    await tester.pump();
+    expect(SchedulerBinding.instance.transientCallbackCount, greaterThan(0));
+
+    // Covering/hiding the route via TickerMode(enabled: false) stops it.
+    await tester.pumpWidget(buildHost(tickerEnabled: false));
+    await tester.pump();
+    expect(SchedulerBinding.instance.transientCallbackCount, 0);
   });
 }
