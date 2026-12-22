@@ -76,6 +76,8 @@ pub enum SubsonicError {
 pub enum StreamError {
     #[error("Subsonic stream is unreachable")]
     Unreachable,
+    #[error("Subsonic stream returned a server error")]
+    ServerError,
     #[error("Subsonic credentials were rejected")]
     CredentialsRejected,
     #[error("Subsonic track is no longer available")]
@@ -83,6 +85,9 @@ pub enum StreamError {
     #[error("Subsonic stream was rejected")]
     Rejected,
 }
+
+/// Maximum size of a JSON error payload read from the stream endpoint.
+const MAX_STREAM_ERROR_BODY: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubsonicServerError {
@@ -148,20 +153,30 @@ impl SubsonicProbe {
     }
 }
 
-/// A Subsonic client with caller-owned credentials and an HTTP client.
+/// A Subsonic client with caller-owned credentials and HTTP clients.
 pub struct SubsonicClient {
     base_url: Url,
     credentials: ArcSwap<SubsonicCredentials>,
     http: Client,
+    stream_http: Client,
 }
 
 impl SubsonicClient {
     pub fn new(base_url: Url, credentials: SubsonicCredentials, http: Client) -> Self {
+        let stream_http = http.clone();
         Self {
             base_url,
             credentials: ArcSwap::from_pointee(credentials),
             http,
+            stream_http,
         }
+    }
+
+    /// Configures a dedicated HTTP client for long-running audio streams (e.g. without a total
+    /// request timeout).
+    pub fn with_stream_http(mut self, http: Client) -> Self {
+        self.stream_http = http;
+        self
     }
 
     /// Use a verified replacement for subsequent requests, including from existing players.
@@ -705,7 +720,7 @@ impl SubsonicClient {
         range: Option<(u64, Option<u64>)>,
     ) -> Result<reqwest::Response, StreamError> {
         let url = self.stream_url(song_id, StreamOptions::default());
-        let mut request = self.http.get(url);
+        let mut request = self.stream_http.get(url);
         if let Some((start, end)) = range {
             let value = match end {
                 Some(end) => format!("bytes={start}-{end}"),
@@ -713,7 +728,7 @@ impl SubsonicClient {
             };
             request = request.header(header::RANGE, value);
         }
-        let response = request.send().await.map_err(|_| StreamError::Unreachable)?;
+        let mut response = request.send().await.map_err(|_| StreamError::Unreachable)?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             return Err(StreamError::CredentialsRejected);
@@ -722,7 +737,7 @@ impl SubsonicClient {
             return Err(StreamError::TrackGone);
         }
         if status.is_server_error() {
-            return Err(StreamError::Unreachable);
+            return Err(StreamError::ServerError);
         }
         if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
             return Err(StreamError::Rejected);
@@ -733,10 +748,23 @@ impl SubsonicClient {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.contains("json"))
         {
-            let bytes = response
-                .bytes()
+            if response
+                .content_length()
+                .is_some_and(|len| len > MAX_STREAM_ERROR_BODY as u64)
+            {
+                return Err(StreamError::Rejected);
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
                 .await
-                .map_err(|_| StreamError::Unreachable)?;
+                .map_err(|_| StreamError::Unreachable)?
+            {
+                if bytes.len().saturating_add(chunk.len()) > MAX_STREAM_ERROR_BODY {
+                    return Err(StreamError::Rejected);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
             if let Ok(envelope) = serde_json::from_slice::<RawEnvelope>(&bytes)
                 && envelope.response.status == "failed"
             {

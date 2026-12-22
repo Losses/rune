@@ -332,7 +332,7 @@ async fn playlist_songs(binding: &SubsonicBinding, id: i32) -> Result<Vec<Subson
         if let Some(pl) = snapshot
             .playlists
             .iter()
-            .find(|p| p.remote_id.as_deref() == Some(remote_id.as_str()) || p.id == id)
+            .find(|p| p.remote_id.as_deref() == Some(remote_id.as_str()))
         {
             let songs = offline_songs_from_keys(&snapshot, &pl.track_keys);
             if !songs.is_empty() {
@@ -352,7 +352,7 @@ async fn playlist_songs(binding: &SubsonicBinding, id: i32) -> Result<Vec<Subson
                 if let Some(pl) = snapshot
                     .playlists
                     .iter()
-                    .find(|p| p.remote_id.as_deref() == Some(remote_id.as_str()) || p.id == id)
+                    .find(|p| p.remote_id.as_deref() == Some(remote_id.as_str()))
                 {
                     let songs = offline_songs_from_keys(&snapshot, &pl.track_keys);
                     if !songs.is_empty() {
@@ -2165,10 +2165,12 @@ async fn detail_songs(binding: &SubsonicBinding, query: DetailQuery) -> Result<V
                 .resolve(kind, id)
                 .ok()
                 .map(str::to_owned);
-            let Some(rec) = records
-                .iter()
-                .find(|r| r.id == id || (remote_id.is_some() && r.remote_id == remote_id))
-            else {
+            let Some(rec) = (match remote_id.as_deref() {
+                Some(remote_id) => records
+                    .iter()
+                    .find(|r| r.remote_id.as_deref() == Some(remote_id)),
+                None => records.iter().find(|r| r.remote_id.is_none() && r.id == id),
+            }) else {
                 return Ok(None);
             };
             let songs = offline_songs_from_keys(&snapshot, &rec.track_keys);
@@ -2944,6 +2946,10 @@ fn sign_in_required(binding: &SubsonicBinding) -> anyhow::Error {
 }
 
 fn subsonic_request_error(binding: &SubsonicBinding, error: SubsonicError) -> anyhow::Error {
+    if crate::subsonic_binding::is_subsonic_auth_rejection(&error) {
+        binding.handle_auth_rejection();
+        return sign_in_required(binding);
+    }
     match error {
         SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => {
             if matches!(error, SubsonicError::Transport(_)) {
@@ -2966,7 +2972,7 @@ fn subsonic_request_error(binding: &SubsonicBinding, error: SubsonicError) -> an
                 | SubsonicServerError::InvalidApiKey,
             ..
         } => {
-            let _ = binding.offline.purge();
+            binding.handle_auth_rejection();
             sign_in_required(binding)
         }
         SubsonicError::Server {

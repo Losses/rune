@@ -61,7 +61,7 @@ use crate::service::{
     ServiceBinding,
     covers::ServiceCoverCache,
     lrclib::OnlineLyrics,
-    offline::ServiceOfflineWorker,
+    offline::{ServiceOfflineCache, ServiceOfflineWorker, offline_cache_root},
     registry::{ServiceRegistry, ServiceSetup, keep_service_records_on_this_device},
     station_covers::StationCoverCache,
 };
@@ -354,13 +354,30 @@ pub struct NodeContext {
     /// Blocks whose take-back answer never arrived: the target may still hold them, and only a
     /// confirmed answer may retire them. Reconciled when a connection to that renderer opens.
     pending_handoff_rollbacks: Mutex<HashMap<String, Vec<PlayerHandoffBlockId>>>,
-    /// Weak references to service cover caches for cleanup when removing libraries.
-    cover_caches: Arc<StdMutex<HashMap<Uuid, Vec<Weak<ServiceCoverCache>>>>>,
-    /// Weak references to service offline download workers for cleanup when removing libraries.
-    offline_workers: Arc<StdMutex<HashMap<Uuid, Vec<Weak<ServiceOfflineWorker>>>>>,
-    /// Libraries currently being removed. A binding created during removal must not
-    /// register a cover cache or offline worker that can write after the library is deleted.
-    removing_libraries: Arc<StdMutex<HashSet<Uuid>>>,
+    /// Shared registry for service offline caches, offline workers, cover caches, and libraries
+    /// currently being removed, guarded by one mutex so open/register/remove never race.
+    offline_registry: Arc<StdMutex<OfflineRegistry>>,
+}
+
+#[derive(Default)]
+struct OfflineRegistry {
+    cover_caches: HashMap<Uuid, Vec<Weak<ServiceCoverCache>>>,
+    offline_caches: HashMap<Uuid, Weak<ServiceOfflineCache>>,
+    offline_workers: HashMap<Uuid, Vec<Weak<ServiceOfflineWorker>>>,
+    removing_libraries: HashSet<Uuid>,
+}
+
+/// Keeps `library_id` marked as being removed until folder deletion completes.
+pub(crate) struct LibraryRemovalGuard {
+    registry: Arc<StdMutex<OfflineRegistry>>,
+    library_id: Uuid,
+}
+
+impl Drop for LibraryRemovalGuard {
+    fn drop(&mut self) {
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.removing_libraries.remove(&self.library_id);
+    }
 }
 
 /// Until the automatic sync switches became global, every library had a background sync
@@ -808,9 +825,7 @@ impl NodeContext {
             handoff_gate: Mutex::new(()),
             handoff_blocks: Mutex::new(HashMap::new()),
             pending_handoff_rollbacks: Mutex::new(HashMap::new()),
-            cover_caches: Arc::new(StdMutex::new(HashMap::new())),
-            offline_workers: Arc::new(StdMutex::new(HashMap::new())),
-            removing_libraries: Arc::new(StdMutex::new(HashSet::new())),
+            offline_registry: Arc::new(StdMutex::new(OfflineRegistry::default())),
         });
         let policy = node.access_policy.clone();
         let revoked_tokens = node.sync_tokens.clone();
@@ -2573,23 +2588,90 @@ impl NodeContext {
     /// Register a service cover cache for tracking. The cache will be automatically
     /// cleaned up when the last reference to it is dropped (using Weak).
     pub(crate) fn register_cover_cache(&self, library_id: Uuid, cache: &Arc<ServiceCoverCache>) {
-        // Check if library is being removed - if so, don't register
-        {
-            let removing = self
-                .removing_libraries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if removing.contains(&library_id) {
-                // Library is being removed, skip registration to prevent
-                // writes after removal completes
-                return;
-            }
+        let mut registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry.removing_libraries.contains(&library_id) {
+            return;
         }
-        let mut caches = self.cover_caches.lock().unwrap_or_else(|e| e.into_inner());
-        caches
+        registry
+            .cover_caches
             .entry(library_id)
             .or_default()
             .push(Arc::downgrade(cache));
+    }
+
+    /// Opens or reuses the shared `ServiceOfflineCache` for `library_id` and `account_scope`.
+    /// While `library_id` is being removed, returns a permanently closed empty cache without
+    /// touching disk. When a live cache exists for a different scope, revokes and purges it
+    /// before creating the new cache.
+    pub(crate) fn open_or_reuse_offline_cache(
+        &self,
+        config_dir: &Path,
+        library_id: Uuid,
+        account_scope: String,
+        broadcaster: Arc<dyn Broadcaster>,
+    ) -> Arc<ServiceOfflineCache> {
+        let root = offline_cache_root(config_dir, library_id);
+        let mut registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry.removing_libraries.contains(&library_id) {
+            return ServiceOfflineCache::closed_empty(root, library_id, account_scope, broadcaster);
+        }
+        let stale_cache = if let Some(existing) = registry
+            .offline_caches
+            .get(&library_id)
+            .and_then(Weak::upgrade)
+        {
+            if !existing.is_closed()
+                && !existing.is_revoked()
+                && existing.account_scope() == account_scope
+            {
+                return existing;
+            }
+            Some(existing)
+        } else {
+            None
+        };
+        if let Some(old) = stale_cache {
+            let _ = old.revoke_and_purge();
+            old.cancel();
+        }
+        let cache = ServiceOfflineCache::open_scoped(root, library_id, account_scope, broadcaster);
+        registry
+            .offline_caches
+            .insert(library_id, Arc::downgrade(&cache));
+        cache
+    }
+
+    /// Revokes and purges any live offline cache for `library_id` and cancels its workers.
+    pub(crate) fn revoke_and_purge_offline_cache(&self, library_id: Uuid) {
+        let (cache, workers) = {
+            let mut registry = self
+                .offline_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cache = registry
+                .offline_caches
+                .remove(&library_id)
+                .and_then(|w| w.upgrade());
+            let workers: Vec<Arc<ServiceOfflineWorker>> = registry
+                .offline_workers
+                .remove(&library_id)
+                .map(|vec| vec.into_iter().filter_map(|w| w.upgrade()).collect())
+                .unwrap_or_default();
+            (cache, workers)
+        };
+        for worker in workers {
+            worker.cancel();
+        }
+        if let Some(cache) = cache {
+            let _ = cache.revoke_and_purge();
+            cache.cancel();
+        }
     }
 
     /// Register a service offline worker for tracking and cancellation on library removal.
@@ -2598,76 +2680,70 @@ impl NodeContext {
         library_id: Uuid,
         worker: &Arc<ServiceOfflineWorker>,
     ) {
-        {
-            let removing = self
-                .removing_libraries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if removing.contains(&library_id) {
-                worker.cancel();
-                return;
-            }
-        }
-        let mut workers = self
-            .offline_workers
+        let mut registry = self
+            .offline_registry
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        workers
+        if registry.removing_libraries.contains(&library_id) {
+            drop(registry);
+            worker.cancel();
+            return;
+        }
+        registry
+            .offline_workers
             .entry(library_id)
             .or_default()
             .push(Arc::downgrade(worker));
     }
 
-    /// Cancel cover and offline downloads for a library and wait for them to complete.
-    pub(crate) async fn cancel_cover_downloads_for_library(&self, library_id: Uuid) {
-        // Mark library as being removed so new bindings don't register caches or workers.
-        {
-            let mut removing = self
-                .removing_libraries
+    /// Marks `library_id` as being removed, cancels and waits for all offline workers, cover
+    /// caches, and offline caches, and keeps the removal flag set until the returned guard drops.
+    pub(crate) async fn begin_removing_service_library(
+        &self,
+        library_id: Uuid,
+    ) -> LibraryRemovalGuard {
+        let (caches_to_cancel, workers_to_cancel, offline_cache) = {
+            let mut registry = self
+                .offline_registry
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            removing.insert(library_id);
-        }
-
-        let caches_to_cancel = {
-            let caches = self.cover_caches.lock().unwrap_or_else(|e| e.into_inner());
-            caches
-                .get(&library_id)
+            registry.removing_libraries.insert(library_id);
+            let caches = registry
+                .cover_caches
+                .remove(&library_id)
                 .map(|vec| {
-                    vec.iter()
+                    vec.into_iter()
                         .filter_map(|weak| weak.upgrade())
                         .collect::<Vec<_>>()
                 })
-                .unwrap_or_default()
-        };
-        let workers_to_cancel = {
-            let workers = self
+                .unwrap_or_default();
+            let workers = registry
                 .offline_workers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            workers
-                .get(&library_id)
+                .remove(&library_id)
                 .map(|vec| {
-                    vec.iter()
+                    vec.into_iter()
                         .filter_map(|weak| weak.upgrade())
                         .collect::<Vec<_>>()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let offline_cache = registry
+                .offline_caches
+                .remove(&library_id)
+                .and_then(|weak| weak.upgrade());
+            (caches, workers, offline_cache)
         };
-
+        if let Some(cache) = offline_cache {
+            cache.cancel();
+        }
         for worker in workers_to_cancel {
             worker.close_and_wait().await;
         }
         for cache in caches_to_cancel {
             cache.close_and_wait_downloads().await;
         }
-
-        {
-            let mut removing = self
-                .removing_libraries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            removing.remove(&library_id);
+        LibraryRemovalGuard {
+            registry: Arc::clone(&self.offline_registry),
+            library_id,
         }
     }
 }

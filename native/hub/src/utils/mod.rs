@@ -22,6 +22,7 @@ pub mod player;
 pub mod sync_settings;
 
 static SHARED_SUBSONIC_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+static SHARED_SUBSONIC_STREAM_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
 pub(crate) fn shared_subsonic_http_client() -> Result<Client> {
     if let Some(client) = SHARED_SUBSONIC_HTTP_CLIENT.get() {
@@ -32,6 +33,21 @@ pub(crate) fn shared_subsonic_http_client() -> Result<Client> {
         .timeout(Duration::from_secs(10))
         .build()?;
     Ok(SHARED_SUBSONIC_HTTP_CLIENT.get_or_init(|| client).clone())
+}
+
+/// HTTP client for Subsonic audio streams and offline downloads: uses connect/read timeouts
+/// without a total request timeout so large lossless files never fail mid-download.
+pub(crate) fn shared_subsonic_stream_http_client() -> Result<Client> {
+    if let Some(client) = SHARED_SUBSONIC_STREAM_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()?;
+    Ok(SHARED_SUBSONIC_STREAM_HTTP_CLIENT
+        .get_or_init(|| client)
+        .clone())
 }
 
 use database::actions::file::{
@@ -1929,6 +1945,12 @@ pub(crate) async fn replace_subsonic_credential_on_node(
             // are not. They are never given to it, so a deletion that fails leaves only files
             // nothing reads.
             None if previous.is_some_and(|previous| previous != verified.username) => {
+                node.revoke_and_purge_offline_cache(library_id);
+                if let Err(error) =
+                    ServiceOfflineCache::purge_dir(&offline_cache_root(config_dir, library_id))
+                {
+                    log::warn!("Could not delete the offline cache of another account: {error}");
+                }
                 if let Err(error) = delete_kept_lists(config_dir, library_id).await {
                     log::warn!("Could not delete the lists of another account: {error}");
                 }
@@ -2516,6 +2538,12 @@ async fn open_subsonic_record(
             anyhow::anyhow!("Could not create Subsonic client"),
         )
     })?;
+    let stream_http = shared_subsonic_stream_http_client().map_err(|_| {
+        (
+            OpenLibraryFailureKind::Storage,
+            anyhow::anyhow!("Could not create Subsonic stream client"),
+        )
+    })?;
     let config_dir = Path::new(&*node.config_path);
     let mut credential = read_credential().await?;
     let (client, kept_probe, result, commit) = loop {
@@ -2528,7 +2556,8 @@ async fn open_subsonic_record(
                 password: password.to_owned(),
             },
             http.clone(),
-        );
+        )
+        .with_stream_http(stream_http.clone());
         // What the last check of the server found for this account, when the library was opened
         // before with it. It opens from that and from its kept lists without waiting for the
         // server, which it checks in the background. Opened for the first time, it keeps nothing
@@ -2581,14 +2610,24 @@ async fn open_subsonic_record(
         }
     };
     let binding = Arc::<SubsonicBinding>::new_cyclic(|binding| {
-        SubsonicBinding::new(
+        let broadcaster = node.service_player_broadcaster(binding.clone());
+        let scope = crate::subsonic_binding::subsonic_account_scope(client.user().as_deref());
+        let offline = node.open_or_reuse_offline_cache(
+            config_dir,
+            library_id,
+            scope,
+            Arc::clone(&broadcaster),
+        );
+        SubsonicBinding::new_with_cache(
             client,
             probe,
             config_dir.to_path_buf(),
             library_id,
             play_on_this_device,
-            node.service_player_broadcaster(binding.clone()),
+            broadcaster,
             Arc::clone(node.visualizer()),
+            offline,
+            true,
         )
     });
     if kept_probe.is_none() {
@@ -2767,6 +2806,11 @@ async fn build_peer_service_binding(
         .get_hosts_for_fingerprint(owner_fingerprint)
         .await;
     if hosts.is_empty() {
+        node.revoke_and_purge_offline_cache(library_id);
+        let _ = ServiceOfflineCache::purge_dir(&offline_cache_root(
+            Path::new(&*node.config_path),
+            library_id,
+        ));
         return Err(Error::new(RemoteConnectError::UntrustedEndpoint));
     }
     let config_dir = Path::new(&*node.config_path);
@@ -2812,21 +2856,31 @@ async fn build_peer_service_binding(
         Err(error) => {
             if matches!(
                 error.downcast_ref::<RemoteConnectError>(),
-                Some(RemoteConnectError::NotAuthorized)
+                Some(RemoteConnectError::NotAuthorized | RemoteConnectError::UntrustedEndpoint)
             ) {
+                node.revoke_and_purge_offline_cache(library_id);
                 let offline_root = offline_cache_root(config_dir, library_id);
                 let _ = ServiceOfflineCache::purge_dir(&offline_root);
             }
             return Err(error);
         }
     };
-    let binding = crate::rune_peer_service_binding::RunePeerServiceBinding::new_with_reach(
+    let scope =
+        crate::rune_peer_service_binding::peer_account_scope(owner_fingerprint, remote_library_id);
+    let offline = node.open_or_reuse_offline_cache(
+        config_dir,
+        library_id,
+        scope,
+        Arc::clone(&node.gui_broadcaster),
+    );
+    let binding = crate::rune_peer_service_binding::RunePeerServiceBinding::new_with_cache(
         library_id,
         remote_library_id,
         transport,
         &info,
         config_dir,
         Arc::clone(&node.gui_broadcaster),
+        offline,
         initial_online,
     );
     // Register cover cache and offline worker so removal cancels both before deleting files.
@@ -2878,6 +2932,11 @@ async fn open_peer_service_record(
         .get_hosts_for_fingerprint(owner_fingerprint)
         .await;
     if hosts.is_empty() {
+        node.revoke_and_purge_offline_cache(record_id.0);
+        let _ = ServiceOfflineCache::purge_dir(&offline_cache_root(
+            Path::new(&*node.config_path),
+            record_id.0,
+        ));
         return Err((
             OpenLibraryFailureKind::RemoteUntrusted,
             anyhow::anyhow!("Fingerprint is no longer trusted"),
@@ -2959,13 +3018,19 @@ async fn subsonic_binding_from_record(
         shared_subsonic_http_client().map_err(|error| {
             Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
         })?,
-    );
+    )
+    .with_stream_http(shared_subsonic_stream_http_client().map_err(|error| {
+        Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+    })?);
     let config_dir = Path::new(&*node.config_path);
     let kept_probe = SubsonicBinding::kept_probe(config_dir, library_id, &username);
     let (probe, initial_online) =
         match tokio_time::timeout(Duration::from_secs(10), client.probe()).await {
             Ok(Ok(probe)) => (probe, true),
             Ok(Err(error)) if crate::subsonic_binding::is_subsonic_auth_rejection(&error) => {
+                node.revoke_and_purge_offline_cache(library_id);
+                let _ = ServiceOfflineCache::purge_dir(&offline_cache_root(config_dir, library_id));
+                let _ = delete_kept_lists(config_dir, library_id).await;
                 return Err(
                     Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
                 );
@@ -2997,7 +3062,14 @@ async fn subsonic_binding_from_record(
                 );
             }
         };
-    let binding = Arc::new(SubsonicBinding::new_with_reach(
+    let scope = crate::subsonic_binding::subsonic_account_scope(client.user().as_deref());
+    let offline = node.open_or_reuse_offline_cache(
+        config_dir,
+        library_id,
+        scope,
+        Arc::clone(&node.gui_broadcaster),
+    );
+    let binding = Arc::new(SubsonicBinding::new_with_cache(
         client,
         probe,
         config_dir.to_path_buf(),
@@ -3005,6 +3077,7 @@ async fn subsonic_binding_from_record(
         mode == SubsonicOpenMode::PlayOnThisDevice,
         Arc::clone(&node.gui_broadcaster),
         Arc::clone(node.visualizer()),
+        offline,
         initial_online,
     ));
     if initial_online {

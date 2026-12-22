@@ -772,6 +772,7 @@ void main() {
         changes.add(snapshot(setDownloadRule: const RequestCapabilityHidden()));
         await tester.pumpWidget(
           MultiProvider(
+            key: ValueKey(kind),
             providers: [
               ChangeNotifierProvider<RequestCapabilitiesProvider>.value(
                 value: provider,
@@ -791,6 +792,10 @@ void main() {
           ),
         );
         await tester.pump();
+        final openState = tester
+            .element(find.byKey(const Key('menu-host')))
+            .read<LibraryOpenStateProvider>();
+        expect(openState.openRecord?.kind, kind);
         bool offered() => supportsOfflineSelection(
           tester.element(find.byKey(const Key('menu-host'))),
         );
@@ -825,6 +830,7 @@ void main() {
       ]) {
         await tester.pumpWidget(
           MultiProvider(
+            key: ValueKey(kind),
             providers: [
               ChangeNotifierProvider<RequestCapabilitiesProvider>.value(
                 value: provider,
@@ -843,6 +849,10 @@ void main() {
             child: const SizedBox(key: Key('menu-host')),
           ),
         );
+        final openState = tester
+            .element(find.byKey(const Key('menu-host')))
+            .read<LibraryOpenStateProvider>();
+        expect(openState.openRecord?.kind, kind);
         expect(
           supportsOfflineSelection(
             tester.element(find.byKey(const Key('menu-host'))),
