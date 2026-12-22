@@ -401,16 +401,23 @@ void main() {
     },
   );
 
-  test('LyricSection.cachedShadowsForBlur caches 0.25-quantized steps only', () {
+  test('LyricSection.cachedShadowsForBlur caches 0.25-quantized steps and last transient float', () {
     final q1 = LyricSection.cachedShadowsForBlur(2.5);
     final q2 = LyricSection.cachedShadowsForBlur(2.5);
     expect(identical(q1, q2), isTrue);
     expect(q1!.single.blurRadius, 5.0);
 
-    final u1 = LyricSection.cachedShadowsForBlur(2.37);
-    final u2 = LyricSection.cachedShadowsForBlur(2.37);
-    expect(identical(u1, u2), isFalse);
-    expect(u1!.single.blurRadius, closeTo(4.74, 1e-12));
+    final t1 = LyricSection.cachedShadowsForBlur(1.137);
+    final t2 = LyricSection.cachedShadowsForBlur(1.137);
+    expect(identical(t1, t2), isTrue);
+    expect(t1!.single.blurRadius, closeTo(2.274, 1e-12));
+
+    final t3 = LyricSection.cachedShadowsForBlur(1.241);
+    expect(identical(t1, t3), isFalse);
+    expect(t3!.single.blurRadius, closeTo(2.482, 1e-12));
+    final t4 = LyricSection.cachedShadowsForBlur(1.241);
+    expect(identical(t3, t4), isTrue);
+
     expect(LyricSection.cachedShadowsForBlur(0.0), isNull);
   });
 

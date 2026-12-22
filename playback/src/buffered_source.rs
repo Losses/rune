@@ -389,7 +389,27 @@ fn decoder_loop<S>(
             if let Ok(mut chunk) = samples_tx.write_chunk_uninit(batch_cap) {
                 let (first, second) = chunk.as_mut_slices();
                 'fill: for slice in [first, second] {
-                    for slot in slice.iter_mut() {
+                    let mut idx = 0usize;
+                    while idx < slice.len() {
+                        let span_len = source.current_span_len();
+                        if let Some(n) = span_len.filter(|&n| n > 0) {
+                            let ch = source.channels();
+                            let sr = source.sample_rate();
+                            if ch == last_channels && sr == last_sample_rate {
+                                let count = n.min(slice.len() - idx);
+                                for slot in &mut slice[idx..idx + count] {
+                                    let Some(sample) = source.next() else {
+                                        hit_eof = true;
+                                        break 'fill;
+                                    };
+                                    slot.write(sample);
+                                    written += 1;
+                                }
+                                idx += count;
+                                continue;
+                            }
+                        }
+
                         let Some(sample) = source.next() else {
                             hit_eof = true;
                             break 'fill;
@@ -407,8 +427,9 @@ fn decoder_loop<S>(
                             last_sample_rate = sr;
                             break 'fill;
                         }
-                        slot.write(sample);
+                        slice[idx].write(sample);
                         written += 1;
+                        idx += 1;
                     }
                 }
                 // SAFETY: `written` counts exactly the slots initialized via `slot.write(sample)`.
@@ -1066,5 +1087,159 @@ mod tests {
         let tail = collect_until_eof(&mut buffered, total);
         let expected_tail: Vec<Sample> = ((split + 5)..total).map(|i| i as f32).collect();
         assert_eq!(tail, expected_tail);
+    }
+
+    struct CountingSpanSource {
+        data: Vec<(Sample, ChannelCount, SampleRate)>,
+        index: usize,
+        channels: ChannelCount,
+        sample_rate: SampleRate,
+        report_span_len: bool,
+        format_queries: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Iterator for CountingSpanSource {
+        type Item = Sample;
+
+        fn next(&mut self) -> Option<Sample> {
+            let &(sample, ch, sr) = self.data.get(self.index)?;
+            self.index += 1;
+            self.channels = ch;
+            self.sample_rate = sr;
+            Some(sample)
+        }
+    }
+
+    impl Source for CountingSpanSource {
+        fn current_span_len(&self) -> Option<usize> {
+            if !self.report_span_len {
+                return None;
+            }
+            let mut count = 0;
+            for &(_, ch, sr) in &self.data[self.index..] {
+                if ch == self.channels && sr == self.sample_rate {
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            if count == 0 { None } else { Some(count) }
+        }
+
+        fn channels(&self) -> ChannelCount {
+            self.format_queries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.channels
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            self.format_queries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.sample_rate
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+
+        fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+            Err(SeekError::NotSupported {
+                underlying_source: "CountingSpanSource",
+            })
+        }
+    }
+
+    #[test]
+    fn decoder_loop_hoists_format_checks_within_span_and_falls_back_on_none() {
+        let total = 200usize;
+        let split = 123usize;
+        let data: Vec<(Sample, ChannelCount, SampleRate)> = (0..total)
+            .map(|i| {
+                if i < split {
+                    (i as f32, nz_u16(2), nz_u32(44_100))
+                } else {
+                    (i as f32, nz_u16(1), nz_u32(48_000))
+                }
+            })
+            .collect();
+
+        // Hoisted path: `current_span_len()` returns `Some(n)`.
+        let hoisted_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hoisted_src = CountingSpanSource {
+            data: data.clone(),
+            index: 0,
+            channels: nz_u16(2),
+            sample_rate: nz_u32(44_100),
+            report_span_len: true,
+            format_queries: Arc::clone(&hoisted_queries),
+        };
+        let mut hoisted_buf = BufferedDecoderSource::with_capacity(hoisted_src, total + 32);
+        let mut hoisted_out = Vec::with_capacity(total);
+        let mut hoisted_formats = Vec::with_capacity(total);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "hoisted timed out");
+            if !hoisted_buf.has_buffered_samples() && !hoisted_buf.shared.eof.load(Ordering::Acquire) {
+                hoisted_buf.maybe_unpark_decoder(true);
+                thread::yield_now();
+                continue;
+            }
+            match hoisted_buf.next() {
+                Some(s) => {
+                    hoisted_out.push(s);
+                    hoisted_formats.push((hoisted_buf.channels(), hoisted_buf.sample_rate()));
+                }
+                None => break,
+            }
+        }
+        let hoisted_query_count = hoisted_queries.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            hoisted_query_count < 20,
+            "expected hoisted format queries to be far below per-sample ({}), got {hoisted_query_count}",
+            total * 2
+        );
+
+        // Fallback path: `current_span_len()` returns `None`.
+        let fallback_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fallback_src = CountingSpanSource {
+            data: data.clone(),
+            index: 0,
+            channels: nz_u16(2),
+            sample_rate: nz_u32(44_100),
+            report_span_len: false,
+            format_queries: Arc::clone(&fallback_queries),
+        };
+        let mut fallback_buf = BufferedDecoderSource::with_capacity(fallback_src, total + 32);
+        let mut fallback_out = Vec::with_capacity(total);
+        let mut fallback_formats = Vec::with_capacity(total);
+        let fallback_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(
+                std::time::Instant::now() < fallback_deadline,
+                "fallback timed out"
+            );
+            if !fallback_buf.has_buffered_samples()
+                && !fallback_buf.shared.eof.load(Ordering::Acquire)
+            {
+                fallback_buf.maybe_unpark_decoder(true);
+                thread::yield_now();
+                continue;
+            }
+            match fallback_buf.next() {
+                Some(s) => {
+                    fallback_out.push(s);
+                    fallback_formats.push((fallback_buf.channels(), fallback_buf.sample_rate()));
+                }
+                None => break,
+            }
+        }
+
+        assert_eq!(hoisted_out, fallback_out);
+        assert_eq!(hoisted_formats, fallback_formats);
+        let expected_out: Vec<Sample> = (0..total).map(|i| i as f32).collect();
+        assert_eq!(hoisted_out, expected_out);
+        assert_eq!(hoisted_formats[split - 2], (nz_u16(2), nz_u32(44_100)));
+        assert_eq!(hoisted_formats[split - 1], (nz_u16(1), nz_u32(48_000)));
+        assert_eq!(hoisted_formats[split], (nz_u16(1), nz_u32(48_000)));
     }
 }

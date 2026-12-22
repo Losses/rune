@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
@@ -177,25 +178,10 @@ class ControllerProgressBar extends StatelessWidget {
                         Selector<PlaybackStatusProvider, double>(
                           selector: (_, p) => p.playbackStatus.duration,
                           builder: (_, duration, _) =>
-                              ValueListenableBuilder<
-                                ({
-                                  double progressSeconds,
-                                  double progressPercentage,
-                                })
-                              >(
-                                valueListenable: provider.progressNotifier,
-                                builder: (_, progress, _) {
-                                  final elapsedSec = progress.progressSeconds
-                                      .floor();
-                                  final remainingSec =
-                                      (duration - progress.progressSeconds)
-                                          .floor();
-                                  return buildTimeLabels(
-                                    elapsed: formatTime(elapsedSec.toDouble()),
-                                    remaining:
-                                        '-${formatTime(remainingSec.toDouble())}',
-                                  );
-                                },
+                              _ControllerProgressBarTimeLabels(
+                                progressNotifier: provider.progressNotifier,
+                                duration: duration,
+                                style: typography.caption,
                               ),
                         ),
                       ],
@@ -206,6 +192,91 @@ class ControllerProgressBar extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _ControllerProgressBarTimeLabels extends StatefulWidget {
+  final ValueListenable<({double progressSeconds, double progressPercentage})>
+  progressNotifier;
+  final double duration;
+  final TextStyle? style;
+
+  const _ControllerProgressBarTimeLabels({
+    required this.progressNotifier,
+    required this.duration,
+    required this.style,
+  });
+
+  @override
+  State<_ControllerProgressBarTimeLabels> createState() =>
+      _ControllerProgressBarTimeLabelsState();
+}
+
+class _ControllerProgressBarTimeLabelsState
+    extends State<_ControllerProgressBarTimeLabels> {
+  late int _elapsedSeconds;
+  late int _remainingSeconds;
+
+  void _syncFromNotifier() {
+    final progressSeconds = widget.progressNotifier.value.progressSeconds;
+    _elapsedSeconds = progressSeconds.floor();
+    _remainingSeconds = (widget.duration - progressSeconds).floor();
+  }
+
+  void _onProgressChanged() {
+    final progressSeconds = widget.progressNotifier.value.progressSeconds;
+    final nextElapsed = progressSeconds.floor();
+    final nextRemaining = (widget.duration - progressSeconds).floor();
+    if (nextElapsed == _elapsedSeconds && nextRemaining == _remainingSeconds) {
+      return;
+    }
+    setState(() {
+      _elapsedSeconds = nextElapsed;
+      _remainingSeconds = nextRemaining;
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFromNotifier();
+    widget.progressNotifier.addListener(_onProgressChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ControllerProgressBarTimeLabels oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.progressNotifier != widget.progressNotifier) {
+      oldWidget.progressNotifier.removeListener(_onProgressChanged);
+      widget.progressNotifier.addListener(_onProgressChanged);
+    }
+    _syncFromNotifier();
+  }
+
+  @override
+  void dispose() {
+    widget.progressNotifier.removeListener(_onProgressChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(
+            formatTime(_elapsedSeconds.toDouble()),
+            style: widget.style,
+          ),
+          Text(
+            '-${formatTime(_remainingSeconds.toDouble())}',
+            style: widget.style,
+          ),
+        ],
+      ),
     );
   }
 }

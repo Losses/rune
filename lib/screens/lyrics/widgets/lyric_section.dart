@@ -44,12 +44,19 @@ class LyricSection extends StatefulWidget {
     final glowAlpha = (blur / 5.0).clamp(0.0, 1.0);
     if (glowAlpha <= 0.0) return null;
     if (blur * 4.0 != (blur * 4.0).roundToDouble()) {
-      return List<Shadow>.unmodifiable([
+      if (_LyricSectionState._lastTransientBlur == blur &&
+          _LyricSectionState._lastTransientShadows != null) {
+        return _LyricSectionState._lastTransientShadows;
+      }
+      final shadows = List<Shadow>.unmodifiable([
         Shadow(
           color: Colors.white.withValues(alpha: glowAlpha * 0.65),
           blurRadius: blur * 2.0,
         ),
       ]);
+      _LyricSectionState._lastTransientBlur = blur;
+      _LyricSectionState._lastTransientShadows = shadows;
+      return shadows;
     }
     final cached = _LyricSectionState._shadowCache.remove(blur);
     if (cached != null) {
@@ -82,6 +89,8 @@ class _LyricSectionState extends State<LyricSection>
     with TickerProviderStateMixin {
   static final Map<double, List<Shadow>> _shadowCache = {};
   static const int _maxShadowCacheEntries = 32;
+  static double? _lastTransientBlur;
+  static List<Shadow>? _lastTransientShadows;
 
   static _SectionSweepState _sweepStateFor(double progress) {
     if (progress <= 0.0) return _SectionSweepState.unstarted;
@@ -96,6 +105,9 @@ class _LyricSectionState extends State<LyricSection>
   // Holds the clamped 0.0..1.0 sweep progress so words before start (0.0) or
   // after finish (1.0) never notify or repaint when interpolatedTime ticks.
   late final ValueNotifier<double> _progressNotifier;
+  late final _ProgressClipper _progressClipper = _ProgressClipper(
+    _progressNotifier,
+  );
   // Transitions at most twice per word lifetime (unstarted -> partial ->
   // finished) so idle/finished words avoid ClipRect + RepaintBoundary layers.
   late final ValueNotifier<_SectionSweepState> _sweepStateNotifier;
@@ -251,7 +263,7 @@ class _LyricSectionState extends State<LyricSection>
           baseText,
           _ProgressHighlight(
             content: widget.section.content,
-            progressListenable: _progressNotifier,
+            clipper: _progressClipper,
             fontSize: fontSize,
             shadows: shadows,
           ),
@@ -270,7 +282,7 @@ class _LyricSectionState extends State<LyricSection>
               child!,
               _ProgressHighlight(
                 content: widget.section.content,
-                progressListenable: _progressNotifier,
+                clipper: _progressClipper,
                 fontSize: fontSize,
                 shadows: shadows,
               ),
@@ -341,6 +353,40 @@ class _LyricSectionState extends State<LyricSection>
 }
 
 class _LyricText extends StatelessWidget {
+  static final Map<(double, int), TextStyle> _staticStyleCache = {};
+  static const int _maxStaticStyleCacheEntries = 16;
+
+  static TextStyle _styleFor(
+    double fontSize,
+    int alpha,
+    List<Shadow>? shadows,
+  ) {
+    if (shadows != null) {
+      return TextStyle(
+        fontSize: fontSize,
+        fontWeight: fontWeight,
+        color: Colors.white.withAlpha(alpha),
+        shadows: shadows,
+      );
+    }
+    final key = (fontSize, alpha);
+    final cached = _staticStyleCache.remove(key);
+    if (cached != null) {
+      _staticStyleCache[key] = cached;
+      return cached;
+    }
+    if (_staticStyleCache.length >= _maxStaticStyleCacheEntries) {
+      _staticStyleCache.remove(_staticStyleCache.keys.first);
+    }
+    final style = TextStyle(
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      color: Colors.white.withAlpha(alpha),
+    );
+    _staticStyleCache[key] = style;
+    return style;
+  }
+
   final String content;
   final double fontSize;
   final int alpha;
@@ -357,12 +403,7 @@ class _LyricText extends StatelessWidget {
   Widget build(BuildContext context) {
     return Text(
       content,
-      style: TextStyle(
-        fontSize: fontSize,
-        fontWeight: fontWeight,
-        color: Colors.white.withAlpha(alpha),
-        shadows: shadows,
-      ),
+      style: _styleFor(fontSize, alpha, shadows),
     );
   }
 }
@@ -385,13 +426,13 @@ class _ProgressClipper extends CustomClipper<Rect> {
 
 class _ProgressHighlight extends StatelessWidget {
   final String content;
-  final ValueListenable<double> progressListenable;
+  final _ProgressClipper clipper;
   final double fontSize;
   final List<Shadow>? shadows;
 
   const _ProgressHighlight({
     required this.content,
-    required this.progressListenable,
+    required this.clipper,
     required this.fontSize,
     this.shadows,
   });
@@ -399,7 +440,7 @@ class _ProgressHighlight extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ClipRect(
-      clipper: _ProgressClipper(progressListenable),
+      clipper: clipper,
       child: RepaintBoundary(
         child: _LyricText(
           content: content,

@@ -45,6 +45,9 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
                   return (duration: s.duration, canSeek: s.canSeek);
                 },
                 builder: (selectorContext, meta, _) {
+                  final ValueChanged<double>? onChanged = meta.canSeek
+                      ? (v) => seek(v, provider.playbackStatus)
+                      : null;
                   final slider = ValueListenableBuilder<
                     ({double progressSeconds, double progressPercentage})
                   >(
@@ -52,9 +55,7 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
                     builder: (_, progress, _) {
                       return Slider(
                         value: progress.progressPercentage * 100,
-                        onChanged: meta.canSeek
-                            ? (v) => seek(v, provider.playbackStatus)
-                            : null,
+                        onChanged: onChanged,
                         style: const SliderThemeData(useThumbBall: false),
                       );
                     },
