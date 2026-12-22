@@ -179,4 +179,93 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'cover wall reuses cloned images from LRU cache across mounts without '
+    'double-disposal errors',
+    (tester) async {
+      final cache = CoverWallImageCache(maxEntries: 2);
+      addTearDown(cache.clear);
+      final loadCalls = <String, int>{};
+
+      Future<ui.Image> load(String path, int size) async {
+        loadCalls[path] = (loadCalls[path] ?? 0) + 1;
+        return _image(
+          path == 'a'
+              ? const Color(0xFFFF0000)
+              : (path == 'b'
+                    ? const Color(0xFF00FF00)
+                    : const Color(0xFF0000FF)),
+        );
+      }
+
+      Widget buildWall(List<String> paths) => FluentApp(
+        home: Center(
+          child: SizedBox(
+            width: 320,
+            height: 240,
+            child: CoverWallBackground(
+              seed: 1,
+              gap: 0,
+              loadPaths: () async => paths,
+              loadImage: load,
+              imageCache: cache,
+            ),
+          ),
+        ),
+      );
+
+      CoverWallBackgroundPainter currentPainter() => tester
+          .widgetList<CustomPaint>(
+            find.descendant(
+              of: find.byType(CoverWallBackground),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .map((w) => w.painter)
+          .whereType<CoverWallBackgroundPainter>()
+          .single;
+
+      // Mount 1: loads 'a' and 'b' into cache.
+      await tester.pumpWidget(buildWall(['a', 'b']));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+      expect(loadCalls, {'a': 1, 'b': 1});
+      expect(cache.length, 2);
+
+      // Unmount 1: disposes widget handles without invalidating cached clones.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      expect(cache.length, 2);
+
+      // Mount 2: reuses both cached images via clone() with zero extra loads.
+      await tester.pumpWidget(buildWall(['a', 'b']));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+      expect(loadCalls, {'a': 1, 'b': 1});
+      final reusedImages = currentPainter().images;
+      expect(reusedImages.length, 2);
+      for (final img in reusedImages) {
+        expect(img, isNotNull);
+        expect(img!.debugDisposed, isFalse);
+      }
+
+      // Unmount 2: disposes second mount's cloned handles cleanly.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+
+      // Mount 3: loading 'c' evicts the least recently used entry ('a'),
+      // keeping cache bounded at maxEntries = 2.
+      await tester.pumpWidget(buildWall(['b', 'c']));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+      expect(loadCalls, {'a': 1, 'b': 1, 'c': 1});
+      expect(cache.length, 2);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

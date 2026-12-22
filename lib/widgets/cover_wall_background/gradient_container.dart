@@ -13,6 +13,75 @@ const double _hue = 180.0;
 // The shader's 2 pi, for the sway of the hue.
 const double _shaderTau = 6.28318530718;
 
+// YIQ color-space conversion constants matching the original hueShift GLSL.
+const List<double> _rgbToYPrime = [0.299, 0.587, 0.114];
+const List<double> _rgbToI = [0.596, -0.275, -0.321];
+const List<double> _rgbToQ = [0.212, -0.523, 0.311];
+
+const List<List<double>> _yiqToRgb = [
+  [1.0, 0.956, 0.621],
+  [1.0, -0.272, -0.647],
+  [1.0, -1.107, 1.704],
+];
+
+/// Writes the column-major 3x3 hue-shift matrix
+/// `M_YIQToRGB * R(cos, sin) * M_RGBToYIQ` into [shader] starting at
+/// [baseIndex].
+void _writeHueShiftMatrix(
+  ui.FragmentShader shader,
+  int baseIndex,
+  double c,
+  double s,
+) {
+  final a10 = c * _rgbToI[0] - s * _rgbToQ[0];
+  final a11 = c * _rgbToI[1] - s * _rgbToQ[1];
+  final a12 = c * _rgbToI[2] - s * _rgbToQ[2];
+  final a20 = s * _rgbToI[0] + c * _rgbToQ[0];
+  final a21 = s * _rgbToI[1] + c * _rgbToQ[1];
+  final a22 = s * _rgbToI[2] + c * _rgbToQ[2];
+
+  // Column 0 (input R), Column 1 (input G), Column 2 (input B)
+  for (var col = 0; col < 3; col++) {
+    final y0 = _rgbToYPrime[col];
+    final i0 = col == 0 ? a10 : (col == 1 ? a11 : a12);
+    final q0 = col == 0 ? a20 : (col == 1 ? a21 : a22);
+    final offset = baseIndex + col * 3;
+    for (var row = 0; row < 3; row++) {
+      final m = _yiqToRgb[row];
+      shader.setFloat(offset + row, m[0] * y0 + m[1] * i0 + m[2] * q0);
+    }
+  }
+}
+
+/// Computes the column-major 3x3 hue-shift matrix for a fixed angle in radians.
+List<double> _buildHueShiftMatrix(double radians) {
+  final c = cos(radians);
+  final s = sin(radians);
+  final out = List<double>.filled(9, 0.0);
+  final a1 = [
+    c * _rgbToI[0] - s * _rgbToQ[0],
+    c * _rgbToI[1] - s * _rgbToQ[1],
+    c * _rgbToI[2] - s * _rgbToQ[2],
+  ];
+  final a2 = [
+    s * _rgbToI[0] + c * _rgbToQ[0],
+    s * _rgbToI[1] + c * _rgbToQ[1],
+    s * _rgbToI[2] + c * _rgbToQ[2],
+  ];
+  for (var col = 0; col < 3; col++) {
+    final y0 = _rgbToYPrime[col];
+    final i0 = a1[col];
+    final q0 = a2[col];
+    for (var row = 0; row < 3; row++) {
+      final m = _yiqToRgb[row];
+      out[col * 3 + row] = m[0] * y0 + m[1] * i0 + m[2] * q0;
+    }
+  }
+  return out;
+}
+
+final List<double> _hueTurnMatrix = _buildHueShiftMatrix(_hue * pi / 180);
+
 /// Sets the uniforms of lib/shaders/gradient_field.frag for one drawing
 /// [size] large, at [time], with the pointer at [mouse] in the drawing's
 /// coordinates. [lattice] keeps the noise gradients between drawings.
@@ -28,15 +97,20 @@ void setGradientUniforms(
   required bool isDark,
   required NoiseLattice lattice,
 }) {
+  final invWidth = 1.0 / size.width;
+  final invHeight = 1.0 / size.height;
+  final mouseScaledX = ((mouse.dx * invWidth) - 0.5) * effectParams.scale;
+  final mouseScaledY = ((mouse.dy * invHeight) - 0.5) * effectParams.scale;
+
   shader
-    // resolution
-    ..setFloat(0, size.width)
-    ..setFloat(1, size.height)
+    // u_inv_resolution
+    ..setFloat(0, invWidth)
+    ..setFloat(1, invHeight)
     // u_time
     ..setFloat(2, time)
-    // u_mouse
-    ..setFloat(3, mouse.dx)
-    ..setFloat(4, mouse.dy)
+    // u_mouse_scaled
+    ..setFloat(3, mouseScaledX)
+    ..setFloat(4, mouseScaledY)
     // u_params
     ..setFloat(5, gradientParams.multX)
     ..setFloat(6, gradientParams.multY)
@@ -64,22 +138,20 @@ void setGradientUniforms(
     // u_is_dark
     ..setFloat(19, isDark ? 1 : 0);
 
-  // What the shader no longer computes for each pixel: the cosines and sines
-  // of the hue shifts, and the gradients of the noise.
+  // What the shader no longer computes for each pixel: the 3x3 YIQ hue-shift
+  // matrices and the gradients of the noise.
   final shaderTime = asFloat32(time);
   final sway = sin(shaderTime) * _shaderTau / 30;
-  final turn = _hue * pi / 180;
-  shader
-    // u_hue_sway
-    ..setFloat(20, cos(sway))
-    ..setFloat(21, sin(sway))
-    // u_hue_turn
-    ..setFloat(22, cos(turn))
-    ..setFloat(23, sin(turn));
-  // u_lattice0_mm to u_lattice1_pp
+  // u_hue_sway (mat3, floats 20..28)
+  _writeHueShiftMatrix(shader, 20, cos(sway), sin(sway));
+  // u_hue_turn (mat3, floats 29..37)
+  for (var i = 0; i < 9; i++) {
+    shader.setFloat(29 + i, _hueTurnMatrix[i]);
+  }
+  // u_lattice0_mm to u_lattice1_pp (floats 38..91)
   final gradients = lattice.at(shaderTime);
   for (var i = 0; i < gradients.length; i++) {
-    shader.setFloat(24 + i, gradients[i]);
+    shader.setFloat(38 + i, gradients[i]);
   }
 }
 
@@ -130,6 +202,13 @@ class CoverWallGradient {
   EffectParams? _lastEffectParams;
   int? _lastWidth;
   int? _lastHeight;
+
+  Size? _lastCompositeSize;
+  int? _lastCompositeWidth;
+  int? _lastCompositeHeight;
+  double? _lastCompositeCell;
+  bool? _lastCompositeIsDark;
+  ui.Image? _lastCompositeField;
 
   /// Draws [covers] over [size] at [time], with the pointer at [mouse].
   void paint(
@@ -216,24 +295,40 @@ class CoverWallGradient {
       _lastHeight = height;
     }
 
-    _composite
-      // resolution
-      ..setFloat(0, size.width)
-      ..setFloat(1, size.height)
-      // u_field_scale
-      ..setFloat(2, size.width / (width * cell))
-      ..setFloat(3, size.height / (height * cell))
-      // u_field_offset
-      ..setFloat(4, 0.5 / width)
-      ..setFloat(5, 0.5 / height)
+    if (_lastCompositeSize != size ||
+        _lastCompositeWidth != width ||
+        _lastCompositeHeight != height ||
+        _lastCompositeCell != cell) {
+      _composite
+        // resolution
+        ..setFloat(0, size.width)
+        ..setFloat(1, size.height)
+        // u_field_scale
+        ..setFloat(2, size.width / (width * cell))
+        ..setFloat(3, size.height / (height * cell))
+        // u_field_offset
+        ..setFloat(4, 0.5 / width)
+        ..setFloat(5, 0.5 / height);
+      _lastCompositeSize = size;
+      _lastCompositeWidth = width;
+      _lastCompositeHeight = height;
+      _lastCompositeCell = cell;
+    }
+    if (_lastCompositeIsDark != isDark) {
       // u_is_dark
-      ..setFloat(6, isDark ? 1 : 0)
-      ..setImageSampler(0, covers)
-      ..setImageSampler(1, field, filterQuality: FilterQuality.low);
+      _composite.setFloat(6, isDark ? 1 : 0);
+      _lastCompositeIsDark = isDark;
+    }
+    _composite.setImageSampler(0, covers);
+    if (!identical(_lastCompositeField, field)) {
+      _composite.setImageSampler(1, field, filterQuality: FilterQuality.low);
+      _lastCompositeField = field;
+    }
     canvas.drawRect(Offset.zero & size, _compositePaint);
   }
 
   void dispose() {
+    _lastCompositeField = null;
     _lastField?.dispose();
     _field.dispose();
     _composite.dispose();
@@ -391,7 +486,10 @@ class GradientContainerState extends State<GradientContainer>
   }
 
   void _updateMousePosition(PointerEvent event) {
+    if (!_shouldAnimate) return;
     if (event.kind == ui.PointerDeviceKind.touch) return;
+    if (widget.effectParams.mouseInfluence == 0) return;
+    if (_globalMousePosition.value == event.position) return;
     _globalMousePosition.value = event.position;
   }
 

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math' show min;
 
 import '../../utils/api/request_failure.dart';
@@ -37,6 +38,60 @@ const maxDecodeSize = 512;
 const flushBatchSize = 8;
 const flushInterval = Duration(milliseconds: 100);
 
+/// Upper bound for cached decoded cover images shared across mounted
+/// [CoverWallBackground] instances (e.g. when switching between `/cover_wall`
+/// and `/lyrics`).
+const maxCachedCoverImages = 96;
+
+/// Bounded LRU cache of decoded cover [ui.Image]s keyed by `(path, decodeSize)`.
+///
+/// Stores an independent `clone()` handle per entry so each consumer can safely
+/// dispose its own handle on unmount, retire, or eviction without invalidating
+/// the cached image or another mounted cover wall.
+class CoverWallImageCache {
+  CoverWallImageCache({this.maxEntries = maxCachedCoverImages});
+
+  final int maxEntries;
+  final LinkedHashMap<(String, int), ui.Image> _entries = LinkedHashMap();
+
+  @visibleForTesting
+  int get length => _entries.length;
+
+  /// Returns an independent clone of the cached image for ([path],
+  /// [decodeSize]), or `null` on cache miss. Marks the entry as most recently
+  /// used.
+  ui.Image? get(String path, int decodeSize) {
+    final key = (path, decodeSize);
+    final cached = _entries.remove(key);
+    if (cached == null) return null;
+    _entries[key] = cached;
+    return cached.clone();
+  }
+
+  /// Stores a clone of [image] under ([path], [decodeSize]), evicting and
+  /// disposing the least recently used entry if the cache exceeds [maxEntries].
+  void put(String path, int decodeSize, ui.Image image) {
+    if (maxEntries <= 0) return;
+    final key = (path, decodeSize);
+    final existing = _entries.remove(key);
+    existing?.dispose();
+    while (_entries.length >= maxEntries) {
+      final oldestKey = _entries.keys.first;
+      _entries.remove(oldestKey)?.dispose();
+    }
+    _entries[key] = image.clone();
+  }
+
+  void clear() {
+    for (final image in _entries.values) {
+      image.dispose();
+    }
+    _entries.clear();
+  }
+}
+
+final CoverWallImageCache _sharedCoverImageCache = CoverWallImageCache();
+
 class CoverWallBackground extends StatefulWidget {
   final int seed;
   final int gap;
@@ -44,6 +99,8 @@ class CoverWallBackground extends StatefulWidget {
   final Future<List<String>> Function()? loadPaths;
   @visibleForTesting
   final Future<ui.Image> Function(String, int)? loadImage;
+  @visibleForTesting
+  final CoverWallImageCache? imageCache;
 
   const CoverWallBackground({
     super.key,
@@ -51,6 +108,7 @@ class CoverWallBackground extends StatefulWidget {
     required this.gap,
     this.loadPaths,
     this.loadImage,
+    this.imageCache,
   });
 
   @override
@@ -186,14 +244,26 @@ class _CoverWallBackgroundState extends State<CoverWallBackground> {
 
     var nextIndex = 0;
 
+    final activeCache =
+        widget.imageCache ??
+        (widget.loadImage == null ? _sharedCoverImageCache : null);
+
     Future<void> loadOne(int i) async {
       final path = pathsList[i];
       try {
         final ui.Image image;
-        if (widget.loadImage != null) {
-          image = await widget.loadImage!(path, nextSize);
+        final cached = activeCache?.get(path, nextSize);
+        if (cached != null) {
+          image = cached;
         } else {
-          image = await loadAndResizeImage(path, nextSize);
+          final ui.Image loaded;
+          if (widget.loadImage != null) {
+            loaded = await widget.loadImage!(path, nextSize);
+          } else {
+            loaded = await loadAndResizeImage(path, nextSize);
+          }
+          activeCache?.put(path, nextSize, loaded);
+          image = loaded;
         }
         if (!mounted || generation != _loadGeneration) {
           image.dispose();

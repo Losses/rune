@@ -8,10 +8,10 @@
 
 out vec4 fragColor;
 
-uniform vec2 resolution;
+uniform vec2 u_inv_resolution;
 
 uniform float u_time;
-uniform vec2 u_mouse;
+uniform vec2 u_mouse_scaled;
 
 uniform vec4 u_params;
 uniform vec4 u_params2;
@@ -21,11 +21,11 @@ uniform vec3 u_color2;
 
 uniform float u_is_dark;
 
-// The cosine and sine of the two hue shifts, which are the same for every
-// pixel: the slow sway (sin(u_time) * MPI / 30) and the final shift by
-// u_params.z degrees.
-uniform vec2 u_hue_sway;
-uniform vec2 u_hue_turn;
+// Precomputed YIQ hue-shift matrices (M_YIQToRGB * R(cos, sin) * M_RGBToYIQ)
+// for the slow sway (sin(u_time) * MPI / 30) and the final shift by
+// u_params.z degrees, uniform across every pixel.
+uniform mat3 u_hue_sway;
+uniform mat3 u_hue_turn;
 
 // The gradients of the Perlin noise at the corners of the lattice cells the
 // window covers. The noise is read at (scale_uv, u_time); scale_uv stays
@@ -61,28 +61,9 @@ vec3 palette(in float t, in vec3 a, in vec3 b, in vec3 c, in vec3 d, in float e)
     return a + b * cos(6.28318 * (c * t + d)) * e;
 }
 
-// hue shift: turns the chroma of the color in YIQ by the angle whose cosine
-// and sine are cs. This is the hue + angle of the polar form, without its
-// atan and sqrt.
-vec3 hueShift(vec3 color, vec2 cs) {
-    const vec3 kRGBToYPrime = vec3(0.299, 0.587, 0.114);
-    const vec3 kRGBToI = vec3(0.596, -0.275, -0.321);
-    const vec3 kRGBToQ = vec3(0.212, -0.523, 0.311);
-
-    const vec3 kYIQToR = vec3(1.0, 0.956, 0.621);
-    const vec3 kYIQToG = vec3(1.0, -0.272, -0.647);
-    const vec3 kYIQToB = vec3(1.0, -1.107, 1.704);
-
-    float YPrime = dot(color, kRGBToYPrime);
-    float I0 = dot(color, kRGBToI);
-    float Q0 = dot(color, kRGBToQ);
-
-    float I = I0 * cs.x - Q0 * cs.y;
-    float Q = I0 * cs.y + Q0 * cs.x;
-
-    vec3 yIQ = vec3(YPrime, I, Q);
-
-    return vec3(dot(yIQ, kYIQToR), dot(yIQ, kYIQToG), dot(yIQ, kYIQToB));
+// hue shift using precomputed 3x3 YIQ rotation matrix
+vec3 hueShift(vec3 color, mat3 matrix) {
+    return matrix * color;
 }
 
 // noise
@@ -144,8 +125,7 @@ void main() {
     float BW = u_params2.w;
 
     // shader
-    vec2 uv = FlutterFragCoord().xy / resolution.xy;
-    vec2 mouse_uv = ((u_mouse / resolution.xy) - 0.5) * 2;
+    vec2 uv = FlutterFragCoord().xy * u_inv_resolution;
 
     vec2 scale_uv = uv;
     scale_uv -= vec2(.5);
@@ -159,28 +139,27 @@ void main() {
     c_d = smoothstep(0., .6, c_d);
     vec2 m_uv = scale_uv * (c_d + cos(scale_uv.x * MULT_X) * noise - sin(scale_uv.y * MULT_Y) * noise);
 
-    // end uv deformation
-    scale_uv += vec2(.5);
-
     // mouse 
-    float dist = distance(m_uv, mouse_uv * SCALE/2.);
+    float dist = distance(m_uv, u_mouse_scaled);
 
     dist = 1. - dist;
     dist = smoothstep(.3, 1., dist);
 
     // # COMPUTE
     vec3 current_color = u_color;
-    vec3 col = palette(
-        u_time + cos((m_uv.x) + (m_uv.y)), 
-        current_color, amplitude, frequency, phase_shift, u_is_dark > .5 ? 1 : -1
-    );
+    vec3 col;
 
     if (u_is_dark > .5) {
+        col = palette(
+            u_time + cos((m_uv.x) + (m_uv.y)),
+            current_color, amplitude, frequency, phase_shift, 1.0
+        );
+
         vec3 shift_col = hueShift(col, u_hue_sway);
 
         col = mix(
-            col, 
-            shift_col * col + (dist * MOUSE_BRIGHTNESS), 
+            col,
+            shift_col * col + (dist * MOUSE_BRIGHTNESS),
             dist
         );
 
@@ -192,11 +171,9 @@ void main() {
         col = mix(col, vec3(bw_col), BW);
         col = vec3(1.) - col;
     } else {
-        col = current_color;
-
         col = mix(
-            col, 
-            u_color2, 
+            current_color,
+            u_color2,
             dist
         );
     }
