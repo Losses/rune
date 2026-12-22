@@ -39,6 +39,7 @@ import '../../bindings/bindings.dart';
 import 'rune_stack.dart';
 import 'scale_fade_container.dart';
 import 'startup_open_ring.dart';
+import 'static_content_snapshot.dart';
 
 class RuneRouterFrameImplementation extends StatefulWidget {
   const RuneRouterFrameImplementation({super.key, required this.child});
@@ -173,17 +174,17 @@ class _RuneRouterFrameImplementationState
           : Container();
     }
 
+    final path = Provider.of<RouterPathProvider>(context).path;
     final mainContent = KeyedSubtree(
       key: _mainContentKey,
       child: RepaintBoundary(
         child: FocusTraversalOrder(
           order: const NumericFocusOrder(2),
-          child: widget.child,
+          child: StaticContentSnapshot(path: path, child: widget.child),
         ),
       ),
     );
 
-    final path = Provider.of<RouterPathProvider>(context).path;
     _syncCosmosChromeOrder(path);
     final isSpecialLayout = isCoverArtWallLayout(path);
     final isCosmos = path == historyCosmosRoute;

@@ -1,0 +1,249 @@
+import 'dart:async';
+
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:provider/provider.dart';
+
+import '../../bindings/bindings.dart';
+import '../../providers/status.dart';
+
+/// Default idle duration before static route content is snapshotted.
+const Duration kStaticContentSnapshotSettleDelay = Duration(milliseconds: 500);
+
+/// Library/browse routes whose idle content is safe to snapshot as a lossless
+/// native-resolution texture while playback animations run elsewhere.
+///
+/// Any route not in this allowlist (such as `/lyrics`, `/cover_wall`,
+/// `/visualizer`, `/search`, `/mixes`, history visualizations, or settings)
+/// stays live-rendered at all times.
+const Set<String> eligibleStaticSnapshotRoutes = {
+  '/library',
+  '/artists',
+  '/albums',
+  '/genres',
+  '/playlists',
+  '/tracks',
+  '/collections',
+};
+
+/// Returns whether [path] is eligible for idle content snapshotting.
+bool isEligibleStaticSnapshotRoute(String? path) =>
+    path != null && eligibleStaticSnapshotRoutes.contains(path);
+
+/// Wraps route content in a lossless [SnapshotWidget] that caches the child at
+/// full native physical resolution (`devicePixelRatio`) only when:
+///
+/// 1. Audio playback is active ([PlaybackState.playing]).
+/// 2. The current [path] is in [eligibleStaticSnapshotRoutes].
+/// 3. No pointer is currently down and no pointer, hover, scroll, keyboard,
+///    route, playback-state, theme, window-size, or DPR change has occurred
+///    within [settleDelay].
+///
+/// Any interaction or visual environment change synchronously disables
+/// snapshotting so live rendering resumes immediately without stale frames.
+class StaticContentSnapshot extends StatelessWidget {
+  const StaticContentSnapshot({
+    super.key,
+    required this.path,
+    required this.child,
+    this.settleDelay = kStaticContentSnapshotSettleDelay,
+    this.controller,
+  });
+
+  final String? path;
+  final Widget child;
+  final Duration settleDelay;
+
+  /// Optional external controller, primarily for widget tests.
+  /// When omitted, the widget creates and disposes its own controller.
+  final SnapshotController? controller;
+
+  @override
+  Widget build(BuildContext context) {
+    return Selector<PlaybackStatusProvider, bool>(
+      selector: (_, provider) =>
+          provider.playbackStatus.state == PlaybackState.playing,
+      builder: (context, isPlaying, innerChild) {
+        return _StaticContentSnapshotGate(
+          path: path,
+          isPlaying: isPlaying,
+          settleDelay: settleDelay,
+          controller: controller,
+          child: innerChild!,
+        );
+      },
+      child: child,
+    );
+  }
+}
+
+class _StaticContentSnapshotGate extends StatefulWidget {
+  const _StaticContentSnapshotGate({
+    required this.path,
+    required this.isPlaying,
+    required this.settleDelay,
+    required this.controller,
+    required this.child,
+  });
+
+  final String? path;
+  final bool isPlaying;
+  final Duration settleDelay;
+  final SnapshotController? controller;
+  final Widget child;
+
+  @override
+  State<_StaticContentSnapshotGate> createState() =>
+      _StaticContentSnapshotGateState();
+}
+
+class _StaticContentSnapshotGateState
+    extends State<_StaticContentSnapshotGate> {
+  late SnapshotController _controller;
+  late bool _ownsController;
+  Timer? _settleTimer;
+  int _activePointers = 0;
+
+  Brightness? _lastBrightness;
+  Size? _lastSize;
+  double? _lastDevicePixelRatio;
+  bool _hasRecordedEnvironment = false;
+
+  bool get _canScheduleSnapshot =>
+      widget.isPlaying &&
+      isEligibleStaticSnapshotRoute(widget.path) &&
+      _activePointers == 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _ownsController = widget.controller == null;
+    _controller = widget.controller ?? SnapshotController();
+    _controller.allowSnapshotting = false;
+    _scheduleIfEligible();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final brightness = FluentTheme.maybeOf(context)?.brightness;
+    final size = MediaQuery.sizeOf(context);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+
+    if (!_hasRecordedEnvironment) {
+      _hasRecordedEnvironment = true;
+      _lastBrightness = brightness;
+      _lastSize = size;
+      _lastDevicePixelRatio = dpr;
+      return;
+    }
+
+    if (brightness != _lastBrightness ||
+        size != _lastSize ||
+        dpr != _lastDevicePixelRatio) {
+      _lastBrightness = brightness;
+      _lastSize = size;
+      _lastDevicePixelRatio = dpr;
+      _invalidateAndReschedule();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _StaticContentSnapshotGate oldWidget) {
+    super.didUpdateWidget(oldWidget);
+
+    if (oldWidget.controller != widget.controller) {
+      if (_ownsController) {
+        _controller.dispose();
+      }
+      _ownsController = widget.controller == null;
+      _controller = widget.controller ?? SnapshotController();
+      _controller.allowSnapshotting = false;
+    }
+
+    if (oldWidget.path != widget.path ||
+        oldWidget.isPlaying != widget.isPlaying ||
+        oldWidget.settleDelay != widget.settleDelay ||
+        oldWidget.controller != widget.controller) {
+      _invalidateAndReschedule();
+    }
+  }
+
+  @override
+  void dispose() {
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    if (_ownsController) {
+      _controller.dispose();
+    }
+    super.dispose();
+  }
+
+  void _invalidateAndReschedule() {
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    if (_controller.allowSnapshotting) {
+      _controller.allowSnapshotting = false;
+    }
+    _scheduleIfEligible();
+  }
+
+  void _scheduleIfEligible() {
+    if (!_canScheduleSnapshot) return;
+    _settleTimer = Timer(widget.settleDelay, () {
+      _settleTimer = null;
+      if (!mounted || !_canScheduleSnapshot) return;
+      _controller.allowSnapshotting = true;
+    });
+  }
+
+  void _handlePointerDown(PointerDownEvent _) {
+    _activePointers++;
+    _invalidateAndReschedule();
+  }
+
+  void _handlePointerUpOrCancel(PointerEvent _) {
+    if (_activePointers > 0) {
+      _activePointers--;
+    }
+    _invalidateAndReschedule();
+  }
+
+  void _handlePointerActivity(PointerEvent _) {
+    _invalidateAndReschedule();
+  }
+
+  bool _handleScrollNotification(ScrollNotification _) {
+    _invalidateAndReschedule();
+    return false;
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode _, KeyEvent _) {
+    _invalidateAndReschedule();
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: _handlePointerDown,
+      onPointerUp: _handlePointerUpOrCancel,
+      onPointerCancel: _handlePointerUpOrCancel,
+      onPointerSignal: _handlePointerActivity,
+      onPointerHover: _handlePointerActivity,
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: _handleKeyEvent,
+        child: NotificationListener<ScrollNotification>(
+          onNotification: _handleScrollNotification,
+          child: SnapshotWidget(
+            controller: _controller,
+            mode: SnapshotMode.normal,
+            child: widget.child,
+          ),
+        ),
+      ),
+    );
+  }
+}
