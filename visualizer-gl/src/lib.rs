@@ -9,6 +9,7 @@ pub mod covers;
 pub mod fbo;
 pub mod ffi;
 pub mod glsl;
+pub mod lyrics;
 mod meadow_gl;
 pub(crate) mod mesh;
 pub mod renderer;

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io' show Directory, File, Platform;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/scheduler.dart';
@@ -190,6 +191,93 @@ class RuneGlTextureController {
       return null;
     } on PlatformException {
       return null;
+    }
+  }
+
+  /// Upload a premultiplied RGBA8 lyric line bitmap into the native GL cache.
+  Future<bool> uploadLyricLine({
+    required int lineId,
+    required int width,
+    required int height,
+    required Uint8List rgba,
+  }) async {
+    final id = _textureId;
+    if (_disposed || id == null) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'lyricsUploadLine',
+        <String, Object>{
+          'textureId': id,
+          'lineId': lineId,
+          'width': width,
+          'height': height,
+          'rgba': rgba,
+        },
+      );
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Remove a cached lyric line texture from the native GL cache.
+  Future<bool> removeLyricLine(int lineId) async {
+    final id = _textureId;
+    if (_disposed || id == null) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'lyricsRemoveLine',
+        <String, Object>{
+          'textureId': id,
+          'lineId': lineId,
+        },
+      );
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Clear all cached lyric line textures and reset the active lyric frame.
+  Future<bool> clearLyricLines() async {
+    final id = _textureId;
+    if (_disposed || id == null) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'lyricsClear',
+        <String, Object>{
+          'textureId': id,
+        },
+      );
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Send a compact little-endian binary lyric frame packet to the native renderer.
+  Future<bool> setLyricFrame(Uint8List frameBytes) async {
+    final id = _textureId;
+    if (_disposed || id == null) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'lyricsSetFrame',
+        <String, Object>{
+          'textureId': id,
+          'frame': frameBytes,
+        },
+      );
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 

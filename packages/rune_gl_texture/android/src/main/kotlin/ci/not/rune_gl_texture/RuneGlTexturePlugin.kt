@@ -61,6 +61,10 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "getCacheDir" -> handleGetCacheDir(result)
             "startWarmup" -> handleStartWarmup(call, result)
             "getWarmupProgress" -> handleGetWarmupProgress(call, result)
+            "lyricsUploadLine" -> handleLyricsUploadLine(call, result)
+            "lyricsRemoveLine" -> handleLyricsRemoveLine(call, result)
+            "lyricsClear" -> handleLyricsClear(call, result)
+            "lyricsSetFrame" -> handleLyricsSetFrame(call, result)
             "dispose" -> handleDispose(call, result)
             else -> result.notImplemented()
         }
@@ -289,6 +293,68 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         result.success(decodeWarmupProgress(progress))
     }
 
+    private fun handleLyricsUploadLine(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        val lineId = call.argument<Number>("lineId")?.toInt()
+        val width = call.argument<Number>("width")?.toInt()
+        val height = call.argument<Number>("height")?.toInt()
+        val rgba = call.argument<ByteArray>("rgba")
+        if (textureId == null || lineId == null || width == null || height == null || rgba == null) {
+            result.error("INVALID_ARGS", "lyricsUploadLine requires textureId, lineId, width, height, rgba", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.success(false)
+            return
+        }
+        result.success(nativeLyricsUploadLine(entry.nativeHandle, lineId, width, height, rgba))
+    }
+
+    private fun handleLyricsRemoveLine(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        val lineId = call.argument<Number>("lineId")?.toInt()
+        if (textureId == null || lineId == null) {
+            result.error("INVALID_ARGS", "lyricsRemoveLine requires textureId and lineId", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.success(false)
+            return
+        }
+        result.success(nativeLyricsRemoveLine(entry.nativeHandle, lineId))
+    }
+
+    private fun handleLyricsClear(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        if (textureId == null) {
+            result.error("INVALID_ARGS", "lyricsClear requires textureId", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.success(false)
+            return
+        }
+        result.success(nativeLyricsClear(entry.nativeHandle))
+    }
+
+    private fun handleLyricsSetFrame(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        val frame = call.argument<ByteArray>("frame")
+        if (textureId == null || frame == null) {
+            result.error("INVALID_ARGS", "lyricsSetFrame requires textureId and frame", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.success(false)
+            return
+        }
+        result.success(nativeLyricsSetFrame(entry.nativeHandle, frame))
+    }
+
     private fun handleDispose(call: MethodCall, result: MethodChannel.Result) {
         val textureId = call.argument<Number>("textureId")?.toLong()
         if (textureId == null) {
@@ -335,6 +401,20 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private external fun nativeStartWarmup(handle: Long, tier: Int): DoubleArray?
 
     private external fun nativeGetWarmupProgress(handle: Long): DoubleArray?
+
+    private external fun nativeLyricsUploadLine(
+        handle: Long,
+        lineId: Int,
+        width: Int,
+        height: Int,
+        rgba: ByteArray,
+    ): Boolean
+
+    private external fun nativeLyricsRemoveLine(handle: Long, lineId: Int): Boolean
+
+    private external fun nativeLyricsClear(handle: Long): Boolean
+
+    private external fun nativeLyricsSetFrame(handle: Long, frame: ByteArray): Boolean
 
     private external fun nativeDispose(handle: Long)
 

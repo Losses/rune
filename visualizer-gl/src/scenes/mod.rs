@@ -30,6 +30,7 @@ pub enum ActiveScene {
     NeonStreet,
     Paperclip,
     ToriiSea,
+    Lyrics,
 }
 
 impl ActiveScene {
@@ -53,6 +54,7 @@ impl ActiveScene {
             "neonstreet" => Some(Self::NeonStreet),
             "paperclip" => Some(Self::Paperclip),
             "toriisea" => Some(Self::ToriiSea),
+            "lyrics" => Some(Self::Lyrics),
             _ => None,
         }
     }
@@ -69,6 +71,7 @@ impl ActiveScene {
             Self::NeonStreet => "Neon Street",
             Self::Paperclip => "Paperclip",
             Self::ToriiSea => "Torii Sea",
+            Self::Lyrics => "Lyrics",
         }
     }
 
@@ -84,6 +87,7 @@ impl ActiveScene {
             Self::NeonStreet => "neon-street",
             Self::Paperclip => "paperclip",
             Self::ToriiSea => "torii-sea",
+            Self::Lyrics => "lyrics",
         }
     }
 }

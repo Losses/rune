@@ -21,6 +21,7 @@ use visualizer::{DeviceTier, FrameSnapshot, TransitionUniforms};
 
 use crate::cache::{ProgramBinaryState, ProgramCache};
 use crate::covers::CoverAtlasGpu;
+use crate::lyrics::LyricsGlRenderer;
 use crate::fbo::{
     FboPool, TextureFormat, TextureSampling, invalidate_color_attachments,
     invalidate_depth_attachment, supports_invalidate_framebuffer,
@@ -1636,7 +1637,10 @@ pub(crate) fn internal_scene_dimensions(
         && matches!(tier, DeviceTier::T0 | DeviceTier::T1)
         && !matches!(
             scene,
-            ActiveScene::Paperclip | ActiveScene::Meadow | ActiveScene::Validation
+            ActiveScene::Paperclip
+                | ActiveScene::Meadow
+                | ActiveScene::Validation
+                | ActiveScene::Lyrics
         )
     {
         ((width / 2).max(2), (height / 2).max(2))
@@ -1738,6 +1742,7 @@ pub struct GlVisualizerRenderer {
     warmup_snapshot_override: Option<Arc<FrameSnapshot>>,
     warmup_session: Option<WarmupSession>,
     upscaler: UpscalerPipeline,
+    lyrics: LyricsGlRenderer,
     gl_res: Option<GlResources>,
 }
 
@@ -1765,8 +1770,14 @@ impl GlVisualizerRenderer {
             warmup_snapshot_override: None,
             warmup_session: None,
             upscaler: UpscalerPipeline::new(),
+            lyrics: LyricsGlRenderer::new(),
             gl_res: None,
         }
+    }
+
+    /// Access the unified native GL lyrics renderer for queuing uploads or frames.
+    pub fn lyrics_mut(&mut self) -> &mut LyricsGlRenderer {
+        &mut self.lyrics
     }
 
     /// Enable or disable T0 AB-frame offscreen time-slicing. Disabling clears
@@ -2363,6 +2374,16 @@ impl GlVisualizerRenderer {
             ActiveScene::Validation => unsafe {
                 self.render_validation(gl, width, height, destination)
             },
+            ActiveScene::Lyrics => {
+                let (dialect, empty_vao) = {
+                    let res = self.gl_res.as_ref().expect("gl_res");
+                    (res.dialect, res.empty_vao)
+                };
+                unsafe {
+                    self.lyrics
+                        .render(gl, dialect, empty_vao, width, height, destination)
+                }
+            }
             scene => {
                 let (scene_w, scene_h) = internal_scene_dimensions(
                     scene,
@@ -2375,7 +2396,7 @@ impl GlVisualizerRenderer {
                 // and `ensure_gl_initialized` succeeded above.
                 let mut ctx = unsafe { ScenePassContext::new(self, gl, width, height) };
                 match scene {
-                    ActiveScene::Validation => unreachable!(),
+                    ActiveScene::Validation | ActiveScene::Lyrics => unreachable!(),
                     ActiveScene::Growth => {
                         scenes::growth::render(&mut ctx, scene_w, scene_h, destination)
                     }
@@ -2460,6 +2481,7 @@ impl GlVisualizerRenderer {
                 emoji_tunnel.destroy(mesh_ctx);
             }
             self.upscaler.destroy(gl);
+            self.lyrics.destroy(gl);
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);

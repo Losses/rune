@@ -335,6 +335,7 @@ fn scene_to_ffi_id(scene: ActiveScene) -> i32 {
         ActiveScene::NeonStreet => 7,
         ActiveScene::Paperclip => 8,
         ActiveScene::ToriiSea => 9,
+        ActiveScene::Lyrics => 10,
     }
 }
 
@@ -455,6 +456,116 @@ pub unsafe extern "C" fn rune_gl_warmup_get_progress(
                 0
             }
             None => 1,
+        }
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Queue a premultiplied RGBA8 lyric line bitmap for upload to the GPU texture
+/// cache on the next render tick.
+///
+/// Returns `0` on success, `-1` on null/invalid pointers, `-2` on dimension or
+/// buffer length mismatch, `-99` if a panic was caught.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle returned by [`rune_gl_create`], and
+/// `rgba_ptr` must be readable for `rgba_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_lyrics_upload_line(
+    ctx: *mut RuneGlRenderer,
+    line_id: u32,
+    width: u32,
+    height: u32,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+) -> i32 {
+    if ctx.is_null() || rgba_ptr.is_null() {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bytes = unsafe { std::slice::from_raw_parts(rgba_ptr, rgba_len) };
+        let renderer = unsafe { &mut (*ctx).inner };
+        match renderer
+            .lyrics_mut()
+            .queue_upload_line(line_id, width, height, bytes)
+        {
+            Ok(()) => 0,
+            Err(err) => {
+                error!("rune_gl_lyrics_upload_line failed: {err:#}");
+                -2
+            }
+        }
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Queue removal of a cached lyric line texture from the GPU LRU cache.
+///
+/// Returns `0` on success, `-1` if `ctx` is null.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle returned by [`rune_gl_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_lyrics_remove_line(
+    ctx: *mut RuneGlRenderer,
+    line_id: u32,
+) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let renderer = unsafe { &mut (*ctx).inner };
+        renderer.lyrics_mut().queue_remove_line(line_id);
+        0
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Clear all cached lyric line textures and reset the active lyric frame.
+///
+/// Returns `0` on success, `-1` if `ctx` is null.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle returned by [`rune_gl_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_lyrics_clear(ctx: *mut RuneGlRenderer) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let renderer = unsafe { &mut (*ctx).inner };
+        renderer.lyrics_mut().queue_clear();
+        0
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Decode and install the latest compact little-endian binary lyric frame.
+///
+/// Returns `0` on success, `-1` on null pointers, `-2` on malformed/truncated
+/// frame packets, `-99` if a panic was caught.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle returned by [`rune_gl_create`], and
+/// `frame_ptr` must be readable for `frame_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_lyrics_set_frame(
+    ctx: *mut RuneGlRenderer,
+    frame_ptr: *const u8,
+    frame_len: usize,
+) -> i32 {
+    if ctx.is_null() || frame_ptr.is_null() {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bytes = unsafe { std::slice::from_raw_parts(frame_ptr, frame_len) };
+        let renderer = unsafe { &mut (*ctx).inner };
+        match renderer.lyrics_mut().set_frame_bytes(bytes) {
+            Ok(()) => 0,
+            Err(err) => {
+                error!("rune_gl_lyrics_set_frame failed: {err}");
+                -2
+            }
         }
     }));
     result.unwrap_or(-99)

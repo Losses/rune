@@ -9,10 +9,12 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #ifndef EGL_OPENGL_ES3_BIT
 #define EGL_OPENGL_ES3_BIT 0x00000040
@@ -43,6 +45,11 @@ using RuneGlRenderToSurfaceFn =
 using RuneGlWarmupBeginFn = int32_t (*)(void*, uint32_t, WarmupProgress*);
 using RuneGlWarmupStepFn = int32_t (*)(void*, GetProcAddrFn, WarmupProgress*);
 using RuneGlWarmupGetProgressFn = int32_t (*)(const void*, WarmupProgress*);
+using RuneGlLyricsUploadLineFn =
+    int32_t (*)(void*, uint32_t, uint32_t, uint32_t, const uint8_t*, size_t);
+using RuneGlLyricsRemoveLineFn = int32_t (*)(void*, uint32_t);
+using RuneGlLyricsClearFn = int32_t (*)(void*);
+using RuneGlLyricsSetFrameFn = int32_t (*)(void*, const uint8_t*, size_t);
 
 struct HubSymbols {
   void* handle = nullptr;
@@ -53,6 +60,10 @@ struct HubSymbols {
   RuneGlWarmupBeginFn warmup_begin = nullptr;
   RuneGlWarmupStepFn warmup_step = nullptr;
   RuneGlWarmupGetProgressFn warmup_get_progress = nullptr;
+  RuneGlLyricsUploadLineFn lyrics_upload_line = nullptr;
+  RuneGlLyricsRemoveLineFn lyrics_remove_line = nullptr;
+  RuneGlLyricsClearFn lyrics_clear = nullptr;
+  RuneGlLyricsSetFrameFn lyrics_set_frame = nullptr;
 };
 
 struct CreateOptions {
@@ -283,6 +294,73 @@ class RuneGlTextureAndroid {
     return true;
   }
 
+  bool LyricsUploadLine(uint32_t line_id, uint32_t width, uint32_t height,
+                        std::vector<uint8_t> rgba) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_ || hub_.lyrics_upload_line == nullptr) {
+        return false;
+      }
+      LyricsCmd cmd;
+      cmd.kind = LyricsCmd::Kind::kUploadLine;
+      cmd.line_id = line_id;
+      cmd.width = width;
+      cmd.height = height;
+      cmd.bytes = std::move(rgba);
+      pending_lyrics_cmds_.push_back(std::move(cmd));
+      frame_requested_ = true;
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+  bool LyricsRemoveLine(uint32_t line_id) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_ || hub_.lyrics_remove_line == nullptr) {
+        return false;
+      }
+      LyricsCmd cmd;
+      cmd.kind = LyricsCmd::Kind::kRemoveLine;
+      cmd.line_id = line_id;
+      pending_lyrics_cmds_.push_back(std::move(cmd));
+      frame_requested_ = true;
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+  bool LyricsClear() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_ || hub_.lyrics_clear == nullptr) {
+        return false;
+      }
+      LyricsCmd cmd;
+      cmd.kind = LyricsCmd::Kind::kClear;
+      pending_lyrics_cmds_.push_back(std::move(cmd));
+      frame_requested_ = true;
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+  bool LyricsSetFrame(std::vector<uint8_t> frame) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_ || hub_.lyrics_set_frame == nullptr) {
+        return false;
+      }
+      LyricsCmd cmd;
+      cmd.kind = LyricsCmd::Kind::kSetFrame;
+      cmd.bytes = std::move(frame);
+      pending_lyrics_cmds_.push_back(std::move(cmd));
+      frame_requested_ = true;
+    }
+    cv_.notify_one();
+    return true;
+  }
+
   void Dispose() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -305,6 +383,20 @@ class RuneGlTextureAndroid {
     kNone,
     kAttach,
     kDetach,
+  };
+
+  struct LyricsCmd {
+    enum class Kind {
+      kUploadLine,
+      kRemoveLine,
+      kClear,
+      kSetFrame,
+    };
+    Kind kind = Kind::kClear;
+    uint32_t line_id = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> bytes;
   };
 
   bool LoadHubSymbols() {
@@ -336,6 +428,14 @@ class RuneGlTextureAndroid {
         dlsym(handle, "rune_gl_warmup_step"));
     syms.warmup_get_progress = reinterpret_cast<RuneGlWarmupGetProgressFn>(
         dlsym(handle, "rune_gl_warmup_get_progress"));
+    syms.lyrics_upload_line = reinterpret_cast<RuneGlLyricsUploadLineFn>(
+        dlsym(handle, "rune_gl_lyrics_upload_line"));
+    syms.lyrics_remove_line = reinterpret_cast<RuneGlLyricsRemoveLineFn>(
+        dlsym(handle, "rune_gl_lyrics_remove_line"));
+    syms.lyrics_clear = reinterpret_cast<RuneGlLyricsClearFn>(
+        dlsym(handle, "rune_gl_lyrics_clear"));
+    syms.lyrics_set_frame = reinterpret_cast<RuneGlLyricsSetFrameFn>(
+        dlsym(handle, "rune_gl_lyrics_set_frame"));
     hub_ = syms;
     return true;
   }
@@ -596,17 +696,23 @@ class RuneGlTextureAndroid {
       bool run_warmup_step = false;
       uint32_t target_w = 2;
       uint32_t target_h = 2;
+      std::deque<LyricsCmd> lyrics_cmds;
 
       {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [this]() {
           return stopping_ || pending_surface_op_ != SurfaceOp::kNone ||
                  has_pending_scene_ || warmup_begin_pending_ ||
-                 warmup_active_ || frame_requested_;
+                 warmup_active_ || !pending_lyrics_cmds_.empty() ||
+                 frame_requested_;
         });
 
         if (stopping_) {
           break;
+        }
+
+        if (!pending_lyrics_cmds_.empty()) {
+          lyrics_cmds.swap(pending_lyrics_cmds_);
         }
 
         if (pending_surface_op_ != SurfaceOp::kNone) {
@@ -661,6 +767,36 @@ class RuneGlTextureAndroid {
           __android_log_print(ANDROID_LOG_WARN, kLogTag,
                               "rune_gl_set_scene('%s') failed with %d",
                               scene_to_set.c_str(), rc);
+        }
+      }
+
+      if (!lyrics_cmds.empty() && rust_renderer_ != nullptr) {
+        for (const auto& cmd : lyrics_cmds) {
+          switch (cmd.kind) {
+            case LyricsCmd::Kind::kUploadLine:
+              if (hub_.lyrics_upload_line != nullptr) {
+                hub_.lyrics_upload_line(rust_renderer_, cmd.line_id, cmd.width,
+                                        cmd.height, cmd.bytes.data(),
+                                        cmd.bytes.size());
+              }
+              break;
+            case LyricsCmd::Kind::kRemoveLine:
+              if (hub_.lyrics_remove_line != nullptr) {
+                hub_.lyrics_remove_line(rust_renderer_, cmd.line_id);
+              }
+              break;
+            case LyricsCmd::Kind::kClear:
+              if (hub_.lyrics_clear != nullptr) {
+                hub_.lyrics_clear(rust_renderer_);
+              }
+              break;
+            case LyricsCmd::Kind::kSetFrame:
+              if (hub_.lyrics_set_frame != nullptr) {
+                hub_.lyrics_set_frame(rust_renderer_, cmd.bytes.data(),
+                                      cmd.bytes.size());
+              }
+              break;
+          }
         }
       }
 
@@ -797,6 +933,7 @@ class RuneGlTextureAndroid {
   uint32_t render_error_log_count_ = 0;
   bool warmup_has_progress_ = false;
   WarmupProgress warmup_progress_{};
+  std::deque<LyricsCmd> pending_lyrics_cmds_;
 };
 
 jlong NativeCreate(JNIEnv* env, jobject /*thiz*/, jobject surface, jint width,
@@ -927,6 +1064,60 @@ jdoubleArray NativeGetWarmupProgress(JNIEnv* env, jobject /*thiz*/,
   return EncodeWarmupProgressArray(env, progress, active);
 }
 
+jboolean NativeLyricsUploadLine(JNIEnv* env, jobject /*thiz*/, jlong handle,
+                                 jint line_id, jint width, jint height,
+                                 jbyteArray rgba) {
+  if (handle == 0 || rgba == nullptr || width <= 0 || height <= 0) {
+    return JNI_FALSE;
+  }
+  const jsize len = env->GetArrayLength(rgba);
+  if (len <= 0) {
+    return JNI_FALSE;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(len));
+  env->GetByteArrayRegion(rgba, 0, len, reinterpret_cast<jbyte*>(buf.data()));
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  return instance->LyricsUploadLine(static_cast<uint32_t>(line_id),
+                                    static_cast<uint32_t>(width),
+                                    static_cast<uint32_t>(height),
+                                    std::move(buf))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+jboolean NativeLyricsRemoveLine(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle,
+                                 jint line_id) {
+  if (handle == 0) {
+    return JNI_FALSE;
+  }
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  return instance->LyricsRemoveLine(static_cast<uint32_t>(line_id)) ? JNI_TRUE
+                                                                    : JNI_FALSE;
+}
+
+jboolean NativeLyricsClear(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+  if (handle == 0) {
+    return JNI_FALSE;
+  }
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  return instance->LyricsClear() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean NativeLyricsSetFrame(JNIEnv* env, jobject /*thiz*/, jlong handle,
+                              jbyteArray frame) {
+  if (handle == 0 || frame == nullptr) {
+    return JNI_FALSE;
+  }
+  const jsize len = env->GetArrayLength(frame);
+  if (len <= 0) {
+    return JNI_FALSE;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(len));
+  env->GetByteArrayRegion(frame, 0, len, reinterpret_cast<jbyte*>(buf.data()));
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  return instance->LyricsSetFrame(std::move(buf)) ? JNI_TRUE : JNI_FALSE;
+}
+
 void NativeDispose(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
   if (handle == 0) {
     return;
@@ -953,6 +1144,14 @@ const JNINativeMethod kNativeMethods[] = {
      reinterpret_cast<void*>(&NativeStartWarmup)},
     {"nativeGetWarmupProgress", "(J)[D",
      reinterpret_cast<void*>(&NativeGetWarmupProgress)},
+    {"nativeLyricsUploadLine", "(JIII[B)Z",
+     reinterpret_cast<void*>(&NativeLyricsUploadLine)},
+    {"nativeLyricsRemoveLine", "(JI)Z",
+     reinterpret_cast<void*>(&NativeLyricsRemoveLine)},
+    {"nativeLyricsClear", "(J)Z",
+     reinterpret_cast<void*>(&NativeLyricsClear)},
+    {"nativeLyricsSetFrame", "(J[B)Z",
+     reinterpret_cast<void*>(&NativeLyricsSetFrame)},
     {"nativeDispose", "(J)V", reinterpret_cast<void*>(&NativeDispose)},
 };
 
