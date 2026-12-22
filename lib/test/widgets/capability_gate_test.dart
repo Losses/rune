@@ -81,6 +81,7 @@ RequestCapabilities snapshot({
     startVisualizerRequest: capability,
     stopVisualizerRequest: capability,
     setVisualizerAccentRequest: capability,
+    setUiVisibilityRequest: capability,
     setVisualizerVisibleRequest: capability,
     setVisualizerViewportRequest: capability,
     loadVisualizerPresetRequest: capability,

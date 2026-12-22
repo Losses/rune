@@ -2,6 +2,14 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
 
+/// Pumps [count] frames of 16 ms. The wave moves by one step in each frame, so a
+/// single long pump moves it only once.
+Future<void> _pumpTicks(WidgetTester tester, int count) async {
+  for (var i = 0; i < count; i += 1) {
+    await tester.pump(const Duration(milliseconds: 16));
+  }
+}
+
 void main() {
   group('StartScreenLayoutManager', () {
     testWidgets(
@@ -36,7 +44,7 @@ void main() {
 
         // Advance wave 3 ticks (distance = 3.0), well below 10.0.
         manager.playAnimations(1.0);
-        await tester.pump(const Duration(milliseconds: 48));
+        await _pumpTicks(tester, 3);
         expect(farStarted, 0);
 
         // Register an item at distance 0.0 behind the active wave.
@@ -45,7 +53,7 @@ void main() {
         expect(result.skipAnimation, isTrue);
 
         // Advance past the far item's distance so the wave finishes.
-        await tester.pump(const Duration(milliseconds: 200));
+        await _pumpTicks(tester, 12);
         expect(farStarted, 1);
         expect(lateStarted, 0);
       },
@@ -68,14 +76,14 @@ void main() {
         final result = manager.registerItem(0, 0, 5, () => farStarted++);
         expect(result.skipAnimation, isFalse);
 
-        // After 3 ticks (48ms, distance = 1.5), near item has started,
+        // After 3 ticks (distance = 1.5), near item has started,
         // but far item at distance 5.0 must NOT have snapped in at stale maxDistance 1.0.
-        await tester.pump(const Duration(milliseconds: 48));
+        await _pumpTicks(tester, 3);
         expect(nearStarted, 1);
         expect(farStarted, 0);
 
-        // After 8 more ticks (128ms, total distance = 5.5 > 5.0), far item starts.
-        await tester.pump(const Duration(milliseconds: 128));
+        // After 8 more ticks (total distance = 5.5 > 5.0), far item starts.
+        await _pumpTicks(tester, 8);
         expect(farStarted, 1);
       },
     );
