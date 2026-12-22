@@ -77,38 +77,41 @@ class FingerprintQuizDialogState extends State<FingerprintQuizDialog> {
         title: Column(
           children: [SizedBox(height: 8), Text(S.of(context).pairingTitle)],
         ),
-        content: FutureBuilder<String>(
-          future: _fingerprintFuture,
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
+        content: SingleChildScrollView(
+          child: FutureBuilder<String>(
+            future: _fingerprintFuture,
+            builder: (context, snapshot) {
+              if (snapshot.connectionState == ConnectionState.waiting) {
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const ProgressRing(),
+                    const SizedBox(height: 16),
+                    Text(s.pairingLoading),
+                  ],
+                );
+              }
+              if (snapshot.hasError) {
+                return Text(
+                  requestErrorText(S.of(context), snapshot.error!),
+                  style: TextStyle(height: 1.4),
+                );
+              }
               return Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const ProgressRing(),
-                  const SizedBox(height: 16),
-                  Text(s.pairingLoading),
+                  Text(s.pairingInstructions, style: TextStyle(height: 1.4)),
+                  const SizedBox(height: 24),
+                  FingerprintQuiz(
+                    fingerprint: snapshot.data!,
+                    onAnswer: (correct) =>
+                        _handleAnswer(snapshot.data!, correct),
+                  ),
                 ],
               );
-            }
-            if (snapshot.hasError) {
-              return Text(
-                requestErrorText(S.of(context), snapshot.error!),
-                style: TextStyle(height: 1.4),
-              );
-            }
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(s.pairingInstructions, style: TextStyle(height: 1.4)),
-                const SizedBox(height: 24),
-                FingerprintQuiz(
-                  fingerprint: snapshot.data!,
-                  onAnswer: (correct) => _handleAnswer(snapshot.data!, correct),
-                ),
-              ],
-            );
-          },
+            },
+          ),
         ),
         actions: [
           Button(onPressed: () => widget.$close(null), child: Text(s.cancel)),

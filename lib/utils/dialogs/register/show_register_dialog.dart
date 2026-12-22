@@ -10,6 +10,7 @@ void showRegisterDialog(BuildContext context) {
     (context, $close) => RegisterDialog(
       $close: $close,
     ),
+    contentScrolls: true,
     barrierDismissible: true,
     dismissWithEsc: true,
   );

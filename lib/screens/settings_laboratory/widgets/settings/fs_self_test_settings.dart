@@ -31,6 +31,7 @@ class FsSelfTestSettings extends StatelessWidget {
         await $showModal<void>(
           context,
           (context, $close) => FsSelfTestDialog(path: path, $close: $close),
+          contentScrolls: true,
           barrierDismissible: true,
           dismissWithEsc: true,
         );
@@ -141,7 +142,7 @@ class _FsSelfTestDialogState extends State<FsSelfTestDialog> {
         children: [
           ProgressRing(),
           SizedBox(width: 12),
-          Text('Running self-test...'),
+          Expanded(child: Text('Running self-test...')),
         ],
       );
     }
@@ -187,37 +188,35 @@ class _FsSelfTestDialogState extends State<FsSelfTestDialog> {
         ],
       ),
       constraints: const BoxConstraints(maxHeight: 480, maxWidth: 560),
-      content: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _buildSummary(context),
-          const SizedBox(height: 12),
-          Expanded(
-            child: ListView.builder(
-              itemCount: _layers.length,
-              itemBuilder: (context, index) {
-                final layer = _layers[index];
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Expander(
-                    leading: _buildStatusIcon(layer),
-                    // The layer and its time as a title and a subtitle, as
-                    // the settings' expanders show theirs; the icon tells a
-                    // skipped layer.
-                    header: SettingsBlockTitle(
-                      title: layer.layer,
-                      subtitle: '${layer.elapsedMs} ms',
-                    ),
-                    content: SelectableText(
-                      layer.detail.isEmpty ? '(no detail)' : layer.detail,
-                      style: const TextStyle(height: 1.4),
-                    ),
-                  ),
-                );
-              },
+      // The summary scrolls with the layers: an error in it can be long.
+      content: ListView.builder(
+        itemCount: _layers.length + 1,
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: _buildSummary(context),
+            );
+          }
+          final layer = _layers[index - 1];
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Expander(
+              leading: _buildStatusIcon(layer),
+              // The layer and its time as a title and a subtitle, as the
+              // settings' expanders show theirs; the icon tells a skipped
+              // layer.
+              header: SettingsBlockTitle(
+                title: layer.layer,
+                subtitle: '${layer.elapsedMs} ms',
+              ),
+              content: SelectableText(
+                layer.detail.isEmpty ? '(no detail)' : layer.detail,
+                style: const TextStyle(height: 1.4),
+              ),
             ),
-          ),
-        ],
+          );
+        },
       ),
       actions: [
         Button(

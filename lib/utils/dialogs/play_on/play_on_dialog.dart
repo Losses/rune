@@ -372,12 +372,16 @@ class _PlayOnDialogState extends State<_PlayOnDialog> {
       showActions: selected,
       actionsBuilder: (context) => Row(
         children: [
-          Button(
-            onPressed:
-                enabled && !working && (widget.castMode || _working == null)
-                ? onAction
-                : null,
-            child: working ? const ProgressRing() : Text(S.of(context).playOn),
+          Flexible(
+            child: Button(
+              onPressed:
+                  enabled && !working && (widget.castMode || _working == null)
+                  ? onAction
+                  : null,
+              child: working
+                  ? const ProgressRing()
+                  : Text(S.of(context).playOn),
+            ),
           ),
         ],
       ),

@@ -79,25 +79,27 @@ class EditDeviceInformationSettingDialogState
             Text(s.editDeviceInformation),
           ],
         ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const SizedBox(height: 16),
-            InfoLabel(
-              label: s.deviceName,
-              child: TextBox(
-                controller: deviceNameController,
-                enabled: !_saving,
-                onChanged: (_) => setState(() {}),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const SizedBox(height: 16),
+              InfoLabel(
+                label: s.deviceName,
+                child: TextBox(
+                  controller: deviceNameController,
+                  enabled: !_saving,
+                  onChanged: (_) => setState(() {}),
+                ),
               ),
-            ),
-            const SizedBox(height: 16),
-            InfoLabel(
-              label: s.deviceFingerprint,
-              child: FingerprintFigure(fingerprint: fingerprint),
-            ),
-          ],
+              const SizedBox(height: 16),
+              InfoLabel(
+                label: s.deviceFingerprint,
+                child: FingerprintFigure(fingerprint: fingerprint),
+              ),
+            ],
+          ),
         ),
         actions: [
           FilledButton(

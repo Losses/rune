@@ -20,6 +20,7 @@ Future<void> showReviewConnectionDialog(
       $close: $close,
       clientSummary: clientSummary,
     ),
+    contentScrolls: true,
     barrierDismissible: false,
     dismissWithEsc: false,
   );
