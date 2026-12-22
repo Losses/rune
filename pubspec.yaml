@@ -137,7 +137,6 @@ flutter:
     - lib/shaders/gradient.frag
     - lib/shaders/gradient_field.frag
     - lib/shaders/lens_flare.frag
-    - lib/shaders/spectrum_bars.frag
     - lib/shaders/spectrum_glow.frag
     - lib/shaders/visualizer/bellamy_assistant.frag
     - lib/shaders/visualizer/pixel_surface_post.frag

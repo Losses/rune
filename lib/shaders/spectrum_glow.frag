@@ -3,54 +3,116 @@
 
 precision highp float;
 
-// The second of the two passes of the spectrum's glow: the columns that
-// spectrum_bars.frag blurred up and down, blurred across by a Gaussian of
-// u_sigma columns, in the glow's colour.
+// Single-pass analytical Gaussian-blurred spectrum glow.
 //
-// The first pass shared each bar between neighbouring columns by a tent, which
-// spreads it as much as a Gaussian of 1 / sqrt(6) columns does; u_sigma leaves
-// that out, so that the two together spread each bar as far as the glow's
-// blur.
-//
-// The Gaussian's weights come worked out (SpectrumGlow in fft_visualize.dart),
-// and each read but the middle one takes two neighbouring columns at once:
-// read with bilinear filtering between them, at the point their weights
-// balance, a column pair gives their weighted sum. The blur reads 2 * reach
-// columns on each side in reach + 1 reads instead of 2 * reach + 1.
+// Evaluates the exact separable 2D Gaussian integral of every active bar
+// within 3 standard deviations of the fragment directly onto the target
+// canvas, eliminating intermediate offscreen PictureRecorder/toImageSync
+// textures and horizontal/vertical resampling.
 
 out vec4 fragColor;
 
-// Read 0 is the column itself, read i the pair i on either side: where to
-// read it, in columns from the middle, and its weight, which is the pair's
-// and already takes the sum of all the weights out. Read i is component
-// i % 4 of entry i / 4. The arrays come first, where every backend aligns
-// them alike.
-uniform vec4 u_offset[10];
-uniform vec4 u_weight[10];
-// The glow's colour, premultiplied, with its opacity.
+// The bars' half heights, four to an entry: bar 4 * j + k is component k of
+// entry j. The player sends 512 bands (playback/src/internal.rs). GLES gives
+// each element of a uniform array a slot of four floats and guarantees 224
+// slots from version 3.0 on: 512 single floats would not fit, 128 groups of
+// four do. The array comes first, where every backend aligns it alike.
+uniform vec4 u_half_heights[128];
+// Glow RGB (unpremultiplied) and opacity (color.a * glowOpacity).
 uniform vec4 u_color;
-// The size in pixels of the image of the first pass, which this pass draws
-// at its own size.
-uniform vec2 u_size;
-// The pairs of columns on each side, at most 36.
-uniform float u_pairs;
+// x = barWidth, y = count, z = middle, w = invSigma (1 / blurSigma).
+uniform vec4 u_params;
+// Inclusive uploaded bar index range: x = firstBar, y = lastBar.
+uniform vec2 u_bar_window;
 
-// Read with bilinear filtering.
-uniform sampler2D u_columns;
+// erf(x), Abramowitz and Stegun 7.1.26, error below 1.5e-7.
+float erf_approx(float x) {
+  float s = sign(x);
+  float a = abs(x);
+  float t = 1.0 / (1.0 + 0.3275911 * a);
+  float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
+      - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+  return s * y;
+}
+
+// The share of a standard normal distribution that lies below z.
+float phi(float z) {
+  return 0.5 + 0.5 * erf_approx(z * 0.70710678118);
+}
 
 void main() {
+  // FlutterFragCoord().xy is in the local coordinate space of the canvas
+  // drawRect call across Skia and Impeller (ancestor translate, scale, and
+  // DPR are already handled by the engine).
   vec2 p = FlutterFragCoord().xy;
-  // The image is clamped at its edges, where the columns are 3 deviations
-  // from the bars and hold nothing.
-  float sum = u_weight[0][0] * texture(u_columns, p / u_size).a;
-  for (int i = 1; i < 37; i++) {
-    if (float(i) > u_pairs) {
-      break;
+
+  float barWidth = u_params.x;
+  float count = u_params.y;
+  float middle = u_params.z;
+  float invSigma = u_params.w;
+  float reach = 3.0 / invSigma;
+
+  float dy = abs(p.y - middle);
+  float invBarWidth = 1.0 / barWidth;
+
+  float firstBarF = max(u_bar_window.x, ceil((p.x - reach) * invBarWidth - 0.5));
+  float lastBarF = min(u_bar_window.y, floor((p.x + reach) * invBarWidth + 0.5));
+  lastBarF = min(lastBarF, count - 1.0);
+
+  float total = 0.0;
+  float prevPhiX = 0.0;
+  float prevEdgeIdx = -1.0;
+
+  if (firstBarF <= lastBarF) {
+    // Bars are organized in 16 runs of 32 (8 vec4 entries each) so chunks
+    // outside [firstBarF, lastBarF] are skipped whole without uniform reads.
+    for (int run = 0; run < 16; run++) {
+      float runFirst = 32.0 * float(run);
+      if (runFirst > lastBarF) {
+        break;
+      }
+      if (runFirst + 31.0 < firstBarF) {
+        continue;
+      }
+
+      for (int entry = 0; entry < 8; entry++) {
+        float first = runFirst + 4.0 * float(entry);
+        if (first > lastBarF) {
+          break;
+        }
+        if (first + 3.0 < firstBarF) {
+          continue;
+        }
+        vec4 halfHeights = u_half_heights[run * 8 + entry];
+
+        for (int k = 0; k < 4; k++) {
+          float i = first + float(k);
+          if (i > lastBarF) {
+            break;
+          }
+          if (i < firstBarF) {
+            continue;
+          }
+          float h = halfHeights[k];
+          if (h <= 0.0 || dy >= h + reach) {
+            continue;
+          }
+          float left = (i - 0.5) * barWidth;
+          float leftPhi = (prevEdgeIdx == i)
+              ? prevPhiX
+              : phi((left - p.x) * invSigma);
+          float rightPhi = phi((left + barWidth - p.x) * invSigma);
+          prevPhiX = rightPhi;
+          prevEdgeIdx = i + 1.0;
+
+          float across = rightPhi - leftPhi;
+          float along = phi((h - dy) * invSigma) - phi((-h - dy) * invSigma);
+          total += across * along;
+        }
+      }
     }
-    float o = u_offset[i / 4][i - 4 * (i / 4)];
-    float w = u_weight[i / 4][i - 4 * (i / 4)];
-    sum += w * (texture(u_columns, vec2(p.x + o, p.y) / u_size).a +
-        texture(u_columns, vec2(p.x - o, p.y) / u_size).a);
   }
-  fragColor = u_color * sum;
+
+  float alpha = clamp(total * u_color.a, 0.0, 1.0);
+  fragColor = vec4(u_color.rgb * alpha, alpha);
 }

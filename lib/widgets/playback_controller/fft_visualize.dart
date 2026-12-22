@@ -326,14 +326,11 @@ class FFTVisualizeState extends State<FFTVisualize>
   }
 
   Future<void> _loadGlow() async {
-    final [bars, glow] = await Future.wait([
-      ui.FragmentProgram.fromAsset('lib/shaders/spectrum_bars.frag'),
-      ui.FragmentProgram.fromAsset('lib/shaders/spectrum_glow.frag'),
-    ]);
-    if (!mounted) return;
-    setState(
-      () => _glow = SpectrumGlow(bars.fragmentShader(), glow.fragmentShader()),
+    final glow = await ui.FragmentProgram.fromAsset(
+      'lib/shaders/spectrum_glow.frag',
     );
+    if (!mounted) return;
+    setState(() => _glow = SpectrumGlow(glow.fragmentShader()));
   }
 
   @override
@@ -401,63 +398,15 @@ class _WindowVisibilityObserver extends WidgetsBindingObserver {
 }
 
 /// The spectrum's glow: the bars, Gaussian blurred by [blurSigma] and faded
-/// to [glowOpacity], which two shaders work out in two passes.
-///
-/// The glow used to be the bars drawn into a layer that a blur filter and an
-/// opacity layer went over every frame. The shaders give the same pixels,
-/// drawn only over the bars' bounds grown by three deviations, the area the
-/// blur filter drew into: a frame repaints no more of the screen than the glow
-/// reaches, so a quiet spectrum repaints a low strip.
-///
-/// lib/shaders/spectrum_bars.frag blurs the bars up and down, exactly, at the
-/// middle of each column of an image, sharing each bar between the columns
-/// nearest it. lib/shaders/spectrum_glow.frag then blurs those columns across.
-/// Worked out in one pass, each pixel summed every bar within three
-/// deviations: 59 of 512 bars on a screen 640 pixels wide. In
-/// two, a pixel takes the few bars of its column, and then 25 columns. With
-/// nothing else on the screen of a Radxa ZERO 3, its GPU at 400 MHz, the glow
-/// in two passes loads the GPU 20%, in one 69%, and as the old blur filter
-/// drew it 32%.
-///
-/// The image covers the area's upper half. It is drawn scaled up over that
-/// half, and flipped over the lower half, which mirrors it. A blur of 12
-/// leaves no detail finer than a few pixels, so the image has [resolution]
-/// pixels for each logical pixel, 4 for each deviation: a third, on every
-/// screen. The two passes stay within 1.5 levels of 255 of the blur worked
-/// out exactly, at the full resolution and at a third
-/// (lib/test/widgets/spectrum_glow_test.dart).
-class _GlowKernel {
-  const _GlowKernel({
-    required this.columnReach,
-    required this.pairs,
-    required this.offsets,
-    required this.weights,
-  });
-
-  final int columnReach;
-  final int pairs;
-  final List<double> offsets;
-  final List<double> weights;
-}
-
+/// to [glowOpacity], evaluated analytically in a single fragment shader pass
+/// (`lib/shaders/spectrum_glow.frag`) directly onto the target canvas with
+/// zero offscreen [ui.PictureRecorder] or `toImageSync()` texture allocations.
 class SpectrumGlow {
-  SpectrumGlow(
-    this._barsShader,
-    this._glowShader, {
-    this.resolution = 4 / blurSigma,
-  }) : _kernel = _kernelFor(resolution) {
-    _barsShader
-      ..setFloat(maxBars + 3, blurSigma)
-      ..setFloat(maxBars + 4, 1 / resolution);
+  SpectrumGlow(this._glowShader) {
     for (int i = 0; i < maxBars; i++) {
-      _barsShader.setFloat(i, 0.0);
+      _glowShader.setFloat(i, 0.0);
     }
-    for (int i = 0; i < _glowReads; i++) {
-      _glowShader
-        ..setFloat(i, _kernel.offsets[i])
-        ..setFloat(_glowReads + i, _kernel.weights[i]);
-    }
-    _glowShader.setFloat(2 * _glowReads + 6, _kernel.pairs.toDouble());
+    _glowShader.setFloat(_paramsSlot + 3, 1.0 / blurSigma);
   }
 
   static const double blurSigma = 12.0;
@@ -466,7 +415,7 @@ class SpectrumGlow {
   /// without reproducing Skia's narrow-line seam darkening on 1x screens.
   static const double glowOpacity = 0.87;
 
-  /// The maximum number of bars `lib/shaders/spectrum_bars.frag` accepts.
+  /// The maximum number of bars `lib/shaders/spectrum_glow.frag` accepts.
   ///
   /// The local player sends 512 Nuttall-weighted `flame_visualization` bins
   /// (`playback/src/realtime_fft.rs`). This 512-bar cap is the playback bar
@@ -475,128 +424,31 @@ class SpectrumGlow {
   /// here, as missing bands would leave the glow without them.
   static const int maxBars = 512;
 
-  /// The columns on each side that lib/shaders/spectrum_glow.frag can take
-  /// in.
-  static const int maxReach = 72;
+  static const int _colorSlot = maxBars;
+  static const int _paramsSlot = maxBars + 4;
+  static const int _barWindowSlot = maxBars + 8;
 
-  /// The reads lib/shaders/spectrum_glow.frag holds room for, four to an
-  /// entry of its arrays: the middle column, then [maxReach] columns on each
-  /// side two to a read, rounded up to whole entries.
-  static const int _glowReads = 40;
-
-  static final Map<double, _GlowKernel> _kernelCache = {};
-
-  static _GlowKernel _kernelFor(double resolution) {
-    final cached = _kernelCache[resolution];
-    if (cached != null) return cached;
-
-    // The first pass's tent spreads each bar as a Gaussian of 1 / sqrt(6)
-    // columns does; the blur across leaves that out, so that the two spread
-    // it by the glow's deviation.
-    final columnSigma = sqrt(pow(blurSigma * resolution, 2) - 1 / 6);
-    final columnReach = (3 * columnSigma).ceil();
-    assert(
-      columnReach <= maxReach,
-      'The glow blurs $maxReach columns across at most, but a resolution of '
-      '$resolution needs $columnReach.',
-    );
-
-    // The weights of the columns 0..columnReach from the middle, and the
-    // reads that take them: the middle column alone, then each pair of
-    // neighbours (2k - 1, 2k) on either side in one bilinear read at the point
-    // where their weights balance (a last column without a neighbour is read
-    // alone, at its own middle).
-    final rawWeights = [
-      for (int offset = 0; offset <= columnReach; offset++)
-        exp(-0.5 * pow(offset / columnSigma, 2)),
-    ];
-    final total =
-        rawWeights[0] +
-        2 * rawWeights.skip(1).fold<double>(0.0, (a, b) => a + b);
-    final pairs = (columnReach + 1) ~/ 2;
-    final offsets = List<double>.filled(_glowReads, 0.0);
-    final weights = List<double>.filled(_glowReads, 0.0);
-    weights[0] = rawWeights[0] / total;
-    for (int i = 1; i < _glowReads; i++) {
-      final near = 2 * i - 1;
-      final far = 2 * i;
-      final wNear = near <= columnReach ? rawWeights[near] : 0.0;
-      final wFar = far <= columnReach ? rawWeights[far] : 0.0;
-      final w = wNear + wFar;
-      offsets[i] = w > 0 ? (near * wNear + far * wFar) / w : 0.0;
-      weights[i] = w / total;
-    }
-
-    final kernel = _GlowKernel(
-      columnReach: columnReach,
-      pairs: pairs,
-      offsets: offsets,
-      weights: weights,
-    );
-    _kernelCache[resolution] = kernel;
-    return kernel;
-  }
-
-  /// lib/shaders/spectrum_bars.frag, the first pass.
-  final ui.FragmentShader _barsShader;
-
-  /// lib/shaders/spectrum_glow.frag, the second pass.
   final ui.FragmentShader _glowShader;
-
-  /// The pixels of the glow's image for each logical pixel.
-  final double resolution;
-
-  final _GlowKernel _kernel;
-
-  late final Paint _barsPaint = Paint()..shader = _barsShader;
   late final Paint _glowPaint = Paint()..shader = _glowShader;
 
-  /// Antialiased, the two halves would each cover part of a row of pixels
-  /// that the middle line crosses, and blending one over the other would
-  /// leave that row darker. Without, each pixel is in one half. The image's
-  /// other edges are 3 deviations from the bars, where the glow is under
-  /// half a level.
-  final Paint _blitPaint = Paint()
-    ..filterQuality = FilterQuality.low
-    ..isAntiAlias = false;
-
-  /// The glow image the last frame drew, kept until the next one replaces it.
-  ui.Image? _lastImage;
-  Size? _lastSize;
   Color? _lastColor;
-  int _lastCount = 0;
-  int _lastLeft = 0;
-  int _lastRight = 0;
-  Rect? _lastUpper;
-  Rect? _lastSource;
-  double _lastMiddle = 0.0;
+  double? _lastBarWidth;
+  int? _lastCount;
+  double? _lastMiddle;
+  int? _lastFirstVisible;
+  int? _lastLastVisible;
+  Rect? _lastActiveRect;
   final List<double> _lastHalfHeights = List<double>.filled(maxBars, 0.0);
 
-  /// The size in pixels of the image the last frame drew.
+  /// The clipped local rectangle drawn by the last [paint] call, or null if
+  /// nothing was drawn.
   @visibleForTesting
-  Size? get lastImageSize => _lastImage == null
-      ? null
-      : Size(_lastImage!.width.toDouble(), _lastImage!.height.toDouble());
+  Rect? get lastActiveRect => _lastActiveRect;
 
-  void _drawCachedImage(
-    Canvas canvas,
-    ui.Image image,
-    Rect source,
-    Rect upper,
-    double middle,
-  ) {
-    canvas
-      ..drawImageRect(image, source, upper, _blitPaint)
-      ..save()
-      ..translate(0, 2 * middle)
-      ..scale(1, -1)
-      ..drawImageRect(image, source, upper, _blitPaint)
-      ..restore();
-  }
-
-  /// Draws the glow of [values] over [size].
+  /// Draws the glow of [values] over [size] in a single analytical shader pass.
   void paint(Canvas canvas, Size size, List<double> values, Color color) {
-    if (values.isEmpty) return;
+    _lastActiveRect = null;
+    if (values.isEmpty || size.isEmpty) return;
     assert(
       values.length <= maxBars,
       'The glow draws $maxBars bands at most, but the spectrum has '
@@ -609,116 +461,82 @@ class SpectrumGlow {
     final middle = halfSizeHeight;
     final reach = 3 * blurSigma;
 
-    var left = ((-barWidth / 2 - reach) * resolution).floor();
-    var right = (((count - 0.5) * barWidth + reach) * resolution).ceil();
+    var left = -barWidth / 2 - reach;
+    var right = (count - 0.5) * barWidth + reach;
     final clip = canvas.getLocalClipBounds();
-    if (clip.isFinite && !clip.isEmpty) {
-      final paddedClipLeft = ((clip.left - reach) * resolution).floor();
-      final paddedClipRight = ((clip.right + reach) * resolution).ceil();
-      if (paddedClipLeft > left) left = paddedClipLeft;
-      if (paddedClipRight < right) right = paddedClipRight;
+    final hasClip = clip.isFinite && !clip.isEmpty;
+    if (hasClip) {
+      if (clip.left > left) left = clip.left;
+      if (clip.right < right) right = clip.right;
     }
     if (left >= right) return;
 
+    var firstVisible = ((left - reach) / barWidth - 0.5).floor();
+    var lastVisible = ((right + reach) / barWidth + 0.5).ceil();
+    if (firstVisible < 0) firstVisible = 0;
+    if (lastVisible > count - 1) lastVisible = count - 1;
+    if (firstVisible > lastVisible) return;
+
     var tallest = 0.0;
-    var unchanged = _lastImage != null &&
-        _lastSize == size &&
-        _lastColor == color &&
-        _lastCount == count &&
-        _lastLeft == left &&
-        _lastRight == right;
-    for (int i = 0; i < count; i++) {
+    for (int i = firstVisible; i <= lastVisible; i++) {
       final halfHeight = (values[i] * halfSizeHeight).abs();
       if (halfHeight > tallest) tallest = halfHeight;
-      if (unchanged && halfHeight != _lastHalfHeights[i]) {
-        unchanged = false;
-      }
     }
     if (tallest == 0) return;
-    if (unchanged) {
-      _drawCachedImage(
-        canvas,
-        _lastImage!,
-        _lastSource!,
-        _lastUpper!,
-        _lastMiddle,
-      );
-      return;
-    }
 
-    final alpha = color.a * glowOpacity;
-    for (int i = 0; i < count; i++) {
+    var top = middle - (tallest + reach);
+    var bottom = middle + (tallest + reach);
+    if (hasClip) {
+      if (clip.top > top) top = clip.top;
+      if (clip.bottom < bottom) bottom = clip.bottom;
+    }
+    if (top >= bottom) return;
+
+    // Upload only changed half-heights within the visible bar window.
+    for (int i = firstVisible; i <= lastVisible; i++) {
       final halfHeight = (values[i] * halfSizeHeight).abs();
-      _lastHalfHeights[i] = halfHeight;
-      _barsShader.setFloat(i, halfHeight);
+      if (halfHeight != _lastHalfHeights[i]) {
+        _lastHalfHeights[i] = halfHeight;
+        _glowShader.setFloat(i, halfHeight);
+      }
     }
-    for (int i = count; i < _lastCount; i++) {
-      _lastHalfHeights[i] = 0.0;
-      _barsShader.setFloat(i, 0.0);
+
+    if (_lastColor != color) {
+      _lastColor = color;
+      _glowShader
+        ..setFloat(_colorSlot, color.r)
+        ..setFloat(_colorSlot + 1, color.g)
+        ..setFloat(_colorSlot + 2, color.b)
+        ..setFloat(_colorSlot + 3, color.a * glowOpacity);
     }
-    _barsShader
-      ..setFloat(maxBars, barWidth)
-      ..setFloat(maxBars + 1, middle)
-      ..setFloat(maxBars + 2, count.toDouble());
 
-    // The glow below the middle line is the glow above it upside down. The
-    // image covers the upper half of the area the blur filter drew into, and
-    // is drawn a second time flipped over the lower half, so the shaders work
-    // out half the pixels. The half is grown to whole pixels of the image,
-    // counted up from the middle line, where the two halves meet.
-    final width = right - left;
-    final height = ((tallest + reach) * resolution).ceil();
-    final upper = Rect.fromLTRB(
-      left / resolution,
-      middle - height / resolution,
-      right / resolution,
-      middle,
-    );
-    final source = Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble());
+    if (_lastBarWidth != barWidth) {
+      _lastBarWidth = barWidth;
+      _glowShader.setFloat(_paramsSlot, barWidth);
+    }
+    if (_lastCount != count) {
+      _lastCount = count;
+      _glowShader.setFloat(_paramsSlot + 1, count.toDouble());
+    }
+    if (_lastMiddle != middle) {
+      _lastMiddle = middle;
+      _glowShader.setFloat(_paramsSlot + 2, middle);
+    }
 
-    // The first pass reads the coordinates before the scaling, so each pixel
-    // of its image is the bars at the middle of the block it stands for.
-    final barsRecorder = ui.PictureRecorder();
-    Canvas(barsRecorder)
-      ..scale(resolution)
-      ..translate(-upper.left, -upper.top)
-      ..drawRect(upper, _barsPaint);
-    final barsPicture = barsRecorder.endRecording();
-    final columns = barsPicture.toImageSync(width, height);
-    barsPicture.dispose();
+    if (_lastFirstVisible != firstVisible || _lastLastVisible != lastVisible) {
+      _lastFirstVisible = firstVisible;
+      _lastLastVisible = lastVisible;
+      _glowShader
+        ..setFloat(_barWindowSlot, firstVisible.toDouble())
+        ..setFloat(_barWindowSlot + 1, lastVisible.toDouble());
+    }
 
-    _glowShader
-      ..setFloat(2 * _glowReads, color.r * alpha)
-      ..setFloat(2 * _glowReads + 1, color.g * alpha)
-      ..setFloat(2 * _glowReads + 2, color.b * alpha)
-      ..setFloat(2 * _glowReads + 3, alpha)
-      ..setFloat(2 * _glowReads + 4, width.toDouble())
-      ..setFloat(2 * _glowReads + 5, height.toDouble());
-    _glowShader.setImageSampler(0, columns, filterQuality: FilterQuality.low);
-    final glowRecorder = ui.PictureRecorder();
-    Canvas(glowRecorder).drawRect(source, _glowPaint);
-    final glowPicture = glowRecorder.endRecording();
-    final image = glowPicture.toImageSync(width, height);
-    glowPicture.dispose();
-    columns.dispose();
-
-    _drawCachedImage(canvas, image, source, upper, middle);
-    _lastImage?.dispose();
-    _lastImage = image;
-    _lastSize = size;
-    _lastColor = color;
-    _lastCount = count;
-    _lastLeft = left;
-    _lastRight = right;
-    _lastUpper = upper;
-    _lastSource = source;
-    _lastMiddle = middle;
+    final activeRect = Rect.fromLTRB(left, top, right, bottom);
+    _lastActiveRect = activeRect;
+    canvas.drawRect(activeRect, _glowPaint);
   }
 
   void dispose() {
-    _lastImage?.dispose();
-    _lastImage = null;
-    _barsShader.dispose();
     _glowShader.dispose();
   }
 }
