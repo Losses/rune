@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -511,6 +511,8 @@ pub(crate) struct ServiceOfflineCache {
     revoked: AtomicBool,
     /// Tracks whether the disk purge for the current revoked state completed successfully.
     purge_completed: AtomicBool,
+    /// Node-wide set that tracks failed disk purges even after this cache is dropped.
+    failed_purges: OnceLock<Arc<Mutex<HashSet<Uuid>>>>,
     /// Cancelled permanently on close/drop.
     closed: CancellationToken,
     /// Active purge-scoped cancellation token; swapped on `purge()`.
@@ -589,6 +591,7 @@ impl ServiceOfflineCache {
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             revoked: AtomicBool::new(revoked),
             purge_completed: AtomicBool::new(false),
+            failed_purges: OnceLock::new(),
             closed,
             epoch_cancel: Mutex::new(epoch_cancel),
         })
@@ -620,6 +623,7 @@ impl ServiceOfflineCache {
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             revoked: AtomicBool::new(true),
             purge_completed: AtomicBool::new(true),
+            failed_purges: OnceLock::new(),
             closed,
             epoch_cancel: Mutex::new(epoch_cancel),
         })
@@ -1017,9 +1021,26 @@ impl ServiceOfflineCache {
         }
     }
 
+    /// Attaches the node-wide set that tracks failed offline cache disk purges.
+    pub(crate) fn set_failed_purges(&self, failed_purges: Arc<Mutex<HashSet<Uuid>>>) {
+        let _ = self.failed_purges.set(failed_purges);
+    }
+
+    fn record_purge_result(&self, succeeded: bool) {
+        if let Some(failed_purges) = self.failed_purges.get() {
+            let mut set = lock(failed_purges);
+            if succeeded {
+                set.remove(&self.library_id);
+            } else {
+                set.insert(self.library_id);
+            }
+        }
+    }
+
     /// Marks this cache revoked immediately (fail-closed) without touching disk.
-    pub(crate) fn mark_revoked_only(&self) {
-        self.revoked.store(true, Ordering::Release);
+    /// Returns `true` only on the first transition from active to revoked.
+    pub(crate) fn mark_revoked_only(&self) -> bool {
+        !self.revoked.swap(true, Ordering::AcqRel)
     }
 
     /// Marks the cache revoked (fail-closed) and purges state and files on disk.
@@ -1034,10 +1055,12 @@ impl ServiceOfflineCache {
         match self.purge_inner(!was_revoked) {
             Ok(()) => {
                 self.purge_completed.store(true, Ordering::Release);
+                self.record_purge_result(true);
                 Ok(!was_revoked)
             }
             Err(error) => {
                 self.purge_completed.store(false, Ordering::Release);
+                self.record_purge_result(false);
                 Err(error)
             }
         }
@@ -1065,6 +1088,7 @@ impl ServiceOfflineCache {
             self.purge_completed.store(false, Ordering::Release);
             self.revoked.store(false, Ordering::Release);
         }
+        self.record_purge_result(purge_result.is_ok());
         self.notify_changed();
         purge_result
     }

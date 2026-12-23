@@ -654,11 +654,10 @@ pub(crate) fn reject_subsonic_auth_for_epoch(
     if expected_epoch.is_some_and(|epoch| client.credentials_epoch() != epoch) {
         return false;
     }
-    // Only stop probing on the first active -> revoked transition so repeated 401/403 answers
-    // never trigger a refresh loop. Same-account rejections keep `lists.kept` intact.
-    if offline.revoke_and_purge().unwrap_or(false)
-        && let Some(reach) = reach
-    {
+    // Stop probing on any current-epoch auth rejection even if disk purge fails.
+    // Same-account rejections keep `lists.kept` intact, and `stop_probe` is idempotent.
+    let _ = offline.revoke_and_purge();
+    if let Some(reach) = reach {
         reach.stop_probe();
     }
     true

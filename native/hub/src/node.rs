@@ -366,7 +366,7 @@ struct OfflineRegistry {
     offline_workers: HashMap<Uuid, Vec<Weak<ServiceOfflineWorker>>>,
     removing_libraries: HashSet<Uuid>,
     revoking_libraries: HashSet<Uuid>,
-    failed_purge_libraries: HashSet<Uuid>,
+    failed_purge_libraries: Arc<StdMutex<HashSet<Uuid>>>,
 }
 
 /// Keeps `library_id` marked as revoking until cache and directory purge finish.
@@ -2664,7 +2664,12 @@ impl NodeContext {
         {
             return ServiceOfflineCache::closed_empty(root, library_id, account_scope, broadcaster);
         }
-        if registry.failed_purge_libraries.contains(&library_id) {
+        if registry
+            .failed_purge_libraries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&library_id)
+        {
             if let Err(error) = ServiceOfflineCache::purge_dir(&root) {
                 log::warn!(
                     "Could not retry offline cache purge for library {library_id}; staying closed: {error}"
@@ -2676,7 +2681,11 @@ impl NodeContext {
                     broadcaster,
                 );
             }
-            registry.failed_purge_libraries.remove(&library_id);
+            registry
+                .failed_purge_libraries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&library_id);
         }
         let stale_cache = if let Some(existing) = registry
             .offline_caches
@@ -2694,11 +2703,15 @@ impl NodeContext {
             None
         };
         if let Some(old) = stale_cache {
-            if old.account_scope() != account_scope
+            if (old.is_revoked() || old.account_scope() != account_scope)
                 && let Err(error) = old.revoke_and_purge()
             {
                 log::warn!("Could not purge stale offline cache of library {library_id}: {error}");
-                registry.failed_purge_libraries.insert(library_id);
+                registry
+                    .failed_purge_libraries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(library_id);
                 old.cancel();
                 return ServiceOfflineCache::closed_empty(
                     root,
@@ -2710,6 +2723,14 @@ impl NodeContext {
             old.cancel();
         }
         let cache = ServiceOfflineCache::open_scoped(root, library_id, account_scope, broadcaster);
+        cache.set_failed_purges(Arc::clone(&registry.failed_purge_libraries));
+        if cache.is_revoked() {
+            registry
+                .failed_purge_libraries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(library_id);
+        }
         registry
             .offline_caches
             .insert(library_id, Arc::downgrade(&cache));
@@ -2728,7 +2749,7 @@ impl NodeContext {
     /// Revokes and purges any live offline cache and on-disk offline directory for `library_id`,
     /// holding `revoking_libraries` until disk purge finishes so concurrent opens fail closed.
     pub(crate) fn revoke_and_purge_offline_cache(&self, config_dir: &Path, library_id: Uuid) {
-        let (cache, workers) = {
+        let (cache, newly_revoked, workers) = {
             let mut registry = self
                 .offline_registry
                 .lock()
@@ -2738,15 +2759,15 @@ impl NodeContext {
                 .offline_caches
                 .remove(&library_id)
                 .and_then(|w| w.upgrade());
-            if let Some(ref cache) = cache {
-                cache.mark_revoked_only();
-            }
+            let newly_revoked = cache
+                .as_ref()
+                .is_some_and(|cache| cache.mark_revoked_only());
             let workers: Vec<Arc<ServiceOfflineWorker>> = registry
                 .offline_workers
                 .remove(&library_id)
                 .map(|vec| vec.into_iter().filter_map(|w| w.upgrade()).collect())
                 .unwrap_or_default();
-            (cache, workers)
+            (cache, newly_revoked, workers)
         };
         let _guard = LibraryRevokingGuard {
             registry: Arc::clone(&self.offline_registry),
@@ -2757,23 +2778,30 @@ impl NodeContext {
         }
         let purge_result = if let Some(cache) = cache {
             let result = cache.revoke_and_purge().map(|_| ());
+            if newly_revoked {
+                cache.notify_changed();
+            }
             cache.cancel();
             result
         } else {
             ServiceOfflineCache::purge_dir(&offline_cache_root(config_dir, library_id))
         };
         {
-            let mut registry = self
+            let registry = self
                 .offline_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut failed_purges = registry
+                .failed_purge_libraries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match purge_result {
                 Ok(()) => {
-                    registry.failed_purge_libraries.remove(&library_id);
+                    failed_purges.remove(&library_id);
                 }
                 Err(error) => {
                     log::warn!("Could not purge offline cache of library {library_id}: {error}");
-                    registry.failed_purge_libraries.insert(library_id);
+                    failed_purges.insert(library_id);
                 }
             }
         }
@@ -2781,11 +2809,15 @@ impl NodeContext {
 
     /// Clears a previous failed-purge marker after a library folder was deleted cleanly.
     pub(crate) fn clear_failed_purge_library(&self, library_id: Uuid) {
-        let mut registry = self
+        let registry = self
             .offline_registry
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        registry.failed_purge_libraries.remove(&library_id);
+        registry
+            .failed_purge_libraries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&library_id);
     }
 
     /// Register a service offline worker for tracking and cancellation on library removal.
@@ -3560,14 +3592,18 @@ mod tests {
             return Ok(());
         }
 
-        node.revoke_and_purge_offline_cache(dir.path(), library_id);
-        assert!(
+        let failed_purge_contains = |node: &NodeContext| {
             node.offline_registry
                 .lock()
                 .unwrap()
                 .failed_purge_libraries
+                .lock()
+                .unwrap()
                 .contains(&library_id)
-        );
+        };
+
+        node.revoke_and_purge_offline_cache(dir.path(), library_id);
+        assert!(failed_purge_contains(&node));
 
         let blocked = node.open_or_reuse_offline_cache(
             dir.path(),
@@ -3588,14 +3624,36 @@ mod tests {
         );
         assert!(!reopened.is_closed());
         assert!(!reopened.is_revoked());
-        assert!(
-            !node
-                .offline_registry
-                .lock()
-                .unwrap()
-                .failed_purge_libraries
-                .contains(&library_id)
+        assert!(!failed_purge_contains(&node));
+
+        // A binding-side revoke_and_purge failure must also keep reopening closed even after
+        // the cache handle is dropped.
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("state.json"), b"{}")?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))?;
+        assert!(reopened.revoke_and_purge().is_err());
+        drop(reopened);
+        assert!(failed_purge_contains(&node));
+
+        let blocked_after_drop = node.open_or_reuse_offline_cache(
+            dir.path(),
+            library_id,
+            "scope-a".into(),
+            Arc::new(Quiet(None)),
         );
+        assert!(blocked_after_drop.is_closed());
+        assert!(blocked_after_drop.is_revoked());
+
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(orig_mode))?;
+        let recovered = node.open_or_reuse_offline_cache(
+            dir.path(),
+            library_id,
+            "scope-a".into(),
+            Arc::new(Quiet(None)),
+        );
+        assert!(!recovered.is_closed());
+        assert!(!recovered.is_revoked());
+        assert!(!failed_purge_contains(&node));
 
         node.shutdown().await?;
         Ok(())

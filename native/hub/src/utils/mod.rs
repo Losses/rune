@@ -3019,10 +3019,14 @@ pub(crate) fn held_service_binding(
 }
 
 fn service_record_still_active(node: &NodeContext, config_dir: &Path, library_id: Uuid) -> bool {
-    !node.is_removing_service_library(library_id)
-        && LibraryRegistry::load(config_dir)
-            .ok()
-            .is_some_and(|registry| registry.record(LibraryRecordId(library_id)).is_ok())
+    if node.is_removing_service_library(library_id) {
+        return false;
+    }
+    match LibraryRegistry::load(config_dir) {
+        Ok(registry) => registry.record(LibraryRecordId(library_id)).is_ok(),
+        // An unreadable registry does not prove that the record was removed.
+        Err(_) => true,
+    }
 }
 
 /// A new binding for the Subsonic library `library_id`, made from its record's fields.
