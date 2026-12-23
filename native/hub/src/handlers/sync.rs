@@ -79,16 +79,11 @@ impl Signal for SetDownloadRuleRequest {
             .map(|q| (q.operator.clone(), q.parameter.clone()))
             .collect();
         if let Some(binding) = p.node.current_service_binding()? {
-            let protected = if request.delete_unselected_files {
-                p.node
-                    .own_player_service_queue_for_library(binding.library_id())
-                    .await?
-            } else {
-                p.node
-                    .own_player_service_queue_for_library(binding.library_id())
-                    .await
-                    .unwrap_or_default()
-            };
+            let node = Arc::clone(&p.node);
+            let library_id = binding.library_id();
+            let protected: crate::service::ProtectedTracksProvider = Box::new(move || {
+                Box::pin(async move { node.own_player_service_queue_for_library(library_id).await })
+            });
             let Some(future) = binding.set_download_rule(
                 queries,
                 request.mix_id,
@@ -141,16 +136,11 @@ impl Signal for RemoveDownloadRuleRequest {
         request: &Self,
     ) -> Result<Option<Self::Response>> {
         if let Some(binding) = p.node.current_service_binding()? {
-            let protected = if request.delete_unselected_files {
-                p.node
-                    .own_player_service_queue_for_library(binding.library_id())
-                    .await?
-            } else {
-                p.node
-                    .own_player_service_queue_for_library(binding.library_id())
-                    .await
-                    .unwrap_or_default()
-            };
+            let node = Arc::clone(&p.node);
+            let library_id = binding.library_id();
+            let protected: crate::service::ProtectedTracksProvider = Box::new(move || {
+                Box::pin(async move { node.own_player_service_queue_for_library(library_id).await })
+            });
             let Some(future) = binding.remove_download_rule(
                 &request.rule_id,
                 request.delete_unselected_files,

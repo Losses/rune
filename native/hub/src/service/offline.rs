@@ -252,8 +252,12 @@ impl OfflineCatalogSnapshot {
         if queries.is_empty() {
             return self.tracks.keys().cloned().collect();
         }
-        // Group selectors by operator so repeated selectors (e.g. multiple `lib::track`) union.
-        let mut selector_groups: Vec<(&str, Vec<String>)> = Vec::new();
+        // Combine `lib::*` selectors with OR union (matching database mix query semantics),
+        // preserving first-seen order and deduplicating even when a playlist contains repeats.
+        let mut union_keys: Vec<String> = Vec::new();
+        let mut union_seen: HashSet<String> = HashSet::new();
+        let mut has_union_selector = false;
+        let mut text_filters: Vec<HashSet<String>> = Vec::new();
         let mut filter_with_cover = false;
         let mut sort_spec: Option<(&str, bool)> = None;
 
@@ -272,13 +276,7 @@ impl OfflineCatalogSnapshot {
                 other if other.starts_with("pipe::") || other.starts_with("sort::") => {}
                 other @ ("lib::playlist" | "lib::mix" | "lib::album" | "lib::artist"
                 | "lib::track" | "lib::all") => {
-                    let group = match selector_groups.iter_mut().find(|(k, _)| *k == other) {
-                        Some((_, vals)) => vals,
-                        None => {
-                            selector_groups.push((other, Vec::new()));
-                            &mut selector_groups.last_mut().expect("pushed").1
-                        }
-                    };
+                    has_union_selector = true;
                     let mut matched = Vec::new();
                     match other {
                         "lib::playlist" => {
@@ -369,10 +367,9 @@ impl OfflineCatalogSnapshot {
                         }
                         _ => {}
                     }
-                    let mut seen: HashSet<String> = group.iter().cloned().collect();
                     for key in matched {
-                        if seen.insert(key.clone()) {
-                            group.push(key);
+                        if union_seen.insert(key.clone()) {
+                            union_keys.push(key);
                         }
                     }
                 }
@@ -381,7 +378,7 @@ impl OfflineCatalogSnapshot {
                     // without lib:: prefix are ignored rather than matching "true" as a title.
                     if op.as_str() == "lib::query" {
                         let needle = trimmed.to_ascii_lowercase();
-                        let matched: Vec<String> = self
+                        let matched: HashSet<String> = self
                             .tracks
                             .values()
                             .filter(|track| {
@@ -393,23 +390,20 @@ impl OfflineCatalogSnapshot {
                             })
                             .map(|track| track.track_key.clone())
                             .collect();
-                        selector_groups.push(("lib::query", matched));
+                        text_filters.push(matched);
                     }
                 }
             }
         }
 
-        let mut ordered: Vec<String> = if selector_groups.is_empty() {
-            self.tracks.keys().cloned().collect()
+        let mut ordered: Vec<String> = if has_union_selector {
+            union_keys
         } else {
-            let mut iter = selector_groups.into_iter().map(|(_, vals)| vals);
-            let mut acc = iter.next().unwrap_or_default();
-            for group in iter {
-                let allowed: HashSet<String> = group.into_iter().collect();
-                acc.retain(|k| allowed.contains(k));
-            }
-            acc
+            self.tracks.keys().cloned().collect()
         };
+        for allowed in text_filters {
+            ordered.retain(|k| allowed.contains(k));
+        }
 
         if filter_with_cover {
             ordered.retain(|k| {
@@ -2712,5 +2706,70 @@ mod tests {
         drop(reach);
         assert!(weak_worker.upgrade().is_none(), "worker leaked via cycle");
         assert!(weak_reach.upgrade().is_none(), "reach leaked via cycle");
+    }
+
+    #[test]
+    fn matching_track_keys_unions_lib_selectors_and_dedups_playlist_repeats() {
+        let mut catalog = OfflineCatalogSnapshot::default();
+        for (key, title, artist, album) in [
+            ("t1", "Alpha", "Artist One", "Album One"),
+            ("t2", "Beta", "Artist Two", "Album Two"),
+            ("t3", "Gamma", "Artist Two", "Album One"),
+            ("t4", "Delta", "Artist Three", "Album Three"),
+        ] {
+            catalog.upsert_track(OfflineCatalogTrack {
+                track_key: key.into(),
+                peer_id: None,
+                summary: OfflineTrackSummary {
+                    title: title.into(),
+                    artist: artist.into(),
+                    album: album.into(),
+                    duration: 120.0,
+                    track_number: 1,
+                },
+                cover_key: None,
+            });
+        }
+        catalog.upsert_album(OfflineCollectionRecord {
+            id: 1,
+            remote_id: Some("a1".into()),
+            name: "Album One".into(),
+            track_keys: vec!["t1".into(), "t3".into()],
+        });
+        catalog.upsert_artist(OfflineCollectionRecord {
+            id: 2,
+            remote_id: Some("ar2".into()),
+            name: "Artist Two".into(),
+            track_keys: vec!["t2".into(), "t3".into()],
+        });
+        catalog.upsert_playlist(OfflineCollectionRecord {
+            id: 7,
+            remote_id: Some("p7".into()),
+            name: "Repeats".into(),
+            track_keys: vec!["t4".into(), "t1".into(), "t4".into()],
+        });
+
+        // Album 1 OR Artist 2 => union in order with overlap deduplicated.
+        assert_eq!(
+            catalog.matching_track_keys(&[
+                ("lib::album".into(), "1".into()),
+                ("lib::artist".into(), "2".into()),
+            ]),
+            vec!["t1", "t3", "t2"]
+        );
+        // Playlist repeats are deduplicated in mix query output.
+        assert_eq!(
+            catalog.matching_track_keys(&[("lib::playlist".into(), "7".into())]),
+            vec!["t4", "t1"]
+        );
+        // lib::query intersects with the selector union.
+        assert_eq!(
+            catalog.matching_track_keys(&[
+                ("lib::album".into(), "1".into()),
+                ("lib::artist".into(), "2".into()),
+                ("lib::query".into(), "beta".into()),
+            ]),
+            vec!["t2"]
+        );
     }
 }

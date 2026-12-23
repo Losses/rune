@@ -39,6 +39,11 @@ use crate::rpc::{Slot, TargetRequest};
 
 pub(crate) type ServiceFuture<'a, T> = BoxFuture<'a, Result<T>>;
 
+/// Lazily fetches the track keys currently protected from cleanup (such as the active playback
+/// queue) once the download-rule lock is held.
+pub(crate) type ProtectedTracksProvider =
+    Box<dyn FnOnce() -> BoxFuture<'static, Result<HashSet<String>>> + Send>;
+
 /// When device-wide online lyrics are enabled (`online_lyrics_enabled`), promote an unsupported
 /// `GetLyricByTrackIdRequest` slot to `Slot::Native` so the hub looks lyrics up online.
 pub(crate) fn apply_online_lyrics_slot(
@@ -199,7 +204,7 @@ pub(crate) trait ServiceBinding: RequestTranslator + Send + Sync {
         _mix_id: Option<i32>,
         _enabled: bool,
         _delete_unselected_files: bool,
-        _protected_tracks: HashSet<String>,
+        _protected_tracks: ProtectedTracksProvider,
     ) -> Option<ServiceFuture<'a, String>> {
         None
     }
@@ -210,7 +215,7 @@ pub(crate) trait ServiceBinding: RequestTranslator + Send + Sync {
         &'a self,
         _rule_id: &'a str,
         _delete_unselected_files: bool,
-        _protected_tracks: HashSet<String>,
+        _protected_tracks: ProtectedTracksProvider,
     ) -> Option<ServiceFuture<'a, ()>> {
         None
     }

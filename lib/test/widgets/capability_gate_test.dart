@@ -24,6 +24,7 @@ import '../../widgets/playback_controller/play_pause_button.dart';
 import '../../widgets/playback_controller/previous_button.dart';
 
 RequestCapabilities snapshot({
+  String? recordId,
   RequestCapability play = const RequestCapabilityAvailable(),
   RequestCapability pause = const RequestCapabilityAvailable(),
   RequestCapability next = const RequestCapabilityAvailable(),
@@ -33,7 +34,7 @@ RequestCapabilities snapshot({
 }) {
   const capability = RequestCapabilityAvailable();
   return RequestCapabilities(
-    recordId: null,
+    recordId: recordId,
     generation: Uint64(BigInt.zero),
     attachRendererRequest: capability,
     detachRendererRequest: capability,
@@ -82,7 +83,6 @@ RequestCapabilities snapshot({
     startVisualizerRequest: capability,
     stopVisualizerRequest: capability,
     setVisualizerAccentRequest: capability,
-    setUiVisibilityRequest: capability,
     setVisualizerVisibleRequest: capability,
     setVisualizerViewportRequest: capability,
     loadVisualizerPresetRequest: capability,
@@ -710,7 +710,10 @@ void main() {
     final changes = StreamController<RequestCapabilities>();
     final provider = RequestCapabilitiesProvider(
       changes: changes.stream,
-      initial: snapshot(setDownloadRule: const RequestCapabilityHidden()),
+      initial: snapshot(
+        recordId: 'replica-record',
+        setDownloadRule: const RequestCapabilityHidden(),
+      ),
     );
     addTearDown(provider.dispose);
     addTearDown(changes.close);
@@ -743,7 +746,7 @@ void main() {
     );
     expect(offered(), isFalse);
 
-    changes.add(snapshot());
+    changes.add(snapshot(recordId: 'replica-record'));
     await tester.pump();
     expect(offered(), isTrue);
   });
@@ -754,7 +757,10 @@ void main() {
       final changes = StreamController<RequestCapabilities>();
       final provider = RequestCapabilitiesProvider(
         changes: changes.stream,
-        initial: snapshot(setDownloadRule: const RequestCapabilityHidden()),
+        initial: snapshot(
+          recordId: 'service-record',
+          setDownloadRule: const RequestCapabilityHidden(),
+        ),
       );
       addTearDown(provider.dispose);
       addTearDown(changes.close);
@@ -769,7 +775,12 @@ void main() {
           ownerFingerprint: 'owner-fp',
         ),
       ]) {
-        changes.add(snapshot(setDownloadRule: const RequestCapabilityHidden()));
+        changes.add(
+          snapshot(
+            recordId: 'service-record',
+            setDownloadRule: const RequestCapabilityHidden(),
+          ),
+        );
         await tester.pumpWidget(
           MultiProvider(
             key: ValueKey(kind),
@@ -801,10 +812,81 @@ void main() {
         );
         expect(offered(), isFalse);
 
-        changes.add(snapshot());
+        changes.add(snapshot(recordId: 'service-record'));
         await tester.pump();
         expect(offered(), isTrue);
       }
+    },
+  );
+
+  testWidgets(
+    'offline selection ignores capability snapshots from another record',
+    (tester) async {
+      final changes = StreamController<RequestCapabilities>();
+      final provider = RequestCapabilitiesProvider(
+        changes: changes.stream,
+        initial: snapshot(
+          recordId: 'service-record',
+          setDownloadRule: const RequestCapabilityAvailable(),
+        ),
+      );
+      addTearDown(provider.dispose);
+      addTearDown(changes.close);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<RequestCapabilitiesProvider>.value(
+              value: provider,
+            ),
+            ChangeNotifierProvider<LibraryOpenStateProvider>(
+              create: (_) => _LibraryOpenStateProvider(
+                openRecord: const LibraryRecordSummary(
+                  shareSync: false,
+                  recordId: 'service-record',
+                  alias: 'Service Music',
+                  kind: LibraryRecordKindSummarySubsonic(
+                    endpoint: 'https://music.example',
+                    account: 'listener',
+                  ),
+                ),
+              ),
+            ),
+          ],
+          child: const SizedBox(key: Key('menu-host')),
+        ),
+      );
+      bool offered() => supportsOfflineSelection(
+        tester.element(find.byKey(const Key('menu-host'))),
+      );
+      expect(offered(), isTrue);
+
+      changes.add(
+        snapshot(
+          recordId: 'renderer-record',
+          setDownloadRule: const RequestCapabilityHidden(),
+        ),
+      );
+      await tester.pump();
+      expect(offered(), isTrue);
+
+      changes.add(
+        snapshot(
+          recordId: 'service-record',
+          setDownloadRule: const RequestCapabilityHidden(),
+        ),
+      );
+      await tester.pump();
+      expect(offered(), isFalse);
+
+      changes.add(
+        snapshot(
+          recordId: 'renderer-record',
+          setDownloadRule: const RequestCapabilityAvailable(),
+        ),
+      );
+      await tester.pump();
+      expect(offered(), isFalse);
     },
   );
 

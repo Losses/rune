@@ -363,3 +363,58 @@ async fn missing_optional_fields_are_none_and_error_secrets_are_redacted() {
     );
     assert!(!format!("{error:?} {error}").contains("secret-password"));
 }
+
+#[tokio::test]
+async fn cover_art_maps_http_status_and_json_auth_error() {
+    use axum::http::header::CONTENT_TYPE;
+
+    let app = Router::new().route(
+        "/rest/getCoverArt.view",
+        get(|Query(query): Query<HashMap<String, String>>| async move {
+            match query.get("id").map(String::as_str) {
+                Some("unauth") => (StatusCode::UNAUTHORIZED, "denied").into_response(),
+                Some("forbidden") => (StatusCode::FORBIDDEN, "forbidden").into_response(),
+                Some("json-auth") => (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/json")],
+                    r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"bad secret-password"}}}"#,
+                )
+                    .into_response(),
+                _ => (StatusCode::OK, [(CONTENT_TYPE, "image/png")], b"png".to_vec()).into_response(),
+            }
+        }),
+    );
+    let server = support::serve(app).await;
+    let c = client(server.url.clone());
+
+    assert_eq!(
+        bounded(c.cover_art("unauth", None)).await.unwrap_err(),
+        SubsonicError::HttpStatus(StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(
+        bounded(c.cover_art("forbidden", None)).await.unwrap_err(),
+        SubsonicError::HttpStatus(StatusCode::FORBIDDEN)
+    );
+    let json_err = bounded(c.cover_art("json-auth", None)).await.unwrap_err();
+    assert_eq!(
+        json_err,
+        SubsonicError::Server {
+            kind: SubsonicServerError::WrongCredentials,
+            message: "bad [REDACTED]".into(),
+        }
+    );
+    assert!(!format!("{json_err:?}").contains("secret-password"));
+    assert_eq!(bounded(c.cover_art("ok", None)).await.unwrap(), b"png");
+}
+
+#[test]
+fn credentials_epoch_increments_on_replace() {
+    let url = Url::parse("http://127.0.0.1:9").unwrap();
+    let c = client(url);
+    assert_eq!(c.credentials_epoch(), 0);
+    c.replace_credentials(SubsonicCredentials::Password {
+        user: "alice".into(),
+        password: "new-password".into(),
+    });
+    assert_eq!(c.credentials_epoch(), 1);
+}

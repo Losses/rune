@@ -366,6 +366,7 @@ struct OfflineRegistry {
     offline_workers: HashMap<Uuid, Vec<Weak<ServiceOfflineWorker>>>,
     removing_libraries: HashSet<Uuid>,
     revoking_libraries: HashSet<Uuid>,
+    failed_purge_libraries: HashSet<Uuid>,
 }
 
 /// Keeps `library_id` marked as revoking until cache and directory purge finish.
@@ -2637,6 +2638,20 @@ impl NodeContext {
         {
             return ServiceOfflineCache::closed_empty(root, library_id, account_scope, broadcaster);
         }
+        if registry.failed_purge_libraries.contains(&library_id) {
+            if let Err(error) = ServiceOfflineCache::purge_dir(&root) {
+                log::warn!(
+                    "Could not retry offline cache purge for library {library_id}; staying closed: {error}"
+                );
+                return ServiceOfflineCache::closed_empty(
+                    root,
+                    library_id,
+                    account_scope,
+                    broadcaster,
+                );
+            }
+            registry.failed_purge_libraries.remove(&library_id);
+        }
         let stale_cache = if let Some(existing) = registry
             .offline_caches
             .get(&library_id)
@@ -2653,8 +2668,18 @@ impl NodeContext {
             None
         };
         if let Some(old) = stale_cache {
-            if old.account_scope() != account_scope {
-                let _ = old.revoke_and_purge();
+            if old.account_scope() != account_scope
+                && let Err(error) = old.revoke_and_purge()
+            {
+                log::warn!("Could not purge stale offline cache of library {library_id}: {error}");
+                registry.failed_purge_libraries.insert(library_id);
+                old.cancel();
+                return ServiceOfflineCache::closed_empty(
+                    root,
+                    library_id,
+                    account_scope,
+                    broadcaster,
+                );
             }
             old.cancel();
         }
@@ -2704,16 +2729,37 @@ impl NodeContext {
         for worker in workers {
             worker.cancel();
         }
-        if let Some(cache) = cache {
-            if let Err(error) = cache.revoke_and_purge() {
-                log::warn!("Could not purge offline cache of library {library_id}: {error}");
-            }
+        let purge_result = if let Some(cache) = cache {
+            let result = cache.revoke_and_purge().map(|_| ());
             cache.cancel();
-        } else if let Err(error) =
+            result
+        } else {
             ServiceOfflineCache::purge_dir(&offline_cache_root(config_dir, library_id))
+        };
         {
-            log::warn!("Could not delete offline directory of library {library_id}: {error}");
+            let mut registry = self
+                .offline_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match purge_result {
+                Ok(()) => {
+                    registry.failed_purge_libraries.remove(&library_id);
+                }
+                Err(error) => {
+                    log::warn!("Could not purge offline cache of library {library_id}: {error}");
+                    registry.failed_purge_libraries.insert(library_id);
+                }
+            }
         }
+    }
+
+    /// Clears a previous failed-purge marker after a library folder was deleted cleanly.
+    pub(crate) fn clear_failed_purge_library(&self, library_id: Uuid) {
+        let mut registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.failed_purge_libraries.remove(&library_id);
     }
 
     /// Register a service offline worker for tracking and cancellation on library removal.
@@ -3441,6 +3487,91 @@ mod tests {
 
         slot.shutdown_for_generation(gen2).await?;
         assert!(second.token.is_cancelled());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_offline_purge_keeps_reopen_closed_until_disk_purge_succeeds()
+    -> anyhow::Result<()> {
+        use crate::service::offline::{ServiceOfflineCache, offline_cache_root};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = NodeContext::new(
+            &path,
+            &path,
+            Arc::new(Quiet(None)),
+            false,
+            RunMode::App,
+            Arc::new(visualizer::Visualizer::new()),
+        )
+        .await?;
+        let library_id = uuid::Uuid::new_v4();
+        let root = offline_cache_root(dir.path(), library_id);
+        let cache = node.open_or_reuse_offline_cache(
+            dir.path(),
+            library_id,
+            "scope-a".into(),
+            Arc::new(Quiet(None)),
+        );
+        assert!(!cache.is_closed());
+        assert!(!cache.is_revoked());
+        // Seed a file inside the cache directory so purge must delete it.
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("state.json"), b"{}")?;
+
+        // Force purge failure by removing write permission on the parent directory (skip on root).
+        let parent = root.parent().expect("offline root has parent");
+        let orig_mode = std::fs::metadata(parent)?.permissions().mode();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))?;
+        let can_fail = ServiceOfflineCache::purge_dir(&root).is_err();
+        if !can_fail {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(orig_mode))?;
+            node.shutdown().await?;
+            return Ok(());
+        }
+
+        node.revoke_and_purge_offline_cache(dir.path(), library_id);
+        assert!(
+            node.offline_registry
+                .lock()
+                .unwrap()
+                .failed_purge_libraries
+                .contains(&library_id)
+        );
+
+        let blocked = node.open_or_reuse_offline_cache(
+            dir.path(),
+            library_id,
+            "scope-a".into(),
+            Arc::new(Quiet(None)),
+        );
+        assert!(blocked.is_closed());
+        assert!(blocked.is_revoked());
+
+        // Restore write permission; reopening retries purge, clears the flag, and succeeds.
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(orig_mode))?;
+        let reopened = node.open_or_reuse_offline_cache(
+            dir.path(),
+            library_id,
+            "scope-a".into(),
+            Arc::new(Quiet(None)),
+        );
+        assert!(!reopened.is_closed());
+        assert!(!reopened.is_revoked());
+        assert!(
+            !node
+                .offline_registry
+                .lock()
+                .unwrap()
+                .failed_purge_libraries
+                .contains(&library_id)
+        );
+
+        node.shutdown().await?;
         Ok(())
     }
 }

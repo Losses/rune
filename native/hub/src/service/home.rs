@@ -141,7 +141,7 @@ fn fails_the_home(source: &dyn HomeSource, error: &Error) -> bool {
 }
 
 /// The entries a group shows, taken from `items` as the list mode asks.
-fn pick<T>(
+pub(crate) fn pick<T>(
     mut items: Vec<T>,
     mode: LibraryHomeListMode,
     seed: u64,

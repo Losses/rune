@@ -2584,7 +2584,6 @@ async fn open_subsonic_record(
         Ok(Err(error)) => {
             if crate::subsonic_binding::is_subsonic_auth_rejection(&error) {
                 node.revoke_and_purge_offline_cache(config_dir, library_id);
-                let _ = delete_kept_lists(config_dir, library_id).await;
             }
             let kind = match error {
                 SubsonicError::Transport(_) => OpenLibraryFailureKind::RemoteUnreachable,
@@ -3047,7 +3046,6 @@ async fn subsonic_binding_from_record(
         Ok(Ok(probe)) => (probe, true),
         Ok(Err(error)) if crate::subsonic_binding::is_subsonic_auth_rejection(&error) => {
             node.revoke_and_purge_offline_cache(config_dir, library_id);
-            let _ = delete_kept_lists(config_dir, library_id).await;
             return Err(
                 Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
             );

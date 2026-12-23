@@ -270,11 +270,15 @@ impl Signal for RemoveLibraryRecordRequest {
         node.services.retire(LibraryRecordId(id)).await;
         // The record is gone, so a folder left behind only takes room: the removal still answers,
         // and the UI hears of it.
-        if let Some(library_id) = service_library_id
-            && let Err(error) =
-                delete_service_library_folder(config, library_id, !request.delete_device_data).await
-        {
-            warn!("Could not delete the folder of service library {library_id}: {error}");
+        if let Some(library_id) = service_library_id {
+            match delete_service_library_folder(config, library_id, !request.delete_device_data)
+                .await
+            {
+                Ok(()) => node.clear_failed_purge_library(library_id),
+                Err(error) => {
+                    warn!("Could not delete the folder of service library {library_id}: {error}");
+                }
+            }
         }
         drop(_removal_guard);
         // A replica's node-local copy goes only with a reset: its catalog may hold edits of the

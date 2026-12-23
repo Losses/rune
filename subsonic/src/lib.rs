@@ -1,5 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use discovery::endpoint::{EndpointUrl, HttpTransport};
@@ -157,6 +158,7 @@ impl SubsonicProbe {
 pub struct SubsonicClient {
     base_url: Url,
     credentials: ArcSwap<SubsonicCredentials>,
+    credentials_epoch: AtomicU64,
     http: Client,
     stream_http: Client,
 }
@@ -167,6 +169,7 @@ impl SubsonicClient {
         Self {
             base_url,
             credentials: ArcSwap::from_pointee(credentials),
+            credentials_epoch: AtomicU64::new(0),
             http,
             stream_http,
         }
@@ -182,6 +185,12 @@ impl SubsonicClient {
     /// Use a verified replacement for subsequent requests, including from existing players.
     pub fn replace_credentials(&self, credentials: SubsonicCredentials) {
         self.credentials.store(Arc::new(credentials));
+        self.credentials_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Return the current credentials generation counter, incremented by [`Self::replace_credentials`].
+    pub fn credentials_epoch(&self) -> u64 {
+        self.credentials_epoch.load(Ordering::Acquire)
     }
 
     /// Return the account name the requests are made for, when the credentials carry one.
@@ -800,15 +809,68 @@ impl SubsonicClient {
 
     /// Fetch cover art bytes without exposing the authenticated URL to callers.
     pub async fn cover_art(&self, id: &str, size: Option<u32>) -> Result<Vec<u8>, SubsonicError> {
-        let response = self
+        let credentials = self.credentials.load_full();
+        let mut url = self.endpoint_url("getCoverArt");
+        let mut query = Self::auth_query(&credentials);
+        query.push(("id", id.to_owned()));
+        if let Some(size) = size {
+            query.push(("size", size.to_string()));
+        }
+        url.query_pairs_mut()
+            .extend_pairs(query.iter().map(|(key, value)| (*key, value.as_str())));
+        let mut response = self
             .http
-            .get(self.cover_art_url(id, size))
+            .get(url)
             .send()
             .await
             .map_err(|error| SubsonicError::Transport(error.without_url().to_string()))?;
-        let mut response = response
-            .error_for_status()
-            .map_err(|error| SubsonicError::Transport(error.without_url().to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(SubsonicError::HttpStatus(status));
+        }
+        if response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("json"))
+        {
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_STREAM_ERROR_BODY as u64)
+            {
+                return Err(SubsonicError::Malformed(
+                    "cover art error response is too large".into(),
+                ));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| SubsonicError::Transport(error.without_url().to_string()))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > MAX_STREAM_ERROR_BODY {
+                    return Err(SubsonicError::Malformed(
+                        "cover art error response is too large".into(),
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if let Ok(envelope) = serde_json::from_slice::<RawEnvelope>(&bytes)
+                && envelope.response.status == "failed"
+            {
+                let error = envelope.response.error.ok_or_else(|| {
+                    SubsonicError::Malformed("failed response omitted error".into())
+                })?;
+                let message = Self::redact_secrets(&credentials, &query, &error.message);
+                return Err(SubsonicError::Server {
+                    kind: error.code.into(),
+                    message,
+                });
+            }
+            return Err(SubsonicError::Malformed(
+                "cover art returned JSON response".into(),
+            ));
+        }
         const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
         if response
             .content_length()

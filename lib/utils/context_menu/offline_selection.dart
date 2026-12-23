@@ -22,12 +22,10 @@ bool supportsOfflineSelection(BuildContext context) {
       (record.kind is LibraryRecordKindSummaryReplica ||
           record.kind is LibraryRecordKindSummarySubsonic ||
           record.kind is LibraryRecordKindSummaryRunePeerService) &&
-      capabilityForRequest(
-            context,
-            (capabilities) => capabilities.setDownloadRuleRequest,
-            listen: false,
-          )
-          is RequestCapabilityAvailable;
+      libraryRequestAvailable(
+        context,
+        (capabilities) => capabilities.setDownloadRuleRequest,
+      );
 }
 
 MenuFlyoutSubItem offlineSelectionMenu(
