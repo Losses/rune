@@ -57,6 +57,7 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "create" -> handleCreate(call, result)
             "resize" -> handleResize(call, result)
             "setScene" -> handleSetScene(call, result)
+            "setPaused" -> handleSetPaused(call, result)
             "markFrameAvailable" -> handleMarkFrameAvailable(call, result)
             "getCacheDir" -> handleGetCacheDir(result)
             "startWarmup" -> handleStartWarmup(call, result)
@@ -423,6 +424,22 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         result.success(nativeCoverWallClearTexture(entry.nativeHandle))
     }
 
+    private fun handleSetPaused(call: MethodCall, result: MethodChannel.Result) {
+        val textureId = call.argument<Number>("textureId")?.toLong()
+        val paused = call.argument<Boolean>("paused")
+        if (textureId == null || paused == null) {
+            result.error("INVALID_ARGS", "setPaused requires textureId and paused", null)
+            return
+        }
+        val entry = entries[textureId]
+        if (entry == null) {
+            result.error("NOT_FOUND", "No texture found for id $textureId", null)
+            return
+        }
+        nativeSetPaused(entry.nativeHandle, paused)
+        result.success(null)
+    }
+
     private fun handleGetNativeHandle(call: MethodCall, result: MethodChannel.Result) {
         val textureId = call.argument<Number>("textureId")?.toLong()
         if (textureId == null) {
@@ -473,6 +490,8 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private external fun nativeResize(handle: Long, width: Int, height: Int)
 
     private external fun nativeSetScene(handle: Long, sceneId: String): Boolean
+
+    private external fun nativeSetPaused(handle: Long, paused: Boolean)
 
     private external fun nativeRequestFrame(handle: Long)
 

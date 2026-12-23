@@ -514,6 +514,22 @@ class RuneGlTextureController {
     }
   }
 
+  /// Pause or resume native self-paced animation (such as `cover_wall`).
+  Future<void> setPaused(bool paused) async {
+    final id = _textureId;
+    if (_disposed || id == null) return;
+    try {
+      await _channel.invokeMethod<void>('setPaused', <String, Object>{
+        'textureId': id,
+        'paused': paused,
+      });
+    } on MissingPluginException {
+      // Unsupported platform or test fake.
+    } on PlatformException {
+      // Ignore transient platform channel errors on teardown.
+    }
+  }
+
   /// Clear any uploaded cover-wall mosaic texture so the shader falls back to
   /// the pure procedural gradient background.
   Future<bool> clearCoverWallTexture() async {

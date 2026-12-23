@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <jni.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +30,11 @@ namespace {
 
 constexpr const char* kLogTag = "RuneGlTextureAndroid";
 constexpr uint32_t kSurfaceFlagFlipY = 1u;
+constexpr auto kCoverWallFrameInterval = std::chrono::microseconds(33333);
+
+bool IsCoverWallScene(const std::string& scene_id) {
+  return scene_id == "cover_wall" || scene_id == "coverwall";
+}
 
 struct WarmupProgress {
   uint32_t completed_steps = 0;
@@ -175,7 +181,8 @@ class RuneGlTextureAndroid {
       : options_(std::move(options)),
         initial_window_(initial_window),
         desired_width_(options_.width),
-        desired_height_(options_.height) {}
+        desired_height_(options_.height),
+        active_scene_(options_.scene_id) {}
 
   ~RuneGlTextureAndroid() { Dispose(); }
 
@@ -270,6 +277,20 @@ class RuneGlTextureAndroid {
     }
     cv_.notify_one();
     return true;
+  }
+
+  void SetPaused(bool paused) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || stopped_ || paused_ == paused) {
+        return;
+      }
+      paused_ = paused;
+      if (!paused_) {
+        frame_requested_ = true;
+      }
+    }
+    cv_.notify_one();
   }
 
   void RequestFrame() {
@@ -835,6 +856,8 @@ class RuneGlTextureAndroid {
       return;
     }
 
+    auto next_cover_wall_tick = std::chrono::steady_clock::now();
+
     for (;;) {
       SurfaceOp surface_op = SurfaceOp::kNone;
       ANativeWindow* next_window = nullptr;
@@ -858,10 +881,12 @@ class RuneGlTextureAndroid {
       uint32_t cover_wall_tex_width = 0;
       uint32_t cover_wall_tex_height = 0;
       std::vector<uint8_t> cover_wall_tex_bytes;
+      const bool has_window =
+          window_surface_ != EGL_NO_SURFACE && active_window_ != nullptr;
 
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this]() {
+        auto has_work = [this]() {
           return stopping_ || pending_surface_op_ != SurfaceOp::kNone ||
                  has_pending_scene_ || warmup_begin_pending_ ||
                  warmup_active_ || !pending_lyrics_cmds_.empty() ||
@@ -870,7 +895,19 @@ class RuneGlTextureAndroid {
                  has_pending_cover_wall_params_ ||
                  pending_cover_wall_tex_op_ != CoverWallTexOp::kNone ||
                  frame_requested_;
-        });
+        };
+        const bool auto_pace_cover_wall =
+            IsCoverWallScene(active_scene_) && !paused_ && has_window &&
+            !warmup_active_ && !warmup_begin_pending_;
+        if (auto_pace_cover_wall) {
+          const bool woken =
+              cv_.wait_until(lock, next_cover_wall_tick, has_work);
+          if (!woken && !stopping_) {
+            should_render = true;
+          }
+        } else {
+          cv_.wait(lock, has_work);
+        }
 
         if (stopping_) {
           break;
@@ -929,7 +966,7 @@ class RuneGlTextureAndroid {
         warmup_tier = pending_warmup_tier_;
         warmup_begin_pending_ = false;
         run_warmup_step = warmup_active_;
-        should_render = frame_requested_;
+        should_render = should_render || frame_requested_;
         frame_requested_ = false;
         target_w = desired_width_;
         target_h = desired_height_;
@@ -958,7 +995,10 @@ class RuneGlTextureAndroid {
       if (apply_scene && rust_renderer_ != nullptr &&
           hub_.set_scene != nullptr) {
         const int32_t rc = hub_.set_scene(rust_renderer_, scene_to_set.c_str());
-        if (rc != 0) {
+        if (rc == 0) {
+          active_scene_ = scene_to_set;
+          next_cover_wall_tick = std::chrono::steady_clock::now();
+        } else {
           __android_log_print(ANDROID_LOG_WARN, kLogTag,
                               "rune_gl_set_scene('%s') failed with %d",
                               scene_to_set.c_str(), rc);
@@ -1097,6 +1137,10 @@ class RuneGlTextureAndroid {
       const int32_t rc = hub_.render_to_surface(
           rust_renderer_, target_w, target_h, kSurfaceFlagFlipY,
           &ResolveGlProcAddr);
+      if (IsCoverWallScene(active_scene_)) {
+        next_cover_wall_tick =
+            std::chrono::steady_clock::now() + kCoverWallFrameInterval;
+      }
       if (rc == 0) {
         // T0 AB-frame Phase A completed offscreen render and flushed; skip
         // eglSwapBuffers until Phase B presents on the next VSync.
@@ -1161,8 +1205,10 @@ class RuneGlTextureAndroid {
   uint32_t desired_width_ = 2;
   uint32_t desired_height_ = 2;
   bool frame_requested_ = false;
+  bool paused_ = false;
   bool has_pending_scene_ = false;
   std::string pending_scene_id_;
+  std::string active_scene_;
   bool warmup_begin_pending_ = false;
   uint32_t pending_warmup_tier_ = 2;
   bool warmup_active_ = false;
@@ -1261,6 +1307,15 @@ jboolean NativeSetScene(JNIEnv* env, jobject /*thiz*/, jlong handle,
   auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
   const std::string id = JStringToStdString(env, scene_id);
   return instance->SetScene(id) ? JNI_TRUE : JNI_FALSE;
+}
+
+void NativeSetPaused(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle,
+                     jboolean paused) {
+  if (handle == 0) {
+    return;
+  }
+  auto* instance = reinterpret_cast<RuneGlTextureAndroid*>(handle);
+  instance->SetPaused(paused == JNI_TRUE);
 }
 
 void NativeRequestFrame(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
@@ -1481,6 +1536,8 @@ const JNINativeMethod kNativeMethods[] = {
     {"nativeResize", "(JII)V", reinterpret_cast<void*>(&NativeResize)},
     {"nativeSetScene", "(JLjava/lang/String;)Z",
      reinterpret_cast<void*>(&NativeSetScene)},
+    {"nativeSetPaused", "(JZ)V",
+     reinterpret_cast<void*>(&NativeSetPaused)},
     {"nativeRequestFrame", "(J)V",
      reinterpret_cast<void*>(&NativeRequestFrame)},
     {"nativeStartWarmup", "(JI)[D",

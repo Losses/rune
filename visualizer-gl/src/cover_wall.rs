@@ -21,6 +21,10 @@ pub const SHADER_TAU: f32 = 6.283_185_5;
 /// Default hue shift in degrees from `gradient_container.dart`.
 pub const DEFAULT_HUE_DEG: f32 = 180.0;
 
+/// Minimum interval between cached CoverWall background renders when compositing
+/// a higher-rate lyrics overlay (matches `GradientContainer._minFrameInterval`).
+pub const BG_CACHE_INTERVAL_SECS: f32 = 1.0 / 30.0;
+
 // YIQ color-space conversion constants matching `gradient_container.dart`.
 const RGB_TO_Y_PRIME: [f32; 3] = [0.299, 0.587, 0.114];
 const RGB_TO_I: [f32; 3] = [0.596, -0.275, -0.321];
@@ -579,6 +583,10 @@ struct CoverWallGpuState {
     out_tex: Option<Texture>,
     out_w: u32,
     out_h: u32,
+    bg_cache_fbo: Option<Framebuffer>,
+    bg_cache_tex: Option<Texture>,
+    bg_cache_w: u32,
+    bg_cache_h: u32,
     last_uploaded_floor: Option<i32>,
 }
 
@@ -589,6 +597,11 @@ pub struct CoverWallGlRenderer {
     start_instant: Instant,
     pending_upload: Option<PendingCoverUpload>,
     pending_clear_tex: bool,
+    bg_cache_valid: bool,
+    bg_cache_w: u32,
+    bg_cache_h: u32,
+    bg_cache_flip_y: bool,
+    last_bg_render_time: Option<f32>,
     gpu: Option<CoverWallGpuState>,
 }
 
@@ -606,6 +619,11 @@ impl CoverWallGlRenderer {
             start_instant: Instant::now(),
             pending_upload: None,
             pending_clear_tex: false,
+            bg_cache_valid: false,
+            bg_cache_w: 0,
+            bg_cache_h: 0,
+            bg_cache_flip_y: false,
+            last_bg_render_time: None,
             gpu: None,
         }
     }
@@ -615,7 +633,50 @@ impl CoverWallGlRenderer {
     }
 
     pub fn set_params(&mut self, params: CoverWallParams) {
-        self.params = params.sanitized();
+        let sanitized = params.sanitized();
+        if sanitized != self.params {
+            self.params = sanitized;
+            self.invalidate_bg_cache();
+        }
+    }
+
+    /// Invalidate the cached background FBO so the next composited frame
+    /// re-renders the gradient background shader.
+    pub fn invalidate_bg_cache(&mut self) {
+        self.bg_cache_valid = false;
+        self.last_bg_render_time = None;
+    }
+
+    /// Returns `true` when the cached CoverWall background FBO must be
+    /// re-rendered for the given timestamp, viewport dimensions, and flip flag.
+    pub fn should_rerender_bg_cache(
+        &self,
+        now_secs: f32,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> bool {
+        if !self.bg_cache_valid {
+            return true;
+        }
+        if self.bg_cache_w != width || self.bg_cache_h != height || self.bg_cache_flip_y != flip_y {
+            return true;
+        }
+        if self.pending_upload.is_some() || self.pending_clear_tex {
+            return true;
+        }
+        match self.last_bg_render_time {
+            None => true,
+            Some(last) => now_secs < last || (now_secs - last) >= BG_CACHE_INTERVAL_SECS,
+        }
+    }
+
+    fn mark_bg_cache_rendered(&mut self, now_secs: f32, width: u32, height: u32, flip_y: bool) {
+        self.bg_cache_valid = true;
+        self.bg_cache_w = width;
+        self.bg_cache_h = height;
+        self.bg_cache_flip_y = flip_y;
+        self.last_bg_render_time = Some(now_secs);
     }
 
     /// Queue a static RGBA8 cover-wall mosaic image for GPU upload on the next render.
@@ -644,6 +705,7 @@ impl CoverWallGlRenderer {
             height,
             rgba: rgba.to_vec(),
         });
+        self.invalidate_bg_cache();
         Ok(())
     }
 
@@ -652,6 +714,7 @@ impl CoverWallGlRenderer {
     pub fn queue_clear_cover_texture(&mut self) {
         self.pending_upload = None;
         self.pending_clear_tex = true;
+        self.invalidate_bg_cache();
     }
 
     fn current_shader_time(&self) -> f32 {
@@ -750,6 +813,10 @@ impl CoverWallGlRenderer {
             out_tex: None,
             out_w: 0,
             out_h: 0,
+            bg_cache_fbo: None,
+            bg_cache_tex: None,
+            bg_cache_w: 0,
+            bg_cache_h: 0,
             last_uploaded_floor: None,
         });
         Ok(())
@@ -870,12 +937,46 @@ impl CoverWallGlRenderer {
         height: u32,
         destination: RenderDestination,
     ) -> Result<(Option<Framebuffer>, u32)> {
+        unsafe { self.render_with_cache(gl, dialect, empty_vao, width, height, destination, false) }
+    }
+
+    /// Render the cover wall background into `destination` at `width x height`.
+    ///
+    /// When `use_bg_cache` is `true` (used when compositing a higher-rate lyrics
+    /// overlay), the background shader is rendered into a reusable FBO at most
+    /// once per `BG_CACHE_INTERVAL_SECS` (33.33ms) or upon invalidation (params,
+    /// cover texture, viewport dimensions, or `flip_y`), and intermediate frames
+    /// blit the cached FBO into `destination`.
+    ///
+    /// When `use_bg_cache` is `false` (pure `/cover_wall` route), any cached FBO
+    /// is released immediately so zero extra VRAM is used, and the shader draws
+    /// directly into `destination`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `gl` is bound to a valid current GL/GLES context,
+    /// `empty_vao` is valid, and `GlStateGuard` is active.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_with_cache(
+        &mut self,
+        gl: &glow::Context,
+        dialect: GlslDialect,
+        empty_vao: VertexArray,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+        use_bg_cache: bool,
+    ) -> Result<(Option<Framebuffer>, u32)> {
         let width = width.max(2);
         let height = height.max(2);
 
         unsafe { self.ensure_gpu(gl, dialect) }?;
+        let has_pending_tex = self.pending_upload.is_some() || self.pending_clear_tex;
+        if has_pending_tex {
+            self.invalidate_bg_cache();
+        }
         unsafe { self.flush_pending_texture(gl) };
 
+        let now_secs = self.start_instant.elapsed().as_secs_f32();
         let shader_time = self.current_shader_time();
         let floor_z = shader_time.floor() as i32;
         let gradients = *self.lattice.at(shader_time);
@@ -884,89 +985,137 @@ impl CoverWallGlRenderer {
         let turn_mat = build_hue_shift_matrix(self.params.hue_deg.to_radians());
         let mouse_scaled = self.params.mouse_scaled();
 
-        let Some(gpu) = self.gpu.as_mut() else {
-            bail!("cover_wall GPU state missing after initialization");
-        };
-
-        let (target_fbo, out_tex_id, flip_y): (Option<Framebuffer>, u32, bool) = match destination {
-            RenderDestination::InternalTexture => {
-                if gpu.out_fbo.is_none() || gpu.out_w != width || gpu.out_h != height {
-                    if let Some(old_fbo) = gpu.out_fbo.take() {
-                        unsafe { gl.delete_framebuffer(old_fbo) };
-                    }
-                    if let Some(old_tex) = gpu.out_tex.take() {
-                        unsafe { gl.delete_texture(old_tex) };
-                    }
-                    let tex = unsafe { gl.create_texture() }
-                        .map_err(|e| anyhow::anyhow!("glCreateTexture (cover_wall out) failed: {e}"))?;
-                    let fbo = match unsafe { gl.create_framebuffer() } {
-                        Ok(f) => f,
-                        Err(e) => {
-                            unsafe { gl.delete_texture(tex) };
-                            bail!("glCreateFramebuffer (cover_wall out) failed: {e}");
+        let (target_fbo, out_tex_id, flip_y): (Option<Framebuffer>, u32, bool) = {
+            let Some(gpu) = self.gpu.as_mut() else {
+                bail!("cover_wall GPU state missing after initialization");
+            };
+            match destination {
+                RenderDestination::InternalTexture => {
+                    if gpu.out_fbo.is_none() || gpu.out_w != width || gpu.out_h != height {
+                        if let Some(old_fbo) = gpu.out_fbo.take() {
+                            unsafe { gl.delete_framebuffer(old_fbo) };
                         }
-                    };
-                    unsafe {
-                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                        gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_MIN_FILTER,
-                            glow::LINEAR as i32,
-                        );
-                        gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_MAG_FILTER,
-                            glow::LINEAR as i32,
-                        );
-                        gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_WRAP_S,
-                            glow::CLAMP_TO_EDGE as i32,
-                        );
-                        gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_WRAP_T,
-                            glow::CLAMP_TO_EDGE as i32,
-                        );
-                        gl.tex_image_2d(
-                            glow::TEXTURE_2D,
-                            0,
-                            glow::RGBA8 as i32,
-                            width as i32,
-                            height as i32,
-                            0,
-                            glow::RGBA,
-                            glow::UNSIGNED_BYTE,
-                            PixelUnpackData::Slice(None),
-                        );
-                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                        gl.framebuffer_texture_2d(
-                            glow::FRAMEBUFFER,
-                            glow::COLOR_ATTACHMENT0,
-                            glow::TEXTURE_2D,
-                            Some(tex),
-                            0,
-                        );
-                        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-                        if status != glow::FRAMEBUFFER_COMPLETE {
-                            gl.delete_framebuffer(fbo);
-                            gl.delete_texture(tex);
-                            bail!("cover_wall output FBO incomplete: 0x{status:04X}");
+                        if let Some(old_tex) = gpu.out_tex.take() {
+                            unsafe { gl.delete_texture(old_tex) };
                         }
+                        let (fbo, tex) = unsafe { create_color_fbo(gl, width, height, "out") }?;
+                        gpu.out_fbo = Some(fbo);
+                        gpu.out_tex = Some(tex);
+                        gpu.out_w = width;
+                        gpu.out_h = height;
                     }
-                    gpu.out_fbo = Some(fbo);
-                    gpu.out_tex = Some(tex);
-                    gpu.out_w = width;
-                    gpu.out_h = height;
+                    let fbo = gpu.out_fbo;
+                    let tex_id = gpu.out_tex.map_or(0, |t| t.0.get());
+                    (fbo, tex_id, false)
                 }
-                let fbo = gpu.out_fbo;
-                let tex_id = gpu.out_tex.map_or(0, |t| t.0.get());
-                (fbo, tex_id, false)
+                RenderDestination::BoundSurface { flip_y } => (None, 0, flip_y),
+                RenderDestination::ExternalFbo { fbo, flip_y } => (fbo, 0, flip_y),
             }
-            RenderDestination::BoundSurface { flip_y } => (None, 0, flip_y),
-            RenderDestination::ExternalFbo { fbo, flip_y } => (fbo, 0, flip_y),
         };
 
+        if !use_bg_cache {
+            if let Some(gpu) = self.gpu.as_mut() {
+                unsafe { release_bg_cache_gpu(gl, gpu) };
+            }
+            self.invalidate_bg_cache();
+            unsafe {
+                self.draw_shader_pass(
+                    gl,
+                    empty_vao,
+                    target_fbo,
+                    width,
+                    height,
+                    flip_y,
+                    shader_time,
+                    floor_z,
+                    &gradients,
+                    &sway_mat,
+                    &turn_mat,
+                    mouse_scaled,
+                );
+            }
+            return Ok((target_fbo, out_tex_id));
+        }
+
+        let need_rerender = self.should_rerender_bg_cache(now_secs, width, height, flip_y);
+        let cache_fbo = {
+            let Some(gpu) = self.gpu.as_mut() else {
+                bail!("cover_wall GPU state missing after initialization");
+            };
+            if gpu.bg_cache_fbo.is_none() || gpu.bg_cache_w != width || gpu.bg_cache_h != height {
+                unsafe { release_bg_cache_gpu(gl, gpu) };
+                let (fbo, tex) = unsafe { create_color_fbo(gl, width, height, "bg_cache") }?;
+                gpu.bg_cache_fbo = Some(fbo);
+                gpu.bg_cache_tex = Some(tex);
+                gpu.bg_cache_w = width;
+                gpu.bg_cache_h = height;
+                self.bg_cache_valid = false;
+            }
+            gpu.bg_cache_fbo
+        };
+
+        if need_rerender || !self.bg_cache_valid {
+            unsafe {
+                self.draw_shader_pass(
+                    gl,
+                    empty_vao,
+                    cache_fbo,
+                    width,
+                    height,
+                    flip_y,
+                    shader_time,
+                    floor_z,
+                    &gradients,
+                    &sway_mat,
+                    &turn_mat,
+                    mouse_scaled,
+                );
+            }
+            self.mark_bg_cache_rendered(now_secs, width, height, flip_y);
+        }
+
+        // Blit cached background FBO into the final destination so lyrics can
+        // composite on top without mutating the cached background.
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, cache_fbo);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
+            gl.blit_framebuffer(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+        }
+
+        Ok((target_fbo, out_tex_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_shader_pass(
+        &mut self,
+        gl: &glow::Context,
+        empty_vao: VertexArray,
+        target_fbo: Option<Framebuffer>,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+        shader_time: f32,
+        floor_z: i32,
+        gradients: &[[f32; 3]; 18],
+        sway_mat: &[f32; 9],
+        turn_mat: &[f32; 9],
+        mouse_scaled: [f32; 2],
+    ) {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
         let u = &gpu.uniforms;
         let has_cover = gpu.cover_tex.is_some();
         let active_tex = gpu.cover_tex.unwrap_or(gpu.fallback_tex);
@@ -1032,10 +1181,10 @@ impl CoverWallGlRenderer {
                 gl.uniform_1_f32(Some(loc), if has_cover { 1.0 } else { 0.0 });
             }
             if let Some(loc) = u.hue_sway.as_ref() {
-                gl.uniform_matrix_3_f32_slice(Some(loc), false, &sway_mat);
+                gl.uniform_matrix_3_f32_slice(Some(loc), false, sway_mat);
             }
             if let Some(loc) = u.hue_turn.as_ref() {
-                gl.uniform_matrix_3_f32_slice(Some(loc), false, &turn_mat);
+                gl.uniform_matrix_3_f32_slice(Some(loc), false, turn_mat);
             }
             if gpu.last_uploaded_floor != Some(floor_z) {
                 for i in 0..9 {
@@ -1058,8 +1207,6 @@ impl CoverWallGlRenderer {
             gl.bind_vertex_array(Some(empty_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
-
-        Ok((target_fbo, out_tex_id))
     }
 
     /// Release all GPU resources owned by this cover wall renderer.
@@ -1067,10 +1214,12 @@ impl CoverWallGlRenderer {
     /// # Safety
     /// Must be called on a thread with the owning GL context current.
     pub unsafe fn destroy(&mut self, gl: &glow::Context) {
+        self.invalidate_bg_cache();
         let Some(mut gpu) = self.gpu.take() else {
             return;
         };
         unsafe {
+            release_bg_cache_gpu(gl, &mut gpu);
             if let Some(tex) = gpu.cover_tex.take() {
                 gl.delete_texture(tex);
             }
@@ -1084,6 +1233,85 @@ impl CoverWallGlRenderer {
             gl.delete_program(gpu.program);
         }
     }
+}
+
+unsafe fn release_bg_cache_gpu(gl: &glow::Context, gpu: &mut CoverWallGpuState) {
+    unsafe {
+        if let Some(fbo) = gpu.bg_cache_fbo.take() {
+            gl.delete_framebuffer(fbo);
+        }
+        if let Some(tex) = gpu.bg_cache_tex.take() {
+            gl.delete_texture(tex);
+        }
+    }
+    gpu.bg_cache_w = 0;
+    gpu.bg_cache_h = 0;
+}
+
+unsafe fn create_color_fbo(
+    gl: &glow::Context,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> Result<(Framebuffer, Texture)> {
+    let tex = unsafe { gl.create_texture() }
+        .map_err(|e| anyhow::anyhow!("glCreateTexture (cover_wall {label}) failed: {e}"))?;
+    let fbo = match unsafe { gl.create_framebuffer() } {
+        Ok(f) => f,
+        Err(e) => {
+            unsafe { gl.delete_texture(tex) };
+            bail!("glCreateFramebuffer (cover_wall {label}) failed: {e}");
+        }
+    };
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            width as i32,
+            height as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            PixelUnpackData::Slice(None),
+        );
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(tex),
+            0,
+        );
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(tex);
+            bail!("cover_wall {label} FBO incomplete: 0x{status:04X}");
+        }
+    }
+    Ok((fbo, tex))
 }
 
 unsafe fn compile_program(
@@ -1298,5 +1526,50 @@ mod tests {
         for (&stop, &expected) in FADE_STOPS.iter().zip(FADE_LEVELS.iter()) {
             assert!((eval_fade_level_cpu(stop) - expected).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn bg_cache_hits_within_interval_and_invalidates_on_changes() {
+        let mut r = CoverWallGlRenderer::new();
+        assert!(r.should_rerender_bg_cache(0.0, 1080, 2424, true));
+
+        r.mark_bg_cache_rendered(1.0, 1080, 2424, true);
+        // Intermediate 120 Hz frames (+8.3ms, +16.6ms, +25ms) hit cache.
+        assert!(!r.should_rerender_bg_cache(1.0083, 1080, 2424, true));
+        assert!(!r.should_rerender_bg_cache(1.0166, 1080, 2424, true));
+        assert!(!r.should_rerender_bg_cache(1.0250, 1080, 2424, true));
+
+        // Once 1/30s elapses, cache misses and re-renders.
+        assert!(r.should_rerender_bg_cache(1.0 + BG_CACHE_INTERVAL_SECS + 1e-4, 1080, 2424, true));
+
+        // Backwards clock jump also invalidates.
+        assert!(r.should_rerender_bg_cache(0.5, 1080, 2424, true));
+
+        // Resize or flip_y change invalidates immediately.
+        assert!(r.should_rerender_bg_cache(1.0083, 1080, 2400, true));
+        assert!(r.should_rerender_bg_cache(1.0083, 1080, 2424, false));
+
+        // Identical params keep cache valid; changed params invalidate it.
+        let same_params = r.params();
+        r.set_params(same_params);
+        assert!(!r.should_rerender_bg_cache(1.0083, 1080, 2424, true));
+
+        let mut next_params = same_params;
+        next_params.scrim_from = 0.5;
+        r.set_params(next_params);
+        assert!(r.should_rerender_bg_cache(1.0083, 1080, 2424, true));
+
+        // Texture upload and clear both invalidate.
+        r.mark_bg_cache_rendered(2.0, 1080, 2424, true);
+        assert!(!r.should_rerender_bg_cache(2.01, 1080, 2424, true));
+        r.queue_upload_cover_texture(2, 2, &[255u8; 16]).unwrap();
+        assert!(r.should_rerender_bg_cache(2.01, 1080, 2424, true));
+
+        // Simulate flush_pending_texture() before the next cached frame.
+        r.pending_upload = None;
+        r.mark_bg_cache_rendered(3.0, 1080, 2424, true);
+        assert!(!r.should_rerender_bg_cache(3.01, 1080, 2424, true));
+        r.queue_clear_cover_texture();
+        assert!(r.should_rerender_bg_cache(3.01, 1080, 2424, true));
     }
 }

@@ -5,7 +5,6 @@ import 'dart:ui' as ui;
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb, visibleForTesting;
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:rune_gl_texture/rune_gl_texture.dart';
 
@@ -214,23 +213,17 @@ class UnifiedCoverWallGlSurface extends StatefulWidget {
 }
 
 class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  // Match GradientContainer._minFrameInterval (~30 fps) for smooth cover wall
-  // background drift without burning extra GPU cycles.
-  static const Duration _minFrameInterval = Duration(milliseconds: 33);
-
+    with WidgetsBindingObserver {
   final GlobalKey _backdropKey = GlobalKey();
-  late final Ticker _ticker = createTicker(_onTick);
 
   RuneGlTextureController? _controller;
   int? _textureId;
   bool _initializing = false;
   bool _initFailed = false;
-  bool _frameInFlight = false;
   bool _appPaused = false;
   bool _tickerEnabled = true;
   bool _disposed = false;
-  Duration? _lastFrameTimeStamp;
+  bool? _lastPaused;
 
   int _lastPhysW = 0;
   int _lastPhysH = 0;
@@ -316,7 +309,7 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _tickerEnabled = TickerMode.valuesOf(context).enabled;
-    _syncTicker();
+    _syncPaused();
   }
 
   @override
@@ -324,7 +317,7 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
     final paused = _isBackgroundState(state);
     if (paused == _appPaused) return;
     _appPaused = paused;
-    _syncTicker();
+    _syncPaused();
   }
 
   @override
@@ -332,7 +325,7 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
     super.didUpdateWidget(oldWidget);
     _syncParams();
     _syncOverlayEnabled();
-    _syncTicker();
+    _syncPaused();
   }
 
   @override
@@ -340,58 +333,28 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
     _disposed = true;
     _mosaicEpoch++;
     WidgetsBinding.instance.removeObserver(this);
-    _ticker.stop();
-    _ticker.dispose();
     final controller = _controller;
     _controller = null;
     _textureId = null;
+    _lastPaused = null;
     if (controller != null) {
       unawaited(controller.dispose().catchError((Object _) {}));
     }
     super.dispose();
   }
 
-  void _syncTicker() {
-    if (_shouldAnimate) {
-      if (!_ticker.isActive) {
-        _lastFrameTimeStamp = null;
-        unawaited(_ticker.start());
-      }
-    } else {
-      if (_ticker.isActive) {
-        _ticker.stop();
-      }
-      _lastFrameTimeStamp = null;
-    }
-  }
-
-  void _onTick(Duration _) {
-    if (!_shouldAnimate) {
-      _ticker.stop();
+  void _syncPaused() {
+    final controller = _controller;
+    if (controller == null ||
+        controller.isDisposed ||
+        _textureId == null ||
+        _disposed) {
       return;
     }
-    final controller = _controller;
-    if (controller == null || controller.isDisposed || _frameInFlight) return;
-
-    final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
-    final last = _lastFrameTimeStamp;
-    if (last != null) {
-      final delta = frameTime - last;
-      if (delta >= Duration.zero && delta < _minFrameInterval) {
-        return;
-      }
-    }
-    _lastFrameTimeStamp = frameTime;
-
-    _frameInFlight = true;
-    unawaited(
-      controller
-          .markFrameAvailable()
-          .catchError((Object _) {})
-          .whenComplete(() {
-            _frameInFlight = false;
-          }),
-    );
+    final paused = !_shouldAnimate;
+    if (_lastPaused == paused) return;
+    _lastPaused = paused;
+    unawaited(controller.setPaused(paused).catchError((Object _) {}));
   }
 
   void _maybeInitController(double logicalW, double logicalH, double dpr) {
@@ -440,7 +403,6 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
       _lastParams = params;
       await controller.setLyricsOverlayEnabled(widget.enableLyricsOverlay);
       _lastOverlayEnabled = widget.enableLyricsOverlay;
-      await controller.markFrameAvailable();
 
       if (!mounted ||
           _disposed ||
@@ -453,7 +415,8 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
         _textureId = id;
         _initializing = false;
       });
-      _syncTicker();
+      _lastPaused = false;
+      _syncPaused();
       _ensureCoverPathsAndMosaic(logicalW, logicalH, dpr);
     } on MissingPluginException {
       _handleInitFailure(controller);
@@ -475,7 +438,7 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
       _initializing = false;
       _initFailed = true;
     });
-    _syncTicker();
+    _lastPaused = null;
   }
 
   void _syncSize(double logicalW, double logicalH, double dpr) {
@@ -487,7 +450,6 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
       _lastPhysW = physW;
       _lastPhysH = physH;
       unawaited(controller.resize(physW, physH));
-      unawaited(controller.markFrameAvailable());
     }
   }
 
@@ -498,7 +460,6 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
     if (_paramsEqual(_lastParams, params)) return;
     _lastParams = params;
     unawaited(controller.setCoverWallParams(params));
-    unawaited(controller.markFrameAvailable());
   }
 
   void _syncOverlayEnabled() {
@@ -507,7 +468,6 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
     if (_lastOverlayEnabled == widget.enableLyricsOverlay) return;
     _lastOverlayEnabled = widget.enableLyricsOverlay;
     unawaited(controller.setLyricsOverlayEnabled(widget.enableLyricsOverlay));
-    unawaited(controller.markFrameAvailable());
   }
 
   void _ensureCoverPathsAndMosaic(
@@ -575,7 +535,6 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
     final epoch = ++_mosaicEpoch;
     if (paths.isEmpty) {
       unawaited(controller.clearCoverWallTexture());
-      unawaited(controller.markFrameAvailable());
       return;
     }
 
@@ -685,9 +644,6 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
         height: mosaic.height,
         rgba: rgba,
       );
-      if (!_disposed && epoch == _mosaicEpoch) {
-        unawaited(controller.markFrameAvailable());
-      }
     } finally {
       mosaicImage?.dispose();
       for (final img in images) {

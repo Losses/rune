@@ -45,6 +45,8 @@ class _FakeGlController extends RuneGlTextureController {
   RuneGlCoverWallParams? lastCoverWallParams;
   int clearCoverWallTexCalls = 0;
   int markFrameCalls = 0;
+  int setPausedCalls = 0;
+  bool? lastPaused;
 
   @override
   int? get textureId => _fakeTextureId;
@@ -82,6 +84,12 @@ class _FakeGlController extends RuneGlTextureController {
   @override
   Future<void> markFrameAvailable() async {
     markFrameCalls++;
+  }
+
+  @override
+  Future<void> setPaused(bool paused) async {
+    setPausedCalls++;
+    lastPaused = paused;
   }
 
   @override
@@ -568,11 +576,18 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 50));
 
+        final marksAfterInit = fakeController.markFrameCalls;
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 40));
+        }
+
         expect(factoryCalls, 1);
         expect(fakeController.lastScene, kUnifiedCoverWallGlSceneId);
         expect(fakeController.lastOverlayEnabled, isTrue);
         expect(fakeController.clearCoverWallTexCalls, 1);
         expect(fakeController.resizeCalls, 0);
+        expect(fakeController.markFrameCalls, marksAfterInit);
+        expect(marksAfterInit, 0);
         expect(find.byType(Texture), findsOneWidget);
         expect(find.byType(NativeLyricsSurface), findsOneWidget);
         expect(find.text('fallback-active'), findsNothing);

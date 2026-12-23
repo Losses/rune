@@ -2427,9 +2427,18 @@ impl GlVisualizerRenderer {
                     let res = self.gl_res.as_ref().expect("gl_res");
                     (res.dialect, res.empty_vao)
                 };
+                let use_bg_cache = self.should_render_lyrics_overlay();
                 unsafe {
                     self.cover_wall
-                        .render(gl, dialect, empty_vao, width, height, destination)
+                        .render_with_cache(
+                            gl,
+                            dialect,
+                            empty_vao,
+                            width,
+                            height,
+                            destination,
+                            use_bg_cache,
+                        )
                         .map(|(fbo, tex_id)| {
                             cover_wall_fbo = fbo;
                             tex_id
