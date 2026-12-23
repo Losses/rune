@@ -610,26 +610,30 @@ void main() {
           find.byType(RevealEffectContext),
         );
 
-        RevealEffectPainter currentPainter() => tester
-            .widgetList<CustomPaint>(
-              find.descendant(
-                of: find.byType(AxReveal),
-                matching: find.byType(CustomPaint),
-              ),
-            )
-            .map((p) => p.foregroundPainter)
-            .whereType<RevealEffectPainter>()
-            .single;
+        RevealEffectPainter? currentPainter() {
+          final painters = tester
+              .widgetList<CustomPaint>(
+                find.descendant(
+                  of: find.byType(AxReveal),
+                  matching: find.byType(CustomPaint),
+                ),
+              )
+              .map((p) => p.foregroundPainter)
+              .whereType<RevealEffectPainter>()
+              .toList();
+          if (painters.isEmpty) return null;
+          return painters.single;
+        }
 
         // Pointer inside viewport lights up the reveal surface.
         state.updateMousePosition(const Offset(40, 30));
         await tester.pumpAndSettle();
-        expect(currentPainter().mousePosition, const Offset(40, 30));
+        expect(currentPainter()?.mousePosition, const Offset(40, 30));
 
         // Pointer far outside scrollable viewport band clears the light.
         state.updateMousePosition(const Offset(750, 550));
         await tester.pumpAndSettle();
-        expect(currentPainter().mousePosition, isNull);
+        expect(currentPainter(), isNull);
       },
     );
   });
