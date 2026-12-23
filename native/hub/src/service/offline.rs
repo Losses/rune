@@ -2856,10 +2856,24 @@ mod tests {
     fn failed_purge_still_broadcasts_once_and_retry_does_not_repeat() {
         use std::os::unix::fs::PermissionsExt;
 
+        // Root ignores directory write bits, so non-privileged permission failure cannot be exercised.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
         let dir = TempDir::new().unwrap();
         let locked_parent = dir.path().join("locked");
         let root = locked_parent.join("offline");
         fs::create_dir_all(&root).unwrap();
+        // Seed a valid state file matching `scope-a` so `open_scoped` keeps the directory intact.
+        save_state_atomically(
+            &root,
+            &OfflineStateFile {
+                account_scope: "scope-a".into(),
+                ..OfflineStateFile::default()
+            },
+        )
+        .unwrap();
         fs::write(root.join("marker"), b"x").unwrap();
 
         let broadcaster = Arc::new(CountingBroadcaster::default());
@@ -2869,29 +2883,35 @@ mod tests {
             "scope-a".into(),
             Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
         );
+        assert!(
+            root.join("marker").exists(),
+            "open_scoped must keep valid state"
+        );
         // Make the parent read-only so `remove_dir_all` fails for non-root users.
         fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o555)).unwrap();
         let first = cache.revoke_and_purge();
-        if first.is_err() {
-            assert_eq!(
-                broadcaster.0.load(Ordering::Acquire),
-                1,
-                "first failed purge must still broadcast once"
-            );
-            assert!(cache.revoke_and_purge().is_err());
-            assert_eq!(
-                broadcaster.0.load(Ordering::Acquire),
-                1,
-                "retried failed purge must not broadcast again"
-            );
-            assert!(cache.reset_account_scope("scope-b".into()).is_err());
-            assert_eq!(
-                broadcaster.0.load(Ordering::Acquire),
-                2,
-                "failed reset_account_scope must still broadcast"
-            );
-            assert!(cache.is_revoked());
-        }
+        assert!(
+            first.is_err(),
+            "revoke_and_purge must fail when parent is read-only"
+        );
+        assert_eq!(
+            broadcaster.0.load(Ordering::Acquire),
+            1,
+            "first failed purge must still broadcast once"
+        );
+        assert!(cache.revoke_and_purge().is_err());
+        assert_eq!(
+            broadcaster.0.load(Ordering::Acquire),
+            1,
+            "retried failed purge must not broadcast again"
+        );
+        assert!(cache.reset_account_scope("scope-b".into()).is_err());
+        assert_eq!(
+            broadcaster.0.load(Ordering::Acquire),
+            2,
+            "failed reset_account_scope must still broadcast"
+        );
+        assert!(cache.is_revoked());
         fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755)).unwrap();
     }
 

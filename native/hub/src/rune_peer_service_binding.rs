@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Error, Result};
@@ -1362,6 +1362,46 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
     }
 }
 
+struct PeerServiceCoverSource {
+    transport: Arc<PeerServiceTransport>,
+    offline: Weak<ServiceOfflineCache>,
+    reach: Weak<ServiceReach>,
+}
+
+impl CoverSource for PeerServiceCoverSource {
+    fn cover_bytes<'a>(&'a self, cover_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        let transport = Arc::clone(&self.transport);
+        let offline = self.offline.clone();
+        let reach = self.reach.clone();
+        let cover_id = cover_id.to_owned();
+        Box::pin(async move {
+            match transport.cover_bytes(&cover_id).await {
+                Ok(bytes) => {
+                    if let Some(reach) = reach.upgrade() {
+                        reach.mark_online();
+                    }
+                    Ok(bytes)
+                }
+                Err(err) => {
+                    if is_remote_auth_error(&err) {
+                        if let Some(offline) = offline.upgrade() {
+                            let _ = offline.revoke_and_purge();
+                        }
+                        if let Some(reach) = reach.upgrade() {
+                            reach.stop_probe();
+                        }
+                    } else if is_remote_unreachable_error(&err)
+                        && let Some(reach) = reach.upgrade()
+                    {
+                        reach.mark_offline();
+                    }
+                    Err(err)
+                }
+            }
+        })
+    }
+}
+
 /// Generic client-side binding for a remote streaming service library served by a paired Rune Device.
 pub(crate) struct RunePeerServiceBinding {
     /// Local record UUID used as the library id inside this device's UI & queue.
@@ -1538,6 +1578,14 @@ impl RunePeerServiceBinding {
             summaries: Mutex::default(),
             known_covers: Mutex::default(),
             home_seed: rand::random(),
+        })
+    }
+
+    fn cover_source(&self) -> Arc<PeerServiceCoverSource> {
+        Arc::new(PeerServiceCoverSource {
+            transport: Arc::clone(&self.transport),
+            offline: Arc::downgrade(&self.offline),
+            reach: Arc::downgrade(&self.reach),
         })
     }
 
@@ -1977,12 +2025,8 @@ impl RunePeerServiceBinding {
                     };
                     let pl_keys = if let Some(keys) = occurrence_keys {
                         if needs_per_collection_fetch {
-                            merge_collection_track_keys(
-                                keys,
-                                &seen,
-                                existing_tracks,
-                                existing_record,
-                            )
+                            // Full fetch succeeded; do not resurrect members removed on the peer.
+                            merge_collection_track_keys(keys, &seen, existing_tracks, None)
                         } else {
                             keys
                         }
@@ -1995,12 +2039,8 @@ impl RunePeerServiceBinding {
                         )
                         .await
                         .map(|keys| {
-                            merge_collection_track_keys(
-                                keys,
-                                &seen,
-                                existing_tracks,
-                                existing_record,
-                            )
+                            // Full fetch succeeded; do not resurrect members removed on the peer.
+                            merge_collection_track_keys(keys, &seen, existing_tracks, None)
                         })
                         .unwrap_or_else(|_| {
                             merge_collection_track_keys(
@@ -2040,12 +2080,8 @@ impl RunePeerServiceBinding {
                         )
                         .await
                         .map(|keys| {
-                            merge_collection_track_keys(
-                                keys,
-                                &seen,
-                                existing_tracks,
-                                existing_record,
-                            )
+                            // Full fetch succeeded; do not resurrect members removed on the peer.
+                            merge_collection_track_keys(keys, &seen, existing_tracks, None)
                         })
                         .unwrap_or_else(|_| {
                             merge_collection_track_keys(
@@ -2105,12 +2141,8 @@ impl RunePeerServiceBinding {
                         )
                         .await
                         .map(|keys| {
-                            merge_collection_track_keys(
-                                keys,
-                                &seen,
-                                existing_tracks,
-                                existing_record,
-                            )
+                            // Full fetch succeeded; do not resurrect members removed on the peer.
+                            merge_collection_track_keys(keys, &seen, existing_tracks, None)
                         })
                         .unwrap_or_else(|_| {
                             merge_collection_track_keys(
@@ -2154,12 +2186,8 @@ impl RunePeerServiceBinding {
                         )
                         .await
                         .map(|keys| {
-                            merge_collection_track_keys(
-                                keys,
-                                &seen,
-                                existing_tracks,
-                                existing_record,
-                            )
+                            // Full fetch succeeded; do not resurrect members removed on the peer.
+                            merge_collection_track_keys(keys, &seen, existing_tracks, None)
                         })
                         .unwrap_or_else(|_| {
                             merge_collection_track_keys(
@@ -2411,7 +2439,7 @@ impl RunePeerServiceBinding {
             match self.covers.cached_path(&token).await {
                 Ok(Some(path)) => covers.push(path),
                 _ => {
-                    self.covers.schedule(Arc::clone(&self.transport), token);
+                    self.covers.schedule(self.cover_source(), token);
                 }
             }
         }
@@ -2437,8 +2465,7 @@ impl RunePeerServiceBinding {
                     cover_art_map.insert(id, path);
                 }
                 _ => {
-                    self.covers
-                        .schedule(Arc::clone(&self.transport), cover_token);
+                    self.covers.schedule(self.cover_source(), cover_token);
                 }
             }
         }
@@ -2593,8 +2620,7 @@ impl ServiceBinding for RunePeerServiceBinding {
                             match self.covers.cached_path(cover_id).await? {
                                 Some(path) => Some(path),
                                 None => {
-                                    self.covers
-                                        .schedule(Arc::clone(&self.transport), cover_id.clone());
+                                    self.covers.schedule(self.cover_source(), cover_id.clone());
                                     None
                                 }
                             }
@@ -2636,7 +2662,7 @@ impl ServiceBinding for RunePeerServiceBinding {
                 return Ok(None);
             };
             self.covers
-                .ensure_cached(Arc::clone(&self.transport), &cover_id)
+                .ensure_cached(self.cover_source(), &cover_id)
                 .await
         })
     }
@@ -3481,8 +3507,9 @@ async fn forward_mix_query(
     })
 }
 
-/// Merges fetched collection keys with existing catalog entries so adding a filtered download
-/// rule never drops tracks that were already downloaded under another rule for the same collection.
+/// Filters fetched collection keys to tracks matched by the current rule or already downloaded.
+/// Pass `existing_record` only when falling back after a failed collection fetch so previously
+/// downloaded members are preserved on transient errors without resurrecting peer-side removals.
 fn merge_collection_track_keys(
     fetched: Vec<String>,
     seen: &HashSet<String>,
@@ -4032,6 +4059,8 @@ mod tests {
     ) -> Json<RemoteServiceTrackSummary> {
         let cover_id = if track == "svc:nocover" {
             None
+        } else if track == "svc:forbidden-cover" {
+            Some("forbidden".into())
         } else {
             Some("cover-42".into())
         };
@@ -7321,14 +7350,26 @@ mod tests {
             track_keys: vec!["A".into(), "B".into()],
         };
         let seen = HashSet::from(["B".to_owned()]);
-        // Existing album keeps both downloaded tracks when a filtered rule only matched B.
-        let merged = merge_collection_track_keys(
+        // Full fetch that still includes both A and B preserves already-downloaded A under a filter.
+        let full_kept = merge_collection_track_keys(
             vec!["A".into(), "B".into(), "ghost".into()],
+            &seen,
+            &existing_tracks,
+            None,
+        );
+        assert_eq!(full_kept, vec!["A", "B"]);
+        // Full fetch after peer removed A does not resurrect A from the prior record.
+        let full_removed =
+            merge_collection_track_keys(vec!["B".into()], &seen, &existing_tracks, None);
+        assert_eq!(full_removed, vec!["B"]);
+        // Fallback after failed collection fetch merges prior downloaded members to avoid data loss.
+        let fallback = merge_collection_track_keys(
+            vec!["B".into(), "ghost".into()],
             &seen,
             &existing_tracks,
             Some(&prev),
         );
-        assert_eq!(merged, vec!["A", "B"]);
+        assert_eq!(fallback, vec!["B", "A"]);
         // Fresh collection with no prior downloaded tracks does not introduce unfiltered ghosts.
         let fresh = merge_collection_track_keys(
             vec!["A".into(), "B".into()],
@@ -7337,6 +7378,130 @@ mod tests {
             None,
         );
         assert_eq!(fresh, vec!["B"]);
+    }
+
+    #[tokio::test]
+    async fn peer_cover_forbidden_revokes_offline_cache_and_blocks_local_playback() -> Result<()> {
+        let client_dir = tempfile::tempdir()?;
+        let server_dir = tempfile::tempdir()?;
+        let remote_library_id = Uuid::new_v4();
+        let (node, own_fp, own_cert, own_key) = setup_client_node(client_dir.path()).await?;
+
+        let mock_state = MockRemoteServerState::new(remote_library_id);
+        let (addr, _server_cert, server_fp, handle) =
+            spawn_mock_server(server_dir.path(), mock_state, &own_cert, &own_fp).await?;
+        node.cert_validator
+            .read()
+            .await
+            .add_trusted_domains(vec![format!("127.0.0.1:{}", addr.port())], &server_fp)
+            .await?;
+        let library_id = Uuid::new_v4();
+        let transport = Arc::new(PeerServiceTransport::new(
+            server_fp.clone(),
+            remote_library_id,
+            own_fp,
+            own_key,
+            client_dir.path().to_path_buf(),
+            Arc::clone(&node.cert_validator),
+            node.sync_tokens.clone(),
+        ));
+        let info = transport.service_info().await?;
+        let scope = peer_account_scope(&server_fp, remote_library_id);
+        let offline = ServiceOfflineCache::open_scoped(
+            offline_cache_root(client_dir.path(), library_id),
+            library_id,
+            scope,
+            Arc::clone(&node.gui_broadcaster),
+        );
+        // Disable the background offline worker so only `cover_when_cached` fetches the cover.
+        let binding = RunePeerServiceBinding::new_with_cache(
+            library_id,
+            remote_library_id,
+            transport,
+            &info,
+            client_dir.path(),
+            Arc::clone(&node.gui_broadcaster),
+            offline,
+            true,
+            false,
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let audio_addr = listener.local_addr()?;
+        let app = axum::Router::new().route(
+            "/audio",
+            axum::routing::get(|| async {
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(axum::http::header::CONTENT_TYPE, "audio/mpeg")
+                    .header(axum::http::header::CONTENT_LENGTH, "4")
+                    .body(axum::body::Body::from(vec![1u8; 4]))
+                    .unwrap()
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let track = "svc:forbidden-cover";
+        binding.offline.set_rule(
+            vec![("lib::track".into(), track.into())],
+            None,
+            true,
+            vec![track.into()],
+            false,
+            &HashSet::new(),
+        )?;
+        let resp = Client::new()
+            .get(format!("http://{audio_addr}/audio"))
+            .send()
+            .await?;
+        binding
+            .offline
+            .commit_streamed_track(
+                track,
+                resp,
+                crate::service::offline::StreamedTrackPayload {
+                    summary: crate::service::offline::OfflineTrackSummary {
+                        title: "Forbidden Cover Song".into(),
+                        artist: "Mock Artist".into(),
+                        album: "Mock Album".into(),
+                        duration: 180.5,
+                        track_number: 3,
+                    },
+                    preferred_ext: Some("mp3".into()),
+                    cover_key: None,
+                    cover_bytes: None,
+                    lyrics: None,
+                },
+                binding.offline.generation(),
+                &CancellationToken::new(),
+            )
+            .await?;
+        srv.abort();
+
+        assert!(!binding.offline.is_revoked());
+        assert!(matches!(
+            binding.playback_source(track).await?,
+            ServiceTarget::LocalFile(_)
+        ));
+        let err = binding
+            .cover_when_cached(track)
+            .await
+            .expect_err("HTTP 403 cover response must fail");
+        assert!(
+            format!("{err:#}").contains("RemoteNotAuthorized"),
+            "unexpected cover error: {err:#}"
+        );
+        assert!(binding.offline.is_revoked());
+        assert!(matches!(
+            binding.playback_source(track).await?,
+            ServiceTarget::Stream(_)
+        ));
+
+        drop(binding);
+        handle.shutdown();
+        node.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test]

@@ -2652,7 +2652,7 @@ async fn open_subsonic_record(
         node.revoke_and_purge_offline_cache(config_dir, library_id);
         node.close_open_service_catalog_if(library_id).await;
         node.close_ui(&params.main_token).await;
-        let _ = delete_service_library_folder(config_dir, library_id, false).await;
+        let _ = delete_service_library_folder(config_dir, library_id, true).await;
         return Err((
             OpenLibraryFailureKind::RecordNotFound,
             Error::new(RemoteAudioError::LibraryUnavailable)
@@ -2898,7 +2898,7 @@ async fn build_peer_service_binding(
     if !service_record_still_active(node, config_dir, library_id) {
         binding.close();
         node.revoke_and_purge_offline_cache(config_dir, library_id);
-        let _ = delete_service_library_folder(config_dir, library_id, false).await;
+        let _ = delete_service_library_folder(config_dir, library_id, true).await;
         return Err(Error::new(RemoteAudioError::LibraryUnavailable)
             .context("Library record was removed while opening"));
     }
@@ -2990,7 +2990,7 @@ async fn open_peer_service_record(
         node.revoke_and_purge_offline_cache(config_dir, library_id);
         node.close_open_service_catalog_if(library_id).await;
         node.close_ui(&params.main_token).await;
-        let _ = delete_service_library_folder(config_dir, library_id, false).await;
+        let _ = delete_service_library_folder(config_dir, library_id, true).await;
         return Err((
             OpenLibraryFailureKind::RecordNotFound,
             Error::new(RemoteAudioError::LibraryUnavailable)
@@ -3141,7 +3141,7 @@ async fn subsonic_binding_from_record(
     if !service_record_still_active(node, config_dir, library_id) {
         binding.close();
         node.revoke_and_purge_offline_cache(config_dir, library_id);
-        let _ = delete_service_library_folder(config_dir, library_id, false).await;
+        let _ = delete_service_library_folder(config_dir, library_id, true).await;
         return Err(Error::new(RemoteAudioError::LibraryUnavailable)
             .context("Library record was removed while opening"));
     }

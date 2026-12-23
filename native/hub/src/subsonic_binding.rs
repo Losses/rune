@@ -680,6 +680,7 @@ async fn read_all_songs_for_rule(
             break;
         }
         let page_len = page.len();
+        let before = songs.len();
         for song in page {
             if song.id.is_empty() || !seen.insert(song.id.clone()) {
                 continue;
@@ -691,6 +692,13 @@ async fn read_all_songs_for_rule(
                 .into());
             }
             songs.push(song);
+        }
+        if songs.len() == before {
+            return Err(ExpectedRequestError::UnexpectedResponse {
+                expected: "advancing Subsonic song page".into(),
+                actual: "repeated song page".into(),
+            }
+            .into());
         }
         let Some(next_offset) = u32::try_from(page_len)
             .ok()
@@ -5080,6 +5088,62 @@ mod visualizer_feed_tests {
             err.downcast_ref::<ExpectedRequestError>(),
             Some(ExpectedRequestError::InvalidInput { .. })
         ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn subsonic_all_rule_rejects_repeated_non_empty_page() {
+        use crate::request_error::ExpectedRequestError;
+        use axum::Router;
+        use axum::response::Json;
+        use axum::routing::get;
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let route_calls = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/rest/search3.view",
+            get(move || {
+                let calls = Arc::clone(&route_calls);
+                async move {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    Json(serde_json::json!({
+                        "subsonic-response": {
+                            "status": "ok",
+                            "version": "1.16.1",
+                            "searchResult3": {
+                                "song": [
+                                    { "id": "t1", "title": "Song 1" },
+                                    { "id": "t2", "title": "Song 2" }
+                                ]
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = SubsonicClient::new(
+            Url::parse(&format!("http://{addr}")).unwrap(),
+            SubsonicCredentials::Password {
+                user: "alice".into(),
+                password: "pw".into(),
+            },
+            Client::new(),
+        );
+        let err = super::read_all_songs_for_rule(&client, 2, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ExpectedRequestError>(),
+            Some(ExpectedRequestError::UnexpectedResponse { .. })
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 2);
         server.abort();
     }
 

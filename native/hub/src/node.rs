@@ -2483,53 +2483,64 @@ impl NodeContext {
     }
 
     pub(crate) async fn close_open_service_catalog_if(&self, library_id: Uuid) {
-        let matched = self.ui_library.lock().is_ok_and(|ui| {
-            matches!(
-                &*ui,
-                UiLibrary::Open(OpenLibraryState {
-                    catalog: LibraryBinding::Service(binding),
-                    ..
-                }) if binding.library_id() == library_id
-            )
-        });
-        if matched {
-            self.leave_remote_ui().await;
-        }
+        self.leave_remote_ui_if(Some(library_id)).await;
     }
 
     async fn leave_remote_ui(&self) {
+        self.leave_remote_ui_if(None).await;
+    }
+
+    async fn leave_remote_ui_if(&self, expected_service: Option<Uuid>) {
         let previous_player = self.current_player_snapshot().ok();
-        let (remote, service) = self.ui_library.lock().map_or((false, None), |mut ui| {
-            let remote = matches!(
-                &*ui,
-                UiLibrary::Open(OpenLibraryState {
-                    catalog: LibraryBinding::RemotePeer { .. },
-                    ..
-                })
-            );
-            let service = match &*ui {
-                UiLibrary::Open(OpenLibraryState {
-                    catalog: LibraryBinding::Service(binding),
-                    ..
-                }) => Some(Arc::clone(binding)),
-                _ => None,
-            };
-            if matches!(
-                &*ui,
-                UiLibrary::Open(OpenLibraryState {
-                    catalog: LibraryBinding::RemotePeer {
-                        reconnect: Some(_),
-                        ..
-                    },
-                    ..
-                })
-            ) {
-                self.gui_broadcaster
-                    .broadcast(&RendererAttachmentChanged { renderer: None });
-            }
-            *ui = UiLibrary::Closed;
-            (remote, service)
-        });
+        let (closed, remote, service) =
+            self.ui_library
+                .lock()
+                .map_or((false, false, None), |mut ui| {
+                    if let Some(expected_id) = expected_service {
+                        let matched = matches!(
+                            &*ui,
+                            UiLibrary::Open(OpenLibraryState {
+                                catalog: LibraryBinding::Service(binding),
+                                ..
+                            }) if binding.library_id() == expected_id
+                        );
+                        if !matched {
+                            return (false, false, None);
+                        }
+                    }
+                    let remote = matches!(
+                        &*ui,
+                        UiLibrary::Open(OpenLibraryState {
+                            catalog: LibraryBinding::RemotePeer { .. },
+                            ..
+                        })
+                    );
+                    let service = match &*ui {
+                        UiLibrary::Open(OpenLibraryState {
+                            catalog: LibraryBinding::Service(binding),
+                            ..
+                        }) => Some(Arc::clone(binding)),
+                        _ => None,
+                    };
+                    if matches!(
+                        &*ui,
+                        UiLibrary::Open(OpenLibraryState {
+                            catalog: LibraryBinding::RemotePeer {
+                                reconnect: Some(_),
+                                ..
+                            },
+                            ..
+                        })
+                    ) {
+                        self.gui_broadcaster
+                            .broadcast(&RendererAttachmentChanged { renderer: None });
+                    }
+                    *ui = UiLibrary::Closed;
+                    (true, remote, service)
+                });
+        if !closed {
+            return;
+        }
         if let Some(binding) = service {
             binding.close();
         }
@@ -3585,6 +3596,105 @@ mod tests {
                 .failed_purge_libraries
                 .contains(&library_id)
         );
+
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_open_service_catalog_if_does_not_close_replacement_library() -> anyhow::Result<()>
+    {
+        use crate::macros::{RequestSlots, RequestTranslator};
+        use crate::service::{ServiceBinding, ServiceFuture};
+        use database::library_registry::{LibraryRecordId, ServiceKind};
+        use database::playing_item::PlayingItemMetadataSummary;
+        use playback::player::ServiceTarget;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use uuid::Uuid;
+
+        struct StubService {
+            library_id: Uuid,
+            closed: Arc<AtomicBool>,
+        }
+
+        impl RequestTranslator for StubService {}
+
+        impl ServiceBinding for StubService {
+            fn library_id(&self) -> Uuid {
+                self.library_id
+            }
+
+            fn slots(&self) -> RequestSlots {
+                RequestSlots::unimplemented()
+            }
+
+            fn service(&self) -> ServiceKind {
+                ServiceKind::Subsonic
+            }
+
+            fn item_metadata<'a>(
+                &'a self,
+                _track: &'a str,
+                _with_cover: bool,
+            ) -> ServiceFuture<'a, (PlayingItemMetadataSummary, Option<String>)> {
+                Box::pin(async { anyhow::bail!("stub") })
+            }
+
+            fn visualizer_covers<'a>(
+                &'a self,
+                _track: &'a str,
+            ) -> ServiceFuture<'a, (Option<String>, Vec<String>)> {
+                Box::pin(async { anyhow::bail!("stub") })
+            }
+
+            fn playback_source<'a>(&'a self, _track: &'a str) -> ServiceFuture<'a, ServiceTarget> {
+                Box::pin(async { anyhow::bail!("stub") })
+            }
+
+            fn close(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = NodeContext::new(
+            &path,
+            &path,
+            Arc::new(Quiet(None)),
+            false,
+            RunMode::App,
+            Arc::new(visualizer::Visualizer::new()),
+        )
+        .await?;
+
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+        let closed_b = Arc::new(AtomicBool::new(false));
+        let binding_a = Arc::new(StubService {
+            library_id: id_a,
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let binding_b = Arc::new(StubService {
+            library_id: id_b,
+            closed: Arc::clone(&closed_b),
+        });
+
+        node.set_open_service_catalog(Some(LibraryRecordId(id_a)), binding_a)
+            .await?;
+        node.set_open_service_catalog(Some(LibraryRecordId(id_b)), binding_b)
+            .await?;
+
+        // Closing stale library A must leave replacement library B open and unclosed.
+        node.close_open_service_catalog_if(id_a).await;
+        assert!(node.service_binding(id_b)?.is_some());
+        assert!(!closed_b.load(Ordering::Acquire));
+
+        // Closing library B itself closes it.
+        node.close_open_service_catalog_if(id_b).await;
+        assert!(node.service_binding(id_b)?.is_none());
+        assert!(closed_b.load(Ordering::Acquire));
 
         node.shutdown().await?;
         Ok(())
