@@ -236,6 +236,7 @@ mod node_request_loop_tests {
             SetMixWithOthersRequest,
             ()
         );
+        error_handler!(handle_set_ui_visibility_request, SetUiVisibilityRequest, ());
         error_handler!(
             handle_set_roaming_config_request,
             SetRoamingConfigRequest,
@@ -475,6 +476,7 @@ mod node_request_loop_tests {
         let (paired_servers_tx, paired_servers_rx) = signal_channel();
         let (library_test_tx, library_test_rx) = signal_channel();
         let (mix_with_others_tx, mix_with_others_rx) = signal_channel();
+        let (ui_visibility_tx, ui_visibility_rx) = signal_channel();
         let (roaming_config_tx, roaming_config_rx) = signal_channel();
         let (mix_visibility_config_tx, mix_visibility_config_rx) = signal_channel();
         let (sync_settings_tx, sync_settings_rx) = signal_channel();
@@ -547,6 +549,7 @@ mod node_request_loop_tests {
                 list_paired_servers_request_receiver: paired_servers_rx,
                 test_library_initialized_request_receiver: library_test_rx,
                 set_mix_with_others_request_receiver: mix_with_others_rx,
+                set_ui_visibility_request_receiver: ui_visibility_rx,
                 set_roaming_config_request_receiver: roaming_config_rx,
                 set_mix_visibility_config_request_receiver: mix_visibility_config_rx,
                 get_sync_settings_request_receiver: sync_settings_rx,
@@ -812,6 +815,19 @@ mod node_request_loop_tests {
         mix_with_others_tx.send(DartSignalPack {
             message: SetMixWithOthersRequest {
                 enabled: false,
+                call_id: None,
+            },
+            binary: Vec::new(),
+        });
+        assert_eq!(
+            response_or_loop_exit(&mut loop_future, &mut output_rx)
+                .await
+                .0,
+            "RequestFailedResponse"
+        );
+        ui_visibility_tx.send(DartSignalPack {
+            message: SetUiVisibilityRequest {
+                visible: false,
                 call_id: None,
             },
             binary: Vec::new(),

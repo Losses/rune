@@ -722,6 +722,9 @@ pub trait Playable: Send {
     fn set_adaptive_switching_enabled(&mut self, enabled: bool);
     /// iOS: lets other apps keep playing while this one does. Other platforms ignore it.
     fn set_mix_with_others(&mut self, enabled: bool);
+    /// Relaxes progress reporting from 100ms to 1s when true (used while UI is hidden
+    /// and no remote controllers are attached).
+    fn set_low_power_progress(&mut self, _enabled: bool) {}
     fn terminate(&self);
     fn get_status(&self) -> PlayerStatus;
     /// Return status after the player has applied commands already in its queue.
@@ -1584,6 +1587,10 @@ impl Playable for Player {
 
     fn set_mix_with_others(&mut self, enabled: bool) {
         self.command(PlayerCommand::SetMixWithOthers(enabled));
+    }
+
+    fn set_low_power_progress(&mut self, enabled: bool) {
+        self.command(PlayerCommand::SetLowPowerProgress(enabled));
     }
 
     fn terminate(&self) {

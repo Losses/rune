@@ -10,6 +10,7 @@ void showEditDeviceInformationSettingDialog(BuildContext context) {
     (context, $close) => EditDeviceInformationSettingDialog(
       $close: $close,
     ),
+    contentScrolls: true,
     barrierDismissible: true,
     dismissWithEsc: true,
   );

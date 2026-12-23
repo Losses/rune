@@ -65,6 +65,9 @@ const HOST_NEXT_TIMEOUT: Duration = Duration::from_secs(5);
 /// often while the process runs, so more than [`FROZEN_GAP`] since the loop last ran means that
 /// the process did not run meanwhile.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// Relaxed progress reporting cadence used when the local UI is hidden and no
+/// remote controllers are attached. Stays well below [`FROZEN_GAP`] (5s).
+const LOW_POWER_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 async fn bound_source_start<T>(
     limit: Duration,
@@ -593,6 +596,7 @@ pub enum PlayerCommand {
     SetRealtimeFFTEnabled(bool),
     SetAdaptiveSwitchingEnabled(bool),
     SetMixWithOthers(bool),
+    SetLowPowerProgress(bool),
     StatusAfterPending(oneshot::Sender<PlayerStatus>),
     Output(OutputEvent),
     Hosted(HostEvent),
@@ -1142,6 +1146,9 @@ pub(crate) struct PlayerInternal {
     // the playlist snapshot it produces carries it. Mutations without one, such as the tracks a
     // session was restored with, leave it.
     queue_revision: u64,
+    // When true, progress polling slows from PROGRESS_INTERVAL (100ms) to
+    // LOW_POWER_PROGRESS_INTERVAL (1s) while keeping state transitions immediate.
+    low_power_progress: bool,
 }
 
 impl PlayerInternal {
@@ -1218,6 +1225,7 @@ impl PlayerInternal {
             host_run_request: 0,
             host_run_limit: RUN_LIMIT,
             queue_revision: 0,
+            low_power_progress: false,
         }
     }
 
@@ -1253,8 +1261,17 @@ impl PlayerInternal {
                 && (self.sink.is_some() || self.hosted.is_some()))
     }
 
+    fn current_progress_interval(&self) -> Duration {
+        if self.low_power_progress {
+            LOW_POWER_PROGRESS_INTERVAL
+        } else {
+            PROGRESS_INTERVAL
+        }
+    }
+
     pub async fn run(&mut self) -> Result<()> {
-        let mut progress_interval = interval(PROGRESS_INTERVAL);
+        let mut active_progress_interval = self.current_progress_interval();
+        let mut progress_interval = interval(active_progress_interval);
         // After a time that the process did not run, one report comes rather than every one that
         // was missed.
         progress_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1873,6 +1890,23 @@ impl PlayerInternal {
                         PlayerCommand::SetRealtimeFFTEnabled(enabled) => self.set_realtime_fft_enabled(enabled)?,
                         PlayerCommand::SetAdaptiveSwitchingEnabled(enabled) => self.set_adaptive_switching(enabled)?,
                         PlayerCommand::SetMixWithOthers(enabled) => self.set_mix_with_others(enabled)?,
+                        PlayerCommand::SetLowPowerProgress(enabled) => {
+                            self.low_power_progress = enabled;
+                            let next_interval = self.current_progress_interval();
+                            if next_interval != active_progress_interval {
+                                active_progress_interval = next_interval;
+                                let start = if enabled {
+                                    // Avoid an extra burst tick when entering background mode.
+                                    Instant::now() + active_progress_interval
+                                } else {
+                                    // Tick immediately on foreground resume so progress snaps.
+                                    Instant::now()
+                                };
+                                progress_interval =
+                                    tokio_time::interval_at(start, active_progress_interval);
+                                progress_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                            }
+                        }
                         PlayerCommand::StatusAfterPending(response) => {
                             if self.debounce_timer.take().is_some() {
                                 self.send_playlist_updated()?;
@@ -2376,7 +2410,19 @@ impl PlayerInternal {
         sink.set_volume(self.volume);
         // Hold the track until it stands where it starts, so that nothing before that is heard.
         sink.pause();
-        let buffered = crate::buffered_source::BufferedDecoderSource::new(source);
+        let target_format = new_output
+            .as_ref()
+            .map(|(_, handle)| handle.output_format())
+            .or_else(|| self.output_handle.as_ref().map(|h| h.output_format()));
+        let buffered = if let Some((out_ch, out_sr)) = target_format
+            && (source.channels() != out_ch || source.sample_rate() != out_sr)
+        {
+            crate::buffered_source::BufferedDecoderSource::new(
+                rodio::source::UniformSourceIterator::new(source, out_ch, out_sr),
+            )
+        } else {
+            crate::buffered_source::BufferedDecoderSource::new(source)
+        };
         sink.append(self.pcm_tap.wrap(self.realtime_fft.wrap_source(buffered)));
         if let Some(start) = start
             && let Err(e) = sink.try_seek(start)
@@ -3571,9 +3617,10 @@ impl PlayerInternal {
     }
 
     fn send_progress(&mut self) -> Result<()> {
-        let id = self.current_item.clone();
-        let index = id.as_ref().and_then(|_| self.current_playlist_index());
-        let path = self.current_track_path.clone();
+        let index = self
+            .current_item
+            .as_ref()
+            .and_then(|_| self.current_playlist_index());
         let playback_mode = self.playback_mode;
         // A track reports where a seek put it even while its output does not run, so the
         // reports do not take the slider back.
@@ -3587,15 +3634,7 @@ impl PlayerInternal {
         if let Some(hosted) = &self.hosted {
             // The host reports the end of the track, so its position stands for the sink's.
             let buffering = hosted.playing && hosted.buffering;
-            return self.report_progress(ProgressReport {
-                item: id,
-                index,
-                path,
-                position,
-                playback_mode,
-                ready: true,
-                buffering,
-            });
+            return self.report_current_progress(index, position, playback_mode, true, buffering);
         }
 
         if let Some(sink) = &self.sink {
@@ -3603,6 +3642,8 @@ impl PlayerInternal {
             // either started this load or was skipped by the listener, so it must not move the
             // queue again.
             if sink.empty() && self.state != InternalPlaybackState::Loading {
+                let id = self.current_item.clone();
+                let path = self.current_track_path.clone();
                 if self
                     .active_stream_failure
                     .as_ref()
@@ -3679,34 +3720,48 @@ impl PlayerInternal {
                     self.next()?;
                 }
             } else {
-                self.report_progress(ProgressReport {
-                    item: id,
-                    index,
-                    path,
-                    position,
-                    playback_mode,
-                    ready: true,
-                    buffering: false,
-                })?;
+                self.report_current_progress(index, position, playback_mode, true, false)?;
             }
         } else {
             // A track without an output that plays is still ready, where it starts.
             let ready = self.output_stale && self.current_track_index.is_some();
-            self.report_progress(ProgressReport {
-                item: id,
-                index,
-                path,
-                position,
-                playback_mode,
-                ready,
-                buffering: false,
-            })?;
+            self.report_current_progress(index, position, playback_mode, ready, false)?;
         }
 
         Ok(())
     }
 
-    fn report_progress(&mut self, report: ProgressReport) -> Result<()> {
+    fn report_current_progress(
+        &mut self,
+        index: Option<usize>,
+        position: Duration,
+        playback_mode: PlaybackMode,
+        ready: bool,
+        buffering: bool,
+    ) -> Result<()> {
+        if matches!(
+            self.state,
+            InternalPlaybackState::Paused | InternalPlaybackState::Loading
+        ) && self.last_progress.as_ref().is_some_and(|prev| {
+            prev.item == self.current_item
+                && prev.index == index
+                && prev.path == self.current_track_path
+                && prev.position == position
+                && prev.playback_mode == playback_mode
+                && prev.ready == ready
+                && prev.buffering == buffering
+        }) {
+            return Ok(());
+        }
+        let report = ProgressReport {
+            item: self.current_item.clone(),
+            index,
+            path: self.current_track_path.clone(),
+            position,
+            playback_mode,
+            ready,
+            buffering,
+        };
         if self.state == InternalPlaybackState::Playing {
             self.last_progress = None;
             self.event_sender
@@ -3720,13 +3775,6 @@ impl PlayerInternal {
                     buffering: report.buffering,
                 })
                 .with_context(|| "Failed to send Progress event")?;
-            return Ok(());
-        }
-        if matches!(
-            self.state,
-            InternalPlaybackState::Paused | InternalPlaybackState::Loading
-        ) && self.last_progress.as_ref() == Some(&report)
-        {
             return Ok(());
         }
         self.event_sender
@@ -4560,7 +4608,7 @@ impl PlayerInternal {
         let gap = now.saturating_duration_since(*last_run);
         *last_run = now;
         if gap > FROZEN_GAP {
-            self.resume_after_freeze(gap.saturating_sub(PROGRESS_INTERVAL));
+            self.resume_after_freeze(gap.saturating_sub(self.current_progress_interval()));
         }
     }
 

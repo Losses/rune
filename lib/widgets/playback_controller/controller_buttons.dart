@@ -102,19 +102,22 @@ class _ControllerButtonsState extends State<ControllerButtons> {
   @override
   Widget build(BuildContext context) {
     final keptClear = context.keptClear;
-    final miniLayout = Provider.of<ResponsiveProvider>(
-      context,
-    ).smallerOrEqualTo(DeviceType.mobile);
+    final layout = context
+        .select<ResponsiveProvider, ({bool mini, bool isPhone})>(
+          (r) => (
+            mini: r.smallerOrEqualTo(DeviceType.mobile),
+            isPhone: r.smallerOrEqualTo(DeviceType.phone),
+          ),
+        );
+    final miniLayout = layout.mini;
 
     final controllerProvider = Provider.of<PlaybackControllerProvider>(context);
 
-    final path = Provider.of<RouterPathProvider>(context).path;
+    final isCoverArtWall = context.select<RouterPathProvider, bool>(
+      (p) => isCoverArtWallLayout(p.path),
+    );
 
-    final coverArtWallLayout =
-        Provider.of<ResponsiveProvider>(
-          context,
-        ).smallerOrEqualTo(DeviceType.phone) &&
-        isCoverArtWallLayout(path);
+    final coverArtWallLayout = layout.isPhone && isCoverArtWall;
 
     Provider.of<RequestCapabilitiesProvider?>(context);
     Provider.of<PlayingItemCapabilitiesProvider?>(context);
@@ -168,7 +171,11 @@ class _ControllerButtonsState extends State<ControllerButtons> {
               child: RuneClickable(
                 child: const Icon(Symbols.more_vert),
                 onPressed: () async {
-                  await _fetchFlyoutItems(Localizations.localeOf(context));
+                  final locale = Localizations.localeOf(context);
+                  if (flyoutItems.isEmpty || currentLocale != locale) {
+                    await _fetchFlyoutItems(locale);
+                  }
+                  if (!context.mounted) return;
 
                   _menuController.showFlyout(
                     builder: (context) {

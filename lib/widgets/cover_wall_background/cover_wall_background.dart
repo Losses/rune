@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math' show min;
 
 import '../../utils/api/request_failure.dart';
@@ -17,6 +18,7 @@ import '../../constants/configurations.dart';
 import 'utils/generate_tiles_of_size.dart';
 import 'utils/calculate_cover_wall_size.dart';
 import 'utils/cover_wall_background_painter.dart';
+import 'utils/random_grid_placement.dart';
 import 'constants/max_random_grid_config_size.dart';
 
 const coverCount = '40';
@@ -28,7 +30,7 @@ const maxConcurrentDecodes = 4;
 /// Upper bound for one cover's decode size. The largest tile on the wall is
 /// [maxRandomGridConfigSize] grid cells wide, so this only trims decodes on
 /// very large or high-DPR walls, where the extra pixels are never visible.
-const maxDecodeSize = 512;
+final int maxDecodeSize = (Platform.isAndroid || Platform.isIOS) ? 256 : 512;
 
 /// Decoded covers are published in one setState per this many images, or
 /// per [flushInterval], plus a final setState when every load has settled —
@@ -69,6 +71,12 @@ class _CoverWallBackgroundState extends State<CoverWallBackground> {
   final List<ui.Image> _unflushed = [];
   final Set<ui.Image> _retired = {};
   Timer? _flushTimer;
+
+  List<List<RandomGridPlacement>>? _cachedGrid;
+  BoxConstraints? _cachedGridConstraints;
+  int? _cachedGridPathCount;
+  int? _cachedGridSeed;
+  int? _cachedGridSize;
 
   @override
   void initState() {
@@ -263,12 +271,26 @@ class _CoverWallBackgroundState extends State<CoverWallBackground> {
             if (mounted) _loadAllImages();
           });
         }
-        final grid = generateTilesOfSize(
-          constraints,
-          paths.length,
-          widget.seed,
-          size,
-        );
+        final List<List<RandomGridPlacement>> grid;
+        if (_cachedGrid != null &&
+            _cachedGridConstraints == constraints &&
+            _cachedGridPathCount == paths.length &&
+            _cachedGridSeed == widget.seed &&
+            _cachedGridSize == size) {
+          grid = _cachedGrid!;
+        } else {
+          grid = generateTilesOfSize(
+            constraints,
+            paths.length,
+            widget.seed,
+            size,
+          );
+          _cachedGrid = grid;
+          _cachedGridConstraints = constraints;
+          _cachedGridPathCount = paths.length;
+          _cachedGridSeed = widget.seed;
+          _cachedGridSize = size;
+        }
         final gridSize = calculateCoverWallGridSize(constraints);
 
         return CustomPaint(

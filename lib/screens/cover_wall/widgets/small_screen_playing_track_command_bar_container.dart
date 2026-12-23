@@ -6,7 +6,6 @@ import '../../../utils/fetch_flyout_items.dart';
 import '../../../utils/playing_item.dart';
 import '../../../widgets/playback_controller/constants/controller_items.dart';
 import '../../../providers/status.dart';
-import '../../../providers/volume.dart';
 import '../../../providers/playback_controller.dart';
 
 import 'cover_wall_command_bar.dart';
@@ -76,7 +75,6 @@ class SmallScreenPlayingTrackCommandBarContainerState
         item: provider.playingItem,
       ),
     );
-    Provider.of<VolumeProvider>(context);
 
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 212),

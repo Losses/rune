@@ -35,7 +35,7 @@ jobs:
     
     steps: 
       - name: Check Out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -129,7 +129,7 @@ jobs:
 
     steps:
       - name: Check Out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -153,7 +153,7 @@ jobs:
 
       - name: Restore rinf CLI cache
         id: rinf-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cargo/bin/rinf
           key: rinf-cli-${{ runner.os }}-${{ runner.arch }}-8.11.0
@@ -164,7 +164,7 @@ jobs:
 
       - name: Save rinf CLI cache
         if: steps.rinf-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.cargo/bin/rinf
           key: ${{ steps.rinf-cache.outputs.cache-primary-key }}

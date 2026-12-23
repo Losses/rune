@@ -818,18 +818,21 @@ impl Iterator for SymphoniaDecoder {
         if self.broken || self.at_end {
             return None;
         }
-        if self.current_frame_offset >= self.buffer.len()
-            && self.decode_next_buffer() != FillOutcome::Filled
-        {
-            return None;
+        let mut samples = self.buffer.samples();
+        if self.current_frame_offset >= samples.len() {
+            if self.decode_next_buffer() != FillOutcome::Filled {
+                return None;
+            }
+            samples = self.buffer.samples();
         }
 
-        let sample = *self.buffer.samples().get(self.current_frame_offset)?;
+        let sample = *samples.get(self.current_frame_offset)?;
+        let len = samples.len();
         self.current_frame_offset += 1;
 
         // Refill eagerly so `current_span_len` never reports `Some(0)` at a
         // packet boundary, which downstream consumers treat as end of stream.
-        if self.current_frame_offset >= self.buffer.len() {
+        if self.current_frame_offset >= len {
             self.decode_next_buffer();
         }
 

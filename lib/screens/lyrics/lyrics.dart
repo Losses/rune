@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:provider/provider.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
@@ -8,7 +10,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../../utils/playing_item.dart';
 import '../../utils/api/get_lyric_by_track_id.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
-import '../../bindings/bindings.dart';
+import '../../bindings/bindings.dart' hide listEquals;
 import '../../providers/status.dart';
 import '../../providers/responsive_providers.dart';
 import '../../providers/playing_item_capabilities.dart';
@@ -45,7 +47,7 @@ const _maxInterpolationLeadMs = 150.0;
 const _seekThresholdMs = 300.0;
 
 class _LyricsPageState extends State<LyricsPage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   PlayingItem? _cachedPlayingItem;
   Future<List<LyricContentLine>>? _lyric;
   List<LyricContentLine> _rawLyrics = [];
@@ -76,11 +78,50 @@ class _LyricsPageState extends State<LyricsPage>
   int _anchorMicros = 0;
   double _durationMs = 0;
   bool _isPlaying = false;
+  bool _appPaused = false;
+  static final Duration _minTickInterval =
+      (Platform.isAndroid || Platform.isIOS)
+      ? const Duration(milliseconds: 33)
+      : Duration.zero;
+  int _lastTickMicros = 0;
+
+  static bool _isBackgroundState(AppLifecycleState? state) {
+    return state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+  }
+
+  bool get _hasWordTimedLyrics =>
+      _rawLyrics.any((line) => line.sections.length > 1);
+
+  void _updateTickerState() {
+    final shouldRun = _isPlaying && _hasWordTimedLyrics && !_appPaused;
+    if (shouldRun && !_ticker.isActive) {
+      _lastTickMicros = 0;
+      _ticker.start();
+    } else if (!shouldRun && _ticker.isActive) {
+      _ticker.stop();
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _appPaused = _isBackgroundState(WidgetsBinding.instance.lifecycleState);
     _subscribeOnlineLyrics();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final paused = _isBackgroundState(state);
+    if (paused == _appPaused) return;
+    _appPaused = paused;
+    if (!paused) {
+      _anchorMicros = _clock.elapsedMicroseconds;
+      _syncInterpolatedTime();
+    }
+    _updateTickerState();
   }
 
   @override
@@ -135,6 +176,7 @@ class _LyricsPageState extends State<LyricsPage>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _onlineLyricsSubscription?.cancel();
     playbackStatus.removeListener(_handlePlaybackStatusUpdate);
     _capabilities?.removeListener(_handlePlaybackStatusUpdate);
@@ -144,7 +186,15 @@ class _LyricsPageState extends State<LyricsPage>
   }
 
   void _onTick(Duration _) {
-    final elapsedMs = (_clock.elapsedMicroseconds - _anchorMicros) / 1000.0;
+    final nowMicros = _clock.elapsedMicroseconds;
+    if (_minTickInterval > Duration.zero &&
+        _lastTickMicros > 0 &&
+        nowMicros - _lastTickMicros < _minTickInterval.inMicroseconds) {
+      return;
+    }
+    _lastTickMicros = nowMicros;
+
+    final elapsedMs = (nowMicros - _anchorMicros) / 1000.0;
     var time = _anchorMs + min(elapsedMs, _maxInterpolationLeadMs);
     if (_durationMs > 0) time = min(time, _durationMs);
 
@@ -170,7 +220,7 @@ class _LyricsPageState extends State<LyricsPage>
         position < _anchorMs ||
         (position - (_anchorMs + elapsedMs)).abs() > _seekThresholdMs;
 
-    if (isSeek) {
+    if (isSeek || !_hasWordTimedLyrics) {
       _interpolatedTime.value = position;
     } else if (position > _interpolatedTime.value) {
       _interpolatedTime.value = position;
@@ -180,11 +230,7 @@ class _LyricsPageState extends State<LyricsPage>
     _anchorMicros = nowMicros;
     _isPlaying = playing;
 
-    if (playing && !_ticker.isActive) {
-      _ticker.start();
-    } else if (!playing && _ticker.isActive) {
-      _ticker.stop();
-    }
+    _updateTickerState();
   }
 
   // Normalizing allocates every line, so it is redone only when the lyrics or
@@ -223,12 +269,14 @@ class _LyricsPageState extends State<LyricsPage>
   void _startLyricLoad(PlayingItem? item) {
     setState(() {
       _rawLyrics = [];
+      _updateTickerState();
       final load = ++_lyricLoad;
       final future = (widget.loadLyrics ?? getLyricByTrackId)(item).then((
         lyrics,
       ) {
         if (mounted && load == _lyricLoad) {
           _rawLyrics = lyrics;
+          _updateTickerState();
         }
         return lyrics;
       });
@@ -257,6 +305,7 @@ class _LyricsPageState extends State<LyricsPage>
       } else {
         setState(() {
           _rawLyrics = [];
+          _updateTickerState();
           ++_lyricLoad;
           // Only an item whose library answers about its lyrics is asked: the
           // page stays empty for the others.
@@ -266,11 +315,40 @@ class _LyricsPageState extends State<LyricsPage>
     }
   }
 
-  (int, int) _selectProgress(
-      BuildContext context, PlaybackStatusProvider status) {
+  List<int> _computeActiveLines(
+    List<LyricContentLine> normalizedLyrics,
+    int currentTimeMilliseconds,
+  ) {
+    final activeLines = <int>[];
+    for (final (index, line) in normalizedLyrics.indexed) {
+      final isActive =
+          currentTimeMilliseconds >= line.startTime &&
+          (currentTimeMilliseconds < line.endTime ||
+              // A zero-length line is active at its exact start.
+              (line.startTime == line.endTime &&
+                  currentTimeMilliseconds == line.startTime));
+      if (isActive) activeLines.add(index);
+    }
+    return activeLines;
+  }
+
+  ({
+    List<int> activeLines,
+    int trackDuration,
+    List<LyricContentLine> lyrics,
+  })
+  _selectActiveLyrics(BuildContext context, PlaybackStatusProvider status) {
+    final currentTimeMilliseconds =
+        (status.playbackStatus.progressSeconds * 1000).round();
+    final trackDuration = (status.playbackStatus.duration * 1000).round();
+    final normalizedLyrics = _getNormalizedLyrics(trackDuration);
     return (
-      (status.playbackStatus.progressSeconds * 1000).round(),
-      (status.playbackStatus.duration * 1000).round(),
+      activeLines: _computeActiveLines(
+        normalizedLyrics,
+        currentTimeMilliseconds,
+      ),
+      trackDuration: trackDuration,
+      lyrics: normalizedLyrics,
     );
   }
 
@@ -285,31 +363,33 @@ class _LyricsPageState extends State<LyricsPage>
           BuildContext context, {
           required bool isBandOrDock,
         }) {
-          return Selector<PlaybackStatusProvider, (int, int)>(
-            selector: _selectProgress,
-            builder: (context, x, child) {
-              final List<int> activeLines = [];
-
-              final currentTimeMilliseconds = x.$1;
-              final trackDuration = x.$2;
-
-              final normalizedLyrics = _getNormalizedLyrics(trackDuration);
-
-              for (final (index, line) in normalizedLyrics.indexed) {
-                final isActive =
-                    currentTimeMilliseconds >= line.startTime &&
-                    (currentTimeMilliseconds < line.endTime ||
-                        // A zero-length line is active at its exact start.
-                        (line.startTime == line.endTime &&
-                            currentTimeMilliseconds == line.startTime));
-                if (isActive) activeLines.add(index);
-              }
+          return Selector<
+            PlaybackStatusProvider,
+            ({
+              List<int> activeLines,
+              int trackDuration,
+              List<LyricContentLine> lyrics,
+            })
+          >(
+            selector: _selectActiveLyrics,
+            shouldRebuild: (previous, next) =>
+                previous.trackDuration != next.trackDuration ||
+                !identical(previous.lyrics, next.lyrics) ||
+                !listEquals(previous.activeLines, next.activeLines),
+            builder: (context, selection, child) {
+              final currentTimeMilliseconds =
+                  (context
+                              .read<PlaybackStatusProvider>()
+                              .playbackStatus
+                              .progressSeconds *
+                          1000)
+                      .round();
 
               return LyricsLayoutDisplay(
                 item: _cachedPlayingItem,
-                lyrics: normalizedLyrics,
+                lyrics: selection.lyrics,
                 currentTimeMilliseconds: currentTimeMilliseconds,
-                activeLines: activeLines,
+                activeLines: selection.activeLines,
                 interpolatedTime: _interpolatedTime,
                 rotateForMini: isBandOrDock,
               );

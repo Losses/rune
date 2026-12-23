@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -55,6 +56,11 @@ class ImageMemoryManager {
   /// proxy stay: their holder may be painting them.
   static const int maxCacheEntries = 512;
 
+  /// Upper bound on decoded RGBA bytes kept in [_syncImageCache].
+  static int get defaultMaxCacheBytes => (Platform.isAndroid || Platform.isIOS)
+      ? 64 * 1024 * 1024
+      : 512 * 1024 * 1024;
+
   /// Upper bound on concurrent image decode operations.
   static const int defaultMaxConcurrentDecodes = 4;
 
@@ -66,19 +72,23 @@ class ImageMemoryManager {
 
   ImageMemoryManager._internal()
     : _maxCacheEntries = maxCacheEntries,
+      _maxCacheBytes = defaultMaxCacheBytes,
       _maxConcurrentDecodes = defaultMaxConcurrentDecodes,
       _loader = loadAndResizeImage;
 
   @visibleForTesting
   ImageMemoryManager.forTesting({
     int maxCacheEntries = maxCacheEntries,
+    int? maxCacheBytes,
     int maxConcurrentDecodes = defaultMaxConcurrentDecodes,
     Future<ui.Image> Function(String path, int size)? loader,
   }) : _maxCacheEntries = maxCacheEntries,
+       _maxCacheBytes = maxCacheBytes ?? defaultMaxCacheBytes,
        _maxConcurrentDecodes = maxConcurrentDecodes,
        _loader = loader ?? loadAndResizeImage;
 
   final int _maxCacheEntries;
+  final int _maxCacheBytes;
   final int _maxConcurrentDecodes;
   final Future<ui.Image> Function(String path, int size) _loader;
 
@@ -87,11 +97,26 @@ class ImageMemoryManager {
   final Map<ImageKey, Set<ImageProxy>> _proxyReference = {};
   final List<_DecodeTask> _decodeQueue = [];
   final Map<ImageKey, _DecodeTask> _queuedTasks = {};
+  int _cachedBytes = 0;
   int _activeDecodes = 0;
   int _nextSequence = 0;
 
+  static int _imageBytes(ui.Image image) => image.width * image.height * 4;
+
+  void _putSyncImage(ImageKey key, ui.Image image) {
+    final previous = _syncImageCache.remove(key);
+    if (previous != null) {
+      _cachedBytes -= _imageBytes(previous);
+    }
+    _syncImageCache[key] = image;
+    _cachedBytes += _imageBytes(image);
+  }
+
   @visibleForTesting
   int get cachedCount => _syncImageCache.length;
+
+  @visibleForTesting
+  int get cachedBytes => _cachedBytes;
 
   @visibleForTesting
   int get queuedCount => _decodeQueue.length;
@@ -184,7 +209,7 @@ class ImageMemoryManager {
       codec.dispose();
       final ui.Image emptyImage = frameInfo.image;
 
-      _syncImageCache[emptyKey] = emptyImage;
+      _putSyncImage(emptyKey, emptyImage);
       _enforceCacheLimit();
 
       if (!completer.isCompleted) {
@@ -245,7 +270,7 @@ class ImageMemoryManager {
         task.key.size,
       );
 
-      _syncImageCache[task.key] = resizedImage;
+      _putSyncImage(task.key, resizedImage);
       _enforceCacheLimit();
 
       if (!task.completer.isCompleted) {
@@ -265,15 +290,30 @@ class ImageMemoryManager {
   }
 
   /// Evicts least-recently-used entries once [_syncImageCache] grows past
-  /// [_maxCacheEntries]. Only entries no proxy references are evicted: a
-  /// referenced image may still be painted by its holder, and disposing it
-  /// would throw "Image has been disposed" in that holder's painter.
+  /// [_maxCacheEntries] or [_maxCacheBytes]. Only entries no proxy references
+  /// are evicted: a referenced image may still be painted by its holder, and
+  /// disposing it would throw "Image has been disposed" in that holder's
+  /// painter.
   void _enforceCacheLimit() {
-    if (_syncImageCache.length <= _maxCacheEntries) return;
-    for (final key in _syncImageCache.keys.toList()) {
-      if (_syncImageCache.length <= _maxCacheEntries) break;
-      final holders = _proxyReference[key];
+    if (_syncImageCache.length <= _maxCacheEntries &&
+        _cachedBytes <= _maxCacheBytes) {
+      return;
+    }
+    var remainingCount = _syncImageCache.length;
+    var remainingBytes = _cachedBytes;
+    final toEvict = <ImageKey>[];
+    for (final entry in _syncImageCache.entries) {
+      if (remainingCount <= _maxCacheEntries &&
+          remainingBytes <= _maxCacheBytes) {
+        break;
+      }
+      final holders = _proxyReference[entry.key];
       if (holders != null && holders.isNotEmpty) continue;
+      toEvict.add(entry.key);
+      remainingCount--;
+      remainingBytes -= _imageBytes(entry.value);
+    }
+    for (final key in toEvict) {
       _evict(key);
     }
   }
@@ -318,7 +358,11 @@ class ImageMemoryManager {
   void _evict(ImageKey key) {
     _imageCache.remove(key);
     _proxyReference.remove(key);
-    _syncImageCache.remove(key)?.dispose();
+    final image = _syncImageCache.remove(key);
+    if (image != null) {
+      _cachedBytes -= _imageBytes(image);
+      image.dispose();
+    }
   }
 }
 
@@ -337,5 +381,5 @@ class ImageKey {
           size == other.size;
 
   @override
-  int get hashCode => path.hashCode ^ size.hashCode;
+  int get hashCode => Object.hash(path, size);
 }

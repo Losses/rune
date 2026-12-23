@@ -2751,6 +2751,7 @@ mod access_policy_tests {
             "SetRealtimeFFTEnabledRequest" => RequestAccess::Control,
             "SetAdaptiveSwitchingEnabledRequest" => RequestAccess::Control,
             "SetMixWithOthersRequest" => RequestAccess::NodeLocal,
+            "SetUiVisibilityRequest" => RequestAccess::NodeLocal,
             "SetRoamingConfigRequest" => RequestAccess::NodeLocal,
             "SetMixVisibilityConfigRequest" => RequestAccess::NodeLocal,
             "ListSemanticTagsRequest" => RequestAccess::NodeLocal,

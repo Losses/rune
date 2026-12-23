@@ -63,7 +63,7 @@ pub fn parse_lrc(content: &str) -> Result<LyricFile> {
             lrc.lyrics.push(LyricLine {
                 start_time,
                 end_time: DUMMY_END_TIME, // Temporary, will be updated below
-                voice_type: voice_type.clone(),
+                voice_type,
                 text,
                 word_time_tags,
             });
@@ -137,13 +137,13 @@ fn update_end_times(lyrics: &mut [LyricLine]) {
         if let Some(next) = lyrics.get(i + 1)
             && next.start_time.as_millis() > lyrics[i].start_time.as_millis()
         {
-            end_time = next.start_time.clone();
+            end_time = next.start_time;
         }
 
         let line = &mut lyrics[i];
         // Absurd times past DUMMY_END_TIME must not end before they start
-        line.end_time = end_time.clone().max_millis(&line.start_time);
-        let line_end = line.end_time.clone();
+        line.end_time = end_time.max_millis(&line.start_time);
+        let line_end = line.end_time;
         // A trailing `<mm:ss.xx>` tag says when the last word ends; keep it
         // unless it runs past the line. Without one, the word lasts the line.
         if let Some(last_detail) = line.word_time_tags.last_mut()
@@ -179,7 +179,7 @@ fn parse_enhanced_lrc(content: &str, line_start: &TimeTag) -> Vec<Section> {
 
     let mut sections: Vec<Section> = Vec::new();
     if tags.is_empty() {
-        return vec![(line_start.clone(), DUMMY_END_TIME, content.to_string())];
+        return vec![(*line_start, DUMMY_END_TIME, content.to_string())];
     }
 
     // Text before the first word tag starts with the line
@@ -199,7 +199,7 @@ fn parse_enhanced_lrc(content: &str, line_start: &TimeTag) -> Vec<Section> {
     }
 
     if sections.is_empty() {
-        sections.push((line_start.clone(), DUMMY_END_TIME, String::new()));
+        sections.push((*line_start, DUMMY_END_TIME, String::new()));
     }
     sections
 }
@@ -289,7 +289,7 @@ mod tests {
         let lrc_file = parse_lrc("[99999999999:00.00]x")?;
         assert_eq!(lrc_file.lyrics.len(), 0);
         let lrc_file = parse_lrc("[4294967295:59.99]x")?;
-        assert_eq!(i32::from(lrc_file.lyrics[0].start_time.clone()), i32::MAX);
+        assert_eq!(i32::from(lrc_file.lyrics[0].start_time), i32::MAX);
         Ok(())
     }
 
@@ -376,8 +376,7 @@ mod tests {
              [00:03.00]<00:03.00>open",
         )?
         .lyrics;
-        let last_word_end =
-            |i: usize| i32::from(lyrics[i].word_time_tags.last().unwrap().1.clone());
+        let last_word_end = |i: usize| i32::from(lyrics[i].word_time_tags.last().unwrap().1);
 
         assert_eq!(last_word_end(0), 2000); // as tagged, not the next line's start
         assert_eq!(last_word_end(1), 5000); // no trailing tag: lasts until the next line

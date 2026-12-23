@@ -33,7 +33,7 @@ pub fn parse_word_time_tags(
     let cleaned_text = clean_style_tags(text);
     let cleaned_text = cleaned_text.trim();
     let mut word_time_tags: Vec<(TimeTag, TimeTag, String)> = vec![];
-    let mut last_end_time = start_time.clone();
+    let mut last_end_time = *start_time;
     let mut current_pos = 0;
 
     for cap in TIME_TAG_RE.captures_iter(cleaned_text) {
@@ -85,5 +85,5 @@ pub(crate) fn push_section(
         }
         return;
     }
-    sections.push((start.clone(), end.clone(), text.to_string()));
+    sections.push((*start, *end, text.to_string()));
 }

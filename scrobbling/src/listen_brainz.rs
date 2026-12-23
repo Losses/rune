@@ -4,10 +4,10 @@ use reqwest::{Client, header::HeaderValue};
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::{ScrobblingAuthFailure, ScrobblingClient, ScrobblingTrack};
+use crate::{ScrobblingAuthFailure, ScrobblingClient, ScrobblingTrack, shared_http_client};
 
 impl From<&ScrobblingTrack> for Value {
     fn from(track: &ScrobblingTrack) -> Self {
@@ -62,10 +62,7 @@ impl ListenBrainzClient {
 
 impl ListenBrainzClient {
     pub fn new() -> Result<Self> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let client = shared_http_client()?;
         Ok(ListenBrainzClient {
             client,
             base_url: "https://api.listenbrainz.org".to_string(),

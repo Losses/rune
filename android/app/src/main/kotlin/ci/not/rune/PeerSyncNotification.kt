@@ -21,6 +21,12 @@ internal class PeerSyncNotification(
     private val manager = context.getSystemService(NotificationManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
     private var ongoing: Notification? = null
+    private var lastChannelTitle: String? = null
+    private val launchIntent: PendingIntent? by lazy {
+        context.packageManager.getLaunchIntentForPackage(context.packageName)?.let {
+            PendingIntent.getActivity(context, 2, it, PendingIntent.FLAG_IMMUTABLE)
+        }
+    }
 
     // Renew the same notification before it expires. The timeout still
     // clears it if the app process stops before Dart can send "hide".
@@ -54,9 +60,12 @@ internal class PeerSyncNotification(
 
     private fun show(title: String): Boolean {
         if (!manager.areNotificationsEnabled()) return false
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, title, NotificationManager.IMPORTANCE_LOW),
-        )
+        if (lastChannelTitle != title) {
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, title, NotificationManager.IMPORTANCE_LOW),
+            )
+            lastChannelTitle = title
+        }
         if (manager.getNotificationChannel(CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE) {
             return false
         }
@@ -73,9 +82,7 @@ internal class PeerSyncNotification(
             .setTimeoutAfter(EXPIRE_AFTER_MS)
 
         // The launch intent returns to Rune's existing task.
-        context.packageManager.getLaunchIntentForPackage(context.packageName)?.let {
-            builder.setContentIntent(PendingIntent.getActivity(context, 2, it, PendingIntent.FLAG_IMMUTABLE))
-        }
+        launchIntent?.let { builder.setContentIntent(it) }
         val notification = builder.build()
         manager.notify(CHANNEL_ID, NOTIFICATION_ID, notification)
         ongoing = notification

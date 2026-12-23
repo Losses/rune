@@ -115,25 +115,49 @@ fn session_ended_meta_key(device_id: Uuid) -> String {
     format!("last_event_ended_at:{device_id}")
 }
 
-async fn get_meta<C: ConnectionTrait>(db: &C, key: &str) -> Result<Option<String>> {
-    Ok(history_rollup_meta::Entity::find_by_id(key.to_owned())
-        .one(db)
-        .await?
-        .map(|row| row.value))
+async fn get_meta_pair<C: ConnectionTrait>(
+    db: &C,
+    key_a: &str,
+    key_b: &str,
+) -> Result<(Option<String>, Option<String>)> {
+    let rows: Vec<(String, String)> = history_rollup_meta::Entity::find()
+        .select_only()
+        .column(history_rollup_meta::Column::Key)
+        .column(history_rollup_meta::Column::Value)
+        .filter(history_rollup_meta::Column::Key.is_in([key_a.to_owned(), key_b.to_owned()]))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut val_a = None;
+    let mut val_b = None;
+    for (k, v) in rows {
+        if k == key_a {
+            val_a = Some(v);
+        } else if k == key_b {
+            val_b = Some(v);
+        }
+    }
+    Ok((val_a, val_b))
 }
 
-async fn set_meta<C: ConnectionTrait>(db: &C, key: String, value: String) -> Result<()> {
-    history_rollup_meta::Entity::insert(history_rollup_meta::ActiveModel {
-        key: Set(key),
-        value: Set(value),
-    })
-    .on_conflict(
-        OnConflict::column(history_rollup_meta::Column::Key)
-            .update_column(history_rollup_meta::Column::Value)
-            .to_owned(),
-    )
-    .exec_without_returning(db)
-    .await?;
+async fn set_meta_batch<C: ConnectionTrait>(db: &C, entries: Vec<(String, String)>) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let models = entries
+        .into_iter()
+        .map(|(key, value)| history_rollup_meta::ActiveModel {
+            key: Set(key),
+            value: Set(value),
+        });
+    history_rollup_meta::Entity::insert_many(models)
+        .on_conflict(
+            OnConflict::column(history_rollup_meta::Column::Key)
+                .update_column(history_rollup_meta::Column::Value)
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
     Ok(())
 }
 
@@ -178,8 +202,7 @@ async fn resolve_or_create_session<C: ConnectionTrait>(
 ) -> Result<String> {
     let sid_key = session_id_meta_key(device_id);
     let end_key = session_ended_meta_key(device_id);
-    let prev_sid = get_meta(db, &sid_key).await?;
-    let prev_end_raw = get_meta(db, &end_key).await?;
+    let (prev_sid, prev_end_raw) = get_meta_pair(db, &sid_key, &end_key).await?;
 
     let prev_end = prev_end_raw
         .as_deref()
@@ -201,10 +224,12 @@ async fn resolve_or_create_session<C: ConnectionTrait>(
     };
 
     let should_advance_end = prev_end.is_none_or(|last_end| ended_at >= last_end);
-    set_meta(db, sid_key, session_id.clone()).await?;
+    let mut updates = Vec::with_capacity(2);
+    updates.push((sid_key, session_id.clone()));
     if should_advance_end || !reuse {
-        set_meta(db, end_key, ended_at.to_rfc3339()).await?;
+        updates.push((end_key, ended_at.to_rfc3339()));
     }
+    set_meta_batch(db, updates).await?;
     Ok(session_id)
 }
 

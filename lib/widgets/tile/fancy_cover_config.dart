@@ -20,4 +20,30 @@ class FancyCoverConfig {
     required this.position,
     this.rotation = 0,
   });
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is FancyCoverConfig &&
+        other.fontSize == fontSize &&
+        other.fontWeight == fontWeight &&
+        other.textAlign == textAlign &&
+        other.toUpperCase == toUpperCase &&
+        other.textBoxWidth == textBoxWidth &&
+        other.transformOrigin == transformOrigin &&
+        other.position == position &&
+        other.rotation == rotation;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        fontSize,
+        fontWeight,
+        textAlign,
+        toUpperCase,
+        textBoxWidth,
+        transformOrigin,
+        position,
+        rotation,
+      );
 }

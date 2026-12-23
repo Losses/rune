@@ -83,6 +83,10 @@ class MainActivity: FlutterActivity() {
                         result.success(cachedRendererGpu)
                         return@setMethodCallHandler
                     }
+                    if (executor.isShutdown) {
+                        result.error("GPU_INFO_ERROR", "GPU info executor is shut down", null)
+                        return@setMethodCallHandler
+                    }
                 }
                 executor.execute {
                     try {
@@ -95,6 +99,13 @@ class MainActivity: FlutterActivity() {
                     } catch (e: Throwable) {
                         mainHandler.post {
                             result.error("GPU_INFO_ERROR", e.message, null)
+                        }
+                    } finally {
+                        executor.shutdown()
+                        synchronized(gpuInfoLock) {
+                            if (gpuInfoExecutor === executor) {
+                                gpuInfoExecutor = null
+                            }
                         }
                     }
                 }
@@ -133,28 +144,37 @@ class MainActivity: FlutterActivity() {
             EGL14.EGL_HEIGHT, 1,
             EGL14.EGL_NONE
         )
-        val surface = EGL14.eglCreatePbufferSurface(display, configs[0], surfaceAttribs, 0)
-        if (surface == null || surface == EGL14.EGL_NO_SURFACE) return null
-
-        val contextAttribs = intArrayOf(
-            EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
-            EGL14.EGL_NONE
-        )
-        val context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
-        if (context == null || context == EGL14.EGL_NO_CONTEXT) {
-            EGL14.eglDestroySurface(display, surface)
-            return null
-        }
-
+        var surface = EGL14.EGL_NO_SURFACE
+        var context = EGL14.EGL_NO_CONTEXT
+        var madeCurrent = false
         var renderer: String? = null
         try {
-            if (EGL14.eglMakeCurrent(display, surface, surface, context)) {
+            surface = EGL14.eglCreatePbufferSurface(display, configs[0], surfaceAttribs, 0)
+                ?: EGL14.EGL_NO_SURFACE
+            if (surface == EGL14.EGL_NO_SURFACE) return null
+
+            val contextAttribs = intArrayOf(
+                EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
+                EGL14.EGL_NONE
+            )
+            context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+                ?: EGL14.EGL_NO_CONTEXT
+            if (context == EGL14.EGL_NO_CONTEXT) return null
+
+            madeCurrent = EGL14.eglMakeCurrent(display, surface, surface, context)
+            if (madeCurrent) {
                 renderer = GLES20.glGetString(GLES20.GL_RENDERER)
             }
         } finally {
-            EGL14.eglMakeCurrent(display, previousDraw, previousRead, previousContext)
-            EGL14.eglDestroyContext(display, context)
-            EGL14.eglDestroySurface(display, surface)
+            if (madeCurrent) {
+                EGL14.eglMakeCurrent(display, previousDraw, previousRead, previousContext)
+            }
+            if (context != EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglDestroyContext(display, context)
+            }
+            if (surface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(display, surface)
+            }
         }
         return renderer
     }

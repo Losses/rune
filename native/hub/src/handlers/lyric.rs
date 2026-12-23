@@ -354,7 +354,7 @@ fn content_lines(lyric: LyricFile) -> Vec<LyricContentLine> {
         .map(|x| {
             // A line without word timing is one section as long as the line
             let word_time_tags = if x.word_time_tags.is_empty() && !x.text.is_empty() {
-                vec![(x.start_time.clone(), x.end_time.clone(), x.text)]
+                vec![(x.start_time, x.end_time, x.text)]
             } else {
                 x.word_time_tags
             };

@@ -10,14 +10,17 @@ fn is_audio_file(entry: &FsNode) -> bool {
     if !entry.is_file {
         return false;
     }
-    if let Some(ext) = entry.path.extension() {
-        matches!(
-            ext.to_str().unwrap_or("").to_lowercase().as_str(),
-            "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a" | "opus" | "vorbis"
-        )
-    } else {
-        false
-    }
+    let Some(ext) = entry.path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("flac")
+        || ext.eq_ignore_ascii_case("wav")
+        || ext.eq_ignore_ascii_case("aac")
+        || ext.eq_ignore_ascii_case("ogg")
+        || ext.eq_ignore_ascii_case("m4a")
+        || ext.eq_ignore_ascii_case("opus")
+        || ext.eq_ignore_ascii_case("vorbis")
 }
 
 struct ScanEntries {
@@ -180,7 +183,8 @@ impl AudioScanner {
     }
 
     pub fn read_files(&mut self, count: usize) -> Vec<FsNode> {
-        let mut files = Vec::new();
+        let remaining = self.iterator.len();
+        let mut files = Vec::with_capacity(count.min(remaining));
         for _ in 0..count {
             if let Some(file) = self.iterator.next() {
                 files.push(file);

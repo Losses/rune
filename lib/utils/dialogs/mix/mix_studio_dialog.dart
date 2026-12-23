@@ -332,7 +332,7 @@ class _MixStudioDialogImplementationState
   Widget build(BuildContext context) {
     context.watch<LibraryRegistryProvider?>();
     final r = Provider.of<ResponsiveProvider>(context);
-    final height = MediaQuery.of(context).size.height;
+    final height = MediaQuery.sizeOf(context).height;
     const reduce = fullNavigationBarHeight + playbackControllerHeight + 48;
 
     final smallerThanTablet = r.smallerOrEqualTo(DeviceType.tablet);

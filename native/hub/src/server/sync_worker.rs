@@ -97,7 +97,11 @@ const PEER_CONCURRENCY: usize = 4;
 const PEER_RETRY_START: Duration = Duration::from_secs(1);
 const PEER_RETRY_CAP: Duration = Duration::from_secs(30);
 const PEER_ACTIVE_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
-const PEER_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(60);
+const PEER_IDLE_SAFETY_INTERVAL: Duration = if cfg!(any(target_os = "android", target_os = "ios")) {
+    Duration::from_secs(180)
+} else {
+    Duration::from_secs(60)
+};
 const SHARE_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
 const METADATA_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
 const TOKEN_SAFETY_MARGIN: Duration = Duration::from_secs(30);
@@ -360,10 +364,15 @@ impl SyncTokenStore {
 
     fn get(&self, fingerprint: &str, base: &str) -> Option<String> {
         let mut tokens = self.tokens.lock().ok()?;
-        tokens.retain(|_, token| token.obtained_at.elapsed() < TOKEN_TTL);
-        let token = tokens.get(&(fingerprint.to_owned(), base.to_owned()))?;
-        (token.obtained_at.elapsed() < TOKEN_TTL.saturating_sub(TOKEN_SAFETY_MARGIN))
-            .then(|| token.value.clone())
+        let key = (fingerprint.to_owned(), base.to_owned());
+        let elapsed = tokens.get(&key)?.obtained_at.elapsed();
+        if elapsed >= TOKEN_TTL {
+            tokens.remove(&key);
+            return None;
+        }
+        (elapsed < TOKEN_TTL.saturating_sub(TOKEN_SAFETY_MARGIN))
+            .then(|| tokens.get(&key).map(|token| token.value.clone()))
+            .flatten()
     }
 
     fn insert(&self, fingerprint: &str, base: &str, value: String) {
@@ -1276,7 +1285,11 @@ fn pass_notification(
 }
 
 const MANAGED_AUDIO_CYCLE_COOLDOWN: Duration = Duration::from_secs(300);
-const MANAGED_AUDIO_IDLE_POLL: Duration = Duration::from_secs(30);
+const MANAGED_AUDIO_IDLE_POLL: Duration = if cfg!(any(target_os = "android", target_os = "ios")) {
+    Duration::from_secs(120)
+} else {
+    Duration::from_secs(30)
+};
 const MANAGED_AUDIO_ACTIVE_POLL: Duration = Duration::from_secs(1);
 
 async fn verify_managed_audio(

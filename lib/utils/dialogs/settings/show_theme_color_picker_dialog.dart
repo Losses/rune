@@ -19,6 +19,7 @@ Future<void> showThemeColorPickerDialog(
       onSelectColor: onSelectColor,
       onClose: () => close(null),
     ),
+    contentScrolls: true,
     barrierDismissible: true,
     dismissWithEsc: true,
   );

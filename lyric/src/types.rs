@@ -2,7 +2,7 @@ use std::{collections::HashMap, fmt, str::FromStr};
 
 use anyhow::{Result, bail};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimeTag {
     pub minutes: u32,
     pub seconds: u32,
@@ -32,7 +32,7 @@ impl TimeTag {
     /// This time, or `other` if that is later.
     pub(crate) fn max_millis(self, other: &TimeTag) -> Self {
         if self.as_millis() < other.as_millis() {
-            other.clone()
+            *other
         } else {
             self
         }
@@ -111,7 +111,7 @@ impl FromStr for TimeTag {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VoiceType {
     Male,
     Female,

@@ -12,6 +12,9 @@ pub const IGNORE_FILE_NAME: &str = ".runeignore";
 #[derive(Debug)]
 enum IgnoreMatcher {
     Literal(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
     Regex(Regex),
 }
 
@@ -46,6 +49,9 @@ impl IgnoreRule {
         };
         match &self.matcher {
             IgnoreMatcher::Literal(lit) => target == lit,
+            IgnoreMatcher::Prefix(prefix) => target.starts_with(prefix),
+            IgnoreMatcher::Suffix(suffix) => target.ends_with(suffix),
+            IgnoreMatcher::Contains(needle) => target.contains(needle),
             IgnoreMatcher::Regex(regex) => regex.is_match(target),
         }
     }
@@ -167,6 +173,27 @@ fn parse_rule(line: &str) -> Option<IgnoreRule> {
     // matched against one path segment at any depth.
     let matcher = if !pattern.contains(['*', '?', '[', '\\']) {
         IgnoreMatcher::Literal(pattern.to_owned())
+    } else if !anchored
+        && !pattern.contains(['?', '[', '\\'])
+        && let Some(rest) = pattern.strip_prefix('*').and_then(|s| s.strip_suffix('*'))
+        && !rest.is_empty()
+        && !rest.contains('*')
+    {
+        IgnoreMatcher::Contains(rest.to_owned())
+    } else if !anchored
+        && !pattern.contains(['?', '[', '\\'])
+        && let Some(rest) = pattern.strip_prefix('*')
+        && !rest.is_empty()
+        && !rest.contains('*')
+    {
+        IgnoreMatcher::Suffix(rest.to_owned())
+    } else if !anchored
+        && !pattern.contains(['?', '[', '\\'])
+        && let Some(rest) = pattern.strip_suffix('*')
+        && !rest.is_empty()
+        && !rest.contains('*')
+    {
+        IgnoreMatcher::Prefix(rest.to_owned())
     } else {
         let regex = match Regex::new(&format!("(?s)^{}$", glob_body(pattern))) {
             Ok(regex) => regex,
@@ -401,6 +428,45 @@ mod tests {
     }
 
     #[test]
+    fn prefix_suffix_and_contains_fast_paths_match_glob_semantics() {
+        let set = single_set(".", "demo*\n*.tmp\n*live*\n/root*\n");
+        assert!(matches!(
+            set.files[0].rules[0].matcher,
+            IgnoreMatcher::Prefix(_)
+        ));
+        assert!(matches!(
+            set.files[0].rules[1].matcher,
+            IgnoreMatcher::Suffix(_)
+        ));
+        assert!(matches!(
+            set.files[0].rules[2].matcher,
+            IgnoreMatcher::Contains(_)
+        ));
+        assert!(matches!(
+            set.files[0].rules[3].matcher,
+            IgnoreMatcher::Regex(_)
+        ));
+
+        assert!(ignored(&set, "demo_01.flac", false));
+        assert!(ignored(&set, "sub/demo_01.flac", false));
+        assert!(!ignored(&set, "my_demo.flac", false));
+
+        assert!(ignored(&set, "a.tmp", false));
+        assert!(ignored(&set, "sub/b.tmp", false));
+        assert!(!ignored(&set, "a.tmp.bak", false));
+
+        assert!(ignored(&set, "concert_live_2025.flac", false));
+        assert!(ignored(&set, "sub/live.flac", false));
+        assert!(!ignored(&set, "album.flac", false));
+
+        // Anchored `/root*` matches at root only (not inside `other/`).
+        assert!(ignored(&set, "rootfile.flac", false));
+        assert!(!ignored(&set, "other/rootfile.flac", false));
+        // Ancestor directory `root` matches `/root*`, so children are ignored.
+        assert!(ignored(&set, "root/file.flac", false));
+    }
+
+    #[test]
     fn negation_re_includes_a_file_matched_earlier() {
         let set = single_set(".", "*.log\n!keep.log\n");
         assert!(ignored(&set, "a.log", false));
@@ -588,7 +654,7 @@ mod tests {
         ));
         assert!(matches!(
             set.files[0].rules[3].matcher,
-            IgnoreMatcher::Regex(_)
+            IgnoreMatcher::Suffix(_)
         ));
 
         assert!(ignored(&set, "exact.flac", false));

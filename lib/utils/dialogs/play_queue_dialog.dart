@@ -31,8 +31,13 @@ Future<void> showPlayQueueDialog(
       title: Row(
         children: [
           const SizedBox(width: 12),
-          Text(S.of(context).queue),
-          Expanded(child: Container()),
+          Expanded(
+            child: Text(
+              S.of(context).queue,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
           if (!remoteLibrary)
             Tooltip(
               message: S.of(context).playOn,
@@ -54,6 +59,7 @@ Future<void> showPlayQueueDialog(
         child: const Align(alignment: Alignment.topCenter, child: Queue()),
       ),
     ),
+    contentScrolls: true,
     barrierDismissible: true,
     dismissWithEsc: true,
   );

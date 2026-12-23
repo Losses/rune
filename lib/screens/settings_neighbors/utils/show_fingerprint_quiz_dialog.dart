@@ -23,6 +23,7 @@ Future<FingerprintAnswer?> showFingerprintQuizDialog(
             registerDevice: registerDevice,
           ),
     ),
+    contentScrolls: true,
     barrierDismissible: false,
     dismissWithEsc: false,
   );

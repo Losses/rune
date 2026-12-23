@@ -213,6 +213,15 @@ pub struct SetMixWithOthersRequest {
     pub call_id: Option<u64>,
 }
 
+/// Reports whether the local app UI is visible so background playback can
+/// suppress high-frequency status IPC and relax progress polling.
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct SetUiVisibilityRequest {
+    pub visible: bool,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
 /// Configures the anchored similarity roaming engine and artist-spacing deduplication.
 #[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetRoamingConfigRequest {

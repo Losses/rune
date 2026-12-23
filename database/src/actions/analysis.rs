@@ -512,6 +512,22 @@ pub async fn if_analyze_exists(main_db: &DatabaseConnection, file_id: i32) -> Re
         .await?)
 }
 
+pub async fn has_any_analysis(main_db: &DatabaseConnection) -> Result<bool> {
+    Ok(media_analysis::Entity::find()
+        .select_only()
+        .column(media_analysis::Column::Id)
+        .join(
+            JoinType::InnerJoin,
+            media_analysis::Relation::MediaFiles.def(),
+        )
+        .filter(current_analysis_condition())
+        .limit(1)
+        .into_tuple::<i32>()
+        .one(main_db)
+        .await?
+        .is_some())
+}
+
 pub async fn get_analyze_count(main_db: &DatabaseConnection) -> Result<u64> {
     Ok(media_analysis::Entity::find()
         .join(

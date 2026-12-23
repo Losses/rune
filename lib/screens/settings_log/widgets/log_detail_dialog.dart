@@ -44,63 +44,57 @@ class _LogDetailDialogState extends State<LogDetailDialog> {
     return ContentDialog(
       title: Text(log.level.name.toUpperCase()),
       constraints: const BoxConstraints(maxHeight: 320, maxWidth: 520),
-      content: Column(
+      // The domain and the date scroll with the detail: in a narrow dialog the
+      // buttons take several rows of its height.
+      content: SingleChildScrollView(
         key: ValueKey(currentIndex),
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(log.domain),
-          const SizedBox(height: 4),
-          Text(
-            DateTime.fromMillisecondsSinceEpoch(
-              log.date.toInt() * 1000,
-            ).toString(),
-          ),
-          const SizedBox(height: 8),
-          Expanded(
-            child: SingleChildScrollView(
-              child: SelectableText(
-                log.detail,
-                style: const TextStyle(height: 1.25),
-              ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(log.domain),
+            const SizedBox(height: 4),
+            Text(
+              DateTime.fromMillisecondsSinceEpoch(
+                log.date.toInt() * 1000,
+              ).toString(),
             ),
-          ),
-        ],
+            const SizedBox(height: 8),
+            SelectableText(log.detail, style: const TextStyle(height: 1.25)),
+          ],
+        ),
       ),
       actions: [
         Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.end,
+          spacing: 8,
           runSpacing: 8,
           children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Button(
-                  onPressed: currentIndex > 0
-                      ? () => _navigateTo(currentIndex - 1)
-                      : null,
-                  child: Row(
-                    children: [
-                      const Icon(Symbols.arrow_back),
-                      const SizedBox(width: 4),
-                      Text(S.of(context).previous),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Button(
-                  onPressed: currentIndex < widget.logs.length - 1
-                      ? () => _navigateTo(currentIndex + 1)
-                      : null,
-                  child: Row(
-                    children: [
-                      Text(S.of(context).next),
-                      const SizedBox(width: 4),
-                      const Icon(Symbols.arrow_forward),
-                    ],
-                  ),
-                ),
-              ],
+            Button(
+              onPressed: currentIndex > 0
+                  ? () => _navigateTo(currentIndex - 1)
+                  : null,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Symbols.arrow_back),
+                  const SizedBox(width: 2),
+                  Flexible(child: Text(S.of(context).previous)),
+                ],
+              ),
+            ),
+            Button(
+              onPressed: currentIndex < widget.logs.length - 1
+                  ? () => _navigateTo(currentIndex + 1)
+                  : null,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(child: Text(S.of(context).next)),
+                  const SizedBox(width: 2),
+                  const Icon(Symbols.arrow_forward),
+                ],
+              ),
             ),
             FilledButton(
               onPressed: widget.onClose,

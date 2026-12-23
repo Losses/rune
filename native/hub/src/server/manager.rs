@@ -87,7 +87,11 @@ use uuid::Uuid;
 
 const ANNOUNCE_BURST_INTERVAL: Duration = Duration::from_secs(3);
 const ANNOUNCE_BURST_DURATION: Duration = Duration::from_secs(30);
-const ANNOUNCE_STEADY_INTERVAL: Duration = Duration::from_secs(30);
+const ANNOUNCE_STEADY_INTERVAL: Duration = if cfg!(any(target_os = "android", target_os = "ios")) {
+    Duration::from_secs(60)
+} else {
+    Duration::from_secs(30)
+};
 const ACCESS_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 const ACCESS_PROBE_FIRST_DELAY: Duration = Duration::from_secs(1);
 const ACCESS_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);

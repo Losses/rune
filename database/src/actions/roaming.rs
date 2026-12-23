@@ -224,23 +224,36 @@ pub async fn semantic_anchored_ranking(
         .await?;
 
     tokio::task::spawn_blocking(move || {
-        let mut items: Vec<(u32, Vec<f32>)> = Vec::with_capacity(candidate_rows.len());
+        let mut ids: Vec<u32> = Vec::with_capacity(candidate_rows.len());
+        let mut vectors: Vec<f32> = Vec::with_capacity(candidate_rows.len() * seed_dim);
         for (file_id, embedding_dim, embedding_blob) in candidate_rows {
-            let Ok(embedding) = unpack_f32_blob(
-                &embedding_blob,
-                Some(usize::try_from(embedding_dim).unwrap_or(0)),
-            ) else {
+            let Ok(id) = u32::try_from(file_id) else {
                 continue;
             };
-            if embedding.len() != seed_dim {
+            let Ok(dim) = usize::try_from(embedding_dim) else {
+                continue;
+            };
+            if dim != seed_dim || embedding_blob.len() != seed_dim * 4 {
                 continue;
             }
-            if let Ok(id) = u32::try_from(file_id) {
-                items.push((id, embedding));
+            let start = vectors.len();
+            let mut valid = true;
+            for &chunk in embedding_blob.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                if !v.is_finite() {
+                    valid = false;
+                    break;
+                }
+                vectors.push(v);
             }
+            if !valid {
+                vectors.truncate(start);
+                continue;
+            }
+            ids.push(id);
         }
 
-        let knn = CalibratedKnn::new_with_dim(seed_dim, items);
+        let knn = CalibratedKnn::from_flat(seed_dim, ids, vectors);
         if knn.is_empty() {
             return None;
         }

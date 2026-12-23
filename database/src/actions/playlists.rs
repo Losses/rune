@@ -106,12 +106,14 @@ pub async fn list_occurrences(
             ),
         }
     );
-    let parent = playlists::Entity::find_by_id(playlist_id)
+    let parent_uuid: String = playlists::Entity::find_by_id(playlist_id)
+        .select_only()
+        .column(playlists::Column::SourceUuid)
+        .into_tuple()
         .one(db)
         .await?
         .ok_or(ExpectedError::NotFound { what: "playlist" })?;
-    let mut query =
-        entries::Entity::find().filter(entries::Column::PlaylistUuid.eq(parent.source_uuid));
+    let mut query = entries::Entity::find().filter(entries::Column::PlaylistUuid.eq(parent_uuid));
     if let Some(after) = after {
         let id: Uuid =
             after
@@ -478,13 +480,13 @@ pub async fn remove_playlist(
 async fn add_on(
     tx: &DatabaseTransaction,
     store: &SeaOrmSyncStore,
-    parent: &playlists::Model,
-    file: &media_files::Model,
+    playlist_uuid: &str,
+    track_uuid: &str,
     position: i32,
 ) -> Result<media_file_playlists::Model> {
     let entry = media_file_playlists::ActiveModel {
-        playlist_uuid: Set(parent.source_uuid.clone()),
-        track_uuid: Set(file.source_uuid.clone()),
+        playlist_uuid: Set(playlist_uuid.to_owned()),
+        track_uuid: Set(track_uuid.to_owned()),
         position: Set(position),
         source_uuid: Set(Uuid::new_v4().to_string()),
         ..Default::default()
@@ -505,30 +507,38 @@ pub async fn add_item_to_playlist(
 ) -> Result<media_file_playlists::Model> {
     let tx = db.begin().await?;
     store.lock(&tx).await?;
-    let parent = playlists::Entity::find_by_id(playlist_id)
+    let parent_uuid: String = playlists::Entity::find_by_id(playlist_id)
+        .select_only()
+        .column(playlists::Column::SourceUuid)
+        .into_tuple()
         .one(&tx)
         .await?
         .ok_or(ExpectedError::NotFound { what: "playlist" })?;
-    let file = media_files::Entity::find_by_id(file_id)
+    let file_uuid: String = media_files::Entity::find_by_id(file_id)
+        .select_only()
+        .column(media_files::Column::SourceUuid)
+        .into_tuple()
         .one(&tx)
         .await?
         .ok_or(ExpectedError::NotFound { what: "file" })?;
     let position = match position {
         Some(p) => p,
-        None => media_file_playlists::Entity::find()
-            .filter(media_file_playlists::Column::PlaylistUuid.eq(&parent.source_uuid))
-            .order_by_desc(media_file_playlists::Column::Position)
-            .one(&tx)
-            .await?
-            .map(|r| {
-                r.position
-                    .checked_add(1)
-                    .context("playlist position exhausted")
-            })
-            .transpose()?
-            .unwrap_or(0),
+        None => {
+            let max_pos: Option<i32> = media_file_playlists::Entity::find()
+                .filter(media_file_playlists::Column::PlaylistUuid.eq(&parent_uuid))
+                .select_only()
+                .column_as(media_file_playlists::Column::Position.max(), "max_pos")
+                .into_tuple()
+                .one(&tx)
+                .await?
+                .flatten();
+            max_pos
+                .map(|p| p.checked_add(1).context("playlist position exhausted"))
+                .transpose()?
+                .unwrap_or(0)
+        }
     };
-    let row = add_on(&tx, store, &parent, &file, position).await?;
+    let row = add_on(&tx, store, &parent_uuid, &file_uuid, position).await?;
     tx.commit().await?;
     Ok(row)
 }
@@ -544,12 +554,15 @@ async fn find_occurrence(
             detail: "invalid playlist occurrence".into(),
         }
     );
-    let parent = playlists::Entity::find_by_id(playlist_id)
+    let parent_uuid: String = playlists::Entity::find_by_id(playlist_id)
+        .select_only()
+        .column(playlists::Column::SourceUuid)
+        .into_tuple()
         .one(tx)
         .await?
         .ok_or(ExpectedError::NotFound { what: "playlist" })?;
     media_file_playlists::Entity::find()
-        .filter(media_file_playlists::Column::PlaylistUuid.eq(parent.source_uuid))
+        .filter(media_file_playlists::Column::PlaylistUuid.eq(parent_uuid))
         .filter(media_file_playlists::Column::SourceUuid.eq(occurrence_id.to_string()))
         .one(tx)
         .await?

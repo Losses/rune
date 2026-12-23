@@ -115,7 +115,7 @@ class PlaybackStatusState {
   );
 }
 
-class PlaybackStatusProvider with ChangeNotifier {
+class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
   final PlaybackStatusState _playbackStatusState = PlaybackStatusState();
   PlayingItem? _playingItem;
 
@@ -126,6 +126,9 @@ class PlaybackStatusProvider with ChangeNotifier {
 
   bool _hasPendingNotification = false;
   bool _disposed = false;
+  bool _appHidden = false;
+  bool _pendingLifecycleNotify = false;
+  bool _observerRegistered = false;
 
   /// A notification of a new playback position, waiting for the tier's next
   /// frame ([_scheduleNotification]).
@@ -138,6 +141,12 @@ class PlaybackStatusProvider with ChangeNotifier {
   /// declares nothing.
   final RequestCapability Function(PlayingItem item) _colorCapability;
 
+  static bool _isHiddenLifecycleState(AppLifecycleState? state) {
+    return state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+  }
+
   PlaybackStatusProvider({
     Stream<RustSignalPack<PlaybackStatus>>? statusStream,
     RequestCapability Function(PlayingItem item)? colorCapability,
@@ -145,13 +154,49 @@ class PlaybackStatusProvider with ChangeNotifier {
   }) : _colorCapability =
            colorCapability ?? ((_) => const RequestCapabilityAvailable()),
        _framePace = framePace ?? TierFramePace.shared {
+    try {
+      final binding = WidgetsBinding.instance;
+      binding.addObserver(this);
+      _observerRegistered = true;
+      _appHidden = _isHiddenLifecycleState(binding.lifecycleState);
+    } on AssertionError {
+      // Unit tests without a WidgetsBinding do not emit lifecycle events.
+    }
     statusSubscription = (statusStream ?? PlaybackStatus.rustSignalStream)
         .listen(_updatePlaybackStatus);
+  }
+
+  void _reportUiVisibility(bool visible) {
+    try {
+      SetUiVisibilityRequest(visible: visible).sendSignalToRust();
+    } catch (_) {
+      // Unit and widget tests run without an initialized Rust runtime.
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_disposed) return;
+    final hidden = _isHiddenLifecycleState(state);
+    if (hidden == _appHidden) return;
+    _appHidden = hidden;
+    _reportUiVisibility(!hidden);
+    if (hidden) {
+      _positionNotification?.cancel();
+      _positionNotification = null;
+    } else if (_pendingLifecycleNotify) {
+      _pendingLifecycleNotify = false;
+      notifyListeners();
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
+    if (_observerRegistered) {
+      WidgetsBinding.instance.removeObserver(this);
+      _observerRegistered = false;
+    }
     _positionNotification?.cancel();
     _positionNotification = null;
     statusSubscription.cancel();
@@ -171,6 +216,12 @@ class PlaybackStatusProvider with ChangeNotifier {
   // spare. Anything else (a pause, a new track) still draws at once.
   void _scheduleNotification({required bool positionOnly}) {
     if (_disposed) return;
+    if (_appHidden) {
+      _pendingLifecycleNotify = true;
+      _positionNotification?.cancel();
+      _positionNotification = null;
+      return;
+    }
     if (positionOnly) {
       final wait = _framePace.untilTickersWake();
       if (wait != null) {
@@ -243,14 +294,17 @@ class PlaybackStatusProvider with ChangeNotifier {
       _playbackStatusState.coverArtPath = newStatus.coverArtPath;
       _playbackStatusState.libPath = newStatus.libPath;
 
-      final newPlayingItem = newStatus.itemRequest != null
-          ? PlayingItem.fromRequest(newStatus.itemRequest!)
-          : newStatus.item?.isEmpty == true || newStatus.item == null
-          ? null
-          : PlayingItem.fromString(newStatus.item!);
-      _playingItem = newPlayingItem;
+      if (isNewTrack || _playingItem == null) {
+        final newPlayingItem = newStatus.itemRequest != null
+            ? PlayingItem.fromRequest(newStatus.itemRequest!)
+            : newStatus.item?.isEmpty == true || newStatus.item == null
+            ? null
+            : PlayingItem.fromString(newStatus.item!);
+        _playingItem = newPlayingItem;
+      }
 
       if (isNewTrack) {
+        final newPlayingItem = _playingItem;
         if (newPlayingItem != null) {
           ThemeColorManager().handleCoverArtColorChange(
             newPlayingItem,
@@ -261,6 +315,8 @@ class PlaybackStatusProvider with ChangeNotifier {
           SettingsManager().setValue(kLastQueueIndexKey, newStatus.index!);
         }
       }
+    } else if (newStatus.item == null || newStatus.item!.isEmpty) {
+      _playingItem = null;
     }
 
     _scheduleNotification(positionOnly: positionOnly);

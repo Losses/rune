@@ -1,5 +1,6 @@
 import 'dart:math';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart';
 
 import './fancy_cover_config.dart';
 
@@ -75,10 +76,13 @@ class FancyCoverPainter extends CustomPainter {
     );
 
     textPainter.paint(canvas, Offset.zero);
+    textPainter.dispose();
     canvas.restore();
   }
 
   @override
   bool shouldRepaint(FancyCoverPainter oldDelegate) =>
-      texts != oldDelegate.texts;
+      !listEquals(texts, oldDelegate.texts) ||
+      color != oldDelegate.color ||
+      !listEquals(configs, oldDelegate.configs);
 }

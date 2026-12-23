@@ -295,16 +295,36 @@ async fn maybe_pragma_optimize(db: &DatabaseConnection, events_processed: usize)
     }
 }
 
+#[derive(Debug, FromQueryResult)]
+struct DirtyHistoryEventRow {
+    local_date: String,
+    session_id: String,
+    track_key: String,
+    listened_ms: i64,
+    outcome: String,
+    local_hour: i32,
+    source_context: String,
+}
+
 async fn rebuild_dirty_chunk_tx(tx: &DatabaseTransaction, dirty_dates: &[String]) -> Result<usize> {
     if dirty_dates.is_empty() {
         return Ok(0);
     }
 
-    // 1. Load all events for the dirty dates.
-    let mut dirty_events = Vec::new();
+    // 1. Load only the columns needed for daily rollup aggregation.
+    let mut dirty_events: Vec<DirtyHistoryEventRow> = Vec::new();
     for chunk in dirty_dates.chunks(SQLITE_IN_CHUNK) {
         let mut rows = playback_history_events::Entity::find()
+            .select_only()
+            .column(playback_history_events::Column::LocalDate)
+            .column(playback_history_events::Column::SessionId)
+            .column(playback_history_events::Column::TrackKey)
+            .column(playback_history_events::Column::ListenedMs)
+            .column(playback_history_events::Column::Outcome)
+            .column(playback_history_events::Column::LocalHour)
+            .column(playback_history_events::Column::SourceContext)
             .filter(playback_history_events::Column::LocalDate.is_in(chunk.iter().cloned()))
+            .into_model::<DirtyHistoryEventRow>()
             .all(tx)
             .await?;
         dirty_events.append(&mut rows);
@@ -319,16 +339,20 @@ async fn rebuild_dirty_chunk_tx(tx: &DatabaseTransaction, dirty_dates: &[String]
         .collect();
     let mut track_to_album: HashMap<String, String> = HashMap::new();
     for chunk in unique_track_keys.chunks(SQLITE_IN_CHUNK) {
-        let links = track_album_sources::Entity::find()
+        let links: Vec<(String, String)> = track_album_sources::Entity::find()
+            .select_only()
+            .column(track_album_sources::Column::TrackUuid)
+            .column(track_album_sources::Column::AlbumUuid)
             .filter(track_album_sources::Column::TrackUuid.is_in(chunk.iter().cloned()))
+            .into_tuple()
             .all(tx)
             .await?;
-        for link in links {
-            track_to_album.insert(link.track_uuid, link.album_uuid);
+        for (track_uuid, album_uuid) in links {
+            track_to_album.insert(track_uuid, album_uuid);
         }
     }
 
-    let mut events_by_date: HashMap<&str, Vec<&playback_history_events::Model>> = HashMap::new();
+    let mut events_by_date: HashMap<&str, Vec<&DirtyHistoryEventRow>> = HashMap::new();
     for ev in &dirty_events {
         events_by_date
             .entry(ev.local_date.as_str())

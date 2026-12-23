@@ -30,6 +30,32 @@ class BandScreen extends StatefulWidget {
 
 class BandScreenState extends State<BandScreen> {
   final layoutManager = StartScreenLayoutManager();
+  List<Group<InternalCollection>>? _cachedGroups;
+  int _cachedGroupCount = -1;
+  int _cachedTotalCount = -1;
+  List<InternalCollection> _cachedFlattenItems = const [];
+
+  List<InternalCollection> _flattenItems(
+    List<Group<InternalCollection>> groups,
+  ) {
+    var totalCount = 0;
+    for (final group in groups) {
+      totalCount += group.items.length;
+    }
+    if (identical(groups, _cachedGroups) &&
+        groups.length == _cachedGroupCount &&
+        totalCount == _cachedTotalCount) {
+      return _cachedFlattenItems;
+    }
+    final flattened = <InternalCollection>[
+      for (final group in groups) ...group.items,
+    ];
+    _cachedGroups = groups;
+    _cachedGroupCount = groups.length;
+    _cachedTotalCount = totalCount;
+    _cachedFlattenItems = flattened;
+    return flattened;
+  }
 
   @override
   void dispose() {
@@ -72,8 +98,9 @@ class BandScreenState extends State<BandScreen> {
             // its items.
             return Center(child: Text(requestErrorText(S.of(context), snapshot.error!)));
           } else {
-            final List<InternalCollection> flattenItems =
-                data.items.expand((x) => x.items).toList();
+            final List<InternalCollection> flattenItems = _flattenItems(
+              data.items,
+            );
 
             return DeviceTypeBuilder(
               deviceType: const [
@@ -88,11 +115,16 @@ class BandScreenState extends State<BandScreen> {
                     deviceType == DeviceType.belt) {
                   return SmoothHorizontalScroll(
                     builder: (context, controller) {
-                      return buildList(deviceType, flattenItems, controller);
+                      return buildList(
+                        data,
+                        deviceType,
+                        flattenItems,
+                        controller,
+                      );
                     },
                   );
                 } else {
-                  return buildList(deviceType, flattenItems, null);
+                  return buildList(data, deviceType, flattenItems, null);
                 }
               },
             );
@@ -103,11 +135,11 @@ class BandScreenState extends State<BandScreen> {
   }
 
   InfiniteList buildList(
+    CollectionDataProvider data,
     DeviceType deviceType,
     List<InternalCollection> flattenItems,
     ScrollController? scrollController,
   ) {
-    final data = Provider.of<CollectionDataProvider>(context);
     final pageError = data.pageError;
 
     final isUserGenerated = userGenerated(data.collectionType);

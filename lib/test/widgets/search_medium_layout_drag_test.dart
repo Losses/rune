@@ -80,19 +80,17 @@ void main() {
           // The structure the search page builds for the tablet layout.
           home: PageContentFrame(
             top: false,
-            builder: (context) => SingleChildScrollView(
+            builder: (context) => MediumScreenSearchTrackList(
               controller: controller,
               padding: getScrollContainerPadding(context),
-              child: MediumScreenSearchTrackList(
-                items: {
-                  CollectionType.album: [
-                    for (var i = 0; i < 6; i++) _Card(index: i),
-                  ],
-                  CollectionType.track: [
-                    for (var i = 6; i < 26; i++) _Card(index: i),
-                  ],
-                },
-              ),
+              items: {
+                CollectionType.album: [
+                  for (var i = 0; i < 6; i++) _Card(index: i),
+                ],
+                CollectionType.track: [
+                  for (var i = 6; i < 26; i++) _Card(index: i),
+                ],
+              },
             ),
           ),
         ),

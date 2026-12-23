@@ -12,7 +12,7 @@ use anyhow::Result;
 use metadata::model::{ReleaseSecondaryType, ReleaseType};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, FromQueryResult,
-    QueryFilter,
+    QueryFilter, QuerySelect,
     sea_query::{Alias, Condition, Expr, Order, Query, SelectStatement, SimpleExpr, Value},
 };
 use uuid::Uuid;
@@ -239,12 +239,18 @@ pub struct ArtistSectionSummary {
     pub cover_files: Vec<media_files::Model>,
 }
 
+/// Lightweight projection of `media_files` columns needed while assembling an artist catalog.
+struct FileRef {
+    source_uuid: String,
+    cover_art_uuid: Option<String>,
+}
+
 /// An artist, the releases the artist has songs on, and the artist's songs.
 struct ArtistCatalog {
     artist: PageArtist,
     /// Newest first.
     releases: Vec<Release>,
-    files: HashMap<i32, media_files::Model>,
+    files: HashMap<i32, FileRef>,
     /// The artist's own songs.
     songs: Vec<i32>,
     /// Selects the ids of the artist's own songs.
@@ -415,7 +421,6 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
         .from(media_files::Entity)
         .and_where(not_verified_duplicate());
     by_release(&mut tracks, media_files::Column::Id, &release_ids);
-    let tracks: Vec<TrackRow> = query_models(db, &tracks).await?;
     let release_files = Query::select()
         .column(audio::Column::FileId.as_column_ref())
         .from(audio::Entity)
@@ -425,36 +430,18 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
         )
         .and_where(chunked_in(discs::Column::AlbumId, &release_ids))
         .to_owned();
-    let files: HashMap<i32, media_files::Model> = media_files::Entity::find()
-        .filter(
-            Condition::any()
-                .add(chunked_in(media_files::Column::Id, &all_song_ids))
-                .add(media_files::Column::Id.in_subquery(release_files)),
-        )
-        .filter(not_verified_duplicate())
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|file| (file.id, file))
-        .collect();
-    let mut song_ids = all_song_ids;
-    song_ids.retain(|id| files.contains_key(id));
 
     // What each release is, as the album collection names it and its summary resolves it.
     use album_summaries::Column as S;
-    let rows: Vec<ReleaseRow> = query_models(
-        db,
-        &Query::select()
-            .columns(["id", "name", "source_uuid"].map(|c| (Alias::new("albums"), Alias::new(c))))
-            .columns([S::ReleaseDate, S::ReleaseType, S::TrackCount].map(|c| c.as_column_ref()))
-            .from_subquery(browse::edition_albums(release_query.clone()), "albums")
-            .left_join(
-                album_summaries::Entity,
-                column(S::AlbumId).eq(field("albums", "source_uuid")),
-            )
-            .to_owned(),
-    )
-    .await?;
+    let release_rows_query = Query::select()
+        .columns(["id", "name", "source_uuid"].map(|c| (Alias::new("albums"), Alias::new(c))))
+        .columns([S::ReleaseDate, S::ReleaseType, S::TrackCount].map(|c| c.as_column_ref()))
+        .from_subquery(browse::edition_albums(release_query.clone()), "albums")
+        .left_join(
+            album_summaries::Entity,
+            column(S::AlbumId).eq(field("albums", "source_uuid")),
+        )
+        .to_owned();
 
     // A release takes each flag from the first of its songs that gives it, as the catalog's
     // release metadata does.
@@ -468,8 +455,52 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
         .and_where(V::Qualifier.is_in(SECTION_FLAGS.map(ReleaseSecondaryType::as_str)));
     by_release(&mut flags, V::FileId, &release_ids);
     flags.order_by(V::Position.as_column_ref(), Order::Asc);
+    let credits_query = album_artist_credits(&release_ids);
+
+    let (tracks, file_rows, rows, flag_rows, credit_rows, mut durations) = tokio::try_join!(
+        query_models::<TrackRow>(db, &tracks),
+        async {
+            media_files::Entity::find()
+                .select_only()
+                .columns([
+                    media_files::Column::Id,
+                    media_files::Column::SourceUuid,
+                    media_files::Column::CoverArtUuid,
+                ])
+                .filter(
+                    Condition::any()
+                        .add(chunked_in(media_files::Column::Id, &all_song_ids))
+                        .add(media_files::Column::Id.in_subquery(release_files)),
+                )
+                .filter(not_verified_duplicate())
+                .into_tuple::<(i32, String, Option<String>)>()
+                .all(db)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+        query_models::<ReleaseRow>(db, &release_rows_query),
+        query_models::<FlagRow>(db, &flags),
+        query_models::<CreditRow>(db, &credits_query),
+        release_durations(db, release_query.clone()),
+    )?;
+
+    let files: HashMap<i32, FileRef> = file_rows
+        .into_iter()
+        .map(|(id, source_uuid, cover_art_uuid)| {
+            (
+                id,
+                FileRef {
+                    source_uuid,
+                    cover_art_uuid,
+                },
+            )
+        })
+        .collect();
+    let mut song_ids = all_song_ids;
+    song_ids.retain(|id| files.contains_key(id));
+
     let mut flagged: BTreeMap<(String, ReleaseSecondaryType), bool> = BTreeMap::new();
-    for row in query_models::<FlagRow>(db, &flags).await? {
+    for row in flag_rows {
         if let Some(kind) = ReleaseSecondaryType::from_label(&row.qualifier) {
             flagged
                 .entry((row.album_id, kind))
@@ -479,7 +510,7 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
 
     // A release credits the album artists of all its songs.
     let mut credited: HashMap<String, Vec<ReleaseArtist>> = HashMap::new();
-    for row in query_models::<CreditRow>(db, &album_artist_credits(&release_ids)).await? {
+    for row in credit_rows {
         let credit = ReleaseArtist {
             credited_as: row.credited_as,
             artist_id: row.artist_id,
@@ -490,7 +521,6 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
         }
     }
 
-    let mut durations = release_durations(db, release_query.clone()).await?;
     let mut songs_of: HashMap<String, Vec<ReleaseTrack>> = HashMap::new();
     for track in tracks {
         if let Some(file) = files.get(&track.file_id) {
@@ -498,7 +528,7 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
                 .entry(track.album_id)
                 .or_default()
                 .push(ReleaseTrack {
-                    file_id: file.id,
+                    file_id: track.file_id,
                     file_uuid: file.source_uuid.clone(),
                     cover_art_uuid: file.cover_art_uuid.clone(),
                 });
@@ -555,8 +585,32 @@ impl ArtistCatalog {
         })
     }
 
-    fn models(&self, ids: impl Iterator<Item = i32>) -> Vec<media_files::Model> {
-        ids.filter_map(|id| self.files.get(&id).cloned()).collect()
+    async fn load_models(
+        db: &DatabaseConnection,
+        ids: &[i32],
+    ) -> Result<HashMap<i32, media_files::Model>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(media_files::Entity::find()
+            .filter(chunked_in(media_files::Column::Id, ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|file| (file.id, file))
+            .collect())
+    }
+
+    async fn models(
+        &self,
+        db: &DatabaseConnection,
+        ids: Vec<i32>,
+    ) -> Result<Vec<media_files::Model>> {
+        let loaded = Self::load_models(db, &ids).await?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| loaded.get(&id).cloned())
+            .collect())
     }
 }
 
@@ -571,14 +625,15 @@ pub async fn artist_page_sections(
     let Some(catalog) = load_catalog(db, artist_id).await? else {
         return Ok(None);
     };
-    let mut sections = Vec::new();
+    let mut section_covers = Vec::new();
+    let mut all_cover_ids = Vec::new();
     for section in ArtistSection::ALL {
         let releases: Vec<&Release> = catalog.section(section).collect();
         if releases.is_empty() {
             continue;
         }
         let mut seen = HashSet::new();
-        let cover_files = releases
+        let cover_ids: Vec<i32> = releases
             .iter()
             .filter_map(|release| {
                 release.tracks.iter().find(|track| {
@@ -589,14 +644,24 @@ pub async fn artist_page_sections(
                 })
             })
             .take(cover_releases)
-            .filter_map(|track| catalog.files.get(&track.file_id).cloned())
+            .filter(|track| catalog.files.contains_key(&track.file_id))
+            .map(|track| track.file_id)
             .collect();
-        sections.push(ArtistSectionSummary {
-            section,
-            releases: releases.len(),
-            cover_files,
-        });
+        all_cover_ids.extend_from_slice(&cover_ids);
+        section_covers.push((section, releases.len(), cover_ids));
     }
+    let loaded = ArtistCatalog::load_models(db, &all_cover_ids).await?;
+    let sections = section_covers
+        .into_iter()
+        .map(|(section, releases, cover_ids)| ArtistSectionSummary {
+            section,
+            releases,
+            cover_files: cover_ids
+                .into_iter()
+                .filter_map(|id| loaded.get(&id).cloned())
+                .collect(),
+        })
+        .collect();
     Ok(Some(ArtistPageSections {
         sections,
         has_songs: !catalog.songs.is_empty(),
@@ -632,15 +697,15 @@ pub async fn artist_section_files(
         .iter()
         .map(|row| row.try_get::<i32>("", "id"))
         .collect::<std::result::Result<_, _>>()?;
-    Ok(catalog.models(
-        catalog
-            .section(section)
-            .flat_map(|release| release.tracks.iter())
-            .map(|track| track.file_id)
-            .filter(|id| plays.contains(id))
-            .skip(cursor)
-            .take(page_size),
-    ))
+    let ids: Vec<i32> = catalog
+        .section(section)
+        .flat_map(|release| release.tracks.iter())
+        .map(|track| track.file_id)
+        .filter(|id| plays.contains(id))
+        .skip(cursor)
+        .take(page_size)
+        .collect();
+    catalog.models(db, ids).await
 }
 
 /// A page of the album ids of one section's releases in groups by the year of their release
@@ -691,24 +756,22 @@ pub async fn artist_track_files(
             .and_where(media_files::Column::Id.in_subquery(catalog.song_query.clone()))
             .to_owned()
     };
+    let (stats, liked_rows) = tokio::try_join!(
+        media_file_stats::Entity::find()
+            .filter(media_file_stats::Column::TrackUuid.in_subquery(uuids()))
+            .all(db),
+        media_file_likes::Entity::find()
+            .filter(media_file_likes::Column::TrackUuid.in_subquery(uuids()))
+            .filter(media_file_likes::Column::Liked.eq(true))
+            .all(db),
+    )?;
     let mut played: HashMap<String, i64> = HashMap::new();
     let mut skipped: HashMap<String, i64> = HashMap::new();
-    let stats = media_file_stats::Entity::find()
-        .filter(media_file_stats::Column::TrackUuid.in_subquery(uuids()))
-        .all(db)
-        .await?;
     for row in stats {
         *played.entry(row.track_uuid.clone()).or_default() += i64::from(row.played_through);
         *skipped.entry(row.track_uuid).or_default() += i64::from(row.skipped);
     }
-    let liked: HashSet<String> = media_file_likes::Entity::find()
-        .filter(media_file_likes::Column::TrackUuid.in_subquery(uuids()))
-        .filter(media_file_likes::Column::Liked.eq(true))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|row| row.track_uuid)
-        .collect();
+    let liked: HashSet<String> = liked_rows.into_iter().map(|row| row.track_uuid).collect();
 
     // Where a song stands in its release, newest release first.
     let mut place: HashMap<&str, usize> = HashMap::new();
@@ -738,14 +801,14 @@ pub async fn artist_track_files(
             })
             .then_with(|| a_id.cmp(b_id))
     });
-    Ok(catalog.models(
-        order
-            .into_iter()
-            .map(|(_, id)| id)
-            .filter(|id| !cover_only || catalog.files[id].cover_art_uuid.is_some())
-            .skip(cursor)
-            .take(page_size),
-    ))
+    let ids: Vec<i32> = order
+        .into_iter()
+        .map(|(_, id)| id)
+        .filter(|id| !cover_only || catalog.files[id].cover_art_uuid.is_some())
+        .skip(cursor)
+        .take(page_size)
+        .collect();
+    catalog.models(db, ids).await
 }
 
 #[cfg(test)]

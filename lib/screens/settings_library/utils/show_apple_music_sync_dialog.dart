@@ -23,33 +23,35 @@ Future<bool?> showAppleMusicSyncDialog(
     context,
     (context, $close) => ContentDialog(
       title: Text(S.of(context).syncNow),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            S.of(context).appleMusicSyncConfirmDescription,
-            style: const TextStyle(height: 1.4),
-          ),
-          const SizedBox(height: 16),
-          Builder(
-            builder: (context) {
-              final recorded = context.select<LibraryRegistryProvider, bool?>((
-                registry,
-              ) {
-                for (final record in registry.records) {
-                  if (record.recordId == recordId) return record.syncMixes;
-                }
-                return null;
-              });
-              return AppleMusicSyncMixesToggle(
-                libraryId: recordId,
-                recorded: recorded,
-                onChanged: (enabled) => onMixesChanged(enabled, recorded),
-              );
-            },
-          ),
-        ],
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              S.of(context).appleMusicSyncConfirmDescription,
+              style: const TextStyle(height: 1.4),
+            ),
+            const SizedBox(height: 16),
+            Builder(
+              builder: (context) {
+                final recorded = context.select<LibraryRegistryProvider, bool?>(
+                  (registry) {
+                    for (final record in registry.records) {
+                      if (record.recordId == recordId) return record.syncMixes;
+                    }
+                    return null;
+                  },
+                );
+                return AppleMusicSyncMixesToggle(
+                  libraryId: recordId,
+                  recorded: recorded,
+                  onChanged: (enabled) => onMixesChanged(enabled, recorded),
+                );
+              },
+            ),
+          ],
+        ),
       ),
       actions: [
         Builder(
@@ -80,6 +82,7 @@ Future<bool?> showAppleMusicSyncDialog(
       ],
     ),
     dismissWithEsc: true,
+    contentScrolls: true,
     barrierDismissible: true,
   );
 }

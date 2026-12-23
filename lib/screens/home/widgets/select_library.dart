@@ -90,16 +90,14 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                 },
               ),
               Expanded(
-                child: SingleChildScrollView(
-                  child: SizedBox(
-                    width: double.maxFinite,
-                    child: ListView.builder(
-                      // The list is in the middle of the window, not at its
-                      // edges.
-                      padding: EdgeInsets.zero,
-                      shrinkWrap: true,
-                      itemCount: records.length + 1,
-                      itemBuilder: (context, index) {
+                child: SizedBox(
+                  width: double.maxFinite,
+                  child: ListView.builder(
+                    // The list is in the middle of the window, not at its
+                    // edges.
+                    padding: EdgeInsets.zero,
+                    itemCount: records.length + 1,
+                    itemBuilder: (context, index) {
                         if (index == 0) {
                           // Adding a library while one opens would race the
                           // pending route replacement.
@@ -186,7 +184,6 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                     ),
                   ),
                 ),
-              ),
             ],
           ),
         ),

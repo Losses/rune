@@ -20,9 +20,18 @@ class NowPlaying extends StatelessWidget {
     final typography = theme.typography;
 
     final keptClear = context.keptClear;
-    final r = Provider.of<ResponsiveProvider>(context);
-    final miniLayout = r.smallerOrEqualTo(DeviceType.tablet);
-    final hideProgress = r.smallerOrEqualTo(DeviceType.phone);
+    final layout = context
+        .select<ResponsiveProvider, ({bool mini, bool hideProgress})>(
+          (r) => (
+            mini: r.smallerOrEqualTo(DeviceType.tablet),
+            hideProgress: r.smallerOrEqualTo(DeviceType.phone),
+          ),
+        );
+    final miniLayout = layout.mini;
+    final hideProgress = layout.hideProgress;
+    final artistStyle = typography.caption?.apply(
+      color: theme.inactiveColor.withAlpha(160),
+    );
 
     Widget buildProgress() {
       return Selector<
@@ -81,10 +90,7 @@ class NowPlaying extends StatelessWidget {
                                         Text(
                                           data.artist,
                                           overflow: TextOverflow.ellipsis,
-                                          style: typography.caption?.apply(
-                                            color: theme.inactiveColor
-                                                .withAlpha(160),
-                                          ),
+                                          style: artistStyle,
                                         ),
                                       ],
                                     );

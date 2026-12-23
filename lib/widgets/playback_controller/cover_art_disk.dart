@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
@@ -37,12 +39,14 @@ class CoverArtDisk extends StatefulWidget {
 }
 
 class CoverArtDiskState extends State<CoverArtDisk>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final FocusNode _focusNode = FocusNode(debugLabel: 'Cover Art Disk');
   final _contextController = RouterAwareFlyoutController();
   final _contextAttachKey = GlobalKey();
 
   late final Ticker _ticker;
+  Timer? _timer;
+  bool _isPlaying = false;
   final ValueNotifier<({double rotation, double offsetX, double offsetY})>
   _motion = ValueNotifier((rotation: 0.0, offsetX: 0.0, offsetY: 0.0));
 
@@ -50,8 +54,16 @@ class CoverArtDiskState extends State<CoverArtDisk>
   double _currentRotation = 0.0;
   // Target rotation angle
   double _targetRotation = 0.0;
-  // Last update timestamp
-  DateTime? _lastUpdateTime;
+  // Last update timestamp from the ticker's monotonic clock
+  Duration? _lastUpdateTime;
+  bool _appPaused = false;
+  static const Duration _minTickInterval = Duration(milliseconds: 33);
+
+  static bool _isBackgroundState(AppLifecycleState? state) {
+    return state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+  }
 
   // Animation configuration
   static const double rotationsPerSecond = 0.04; // Rotations per second
@@ -85,8 +97,38 @@ class CoverArtDiskState extends State<CoverArtDisk>
   @override
   void initState() {
     super.initState();
-
+    WidgetsBinding.instance.addObserver(this);
+    _appPaused = _isBackgroundState(WidgetsBinding.instance.lifecycleState);
     _ticker = createTicker(_onTick);
+  }
+
+  void _stopAllDrivers() {
+    if (_ticker.isTicking) {
+      _ticker.stop();
+    }
+    _timer?.cancel();
+    _timer = null;
+    _lastUpdateTime = null;
+  }
+
+  void _onTimerTick(Timer timer) {
+    if (!mounted || _appPaused) {
+      _stopAllDrivers();
+      return;
+    }
+    _onTick(_minTickInterval * timer.tick);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final paused = _isBackgroundState(state);
+    if (paused == _appPaused) return;
+    _appPaused = paused;
+    if (paused) {
+      _stopAllDrivers();
+    } else if (mounted) {
+      setState(() {});
+    }
   }
 
   // Interpolate between two angles
@@ -123,17 +165,15 @@ class CoverArtDiskState extends State<CoverArtDisk>
             _restOffset;
   }
 
-  void _onTick(Duration _) {
-    final now = DateTime.now();
+  void _onTick(Duration now) {
     if (_lastUpdateTime != null) {
-      final status = Provider.of<PlaybackStatusProvider>(
-        context,
-        listen: false,
-      ).playbackStatus;
-      final playing = status.state == PlaybackState.playing;
-      final elapsed =
-          now.difference(_lastUpdateTime!).inMicroseconds /
-          Duration.microsecondsPerSecond;
+      final diff = now - _lastUpdateTime!;
+      if (diff < _minTickInterval) {
+        return;
+      }
+
+      final playing = _isPlaying;
+      final elapsed = diff.inMicroseconds / Duration.microsecondsPerSecond;
 
       if (playing) {
         // Update target angle
@@ -142,8 +182,8 @@ class CoverArtDiskState extends State<CoverArtDisk>
       }
 
       if (_atRest(playing)) {
-        // The ticker restarts from build, which every change that moves the
-        // disk goes through.
+        // The motion driver restarts from build, which every change that moves
+        // the disk goes through.
         _currentRotation = _targetRotation;
         _finalOffsetX = 0 - _baseOffsetX + _targetDragOffsetX;
         _finalOffsetY = 0 - _baseOffsetY + _targetDragOffsetY;
@@ -152,27 +192,31 @@ class CoverArtDiskState extends State<CoverArtDisk>
           offsetX: _finalOffsetX,
           offsetY: _finalOffsetY,
         );
-        _ticker.stop();
-        _lastUpdateTime = null;
+        _stopAllDrivers();
         return;
       }
+
+      // Scale per-60Hz lerp factors by elapsed time so throttling preserves motion speed
+      final frameScale = (elapsed * 60.0).clamp(0.0, 6.0);
+      final rotationT = 1.0 - pow(1.0 - lerpFactor, frameScale).toDouble();
+      final offsetT = 1.0 - pow(1.0 - dragLerpFactor, frameScale).toDouble();
 
       // Use lerp to smoothly transition to the target angle and offset
       _currentRotation = _lerpAngle(
         _currentRotation,
         _targetRotation,
-        lerpFactor,
+        rotationT,
       );
 
       _finalOffsetX = _lerpDouble(
         _finalOffsetX,
         0 - _baseOffsetX + _targetDragOffsetX,
-        dragLerpFactor,
+        offsetT,
       );
       _finalOffsetY = _lerpDouble(
         _finalOffsetY,
         0 - _baseOffsetY + _targetDragOffsetY,
-        dragLerpFactor,
+        offsetT,
       );
       _motion.value = (
         rotation: _currentRotation,
@@ -215,6 +259,8 @@ class CoverArtDiskState extends State<CoverArtDisk>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stopAllDrivers();
     _ticker.dispose();
     _motion.dispose();
     _focusNode.dispose();
@@ -320,10 +366,8 @@ class CoverArtDiskState extends State<CoverArtDisk>
     if (_startPosition == null) return;
     if (_isDragging) {
       // Check if the switch is triggered
-      final size = min(
-        MediaQuery.of(context).size.height,
-        MediaQuery.of(context).size.width,
-      );
+      final mediaSize = MediaQuery.sizeOf(context);
+      final size = min(mediaSize.height, mediaSize.width);
 
       if ((_finalOffsetX * _finalOffsetX + _finalOffsetY * _finalOffsetY) >
           (size / 4) * (size / 4)) {
@@ -404,13 +448,16 @@ class CoverArtDiskState extends State<CoverArtDisk>
           );
         });
     final notReady = statusData.notReady;
-    final r = Provider.of<ResponsiveProvider>(context);
-    final screen = Provider.of<ScreenSizeProvider>(context).screenSize;
+    final isCar = context.select<ResponsiveProvider, bool>(
+      (r) => r.smallerOrEqualTo(DeviceType.car, false),
+    );
+    final screen = context.select<ScreenSizeProvider, Size>(
+      (s) => s.screenSize,
+    );
 
     final theme = FluentTheme.of(context);
     final size = min(screen.height, screen.width);
 
-    final isCar = r.smallerOrEqualTo(DeviceType.car, false);
     final isWatch = smallerThanWatch(screen);
 
     if (_currentPath != statusData.coverArtPath &&
@@ -427,12 +474,11 @@ class CoverArtDiskState extends State<CoverArtDisk>
     }
 
     if (isWatch) {
-      if (_ticker.isTicking) {
-        _ticker.stop();
-        _lastUpdateTime = null;
-      }
+      _stopAllDrivers();
       return Container();
     }
+
+    _isPlaying = statusData.playing;
 
     _baseOffsetY = isCar
         ? 0.0
@@ -447,15 +493,36 @@ class CoverArtDiskState extends State<CoverArtDisk>
         : (screen.height / 2) + screen.height / 6;
 
     final tickerEnabled = TickerMode.valuesOf(context).enabled;
-    final shouldTick = tickerEnabled && (!_atRest(statusData.playing) || _isSwitching);
-    if (shouldTick && !_ticker.isTicking) {
-      _ticker.start();
-    } else if (!shouldTick && _ticker.isTicking) {
-      _ticker.stop();
-      _lastUpdateTime = null;
+    final shouldTick =
+        !_appPaused &&
+        tickerEnabled &&
+        (!_atRest(statusData.playing) || _isSwitching);
+    final useSteadyTimer =
+        shouldTick && statusData.playing && !_isDragging && !_isSwitching;
+    if (!shouldTick) {
+      _stopAllDrivers();
+    } else if (useSteadyTimer) {
+      if (_ticker.isTicking) {
+        _ticker.stop();
+        _lastUpdateTime = null;
+      }
+      if (_timer == null) {
+        _lastUpdateTime = Duration.zero;
+        _timer = Timer.periodic(_minTickInterval, _onTimerTick);
+        // Kick off one frame so listeners and frame-driven tests observe
+        // motion resuming immediately while steady rotation runs on the timer.
+        SchedulerBinding.instance.scheduleFrame();
+      }
+    } else {
+      if (_timer != null) {
+        _timer?.cancel();
+        _timer = null;
+        _lastUpdateTime = null;
+      }
+      if (!_ticker.isTicking) {
+        _ticker.start();
+      }
     }
-
-    const radius = 512;
 
     Color borderColor;
     List<BoxShadow>? boxShadow;
@@ -485,8 +552,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
         borderRadius: BorderRadius.circular(512),
         boxShadow: _isFocused ? boxShadow : null,
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(radius - 1),
+      child: ClipOval(
         child: CoverArt(
           size: size,
           path: _currentPath,
@@ -523,7 +589,15 @@ class CoverArtDiskState extends State<CoverArtDisk>
           child: Container(
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(512),
-              boxShadow: axShadow(10),
+              boxShadow: (Platform.isAndroid || Platform.isIOS)
+                  ? const [
+                      BoxShadow(
+                        color: Color.fromRGBO(0, 0, 0, 0.22),
+                        offset: Offset(0, 4),
+                        blurRadius: 6,
+                      ),
+                    ]
+                  : axShadow(10),
             ),
             child: SizedBox(
               width: size,
@@ -531,10 +605,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
               child: AspectRatio(
                 aspectRatio: 1,
                 child: AxPressure(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(512),
-                    child: _currentPath == null
-                        ? DecoratedBox(
+                  child: _currentPath == null
+                      ? ClipOval(
+                          child: DecoratedBox(
                             decoration: BoxDecoration(
                               gradient: RadialGradient(
                                 colors: [
@@ -546,9 +619,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
                               ),
                             ),
                             child: animatedBorder,
-                          )
-                        : animatedBorder,
-                  ),
+                          ),
+                        )
+                      : animatedBorder,
                 ),
               ),
             ),
@@ -557,27 +630,28 @@ class CoverArtDiskState extends State<CoverArtDisk>
       ),
     );
 
-    return ValueListenableBuilder<
-      ({double rotation, double offsetX, double offsetY})
-    >(
-      valueListenable: _motion,
-      child: diskChild,
-      builder: (context, motion, child) {
-        return Positioned(
-          // In the car layouts the disk peeks in from the right edge, clear of a
-          // notch there. Elsewhere it rises from the bottom edge, clear of
-          // Android's navigation bar there.
-          right: isCar ? motion.offsetX + keptClear.right : motion.offsetX,
-          bottom: isCar ? motion.offsetY : motion.offsetY + keptClear.bottom,
-          child: Transform(
+    return Positioned(
+      // In the car layouts the disk peeks in from the right edge, clear of a
+      // notch there. Elsewhere it rises from the bottom edge, clear of
+      // Android's navigation bar there.
+      right: isCar ? keptClear.right : 0,
+      bottom: isCar ? 0 : keptClear.bottom,
+      child: ValueListenableBuilder<
+        ({double rotation, double offsetX, double offsetY})
+      >(
+        valueListenable: _motion,
+        child: RepaintBoundary(child: diskChild),
+        builder: (context, motion, child) {
+          return Transform(
             transform: Matrix4.identity()
+              ..translateByDouble(-motion.offsetX, -motion.offsetY, 0.0, 1.0)
               ..scaleByDouble(0.9, 0.9, 0.9, 1.0)
               ..rotateZ(motion.rotation),
             alignment: Alignment.center,
             child: child,
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }

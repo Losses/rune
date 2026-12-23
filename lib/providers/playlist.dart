@@ -118,11 +118,10 @@ class PlaylistProvider with ChangeNotifier {
     _revision = playlistUpdate.revision;
     _sessionId = playlistUpdate.sessionId;
     final newItems = playlistUpdate.items;
-    _items = newItems
-        .asMap()
-        .entries
-        .map((entry) => PlaylistEntry(entry.key, entry.value))
-        .toList();
+    _items = List<PlaylistEntry>.generate(
+      newItems.length,
+      (i) => PlaylistEntry(i, newItems[i]),
+    );
     notifyListeners();
   }
 

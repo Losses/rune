@@ -130,7 +130,9 @@ class AppleMusicHost private constructor(context: Context) {
             // The hub learns the network state of a host that just attached.
             main.post { reportReach(onlyIfChanged = false) }
         }
-        if (natives.isInitialized() || !developerTokenHolds()) return answer()
+        if (natives.isInitialized() || !developerTokenHolds() || tokens.userToken == null) {
+            return answer()
+        }
         // Loading MusicKit's native libraries takes a moment, and making its player takes
         // seconds, which the main thread does not wait for.
         inBackground {
@@ -256,16 +258,21 @@ class AppleMusicHost private constructor(context: Context) {
     private fun refreshDeveloperToken(forced: Boolean) {
         developerTokens.refresh(forced) {
             // On the fetching thread. MusicKit's libraries load off the main thread.
-            natives.value
+            if (tokens.userToken != null || natives.isInitialized()) {
+                natives.value
+            }
             main.post(::developerTokenStored)
         }
     }
 
     private fun developerTokenStored() {
-        player.tokensChanged()
+        if (natives.isInitialized()) {
+            player.tokensChanged()
+        }
+        if (tokens.userToken == null) return
         if (lastUsable != false || !usable()) return
         restart()
-        if (tokens.userToken != null) inBackground(::warmUp)
+        inBackground(::warmUp)
     }
 
     /** Whether MusicKit's native libraries, which it never loads by itself, loaded, once. */
@@ -302,8 +309,12 @@ class AppleMusicHost private constructor(context: Context) {
 
     /** The `hostReady` event for what the host can do now, whose access it records. */
     private fun readyEvent(): String {
-        val usable = usable()
         val authorized = tokens.userToken != null
+        val usable = if (authorized || natives.isInitialized()) {
+            usable()
+        } else {
+            developerTokenHolds()
+        }
         lastAuthorized = authorized
         lastUsable = usable
         // A build that cannot play has nothing to sign in to, so Rune is not asked to.

@@ -93,6 +93,9 @@ class PlaybackService : Service() {
         /** How long the service stays in the foreground after playback pauses, as Media3's. */
         private const val PAUSED_FOREGROUND_MS = 10 * 60 * 1000L
 
+        /** Grace window to coalesce metadata and notification updates with async artwork decode. */
+        private const val ARTWORK_COALESCE_MS = 80L
+
         private const val ACTIONS = PlaybackState.ACTION_PLAY or
             PlaybackState.ACTION_PAUSE or
             PlaybackState.ACTION_PLAY_PAUSE or
@@ -182,6 +185,30 @@ class PlaybackService : Service() {
         val at: Long,
     )
 
+    private data class MetadataKey(
+        val title: String?,
+        val artist: String?,
+        val album: String?,
+        val durationMs: Long,
+        val artworkPath: String?,
+        val artworkGeneration: Int,
+    )
+
+    private data class PlaybackStateKey(
+        val state: Int,
+        val positionMs: Long,
+        val speed: Float,
+        val actions: Long,
+    )
+
+    private data class NotificationKey(
+        val title: String?,
+        val artist: String?,
+        val album: String?,
+        val playing: Boolean,
+        val artworkGeneration: Int,
+    )
+
     private lateinit var session: MediaSession
     private lateinit var notifications: NotificationManager
     private lateinit var audio: AudioManager
@@ -195,8 +222,37 @@ class PlaybackService : Service() {
     @Volatile
     private var artworkPath: String? = null
     private var artwork: Bitmap? = null
+    private val artworkCache = android.util.LruCache<String, Bitmap>(8)
+    private var artworkGeneration = 0
+    private var artworkPending = false
+    private var metadataFlushScheduled = false
+    private var lastMetadataKey: MetadataKey? = null
+    private var lastPlaybackStateKey: PlaybackStateKey? = null
+    private var lastNotificationKey: NotificationKey? = null
     private val artworkExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "playback-artwork").apply { isDaemon = true }
+    }
+    private val openAppIntent: PendingIntent by lazy { openApp() }
+    private val prevAction: Notification.Action by lazy {
+        action(android.R.drawable.ic_media_previous, R.string.previous, ACTION_PREVIOUS)
+    }
+    private val playAction: Notification.Action by lazy {
+        action(android.R.drawable.ic_media_play, R.string.play, ACTION_PLAY)
+    }
+    private val pauseAction: Notification.Action by lazy {
+        action(android.R.drawable.ic_media_pause, R.string.pause, ACTION_PAUSE)
+    }
+    private val nextAction: Notification.Action by lazy {
+        action(android.R.drawable.ic_media_next, R.string.next, ACTION_NEXT)
+    }
+
+    /** Flushes deferred track-change metadata/notification if artwork decode exceeds [ARTWORK_COALESCE_MS]. */
+    private val flushPendingMetadata = Runnable {
+        metadataFlushScheduled = false
+        val shown = latest
+        if (!released && shown != null) {
+            applyMetadataAndNotification(shown)
+        }
     }
 
     /** Leaves the foreground once playback has stayed paused for [PAUSED_FOREGROUND_MS]. */
@@ -251,7 +307,7 @@ class PlaybackService : Service() {
         }
         session = MediaSession(this, TAG)
         session.setCallback(callback, main)
-        session.setSessionActivity(openApp())
+        session.setSessionActivity(openAppIntent)
         // Android 8 and later always give the session these.
         @Suppress("DEPRECATION")
         session.setFlags(
@@ -279,6 +335,13 @@ class PlaybackService : Service() {
                 // Started by `start`: the service goes to the foreground at once, as
                 // `startForegroundService` asks, even if playback paused or stopped meanwhile.
                 enterForeground(notification(shown))
+                lastNotificationKey = NotificationKey(
+                    shown.title,
+                    shown.artist,
+                    shown.album,
+                    plays(shown.state),
+                    artworkGeneration,
+                )
                 show(shown)
             }
         }
@@ -307,21 +370,26 @@ class PlaybackService : Service() {
             return
         }
         loadArtwork(shown.artwork)
-        session.setMetadata(metadata(shown))
-        session.setPlaybackState(playbackState(shown))
-        session.isActive = true
-        val notification = notification(shown)
-        when (shown.service) {
-            SERVICE_FOREGROUND -> {
-                cancelLeavingForeground()
-                enterForeground(notification)
-            }
-            SERVICE_BACKGROUND -> {
-                // The notification stays. A service in the foreground stays there for a while from
-                // the first such write on, which the writes after it do not make longer.
-                notifications.notify(NOTIFICATION_ID, notification)
-                if (foreground) leaveForegroundLater()
-            }
+        val playbackStateKey = PlaybackStateKey(
+            shown.state,
+            shown.positionMs,
+            shown.speed,
+            ACTIONS,
+        )
+        if (playbackStateKey != lastPlaybackStateKey) {
+            session.setPlaybackState(playbackState(shown))
+            lastPlaybackStateKey = playbackStateKey
+        }
+        if (!session.isActive) {
+            session.isActive = true
+        }
+        val canDeferMetadata = artworkPending && foreground && shown.service == SERVICE_FOREGROUND
+        if (canDeferMetadata) {
+            cancelLeavingForeground()
+            schedulePendingMetadataFlush()
+        } else {
+            cancelPendingMetadataFlush()
+            applyMetadataAndNotification(shown)
         }
         // In the foreground the player plays, or waits to play again once audio focus comes back,
         // which headphones that go away meanwhile call off.
@@ -333,6 +401,63 @@ class PlaybackService : Service() {
             // A host's player asks for the focus itself, and a request here would take it away.
             FOCUS_ABANDON -> abandonFocus()
         }
+    }
+
+    private fun applyMetadataAndNotification(shown: Shown) {
+        val metadataKey = MetadataKey(
+            shown.title,
+            shown.artist,
+            shown.album,
+            shown.durationMs,
+            artworkPath,
+            artworkGeneration,
+        )
+        if (metadataKey != lastMetadataKey) {
+            session.setMetadata(metadata(shown))
+            lastMetadataKey = metadataKey
+        }
+        val playing = plays(shown.state)
+        val notificationKey = NotificationKey(
+            shown.title,
+            shown.artist,
+            shown.album,
+            playing,
+            artworkGeneration,
+        )
+        val notificationChanged = notificationKey != lastNotificationKey
+        when (shown.service) {
+            SERVICE_FOREGROUND -> {
+                cancelLeavingForeground()
+                if (!foreground) {
+                    enterForeground(notification(shown))
+                    lastNotificationKey = notificationKey
+                } else if (notificationChanged) {
+                    notifications.notify(NOTIFICATION_ID, notification(shown))
+                    lastNotificationKey = notificationKey
+                }
+            }
+            SERVICE_BACKGROUND -> {
+                // The notification stays. A service in the foreground stays there for a while from
+                // the first such write on, which the writes after it do not make longer.
+                if (notificationChanged) {
+                    notifications.notify(NOTIFICATION_ID, notification(shown))
+                    lastNotificationKey = notificationKey
+                }
+                if (foreground) leaveForegroundLater()
+            }
+        }
+    }
+
+    private fun schedulePendingMetadataFlush() {
+        if (metadataFlushScheduled) return
+        metadataFlushScheduled = true
+        main.postDelayed(flushPendingMetadata, ARTWORK_COALESCE_MS)
+    }
+
+    private fun cancelPendingMetadataFlush() {
+        if (!metadataFlushScheduled) return
+        main.removeCallbacks(flushPendingMetadata)
+        metadataFlushScheduled = false
     }
 
     private fun enterForeground(notification: Notification) {
@@ -398,6 +523,7 @@ class PlaybackService : Service() {
         if (released) return
         released = true
         artworkExecutor.shutdownNow()
+        cancelPendingMetadataFlush()
         cancelLeavingForeground()
         if (running === this) running = null
         abandonFocus()
@@ -408,6 +534,10 @@ class PlaybackService : Service() {
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         foreground = false
+        artworkPending = false
+        lastMetadataKey = null
+        lastPlaybackStateKey = null
+        lastNotificationKey = null
         notifications.cancel(NOTIFICATION_ID)
         stopSelf()
     }
@@ -503,21 +633,15 @@ class PlaybackService : Service() {
             .setLargeIcon(artwork)
             .setContentTitle(shown.title)
             .setContentText(shown.artist)
-            .setContentIntent(openApp())
+            .setContentIntent(openAppIntent)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setShowWhen(false)
             .setOnlyAlertOnce(true)
             .setOngoing(playing)
-            .addAction(action(android.R.drawable.ic_media_previous, R.string.previous, ACTION_PREVIOUS))
-            .addAction(
-                if (playing) {
-                    action(android.R.drawable.ic_media_pause, R.string.pause, ACTION_PAUSE)
-                } else {
-                    action(android.R.drawable.ic_media_play, R.string.play, ACTION_PLAY)
-                }
-            )
-            .addAction(action(android.R.drawable.ic_media_next, R.string.next, ACTION_NEXT))
+            .addAction(prevAction)
+            .addAction(if (playing) pauseAction else playAction)
+            .addAction(nextAction)
             .setStyle(
                 Notification.MediaStyle()
                     .setMediaSession(session.sessionToken)
@@ -545,21 +669,39 @@ class PlaybackService : Service() {
         if (path == artworkPath) return
         artworkPath = path
         artwork = null
-        if (path == null) return
+        artworkGeneration++
+        if (path == null) {
+            artworkPending = false
+            cancelPendingMetadataFlush()
+            return
+        }
+        val cached = artworkCache.get(path)
+        if (cached != null && !cached.isRecycled) {
+            artwork = cached
+            artworkPending = false
+            cancelPendingMetadataFlush()
+            return
+        }
+        artworkPending = true
         artworkExecutor.execute {
             if (released || artworkPath != path) return@execute
             val bitmap = decodeArtwork(path)
+            if (bitmap != null) {
+                artworkCache.put(path, bitmap)
+            }
             if (released || artworkPath != path) {
-                bitmap?.recycle()
                 return@execute
             }
             main.post {
                 val shown = latest
-                if (bitmap != null && !released && artworkPath == path && shown != null) {
-                    artwork = bitmap
-                    show(shown)
-                } else {
-                    bitmap?.recycle()
+                if (!released && artworkPath == path && shown != null) {
+                    artworkPending = false
+                    cancelPendingMetadataFlush()
+                    if (bitmap != null && !bitmap.isRecycled) {
+                        artwork = bitmap
+                        artworkGeneration++
+                    }
+                    applyMetadataAndNotification(shown)
                 }
             }
         }

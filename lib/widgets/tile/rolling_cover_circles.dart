@@ -693,7 +693,7 @@ class RollingCoverCircles extends StatefulWidget {
 }
 
 class RollingCoverCirclesState extends State<RollingCoverCircles>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final ImageProxy _imageProxy;
   late final Random _random;
   late final AnimationController _controller;
@@ -706,9 +706,16 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
   Timer? _retryTimer;
   bool? _reduceMotion;
   bool? _tickerEnabled;
+  bool _appHidden = false;
   int? _targetSize;
   int _loadGeneration = 0;
   int _imageRevision = 0;
+
+  static bool _isBackgroundState(AppLifecycleState? state) {
+    return state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+  }
 
   @visibleForTesting
   RollingCircles get circles => _circles;
@@ -730,10 +737,24 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _appHidden = _isBackgroundState(WidgetsBinding.instance.lifecycleState);
     _imageProxy = widget.imageProxy ?? imageMemoryManager.requireProxy();
     _random = widget.random ?? Random();
     _controller = AnimationController(vsync: this);
     _circles = _buildCircles();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden = _isBackgroundState(state);
+    if (hidden == _appHidden) return;
+    _appHidden = hidden;
+    if (hidden) {
+      _stop();
+    } else if (_reduceMotion == false && _tickerEnabled == true) {
+      _rest();
+    }
   }
 
   RollingCircles _buildCircles() => RollingCircles(
@@ -753,7 +774,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
       _reduceMotion = reduceMotion;
       _tickerEnabled = tickerEnabled;
       _stop();
-      if (!reduceMotion && tickerEnabled) _rest();
+      if (!reduceMotion && tickerEnabled && !_appHidden) _rest();
     }
   }
 
@@ -767,7 +788,9 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
       _circles = _buildCircles();
       _targetSize = null;
       _updateTargetSize();
-      if (_reduceMotion == false && _tickerEnabled == true) _rest();
+      if (_reduceMotion == false && _tickerEnabled == true && !_appHidden) {
+        _rest();
+      }
     } else if (oldWidget.size != widget.size) {
       _updateTargetSize();
     }
@@ -775,6 +798,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _restTimer?.cancel();
     _retryTimer?.cancel();
     _controller.dispose();
@@ -796,14 +820,19 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
 
   void _rest() {
     _restTimer?.cancel();
-    if (_reduceMotion != false || _tickerEnabled != true) return;
+    if (_reduceMotion != false || _tickerEnabled != true || _appHidden) return;
     final spread = rollingRestMax - rollingRestMin;
     _restTimer = Timer(rollingRestMin + spread * _random.nextDouble(), _roll);
   }
 
   void _roll() {
     _restTimer = null;
-    if (!mounted || _reduceMotion != false || _tickerEnabled != true) return;
+    if (!mounted ||
+        _reduceMotion != false ||
+        _tickerEnabled != true ||
+        _appHidden) {
+      return;
+    }
     final turn = _circles.pickTurn();
     // There is no turn to take: the tile rests once more.
     if (turn == null) {

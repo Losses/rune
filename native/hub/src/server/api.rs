@@ -165,6 +165,27 @@ pub async fn fetch_device_info_at_port(
     Ok(device_info)
 }
 
+pub async fn fetch_device_info_with_client(
+    client: &reqwest::Client,
+    host: &str,
+    port: u16,
+) -> Result<SanitizedDeviceInfo> {
+    let url = device_url(host, port, DeviceScheme::Https, "/device-info")?;
+    let body = client
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .context("Failed to execute request")?
+        .error_for_status()
+        .context("Device info request returned error status")?
+        .bytes()
+        .await
+        .context("Failed to read response body")?;
+
+    serde_json::from_slice(&body).context("Failed to parse device info")
+}
+
 #[derive(Debug, Serialize)]
 struct RegisterRequest {
     public_key: String,

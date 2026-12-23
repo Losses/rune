@@ -40,9 +40,11 @@ class SelectLibraryModeDialog extends StatelessWidget {
           maxWidth: 386.0,
           maxHeight: 756.0,
         ),
-        content: _DialogContent(
-          options: _getModeOptions(context),
-          onOptionSelected: onClose,
+        content: SingleChildScrollView(
+          child: _DialogContent(
+            options: _getModeOptions(context),
+            onOptionSelected: onClose,
+          ),
         ),
         actions: [
           Button(

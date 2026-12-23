@@ -160,10 +160,11 @@ Future<void> _pump(
     ),
   );
   // The size provider saves the size after a second; pump past the entrance
-  // animation wave and tile transitions so release tiles finish settling.
+  // animation wave and tile transitions so release tiles finish settling. The
+  // wave moves by 100 ms at most in one frame.
   await tester.pump(const Duration(seconds: 1));
-  for (var i = 0; i < 3; i++) {
-    await tester.pump(const Duration(milliseconds: 400));
+  for (var i = 0; i < 12; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
   }
 }
 

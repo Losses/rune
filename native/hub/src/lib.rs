@@ -131,7 +131,14 @@ rinf::write_interface!();
 // `spawn_blocking` threads. On a current_thread runtime the single worker must
 // also poll the I/O reactor, so any stall on it freezes both UI RPCs and
 // background scans; a bounded multi-thread runtime keeps the reactor moving.
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios"),
+    tokio::main(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    tokio::main(flavor = "multi_thread", worker_threads = 4)
+)]
 async fn main() {
     if let Err(e) = default_provider().install_default() {
         debug!("Default rustls crypto provider already installed: {e:?}");

@@ -43,48 +43,50 @@ class ControllerProgressBar extends StatelessWidget {
       (capabilities) => capabilities.seekRequest,
     );
 
-    Widget buildProgressControls(
+    Widget buildSlider(
       BuildContext controlContext, {
-      required double progressSeconds,
       required double duration,
       required double progressPercentage,
       required bool canSeek,
       required PlaybackStatusState? seekStatus,
     }) {
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          CapabilityGate(
-            capability: seekCapability,
-            child: withLabMarkers(
-              controlContext,
-              duration: duration,
-              slider: Slider(
-                value: progressPercentage * 100,
-                onChanged: canSeek && seekStatus != null
-                    ? (value) => seek(value, seekStatus)
-                    : null,
-                style: const SliderThemeData(useThumbBall: false),
-              ),
+      return RepaintBoundary(
+        child: CapabilityGate(
+          capability: seekCapability,
+          child: withLabMarkers(
+            controlContext,
+            duration: duration,
+            slider: Slider(
+              value: progressPercentage * 100,
+              onChanged: canSeek && seekStatus != null
+                  ? (value) => seek(value, seekStatus)
+                  : null,
+              style: const SliderThemeData(useThumbBall: false),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  formatTime(progressSeconds),
-                  style: typography.caption,
-                ),
-                Text(
-                  '-${formatTime(duration - progressSeconds)}',
-                  style: typography.caption,
-                ),
-              ],
+        ),
+      );
+    }
+
+    Widget buildTimeLabels({
+      required String elapsed,
+      required String remaining,
+    }) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              elapsed,
+              style: typography.caption,
             ),
-          ),
-        ],
+            Text(
+              remaining,
+              style: typography.caption,
+            ),
+          ],
+        ),
       );
     }
 
@@ -120,43 +122,72 @@ class ControllerProgressBar extends StatelessWidget {
                 ),
               ),
               if (status != null)
-                buildProgressControls(
-                  context,
-                  progressSeconds: status!.progressSeconds,
-                  duration: status!.duration,
-                  progressPercentage: status!.progressPercentage,
-                  canSeek: status!.canSeek,
-                  seekStatus: status,
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    buildSlider(
+                      context,
+                      duration: status!.duration,
+                      progressPercentage: status!.progressPercentage,
+                      canSeek: status!.canSeek,
+                      seekStatus: status,
+                    ),
+                    buildTimeLabels(
+                      elapsed: formatTime(status!.progressSeconds),
+                      remaining:
+                          '-${formatTime(status!.duration - status!.progressSeconds)}',
+                    ),
+                  ],
                 )
               else
-                Selector<
-                  PlaybackStatusProvider,
-                  ({
-                    double progressSeconds,
-                    double duration,
-                    double progressPercentage,
-                    bool canSeek,
-                  })
-                >(
-                  selector: (_, provider) {
-                    final s = provider.playbackStatus;
-                    return (
-                      progressSeconds: s.progressSeconds,
-                      duration: s.duration,
-                      progressPercentage: s.progressPercentage,
-                      canSeek: s.canSeek,
-                    );
-                  },
-                  builder: (selectorContext, progress, _) => buildProgressControls(
-                    selectorContext,
-                    progressSeconds: progress.progressSeconds,
-                    duration: progress.duration,
-                    progressPercentage: progress.progressPercentage,
-                    canSeek: progress.canSeek,
-                    seekStatus: selectorContext
-                        .read<PlaybackStatusProvider>()
-                        .playbackStatus,
-                  ),
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Selector<
+                      PlaybackStatusProvider,
+                      ({
+                        double duration,
+                        double progressPercentage,
+                        bool canSeek,
+                      })
+                    >(
+                      selector: (_, provider) {
+                        final s = provider.playbackStatus;
+                        return (
+                          duration: s.duration,
+                          progressPercentage: s.progressPercentage,
+                          canSeek: s.canSeek,
+                        );
+                      },
+                      builder: (selectorContext, progress, _) => buildSlider(
+                        selectorContext,
+                        duration: progress.duration,
+                        progressPercentage: progress.progressPercentage,
+                        canSeek: progress.canSeek,
+                        seekStatus: selectorContext
+                            .read<PlaybackStatusProvider>()
+                            .playbackStatus,
+                      ),
+                    ),
+                    Selector<
+                      PlaybackStatusProvider,
+                      ({int elapsedSec, int remainingSec})
+                    >(
+                      selector: (_, provider) {
+                        final s = provider.playbackStatus;
+                        return (
+                          elapsedSec: s.progressSeconds.floor(),
+                          remainingSec: (s.duration - s.progressSeconds)
+                              .floor(),
+                        );
+                      },
+                      builder: (_, labels, _) => buildTimeLabels(
+                        elapsed: formatTime(labels.elapsedSec.toDouble()),
+                        remaining:
+                            '-${formatTime(labels.remainingSec.toDouble())}',
+                      ),
+                    ),
+                  ],
                 ),
             ],
           ),

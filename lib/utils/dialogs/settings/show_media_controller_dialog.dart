@@ -12,6 +12,7 @@ Future<void> showMediaControllerDialog(BuildContext context) async {
   await $showModal<void>(
     context,
     (context, close) => _MediaControllerDialog(onClose: () => close(null)),
+    contentScrolls: true,
     barrierDismissible: true,
     dismissWithEsc: true,
   );

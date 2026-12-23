@@ -18,7 +18,10 @@ use rtrb::{Consumer, Producer, RingBuffer};
 const SPAN_RING_CAPACITY: usize = 64;
 const MIN_BUFFER_SAMPLES: usize = 32_768;
 const MAX_BUFFER_SAMPLES: usize = 262_144;
-const PARK_TIMEOUT: Duration = Duration::from_millis(50);
+const UNPARK_CHECK_INTERVAL: usize = 2048;
+const SMALL_BUFFER_UNPARK_THRESHOLD: usize = 512;
+const PRODUCER_CHUNK_SIZE: usize = 512;
+const CONSUMER_SCRATCH_SIZE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SpanMarker {
@@ -79,7 +82,11 @@ pub struct BufferedDecoderSource {
     sample_rate: SampleRate,
     total_duration: Option<Duration>,
     consumed_samples: u64,
+    samples_since_unpark_check: usize,
     next_span: Option<SpanMarker>,
+    scratch: [Sample; CONSUMER_SCRATCH_SIZE],
+    scratch_pos: usize,
+    scratch_len: usize,
     shared: Arc<SharedState>,
     decoder_handle: Option<JoinHandle<()>>,
 }
@@ -135,15 +142,46 @@ impl BufferedDecoderSource {
             sample_rate,
             total_duration,
             consumed_samples: 0,
+            samples_since_unpark_check: 0,
             next_span: None,
+            scratch: [0.0; CONSUMER_SCRATCH_SIZE],
+            scratch_pos: 0,
+            scratch_len: 0,
             shared,
             decoder_handle: Some(decoder_handle),
         }
     }
 
     #[inline]
+    fn refill_scratch(&mut self) {
+        let available = self.samples_rx.slots();
+        if available == 0 {
+            return;
+        }
+        let to_read = available.min(CONSUMER_SCRATCH_SIZE);
+        if let Ok(chunk) = self.samples_rx.read_chunk(to_read) {
+            let (first, second) = chunk.as_slices();
+            let n1 = first.len();
+            self.scratch[..n1].copy_from_slice(first);
+            let n2 = second.len();
+            if n2 > 0 {
+                self.scratch[n1..n1 + n2].copy_from_slice(second);
+            }
+            chunk.commit_all();
+            self.scratch_pos = 0;
+            self.scratch_len = n1 + n2;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn has_buffered_samples(&self) -> bool {
+        self.scratch_pos < self.scratch_len || !self.samples_rx.is_empty()
+    }
+
+    #[inline]
     fn poll_next_span(&mut self) {
-        if self.next_span.is_none() {
+        if self.next_span.is_none() && !self.spans_rx.is_empty() {
             self.next_span = self.spans_rx.pop().ok();
         }
     }
@@ -162,7 +200,25 @@ impl BufferedDecoderSource {
     }
 
     #[inline]
-    fn maybe_unpark_decoder(&self) {
+    fn sync_spans(&mut self) {
+        self.poll_next_span();
+        if self
+            .next_span
+            .is_some_and(|marker| self.consumed_samples >= marker.sample_offset)
+        {
+            self.apply_due_spans();
+        }
+    }
+
+    #[inline]
+    fn maybe_unpark_decoder(&mut self, force: bool) {
+        let should_check = force
+            || self.capacity <= SMALL_BUFFER_UNPARK_THRESHOLD
+            || self.samples_since_unpark_check >= UNPARK_CHECK_INTERVAL;
+        if !should_check {
+            return;
+        }
+        self.samples_since_unpark_check = 0;
         if self.samples_rx.slots() < self.capacity.div_ceil(2)
             && self.shared.decoder_parked.load(Ordering::SeqCst)
             && let Some(handle) = &self.decoder_handle
@@ -283,7 +339,7 @@ where
 fn park_until_space(shared: &SharedState, is_full: impl Fn() -> bool) {
     shared.decoder_parked.store(true, Ordering::SeqCst);
     if !shared.has_pending_control() && is_full() {
-        thread::park_timeout(PARK_TIMEOUT);
+        thread::park();
     }
     shared.decoder_parked.store(false, Ordering::SeqCst);
 }
@@ -326,7 +382,41 @@ fn decoder_loop<S>(
                 park_until_space(&shared, || samples_tx.slots() == 0);
             }
 
-            let Some(sample) = source.next() else {
+            let batch_cap = samples_tx.slots().min(PRODUCER_CHUNK_SIZE);
+            let mut hit_eof = false;
+            let mut written = 0usize;
+
+            if let Ok(mut chunk) = samples_tx.write_chunk_uninit(batch_cap) {
+                let (first, second) = chunk.as_mut_slices();
+                'fill: for slice in [first, second] {
+                    for slot in slice.iter_mut() {
+                        let Some(sample) = source.next() else {
+                            hit_eof = true;
+                            break 'fill;
+                        };
+                        let ch = source.channels();
+                        let sr = source.sample_rate();
+                        if ch != last_channels || sr != last_sample_rate {
+                            pending_marker = Some(SpanMarker {
+                                sample_offset: produced_samples + written as u64,
+                                channels: ch,
+                                sample_rate: sr,
+                            });
+                            pending_sample = Some(sample);
+                            last_channels = ch;
+                            last_sample_rate = sr;
+                            break 'fill;
+                        }
+                        slot.write(sample);
+                        written += 1;
+                    }
+                }
+                // SAFETY: `written` counts exactly the slots initialized via `slot.write(sample)`.
+                unsafe { chunk.commit(written) };
+                produced_samples += written as u64;
+            }
+
+            if hit_eof {
                 shared.eof.store(true, Ordering::Release);
                 match wait_for_eof_command(&mut source, &shared) {
                     ControlOutcome::Shutdown => break 'outer,
@@ -343,20 +433,7 @@ fn decoder_loop<S>(
                     }
                     ControlOutcome::None => continue 'outer,
                 }
-            };
-
-            let ch = source.channels();
-            let sr = source.sample_rate();
-            if ch != last_channels || sr != last_sample_rate {
-                pending_marker = Some(SpanMarker {
-                    sample_offset: produced_samples,
-                    channels: ch,
-                    sample_rate: sr,
-                });
-                last_channels = ch;
-                last_sample_rate = sr;
             }
-            pending_sample = Some(sample);
         }
 
         if let Some(marker) = pending_marker {
@@ -390,24 +467,26 @@ impl Iterator for BufferedDecoderSource {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.poll_next_span();
-        self.apply_due_spans();
-
-        match self.samples_rx.pop() {
-            Ok(sample) => {
-                self.consumed_samples += 1;
-                self.maybe_unpark_decoder();
-                self.poll_next_span();
-                self.apply_due_spans();
-                Some(sample)
+        if self.scratch_pos >= self.scratch_len {
+            self.refill_scratch();
+        }
+        if self.scratch_pos < self.scratch_len {
+            let sample = self.scratch[self.scratch_pos];
+            self.scratch_pos += 1;
+            self.consumed_samples += 1;
+            self.samples_since_unpark_check += 1;
+            self.maybe_unpark_decoder(false);
+            if self.next_span.is_some() || self.samples_since_unpark_check == 0 {
+                self.sync_spans();
             }
-            Err(_) => {
-                if self.shared.eof.load(Ordering::Acquire) && self.samples_rx.is_empty() {
-                    None
-                } else {
-                    self.maybe_unpark_decoder();
-                    Some(0.0)
-                }
+            Some(sample)
+        } else {
+            self.sync_spans();
+            if self.shared.eof.load(Ordering::Acquire) && self.samples_rx.is_empty() {
+                None
+            } else {
+                self.maybe_unpark_decoder(true);
+                Some(0.0)
             }
         }
     }
@@ -469,7 +548,10 @@ impl Source for BufferedDecoderSource {
             Some(Ok((ch, sr))) => {
                 while self.samples_rx.pop().is_ok() {}
                 while self.spans_rx.pop().is_ok() {}
+                self.scratch_pos = 0;
+                self.scratch_len = 0;
                 self.consumed_samples = 0;
+                self.samples_since_unpark_check = 0;
                 self.next_span = None;
                 self.channels = ch;
                 self.sample_rate = sr;
@@ -843,7 +925,7 @@ mod tests {
                 std::time::Instant::now() < drain_deadline,
                 "did not reach eof after failed seek"
             );
-            if buffered.samples_rx.slots() == 0 && !buffered.shared.eof.load(Ordering::Acquire) {
+            if !buffered.has_buffered_samples() && !buffered.shared.eof.load(Ordering::Acquire) {
                 thread::yield_now();
                 continue;
             }
@@ -880,7 +962,7 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "capacity == 1 decoder failed to wake and reach eof"
             );
-            if buffered.samples_rx.slots() == 0 && !buffered.shared.eof.load(Ordering::Acquire) {
+            if !buffered.has_buffered_samples() && !buffered.shared.eof.load(Ordering::Acquire) {
                 thread::yield_now();
                 continue;
             }
@@ -892,5 +974,97 @@ mod tests {
 
         assert_eq!(received, expected);
         assert_eq!(buffered.next(), None);
+    }
+
+    #[test]
+    fn chunked_read_write_round_trips_across_multiple_batches_and_wrap() {
+        let total = PRODUCER_CHUNK_SIZE * 5 + 37;
+        let expected: Vec<Sample> = (0..total).map(|i| (i as f32) * 0.25).collect();
+        let src = SpanChangeSource::uniform(expected.clone(), 2, 48_000);
+        // Capacity smaller than total forces wrap-around across both slice halves in `read_chunk`
+        // and `write_chunk_uninit`.
+        let mut buffered = BufferedDecoderSource::with_capacity(src, 600);
+
+        let mut received = Vec::with_capacity(total);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "chunked round-trip timed out at {} / {total}",
+                received.len()
+            );
+            if !buffered.has_buffered_samples() && !buffered.shared.eof.load(Ordering::Acquire) {
+                buffered.maybe_unpark_decoder(true);
+                thread::yield_now();
+                continue;
+            }
+            match buffered.next() {
+                Some(s) => received.push(s),
+                None => break,
+            }
+        }
+
+        assert_eq!(received, expected);
+        assert_eq!(buffered.next(), None);
+    }
+
+    #[test]
+    fn chunked_write_preserves_mid_chunk_span_boundary_and_resets_scratch_on_seek() {
+        let split = PRODUCER_CHUNK_SIZE - 13;
+        let total = PRODUCER_CHUNK_SIZE * 2 + 11;
+        let mut data = Vec::with_capacity(total);
+        for i in 0..total {
+            let (ch, sr) = if i < split {
+                (nz_u16(2), nz_u32(44_100))
+            } else {
+                (nz_u16(1), nz_u32(48_000))
+            };
+            data.push((i as f32, ch, sr));
+        }
+        let src = SpanChangeSource {
+            data,
+            index: 0,
+            channels: nz_u16(2),
+            sample_rate: nz_u32(44_100),
+            seek_target: Some(split + 5),
+            fail_seek: false,
+            dropped: None,
+            produced_count: None,
+        };
+        let mut buffered = BufferedDecoderSource::with_capacity(src, total + 128);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !buffered.shared.eof.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "did not reach eof");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Pull a few samples so `buffered.scratch` is populated before seeking.
+        for i in 0..10 {
+            assert_eq!(buffered.next(), Some(i as f32));
+            assert_eq!(buffered.channels(), nz_u16(2));
+            assert_eq!(buffered.sample_rate(), nz_u32(44_100));
+        }
+        assert!(buffered.scratch_pos < buffered.scratch_len);
+
+        buffered
+            .try_seek(Duration::from_millis(0))
+            .expect("seek should succeed");
+        assert_eq!(buffered.scratch_pos, 0);
+        assert_eq!(buffered.scratch_len, 0);
+        assert_eq!(buffered.channels(), nz_u16(1));
+        assert_eq!(buffered.sample_rate(), nz_u32(48_000));
+
+        let seek_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !buffered.shared.eof.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < seek_deadline,
+                "did not reach eof after seek"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let tail = collect_until_eof(&mut buffered, total);
+        let expected_tail: Vec<Sample> = ((split + 5)..total).map(|i| i as f32).collect();
+        assert_eq!(tail, expected_tail);
     }
 }

@@ -89,18 +89,30 @@ where
 {
     remove_term(main_db, entry_type.clone(), id).await?;
 
-    search_index::Entity::insert_many([name.to_owned(), deunicode(name)].map(|doc| {
-        search_index::ActiveModel {
-            id: Set(String::new()),
-            key: Set(Some(id.to_string())),
-            entry_type: Set(Some(entry_type.to_string())),
-            doc: Set(Some(doc)),
-        }
+    let ascii = deunicode(name);
+    let mut docs = vec![name.to_owned()];
+    if ascii != name {
+        docs.push(ascii);
+    }
+    search_index::Entity::insert_many(docs.into_iter().map(|doc| search_index::ActiveModel {
+        id: Set(String::new()),
+        key: Set(Some(id.to_string())),
+        entry_type: Set(Some(entry_type.to_string())),
+        doc: Set(Some(doc)),
     }))
     .exec_without_returning(main_db)
     .await?;
 
     Ok(())
+}
+
+/// Returns the number of FTS5 rows [`replace_catalog_terms`] writes for `texts`.
+pub(crate) fn catalog_doc_count(texts: &[String]) -> u64 {
+    texts
+        .iter()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| if deunicode(text) == *text { 1u64 } else { 2u64 })
+        .sum()
 }
 
 /// Replace the FTS5 documents of a catalog owner that no sync derived effect manages,
@@ -124,7 +136,14 @@ pub async fn replace_catalog_terms<E: ConnectionTrait>(
     let docs: Vec<String> = texts
         .iter()
         .filter(|text| !text.trim().is_empty())
-        .flat_map(|text| [text.clone(), deunicode(text)])
+        .flat_map(|text| {
+            let ascii = deunicode(text);
+            if ascii == *text {
+                vec![text.clone()]
+            } else {
+                vec![text.clone(), ascii]
+            }
+        })
         .collect();
     if !docs.is_empty() {
         search_index::Entity::insert_many(docs.into_iter().map(|doc| search_index::ActiveModel {
@@ -301,6 +320,46 @@ mod tests {
                 && row.entry_type.as_deref() == Some(album_type.as_str())),
             "Album 1 must remain"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn add_term_and_replace_catalog_terms_skip_duplicate_ascii_rows() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        migration::up_with_actor(&db, Some("test-node"), None).await?;
+
+        add_term(&db, CollectionQueryType::Track, 1, "Plain ASCII").await?;
+        add_term(&db, CollectionQueryType::Track, 2, "Café").await?;
+
+        let rows = search_index::Entity::find().all(&db).await?;
+        let track1_docs: Vec<_> = rows
+            .iter()
+            .filter(|r| r.key.as_deref() == Some("1"))
+            .filter_map(|r| r.doc.as_deref())
+            .collect();
+        assert_eq!(track1_docs, vec!["Plain ASCII"]);
+
+        let track2_docs: Vec<_> = rows
+            .iter()
+            .filter(|r| r.key.as_deref() == Some("2"))
+            .filter_map(|r| r.doc.as_deref())
+            .collect();
+        assert_eq!(track2_docs, vec!["Café", "Cafe"]);
+
+        replace_catalog_terms(
+            &db,
+            CollectionQueryType::Album,
+            3,
+            &["Pure Title".to_owned(), "Über".to_owned(), "   ".to_owned()],
+        )
+        .await?;
+        let rows = search_index::Entity::find().all(&db).await?;
+        let album3_docs: Vec<_> = rows
+            .iter()
+            .filter(|r| r.key.as_deref() == Some("3"))
+            .filter_map(|r| r.doc.as_deref())
+            .collect();
+        assert_eq!(album3_docs, vec!["Pure Title", "Über", "Uber"]);
         Ok(())
     }
 }

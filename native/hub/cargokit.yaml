@@ -1,0 +1,12 @@
+# Build only the hub library in Flutter/cargokit builds.
+# Desktop CLI binaries (rune-server and rune-client) are built explicitly when needed.
+cargo:
+  debug:
+    extra_flags:
+      - --lib
+  release:
+    extra_flags:
+      - --lib
+  profile:
+    extra_flags:
+      - --lib

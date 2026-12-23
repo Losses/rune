@@ -12,10 +12,15 @@ Future<void> showLibraryHomeDialog(BuildContext context) async {
   await $showModal<void>(
     context,
     (context, close) => _LibraryHomeDialog(onClose: () => close(null)),
+    contentScrolls: true,
     barrierDismissible: true,
     dismissWithEsc: true,
   );
 }
+
+/// The row width under which the drop-down goes under the title. A dialog
+/// 320 wide leaves its rows 258, so only narrower dialogs change.
+const double _compactRowWidth = 258;
 
 class _LibraryHomeDialog extends StatelessWidget {
   const _LibraryHomeDialog({required this.onClose});
@@ -56,52 +61,87 @@ class _LibraryHomeDialog extends StatelessWidget {
                         color: theme.resources.cardStrokeColorDefault,
                       ),
                     ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          item.definition.icon(context),
-                          size: 18,
-                          color: isDisabled ? disabledColor : null,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            item.definition.titleBuilder(context),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: isDisabled
-                                ? TextStyle(color: disabledColor)
-                                : null,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        ComboBox<LibraryHomeSetting>(
-                          value: item.setting,
-                          items: item.definition
-                              .optionBuilder(context)
-                              .map(
-                                (option) => ComboBoxItem<LibraryHomeSetting>(
-                                  value: option.$2,
-                                  child: Text(option.$1),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: (newValue) {
-                            if (newValue != null) {
-                              libraryHome.updateEntryValue(
-                                item.domain,
-                                newValue,
-                              );
-                            }
-                          },
-                        ),
-                        const SizedBox(width: 6),
-                        Icon(
-                          Symbols.drag_indicator,
-                          size: 18,
-                          color: theme.resources.textFillColorSecondary,
-                        ),
-                      ],
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final compact = constraints.maxWidth < _compactRowWidth;
+                        // One tree for both layouts: a drop-down that is open
+                        // while the window changes must not be unmounted.
+                        return Row(
+                          children: [
+                            Expanded(
+                              child: Flex(
+                                direction: compact
+                                    ? Axis.vertical
+                                    : Axis.horizontal,
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: compact
+                                    ? CrossAxisAlignment.stretch
+                                    : CrossAxisAlignment.center,
+                                children: [
+                                  Expanded(
+                                    flex: compact ? 0 : 1,
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          item.definition.icon(context),
+                                          size: 18,
+                                          color: isDisabled
+                                              ? disabledColor
+                                              : null,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            item.definition.titleBuilder(
+                                              context,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: isDisabled
+                                                ? TextStyle(
+                                                    color: disabledColor,
+                                                  )
+                                                : null,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox.square(dimension: 8),
+                                  ComboBox<LibraryHomeSetting>(
+                                    isExpanded: compact,
+                                    value: item.setting,
+                                    items: item.definition
+                                        .optionBuilder(context)
+                                        .map(
+                                          (option) =>
+                                              ComboBoxItem<LibraryHomeSetting>(
+                                                value: option.$2,
+                                                child: Text(option.$1),
+                                              ),
+                                        )
+                                        .toList(),
+                                    onChanged: (newValue) {
+                                      if (newValue != null) {
+                                        libraryHome.updateEntryValue(
+                                          item.domain,
+                                          newValue,
+                                        );
+                                      }
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Icon(
+                              Symbols.drag_indicator,
+                              size: 18,
+                              color: theme.resources.textFillColorSecondary,
+                            ),
+                          ],
+                        );
+                      },
                     ),
                   ),
                 );

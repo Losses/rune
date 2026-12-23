@@ -225,6 +225,7 @@ class RevealEffectContextState extends State<RevealEffectContext>
       },
       child: Listener(
         onPointerMove: (event) {
+          if (event.kind == PointerDeviceKind.touch) return;
           updateMousePosition(event.position);
         },
         onPointerSignal: (event) {

@@ -294,6 +294,9 @@ pub struct NodeContext {
     ui_library: Arc<StdMutex<UiLibrary>>,
     current_player: Arc<StdMutex<CurrentPlayer>>,
     suppress_local_session_events: Arc<AtomicBool>,
+    /// Whether the local Flutter UI is currently visible (foreground).
+    /// Defaults to `true` so desktop, headless, and tests emit full-rate status.
+    ui_visible: Arc<AtomicBool>,
     is_local_player: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     pub(crate) mpris_status: Option<MprisStatusChannel>,
@@ -769,6 +772,7 @@ impl NodeContext {
             ui_library,
             current_player,
             suppress_local_session_events,
+            ui_visible: Arc::new(AtomicBool::new(true)),
             is_local_player,
             #[cfg(target_os = "linux")]
             mpris_status,
@@ -1001,6 +1005,26 @@ impl NodeContext {
             .mix_visibility
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = options;
+    }
+
+    /// Returns whether the local app UI is currently visible.
+    pub(crate) fn is_ui_visible(&self) -> bool {
+        self.ui_visible.load(Ordering::Acquire)
+    }
+
+    /// Updates local app UI visibility, toggles low-power progress polling on
+    /// the active session, and immediately re-emits status on foreground resume.
+    pub(crate) async fn set_ui_visible(&self, visible: bool) {
+        let prev = self.ui_visible.swap(visible, Ordering::AcqRel);
+        if prev == visible {
+            return;
+        }
+        if let Ok(session) = self.session() {
+            session.sync_low_power_progress().await;
+            if visible && let Err(error) = session.reemit_current().await {
+                log::warn!("Could not re-emit status on foreground resume: {error:#}");
+            }
+        }
     }
 
     /// Returns the shared deterministic generative station cover cache.

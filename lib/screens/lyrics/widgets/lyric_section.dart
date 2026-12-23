@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
@@ -33,15 +35,40 @@ class LyricSection extends StatefulWidget {
 
 class _LyricSectionState extends State<LyricSection>
     with TickerProviderStateMixin {
-  late AnimationController _blurAnimationController;
-  late Animation<double> _blurAnimation;
+  AnimationController? _blurAnimationController;
+  Animation<double>? _blurAnimation;
   double _targetBlurValue = 0.0;
 
-  @override
-  void initState() {
-    super.initState();
-    _initBlurAnimation();
+  Listenable? _mergedListenable;
+  Animation<double>? _cachedBlurAnimation;
+  bool? _cachedIsActive;
+  bool? _cachedWholeLine;
+  ValueListenable<double>? _cachedInterpolatedTime;
+
+  Listenable? _getMergedListenable() {
+    final includeTime = widget.isActive && !widget.wholeLine;
+    final expectedTime = includeTime ? widget.interpolatedTime : null;
+    if (_cachedBlurAnimation == _blurAnimation &&
+        _cachedIsActive == widget.isActive &&
+        _cachedWholeLine == widget.wholeLine &&
+        _cachedInterpolatedTime == expectedTime) {
+      return _mergedListenable;
+    }
+    _cachedBlurAnimation = _blurAnimation;
+    _cachedIsActive = widget.isActive;
+    _cachedWholeLine = widget.wholeLine;
+    _cachedInterpolatedTime = expectedTime;
+
+    final blurAnimation = _blurAnimation;
+    if (blurAnimation != null && expectedTime != null) {
+      _mergedListenable = Listenable.merge([blurAnimation, expectedTime]);
+    } else {
+      _mergedListenable = blurAnimation ?? expectedTime;
+    }
+    return _mergedListenable;
   }
+
+  double get _currentBlur => _blurAnimation?.value ?? 0.0;
 
   @override
   didChangeDependencies() {
@@ -51,42 +78,48 @@ class _LyricSectionState extends State<LyricSection>
     }
   }
 
-  void _initBlurAnimation() {
-    _blurAnimationController = AnimationController(
+  AnimationController _ensureBlurAnimationController() {
+    final existing = _blurAnimationController;
+    if (existing != null) return existing;
+    final controller = AnimationController(
       duration: const Duration(milliseconds: 500),
       vsync: this,
     );
+    _blurAnimationController = controller;
     _blurAnimation = Tween<double>(
       begin: 0,
       end: 0,
     ).animate(CurvedAnimation(
-      parent: _blurAnimationController,
+      parent: controller,
       curve: Curves.linear,
     ));
+    return controller;
   }
 
   void _updateActiveBlur(double targetBlur) {
     if (targetBlur == _targetBlurValue) {
       return;
     }
-    if (targetBlur == _blurAnimation.value) {
+    final currentBlur = _currentBlur;
+    if (targetBlur == currentBlur) {
       // Avoid unnecessary animation updates
       return;
     }
 
     _targetBlurValue = targetBlur;
+    final controller = _ensureBlurAnimationController();
 
     _blurAnimation = Tween<double>(
-      begin: _blurAnimation.value,
+      begin: currentBlur,
       end: targetBlur,
     ).animate(CurvedAnimation(
-      parent: _blurAnimationController,
+      parent: controller,
       curve: Curves.linear,
     ));
 
     // Reset the animation controller to its initial state
-    _blurAnimationController.reset();
-    _blurAnimationController.forward(from: 0);
+    controller.reset();
+    controller.forward(from: 0);
   }
 
   @override
@@ -104,7 +137,7 @@ class _LyricSectionState extends State<LyricSection>
 
   @override
   void dispose() {
-    _blurAnimationController.dispose();
+    _blurAnimationController?.dispose();
     super.dispose();
   }
 
@@ -129,18 +162,27 @@ class _LyricSectionState extends State<LyricSection>
 
     // Only the active section follows the interpolated time; the others
     // never repaint with it.
+    final animation = _getMergedListenable();
+    if (animation == null) {
+      return _LyricContent(
+        section: widget.section,
+        progress: calculateProgress(widget.interpolatedTime.value),
+        isActive: widget.isActive,
+        isPassed: widget.isPassed,
+        blur: _currentBlur,
+        fontSize: fontSize,
+      );
+    }
+
     return AnimatedBuilder(
-      animation: Listenable.merge([
-        _blurAnimation,
-        if (widget.isActive && !widget.wholeLine) widget.interpolatedTime,
-      ]),
+      animation: animation,
       builder: (context, child) {
         return _LyricContent(
           section: widget.section,
           progress: calculateProgress(widget.interpolatedTime.value),
           isActive: widget.isActive,
           isPassed: widget.isPassed,
-          blur: _blurAnimation.value,
+          blur: _currentBlur,
           fontSize: fontSize,
         );
       },
@@ -168,11 +210,12 @@ class _LyricContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final glowAlpha = (blur / 5.0).clamp(0.0, 1.0);
+    final maxBlurRadius = (Platform.isAndroid || Platform.isIOS) ? 5.0 : 10.0;
     final shadows = (isActive || blur > 0.0) && glowAlpha > 0.0
         ? [
             Shadow(
               color: Colors.white.withValues(alpha: glowAlpha * 0.65),
-              blurRadius: blur * 2.0,
+              blurRadius: (blur * 2.0).clamp(0.0, maxBlurRadius),
             ),
           ]
         : null;

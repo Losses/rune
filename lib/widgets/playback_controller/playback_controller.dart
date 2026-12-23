@@ -34,12 +34,14 @@ class PlaybackControllerState extends State<PlaybackController> {
 
   @override
   Widget build(BuildContext context) {
-    final path = Provider.of<RouterPathProvider>(context).path;
-    final isCoverArtWall = isCoverArtWallLayout(path);
+    final isCoverArtWall = context.select<RouterPathProvider, bool>(
+      (p) => isCoverArtWallLayout(p.path),
+    );
+    final isPhone = context.select<ResponsiveProvider, bool>(
+      (r) => r.smallerOrEqualTo(DeviceType.phone),
+    );
 
-    final r = Provider.of<ResponsiveProvider>(context);
-
-    final largeLayout = isCoverArtWall && r.smallerOrEqualTo(DeviceType.phone);
+    final largeLayout = isCoverArtWall && isPhone;
 
     // In the lab mode the controller is at the window's top, where the title
     // row was: its empty background moves the window, if the window has no
@@ -57,38 +59,40 @@ class PlaybackControllerState extends State<PlaybackController> {
         alignment: Alignment.centerRight,
         children: <Widget>[
           if (dragsWindow) const Positioned.fill(child: DragMoveWindowArea()),
-          SizedBox.expand(
-            child: Center(
-              child: Container(
-                constraints: const BoxConstraints(
-                  minWidth: 1200,
-                  maxWidth: 1600,
-                ),
-                // The spectrum rises from the window's bottom edge, and in
-                // the lab mode, with the controller at the top, it hangs from
-                // the top edge: only half of it shows either way.
-                child: LabModeBuilder(
-                  builder: (context, lab, on, child) => Transform(
-                    transform: Matrix4.identity()
-                      ..scaleByDouble(1.0, scaleY, 1.0, 1.0)
-                      ..translateByDouble(
-                        0.0,
-                        (1 - scaleY) * 100 * (1 - lab),
-                        0.0,
-                        1.0,
-                      ),
-                    // The spectrum redraws every frame while music plays;
-                    // without a boundary of its own, each redraw repaints the
-                    // whole page behind it (the cover wall, its shader, the
-                    // scene).
-                    child: IgnorePointer(
-                      child: RepaintBoundary(
-                        child: FFTVisualize(
-                          alignment: Alignment.lerp(
-                            Alignment.topCenter,
-                            Alignment.bottomCenter,
-                            lab,
-                          )!,
+          if (!isPhone)
+            SizedBox.expand(
+              child: Center(
+                child: Container(
+                  constraints: const BoxConstraints(
+                    minWidth: 1200,
+                    maxWidth: 1600,
+                  ),
+                  // The spectrum rises from the window's bottom edge, and in
+                  // the lab mode, with the controller at the top, it hangs from
+                  // the top edge: only half of it shows either way.
+                  child: LabModeBuilder(
+                    builder: (context, lab, on, child) => Transform(
+                      transform: Matrix4.identity()
+                        ..scaleByDouble(1.0, scaleY, 1.0, 1.0)
+                        ..translateByDouble(
+                          0.0,
+                          (1 - scaleY) * 100 * (1 - lab),
+                          0.0,
+                          1.0,
+                        ),
+                      // The spectrum redraws every frame while music plays;
+                      // without a boundary of its own, each redraw repaints the
+                      // whole page behind it (the cover wall, its shader, the
+                      // scene).
+                      child: IgnorePointer(
+                        child: RepaintBoundary(
+                          child: FFTVisualize(
+                            alignment: Alignment.lerp(
+                              Alignment.topCenter,
+                              Alignment.bottomCenter,
+                              lab,
+                            )!,
+                          ),
                         ),
                       ),
                     ),
@@ -96,7 +100,6 @@ class PlaybackControllerState extends State<PlaybackController> {
                 ),
               ),
             ),
-          ),
           if (!largeLayout) const NowPlaying(),
           const ControllerButtons(),
         ],

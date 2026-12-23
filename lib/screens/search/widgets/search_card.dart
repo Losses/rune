@@ -9,10 +9,33 @@ import '../../../widgets/ax_reveal/ax_reveal.dart';
 import '../../../widgets/context_menu_wrapper.dart';
 import '../../../providers/responsive_providers.dart';
 
+/// Supplies a known square leading size to descendant [SearchCard] widgets,
+/// avoiding a per-item [LayoutBuilder] inside search result grids.
+class SearchCardCellSize extends InheritedWidget {
+  final double size;
+
+  const SearchCardCellSize({
+    super.key,
+    required this.size,
+    required super.child,
+  });
+
+  static double? maybeOf(BuildContext context) {
+    return context
+        .dependOnInheritedWidgetOfExactType<SearchCardCellSize>()
+        ?.size;
+  }
+
+  @override
+  bool updateShouldNotify(SearchCardCellSize oldWidget) =>
+      oldWidget.size != size;
+}
+
 abstract class SearchCard extends StatefulWidget {
   final int index;
+  final double? cellSize;
 
-  const SearchCard({super.key, required this.index});
+  const SearchCard({super.key, required this.index, this.cellSize});
 }
 
 abstract class SearchCardState<T extends SearchCard> extends State<T> {
@@ -54,6 +77,8 @@ abstract class SearchCardState<T extends SearchCard> extends State<T> {
             DeviceType.tv
           ],
           builder: (context, deviceType) {
+            final knownSize =
+                widget.cellSize ?? SearchCardCellSize.maybeOf(context);
             if (deviceType == DeviceType.dock ||
                 deviceType == DeviceType.band ||
                 deviceType == DeviceType.belt) {
@@ -67,16 +92,23 @@ abstract class SearchCardState<T extends SearchCard> extends State<T> {
                     padding: WidgetStatePropertyAll(EdgeInsets.all(0)),
                   ),
                   onPressed: () => onPressed(context),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(3),
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final size =
-                            min(constraints.maxWidth, constraints.maxHeight);
-                        return buildLeadingWidget(size);
-                      },
-                    ),
-                  ),
+                  child: knownSize != null
+                      ? ClipRRect(
+                          borderRadius: BorderRadius.circular(3),
+                          child: buildLeadingWidget(knownSize),
+                        )
+                      : ClipRRect(
+                          borderRadius: BorderRadius.circular(3),
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final size = min(
+                                constraints.maxWidth,
+                                constraints.maxHeight,
+                              );
+                              return buildLeadingWidget(size);
+                            },
+                          ),
+                        ),
                 ),
               );
             }
@@ -118,41 +150,51 @@ abstract class SearchCardState<T extends SearchCard> extends State<T> {
               );
             }
 
+            Widget buildCardRow(double size) {
+              return Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: const BorderRadius.horizontal(
+                      left: Radius.circular(3),
+                    ),
+                    child: buildLeadingWidget(size),
+                  ),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.all(8),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            getItemTitle(),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            }
+
             return AxReveal0(
               child: Button(
                 style: const ButtonStyle(
                   padding: WidgetStatePropertyAll(EdgeInsets.all(0)),
                 ),
                 onPressed: () => onPressed(context),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(3),
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final size =
-                          min(constraints.maxWidth, constraints.maxHeight);
-                      return Row(
-                        children: [
-                          buildLeadingWidget(size),
-                          Expanded(
-                            child: Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Text(
-                                    getItemTitle(),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-                ),
+                child: knownSize != null
+                    ? buildCardRow(knownSize)
+                    : LayoutBuilder(
+                        builder: (context, constraints) {
+                          final size = min(
+                            constraints.maxWidth,
+                            constraints.maxHeight,
+                          );
+                          return buildCardRow(size);
+                        },
+                      ),
               ),
             );
           },

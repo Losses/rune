@@ -9,14 +9,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use log::{debug, error, info};
 use rodio::{ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::decoder::RuneDecoder;
 
-// Poll interval while waiting for the audio device callback to pull the first sample.
-const START_POLL_INTERVAL: Duration = Duration::from_millis(10);
 // Maximum time to wait for the audio device callback to pull the first sample before aborting.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 // Clock tick cadence while an SFX is actively playing.
@@ -45,6 +43,7 @@ pub struct SfxClockEvent {
 pub enum SfxPlayerCommand {
     Load { path: PathBuf, seq_id: Option<u64> },
     SetVolume(f32),
+    Stop,
 }
 
 #[derive(Debug, PartialEq)]
@@ -126,6 +125,8 @@ impl DecodedSfx {
 pub(crate) struct ClockedSourceHandle {
     played_samples: Arc<AtomicU64>,
     started: Arc<AtomicBool>,
+    started_notify: Arc<Notify>,
+    finished_notify: Arc<Notify>,
     sample_rate: u32,
     channels: u16,
 }
@@ -133,6 +134,18 @@ pub(crate) struct ClockedSourceHandle {
 impl ClockedSourceHandle {
     pub(crate) fn is_started(&self) -> bool {
         self.started.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_started(&self) {
+        let notified = self.started_notify.notified();
+        if self.is_started() {
+            return;
+        }
+        notified.await;
+    }
+
+    pub(crate) async fn wait_finished(&self) {
+        self.finished_notify.notified().await;
     }
 
     pub(crate) fn played_samples(&self) -> u64 {
@@ -150,13 +163,16 @@ impl ClockedSourceHandle {
 }
 
 /// Lightweight [`rodio::Source`] wrapper that tracks sample consumption on the audio thread
-/// using lock-free atomics.
+/// using lock-free atomics and signals start/completion via [`Notify`].
 pub(crate) struct ClockedSource<S> {
     inner: S,
     played_samples: Arc<AtomicU64>,
     local_played: u64,
     started: Arc<AtomicBool>,
     started_local: bool,
+    started_notify: Arc<Notify>,
+    finished_notify: Arc<Notify>,
+    finished_local: bool,
 }
 
 impl<S> ClockedSource<S>
@@ -166,9 +182,13 @@ where
     pub(crate) fn new(inner: S) -> (Self, ClockedSourceHandle) {
         let played_samples = Arc::new(AtomicU64::new(0));
         let started = Arc::new(AtomicBool::new(false));
+        let started_notify = Arc::new(Notify::new());
+        let finished_notify = Arc::new(Notify::new());
         let handle = ClockedSourceHandle {
             played_samples: Arc::clone(&played_samples),
             started: Arc::clone(&started),
+            started_notify: Arc::clone(&started_notify),
+            finished_notify: Arc::clone(&finished_notify),
             sample_rate: inner.sample_rate().get(),
             channels: inner.channels().get(),
         };
@@ -179,6 +199,9 @@ where
                 local_played: 0,
                 started,
                 started_local: false,
+                started_notify,
+                finished_notify,
+                finished_local: false,
             },
             handle,
         )
@@ -196,11 +219,16 @@ where
         let Some(sample) = self.inner.next() else {
             self.played_samples
                 .store(self.local_played, Ordering::Relaxed);
+            if !self.finished_local {
+                self.finished_local = true;
+                self.finished_notify.notify_one();
+            }
             return None;
         };
         if !self.started_local {
             self.started_local = true;
             self.started.store(true, Ordering::Release);
+            self.started_notify.notify_one();
         }
         self.local_played += 1;
         if self.local_played & 0xFF == 0 {
@@ -297,6 +325,11 @@ impl SfxPlayerInternal {
             }
 
             let next_poll = self.active.as_ref().map(|active| active.next_poll);
+            let started_emitted = self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.started_emitted);
+            let clock_handle = self.active.as_ref().map(|active| active.clock.clone());
             let cmd = tokio::select! {
                 _ = self.cancellation_token.cancelled() => break,
                 _ = async {
@@ -304,6 +337,18 @@ impl SfxPlayerInternal {
                         sleep_until(deadline).await;
                     }
                 }, if next_poll.is_some() => {
+                    self.poll_active_playback();
+                    continue;
+                },
+                _ = async {
+                    if let Some(clock) = &clock_handle {
+                        if started_emitted {
+                            clock.wait_finished().await;
+                        } else {
+                            clock.wait_started().await;
+                        }
+                    }
+                }, if clock_handle.is_some() => {
                     self.poll_active_playback();
                     continue;
                 },
@@ -333,6 +378,10 @@ impl SfxPlayerInternal {
                         res
                     }
                     SfxPlayerCommand::SetVolume(volume) => self.set_volume(volume),
+                    SfxPlayerCommand::Stop => {
+                        self.stop();
+                        Ok(())
+                    }
                 };
                 if let Err(e) = result {
                     error!("Sound effect command failed: {e:#}");
@@ -442,7 +491,7 @@ impl SfxPlayerInternal {
             clock: clock_handle,
             started_emitted: false,
             loaded_at: now,
-            next_poll: now + START_POLL_INTERVAL,
+            next_poll: now + START_TIMEOUT,
         });
         info!("SFX track loaded and playing: {path:?}");
         Ok(())
@@ -509,8 +558,18 @@ impl SfxPlayerInternal {
             }
             error!("SFX playback timed out waiting for audio output to start");
         } else {
-            active.next_poll = Instant::now() + START_POLL_INTERVAL;
+            active.next_poll = active.loaded_at + START_TIMEOUT;
         }
+    }
+
+    fn stop(&mut self) {
+        self.active = None;
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
+        self._stream = None;
+        self.state = InternalSfxPlaybackState::Stopped;
+        debug!("SFX playback stopped and output released");
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<()> {
@@ -709,18 +768,30 @@ mod tests {
             clock: handle,
             started_emitted: false,
             loaded_at: now,
-            next_poll: now + START_POLL_INTERVAL,
+            next_poll: now + START_TIMEOUT,
         });
 
         // Before the audio thread pulls any sample, no Started event is emitted.
-        run_for_steps(&mut internal, &commands_sender, 2, START_POLL_INTERVAL).await;
+        run_for_steps(
+            &mut internal,
+            &commands_sender,
+            2,
+            Duration::from_millis(10),
+        )
+        .await;
         assert!(clock_rx.try_recv().is_err());
 
         // Pull 50ms of samples (48kHz mono SineWave -> 2400 samples).
         for _ in 0..2_400 {
             queue.next();
         }
-        run_for_steps(&mut internal, &commands_sender, 1, START_POLL_INTERVAL).await;
+        run_for_steps(
+            &mut internal,
+            &commands_sender,
+            1,
+            Duration::from_millis(10),
+        )
+        .await;
         assert_eq!(
             clock_rx.try_recv().unwrap(),
             SfxClockEvent {
@@ -767,7 +838,7 @@ mod tests {
             clock: handle,
             started_emitted: false,
             loaded_at: now,
-            next_poll: now + START_POLL_INTERVAL,
+            next_poll: now + START_TIMEOUT,
         });
 
         // Advance past START_TIMEOUT without pulling any samples from the audio queue.
@@ -775,7 +846,7 @@ mod tests {
             &mut internal,
             &commands_sender,
             2,
-            START_TIMEOUT + START_POLL_INTERVAL,
+            START_TIMEOUT + Duration::from_millis(10),
         )
         .await;
 
@@ -829,5 +900,38 @@ mod tests {
 
         internal.set_volume(-0.4).unwrap();
         assert_eq!(internal.volume, 0.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_command_clears_active_playback_and_sink() {
+        let (mut internal, commands_sender, _clock_rx) = make_internal();
+        let (sink, _queue) = Player::new();
+        let source = SineWave::new(440.0).take_duration(Duration::from_secs(5));
+        let (clocked, handle) = ClockedSource::new(source);
+        sink.append(clocked);
+        let now = Instant::now();
+        internal.sink = Some(sink);
+        internal.state = InternalSfxPlaybackState::Playing;
+        internal.active = Some(ActiveSfxPlayback {
+            seq_id: Some(11),
+            clock: handle,
+            started_emitted: true,
+            loaded_at: now,
+            next_poll: now + CLOCK_TICK_INTERVAL,
+        });
+
+        commands_sender.send(SfxPlayerCommand::Stop).unwrap();
+        run_for_steps(
+            &mut internal,
+            &commands_sender,
+            2,
+            Duration::from_millis(10),
+        )
+        .await;
+
+        assert!(internal.active.is_none());
+        assert!(internal.sink.is_none());
+        assert!(internal._stream.is_none());
+        assert_eq!(internal.state, InternalSfxPlaybackState::Stopped);
     }
 }

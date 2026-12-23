@@ -21,6 +21,19 @@ pub mod nid;
 pub mod player;
 pub mod sync_settings;
 
+static SHARED_SUBSONIC_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+pub(crate) fn shared_subsonic_http_client() -> Result<Client> {
+    if let Some(client) = SHARED_SUBSONIC_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    Ok(SHARED_SUBSONIC_HTTP_CLIENT.get_or_init(|| client).clone())
+}
+
 use database::actions::file::{
     AudioAvailability, AudioOrigin, audio_availability, get_files_by_ids, remote_content_ids,
     resolve_files_access,
@@ -659,6 +672,17 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
             request
                 .handle((Arc::clone(&session.player),), None, request)
                 .await
+        }
+    }
+
+    fn handle_set_ui_visibility_request(
+        &self,
+        node: &NodeSlot,
+        request: &SetUiVisibilityRequest,
+    ) -> impl Future<Output = Result<Option<()>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
         }
     }
 
@@ -1680,11 +1704,7 @@ pub(crate) async fn register_subsonic_library_on_node(
             ));
         }
     };
-    let http = match Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
+    let http = match shared_subsonic_http_client() {
         Ok(http) => http,
         Err(_) => {
             return Err(registration_failure(
@@ -1860,11 +1880,7 @@ pub(crate) async fn replace_subsonic_credential_on_node(
         Ok(endpoint) => endpoint,
         Err(()) => return Err(credential_failure(Kind::InvalidRecord)),
     };
-    let http = match Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
+    let http = match shared_subsonic_http_client() {
         Ok(http) => http,
         Err(_) => return Err(credential_failure(Kind::Storage)),
     };
@@ -2493,16 +2509,12 @@ async fn open_subsonic_record(
     };
     let endpoint = Url::parse(endpoint)
         .map_err(|error| (OpenLibraryFailureKind::RemoteProtocol, error.into()))?;
-    let http = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| {
-            (
-                OpenLibraryFailureKind::Storage,
-                anyhow::anyhow!("Could not create Subsonic client"),
-            )
-        })?;
+    let http = shared_subsonic_http_client().map_err(|_| {
+        (
+            OpenLibraryFailureKind::Storage,
+            anyhow::anyhow!("Could not create Subsonic client"),
+        )
+    })?;
     let config_dir = Path::new(&*node.config_path);
     let mut credential = read_credential().await?;
     let (client, kept_probe, result, commit) = loop {
@@ -2891,13 +2903,9 @@ async fn subsonic_binding_from_record(
             user: credential.username,
             password,
         },
-        Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|error| {
-                Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
-            })?,
+        shared_subsonic_http_client().map_err(|error| {
+            Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+        })?,
     );
     let probe = tokio_time::timeout(Duration::from_secs(10), client.probe())
         .await

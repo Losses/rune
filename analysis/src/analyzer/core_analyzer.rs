@@ -48,7 +48,9 @@ pub struct Analyzer {
     overlap_size: usize,
     pub avg_spectrum: Vec<Complex<f32>>,
     sample_buffer: Vec<f32>,
+    sample_offset: usize,
     target_buffer: Vec<f32>,
+    target_offset: usize,
     delay_remaining: usize,
     emitted_samples: usize,
 
@@ -83,7 +85,9 @@ impl Analyzer {
             overlap_size,
             avg_spectrum: vec![Complex::new(0.0, 0.0); window_size],
             sample_buffer: Vec::with_capacity(window_size),
+            sample_offset: 0,
             target_buffer: Vec::new(),
+            target_offset: 0,
             delay_remaining: 0,
             emitted_samples: 0,
 
@@ -149,7 +153,7 @@ impl Analyzer {
             sample_rate: self.sample_rate,
             duration: self.duration_in_seconds,
             total_samples: self.total_samples,
-            spectrum: self.avg_spectrum.clone(),
+            spectrum: mem::take(&mut self.avg_spectrum),
             rms: self.total_rms / self.count as f32,
             zcr: self.total_zcr / self.count,
             energy: self.total_energy / self.count as f32,
@@ -222,16 +226,28 @@ impl Analyzer {
         self.consume_mixed_samples(samples, frames)
     }
 
+    fn compact_buffer(buf: &mut Vec<f32>, offset: &mut usize) {
+        if *offset == buf.len() {
+            buf.clear();
+            *offset = 0;
+        } else if *offset > 0 && *offset * 2 >= buf.capacity() {
+            buf.drain(..*offset);
+            *offset = 0;
+        }
+    }
+
     fn consume_mixed_samples(&mut self, mut samples: Vec<f32>, frames: usize) -> Result<()> {
         self.total_samples += frames;
 
         if self.resampler.is_none() {
-            self.emitted_samples += samples.len();
+            let unread = &samples[self.sample_offset..];
+            self.emitted_samples += unread.len();
             let mut target = mem::take(&mut self.target_buffer);
-            target.extend_from_slice(&samples);
+            target.extend_from_slice(unread);
             samples.clear();
+            self.sample_offset = 0;
             self.sample_buffer = samples;
-            let mut consumed = 0;
+            let mut consumed = self.target_offset;
             while target.len() - consumed >= self.window_size {
                 check_cancellation!(
                     self,
@@ -239,14 +255,13 @@ impl Analyzer {
                 );
                 consumed += self.window_size - self.overlap_size;
             }
-            if consumed > 0 {
-                target.drain(..consumed);
-            }
+            self.target_offset = consumed;
+            Self::compact_buffer(&mut target, &mut self.target_offset);
             self.target_buffer = target;
             return Ok(());
         }
 
-        let mut consumed = 0;
+        let mut consumed = self.sample_offset;
         while samples.len() - consumed >= self.actual_data_size {
             check_cancellation!(
                 self,
@@ -258,9 +273,8 @@ impl Analyzer {
             consumed += self.actual_data_size;
         }
         // Consume each source sample once; overlap is applied after resampling.
-        if consumed > 0 {
-            samples.drain(..consumed);
-        }
+        self.sample_offset = consumed;
+        Self::compact_buffer(&mut samples, &mut self.sample_offset);
         self.sample_buffer = samples;
         Ok(())
     }
@@ -282,14 +296,13 @@ impl Analyzer {
         let mut target = mem::take(&mut self.target_buffer);
         target.extend_from_slice(&self.resampler_output_buffer[0][skip..skip + keep]);
         self.emitted_samples += keep;
-        let mut consumed = 0;
+        let mut consumed = self.target_offset;
         while target.len() - consumed >= self.window_size {
             self.process_audio_chunk(&target[consumed..consumed + self.window_size], false);
             consumed += self.window_size - self.overlap_size;
         }
-        if consumed > 0 {
-            target.drain(..consumed);
-        }
+        self.target_offset = consumed;
+        Self::compact_buffer(&mut target, &mut self.target_offset);
         self.target_buffer = target;
         Ok(())
     }
@@ -324,18 +337,29 @@ impl Analyzer {
         if self.resampler.is_some() {
             let expected = (self.total_samples as u64 * crate::ANALYSIS_SAMPLE_RATE as u64)
                 .div_ceil(self.sample_rate as u64) as usize;
-            if !self.sample_buffer.is_empty() {
-                self.sample_buffer.resize(self.actual_data_size, 0.0);
-                let input = mem::take(&mut self.sample_buffer);
-                self.resample_source_block(&input, Some(expected))?;
+            let mut padding = mem::take(&mut self.sample_buffer);
+            if self.sample_offset < padding.len() {
+                if self.sample_offset > 0 {
+                    padding.drain(..self.sample_offset);
+                }
+                padding.resize(self.actual_data_size, 0.0);
+                self.resample_source_block(&padding, Some(expected))?;
             }
-            let padding = vec![0.0; self.actual_data_size];
+            self.sample_offset = 0;
+            padding.fill(0.0);
+            padding.resize(self.actual_data_size, 0.0);
             while self.emitted_samples < expected {
                 check_cancellation!(self, self.resample_source_block(&padding, Some(expected))?);
             }
+            padding.clear();
+            self.sample_buffer = padding;
             assert_eq!(self.emitted_samples, expected);
         }
-        if !self.target_buffer.is_empty() {
+        if self.target_offset < self.target_buffer.len() {
+            if self.target_offset > 0 {
+                self.target_buffer.drain(..self.target_offset);
+                self.target_offset = 0;
+            }
             // Center an entire short clip so Hann's zero endpoint cannot erase it.
             if self.count == 0 {
                 let leading = (self.window_size - self.target_buffer.len()) / 2;

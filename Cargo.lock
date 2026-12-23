@@ -5525,6 +5525,7 @@ dependencies = [
  "futures",
  "jni 0.21.1",
  "log",
+ "ndk",
  "ndk-context",
  "ndk-saf",
  "objc2",
