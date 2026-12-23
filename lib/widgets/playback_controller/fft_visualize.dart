@@ -472,11 +472,14 @@ class _WindowVisibilityObserver extends WidgetsBindingObserver {
 /// (`lib/shaders/spectrum_glow.frag`) directly onto the target canvas with
 /// zero offscreen [ui.PictureRecorder] or `toImageSync()` texture allocations.
 class SpectrumGlow {
-  SpectrumGlow(this._glowShader) {
+  SpectrumGlow(
+    this._glowShader, {
+    @visibleForTesting void Function(int index, double value)? debugOnSetFloat,
+  }) : _debugOnSetFloat = debugOnSetFloat {
     for (int i = 0; i < maxBars; i++) {
-      _glowShader.setFloat(i, 0.0);
+      _setFloat(i, 0.0);
     }
-    _glowShader.setFloat(_paramsSlot + 3, 1.0 / blurSigma);
+    _setFloat(_paramsSlot + 3, 1.0 / blurSigma);
   }
 
   static const double blurSigma = 12.0;
@@ -499,7 +502,13 @@ class SpectrumGlow {
   static const int _barWindowSlot = maxBars + 8;
 
   final ui.FragmentShader _glowShader;
+  final void Function(int index, double value)? _debugOnSetFloat;
   late final Paint _glowPaint = Paint()..shader = _glowShader;
+
+  void _setFloat(int index, double value) {
+    _glowShader.setFloat(index, value);
+    _debugOnSetFloat?.call(index, value);
+  }
 
   Color? _lastColor;
   double? _lastBarWidth;
@@ -556,7 +565,7 @@ class SpectrumGlow {
       if (halfHeight > tallest) tallest = halfHeight;
       if (halfHeight != _lastHalfHeights[i]) {
         _lastHalfHeights[i] = halfHeight;
-        _glowShader.setFloat(i, halfHeight);
+        _setFloat(i, halfHeight);
       }
     }
     if (tallest == 0) return;
@@ -571,32 +580,30 @@ class SpectrumGlow {
 
     if (_lastColor != color) {
       _lastColor = color;
-      _glowShader
-        ..setFloat(_colorSlot, color.r)
-        ..setFloat(_colorSlot + 1, color.g)
-        ..setFloat(_colorSlot + 2, color.b)
-        ..setFloat(_colorSlot + 3, color.a * glowOpacity);
+      _setFloat(_colorSlot, color.r);
+      _setFloat(_colorSlot + 1, color.g);
+      _setFloat(_colorSlot + 2, color.b);
+      _setFloat(_colorSlot + 3, color.a * glowOpacity);
     }
 
     if (_lastBarWidth != barWidth) {
       _lastBarWidth = barWidth;
-      _glowShader.setFloat(_paramsSlot, barWidth);
+      _setFloat(_paramsSlot, barWidth);
     }
     if (_lastCount != count) {
       _lastCount = count;
-      _glowShader.setFloat(_paramsSlot + 1, count.toDouble());
+      _setFloat(_paramsSlot + 1, count.toDouble());
     }
     if (_lastMiddle != middle) {
       _lastMiddle = middle;
-      _glowShader.setFloat(_paramsSlot + 2, middle);
+      _setFloat(_paramsSlot + 2, middle);
     }
 
     if (_lastFirstVisible != firstVisible || _lastLastVisible != lastVisible) {
       _lastFirstVisible = firstVisible;
       _lastLastVisible = lastVisible;
-      _glowShader
-        ..setFloat(_barWindowSlot, firstVisible.toDouble())
-        ..setFloat(_barWindowSlot + 1, lastVisible.toDouble());
+      _setFloat(_barWindowSlot, firstVisible.toDouble());
+      _setFloat(_barWindowSlot + 1, lastVisible.toDouble());
     }
 
     final cached = _cachedActiveRect;

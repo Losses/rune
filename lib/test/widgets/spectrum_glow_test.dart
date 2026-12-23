@@ -474,4 +474,75 @@ void main() {
     final inBytes = input.buffer.asUint8List();
     expect(outBytes, orderedEquals(inBytes));
   });
+
+  testWidgets('SpectrumGlow caches dirty float slots with bit-identical '
+      'uniforms and re-uploads on new shader', (tester) async {
+    final program = (await tester.runAsync(
+      () => ui.FragmentProgram.fromAsset('lib/shaders/spectrum_glow.frag'),
+    ))!;
+
+    final uploaded = <int, double>{};
+    var setFloatCalls = 0;
+    final glow = SpectrumGlow(
+      program.fragmentShader(),
+      debugOnSetFloat: (index, value) {
+        uploaded[index] = value;
+        setFloatCalls += 1;
+      },
+    );
+    addTearDown(glow.dispose);
+
+    // Constructor zeroes all 512 bar slots + invSigma (513 calls).
+    expect(setFloatCalls, SpectrumGlow.maxBars + 1);
+    setFloatCalls = 0;
+
+    final values = List<double>.filled(SpectrumGlow.maxBars, 0.0);
+    values[0] = 0.5;
+    values[10] = 0.75;
+    values[20] = 0.25;
+
+    void paintOnce() {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      glow.paint(canvas, const Size(_width, _height), values, _color);
+      recorder.endRecording().dispose();
+    }
+
+    // First paint: only 3 non-zero bars + 4 color + 3 params + 2 bar window = 12.
+    paintOnce();
+    expect(setFloatCalls, 12);
+    expect(uploaded[0], 0.5 * (_height / 2));
+    expect(uploaded[10], 0.75 * (_height / 2));
+    expect(uploaded[20], 0.25 * (_height / 2));
+    final snapshot = Map<int, double>.of(uploaded);
+
+    // Second identical paint: zero FFI setFloat calls.
+    setFloatCalls = 0;
+    paintOnce();
+    expect(setFloatCalls, 0);
+    expect(uploaded, equals(snapshot));
+
+    // Third paint modifying 2 bars: only 2 FFI setFloat calls.
+    values[10] = 0.9;
+    values[200] = 0.4;
+    setFloatCalls = 0;
+    paintOnce();
+    expect(setFloatCalls, 2);
+    expect(uploaded[10], 0.9 * (_height / 2));
+    expect(uploaded[200], 0.4 * (_height / 2));
+
+    // A freshly created SpectrumGlow re-uploads every slot.
+    var freshCalls = 0;
+    final freshGlow = SpectrumGlow(
+      program.fragmentShader(),
+      debugOnSetFloat: (_, _) => freshCalls += 1,
+    );
+    addTearDown(freshGlow.dispose);
+    expect(freshCalls, SpectrumGlow.maxBars + 1);
+    freshCalls = 0;
+    final recorder = ui.PictureRecorder();
+    freshGlow.paint(Canvas(recorder), const Size(_width, _height), values, _color);
+    recorder.endRecording().dispose();
+    expect(freshCalls, 13);
+  });
 }

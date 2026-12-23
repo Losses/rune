@@ -1533,7 +1533,6 @@ fn run(
             });
         }
 
-        let chart = charts.tick(&lock(&shared.playback), Instant::now());
         if hidden {
             let since = Instant::now();
             match commands.recv() {
@@ -1549,6 +1548,9 @@ fn run(
             window_frames = 0;
             continue;
         }
+        // Only tick chart analysis while a non-Cover-Wall scene is active so
+        // entering Cover Wall does not spin up background audio decoding.
+        let chart = charts.tick(&lock(&shared.playback), Instant::now());
         let paused =
             !shared.playing.load(Ordering::Relaxed) || !shared.visible.load(Ordering::Relaxed);
         let viewport = (
