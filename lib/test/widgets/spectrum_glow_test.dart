@@ -248,6 +248,31 @@ void main() {
     expect(pace120T0.lastDeltaFrames, closeTo(3.0, 1e-3));
   });
 
+  test('smoothSpectrumBars typed fast paths match generic List<double> '
+      'bit-for-bit', () {
+    final targetF32 = Float32List.fromList([0.2, 0.9, 0.0, 0.55]);
+    final targetF64 = Float64List.fromList([
+      for (final v in targetF32) v,
+    ]);
+    final targetList = <double>[for (final v in targetF32) v];
+
+    final currentFromF32 = Float64List.fromList([0.0, 0.5, 0.4, 0.55]);
+    final currentFromF64 = Float64List.fromList([0.0, 0.5, 0.4, 0.55]);
+    final currentGeneric = <double>[0.0, 0.5, 0.4, 0.55];
+
+    expect(smoothSpectrumBars(currentFromF32, targetF32, 1.0), isTrue);
+    expect(smoothSpectrumBars(currentFromF64, targetF64, 1.0), isTrue);
+    expect(smoothSpectrumBars(currentGeneric, targetList, 1.0), isTrue);
+
+    expect(currentFromF32, orderedEquals(currentGeneric));
+    expect(currentFromF64, orderedEquals(currentGeneric));
+
+    // Silent steady state reports no change on typed fast paths.
+    final flat = Float64List(4);
+    expect(smoothSpectrumBars(flat, Float32List(4), 1.0), isFalse);
+    expect(smoothSpectrumBars(flat, Float64List(4), 1.0), isFalse);
+  });
+
   testWidgets('the single-pass shader draws the glow the blurred, faded bars '
       'drew', (tester) async {
     final glows = await _glows(tester);

@@ -127,12 +127,14 @@ class PlaybackControllerState extends State<PlaybackController> {
                     // RepaintBoundary so each frame repaints only the spectrum
                     // layer without repainting the page behind it.
                     child: IgnorePointer(
-                      child: FFTVisualize(
-                        alignment: Alignment.lerp(
-                          Alignment.topCenter,
-                          Alignment.bottomCenter,
-                          lab,
-                        )!,
+                      child: ExcludeSemantics(
+                        child: FFTVisualize(
+                          alignment: Alignment.lerp(
+                            Alignment.topCenter,
+                            Alignment.bottomCenter,
+                            lab,
+                          )!,
+                        ),
                       ),
                     ),
                   ),

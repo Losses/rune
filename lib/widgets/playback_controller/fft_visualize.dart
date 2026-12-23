@@ -177,6 +177,28 @@ bool smoothSpectrumBars(
   final t = _cachedSpectrumStep(mild, framesAt60Hz);
   final count = current.length < target.length ? current.length : target.length;
   var changed = false;
+  if (current is Float64List && target is Float32List) {
+    for (int i = 0; i < count; i++) {
+      final prev = current[i];
+      final next = prev + (target[i] - prev) * t;
+      if (next != prev) {
+        current[i] = next;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+  if (current is Float64List && target is Float64List) {
+    for (int i = 0; i < count; i++) {
+      final prev = current[i];
+      final next = prev + (target[i] - prev) * t;
+      if (next != prev) {
+        current[i] = next;
+        changed = true;
+      }
+    }
+    return changed;
+  }
   for (int i = 0; i < count; i++) {
     final prev = current[i];
     final next = prev + (target[i] - prev) * t;
@@ -414,21 +436,23 @@ class FFTVisualizeState extends State<FFTVisualize>
   Widget build(BuildContext context) {
     final color = FluentTheme.of(context).accentColor;
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        double parentHeight = constraints.maxHeight;
+    return ExcludeSemantics(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          double parentHeight = constraints.maxHeight;
 
-        return OverflowBox(
-          maxHeight: parentHeight * 2,
-          alignment: widget.alignment,
-          child: SizedBox(
-            height: parentHeight * 2,
-            child: RepaintBoundary(
-              child: CustomPaint(painter: FFTPainter(_bars, color, _glow)),
+          return OverflowBox(
+            maxHeight: parentHeight * 2,
+            alignment: widget.alignment,
+            child: SizedBox(
+              height: parentHeight * 2,
+              child: RepaintBoundary(
+                child: CustomPaint(painter: FFTPainter(_bars, color, _glow)),
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 

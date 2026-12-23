@@ -51,18 +51,27 @@ class ControllerProgressBar extends StatelessWidget {
       required bool canSeek,
       required PlaybackStatusState? seekStatus,
     }) {
+      final sliderValue = progressPercentage * 100;
+      final canAdjust = canSeek && seekStatus != null;
       return RepaintBoundary(
         child: CapabilityGate(
           capability: seekCapability,
-          child: withLabMarkers(
-            controlContext,
-            duration: duration,
-            slider: Slider(
-              value: progressPercentage * 100,
-              onChanged: canSeek && seekStatus != null
-                  ? (value) => seek(value, seekStatus)
-                  : null,
-              style: const SliderThemeData(useThumbBall: false),
+          child: _ProgressSliderSemantics(
+            sliderValue: sliderValue,
+            canAdjust: canAdjust,
+            seekStatus: seekStatus,
+            child: ExcludeSemantics(
+              child: withLabMarkers(
+                controlContext,
+                duration: duration,
+                slider: Slider(
+                  value: sliderValue,
+                  onChanged: canAdjust
+                      ? (value) => seek(value, seekStatus)
+                      : null,
+                  style: const SliderThemeData(useThumbBall: false),
+                ),
+              ),
             ),
           ),
         ),
@@ -262,21 +271,73 @@ class _ControllerProgressBarTimeLabelsState
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(
-            formatTime(_elapsedSeconds.toDouble()),
-            style: widget.style,
-          ),
-          Text(
-            '-${formatTime(_remainingSeconds.toDouble())}',
-            style: widget.style,
-          ),
-        ],
+    return RepaintBoundary(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              formatTime(_elapsedSeconds.toDouble()),
+              style: widget.style,
+            ),
+            Text(
+              '-${formatTime(_remainingSeconds.toDouble())}',
+              style: widget.style,
+            ),
+          ],
+        ),
       ),
+    );
+  }
+}
+
+/// Exposes slider accessibility semantics using integer-percent strings and
+/// stable callback identities so 10 Hz progress updates only notify Android's
+/// accessibility bridge when the announced percentage or enabled state changes.
+class _ProgressSliderSemantics extends StatefulWidget {
+  final double sliderValue;
+  final bool canAdjust;
+  final PlaybackStatusState? seekStatus;
+  final Widget child;
+
+  const _ProgressSliderSemantics({
+    required this.sliderValue,
+    required this.canAdjust,
+    required this.seekStatus,
+    required this.child,
+  });
+
+  @override
+  State<_ProgressSliderSemantics> createState() =>
+      _ProgressSliderSemanticsState();
+}
+
+class _ProgressSliderSemanticsState extends State<_ProgressSliderSemantics> {
+  void _handleIncrease() {
+    final status = widget.seekStatus;
+    if (!widget.canAdjust || status == null) return;
+    seek((widget.sliderValue + 5).clamp(0.0, 100.0), status);
+  }
+
+  void _handleDecrease() {
+    final status = widget.seekStatus;
+    if (!widget.canAdjust || status == null) return;
+    seek((widget.sliderValue - 5).clamp(0.0, 100.0), status);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final roundedPercent = widget.sliderValue.round().clamp(0, 100);
+    return Semantics(
+      slider: true,
+      enabled: widget.canAdjust,
+      value: '$roundedPercent%',
+      increasedValue: '${(roundedPercent + 5).clamp(0, 100)}%',
+      decreasedValue: '${(roundedPercent - 5).clamp(0, 100)}%',
+      onIncrease: widget.canAdjust ? _handleIncrease : null,
+      onDecrease: widget.canAdjust ? _handleDecrease : null,
+      child: widget.child,
     );
   }
 }
