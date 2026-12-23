@@ -2611,43 +2611,15 @@ impl GlVisualizerRenderer {
 
         let cache = unsafe { ProgramCache::from_gl(gl, self.cache_dir.clone()) };
         if let Some(ref cache_dir) = self.cache_dir {
-            match WarmupManifest::verify_against(
+            let fallback_tier = self.tier_override.unwrap_or(DeviceTier::T2);
+            let _ = reconcile_warmup_manifest_on_init(
                 cache_dir,
                 cache.gl_vendor(),
                 cache.gl_renderer(),
                 cache.gl_version(),
                 dialect,
-            ) {
-                WarmupManifestCheck::Matched(manifest) => {
-                    debug!(
-                        "Warmup manifest matched active GL context (tier={}, completed_at={})",
-                        manifest.tier, manifest.completed_at_unix_secs
-                    );
-                }
-                WarmupManifestCheck::Missing => {
-                    debug!(
-                        "No warmup manifest found in {} (cold or un-warmed cache)",
-                        cache_dir.display()
-                    );
-                }
-                WarmupManifestCheck::Mismatch { mismatches, .. } => {
-                    let details = mismatches
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    warn!(
-                        "Warmup manifest in {} drifted from active GL context: {details}",
-                        cache_dir.display()
-                    );
-                }
-                WarmupManifestCheck::Corrupt(err) => {
-                    warn!(
-                        "Warmup manifest in {} is unreadable or corrupt: {err}",
-                        cache_dir.display()
-                    );
-                }
-            }
+                fallback_tier,
+            );
         }
         let empty_vao = unsafe { gl.create_vertex_array() }
             .map_err(|e| anyhow::anyhow!("glCreateVertexArray failed: {e}"))?;
@@ -4003,6 +3975,80 @@ fn default_scene_snapshot(scene_name: &str, time: f32) -> FrameSnapshot {
     snap
 }
 
+fn parse_manifest_tier(raw: &str) -> Option<DeviceTier> {
+    match raw {
+        "T0" => Some(DeviceTier::T0),
+        "T1" => Some(DeviceTier::T1),
+        "T2" => Some(DeviceTier::T2),
+        "T3" => Some(DeviceTier::T3),
+        _ => None,
+    }
+}
+
+/// Verify `<cache_dir>/warmup_manifest.json` against the live GL context and,
+/// when driver metadata drifts (e.g. `gl_version` after an OS update), rewrite
+/// the manifest atomically so subsequent context creations match cleanly.
+fn reconcile_warmup_manifest_on_init(
+    cache_dir: &Path,
+    gl_vendor: &str,
+    gl_renderer: &str,
+    gl_version: &str,
+    dialect: GlslDialect,
+    fallback_tier: DeviceTier,
+) -> WarmupManifestCheck {
+    let check = WarmupManifest::verify_against(
+        cache_dir,
+        gl_vendor,
+        gl_renderer,
+        gl_version,
+        dialect,
+    );
+    match &check {
+        WarmupManifestCheck::Matched(manifest) => {
+            debug!(
+                "Warmup manifest matched active GL context (tier={}, completed_at={})",
+                manifest.tier, manifest.completed_at_unix_secs
+            );
+        }
+        WarmupManifestCheck::Missing => {
+            debug!(
+                "No warmup manifest found in {} (cold or un-warmed cache)",
+                cache_dir.display()
+            );
+        }
+        WarmupManifestCheck::Mismatch {
+            manifest,
+            mismatches,
+        } => {
+            let details = mismatches
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            warn!(
+                "Warmup manifest in {} drifted from active GL context: {details}; updating manifest",
+                cache_dir.display()
+            );
+            let tier = parse_manifest_tier(&manifest.tier).unwrap_or(fallback_tier);
+            let refreshed =
+                WarmupManifest::new(gl_vendor, gl_renderer, gl_version, dialect, tier);
+            if let Err(err) = refreshed.write_atomic(cache_dir) {
+                warn!(
+                    "Failed to rewrite drifted warmup manifest in {}: {err:#}",
+                    cache_dir.display()
+                );
+            }
+        }
+        WarmupManifestCheck::Corrupt(err) => {
+            warn!(
+                "Warmup manifest in {} is unreadable or corrupt: {err}",
+                cache_dir.display()
+            );
+        }
+    }
+    check
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5203,5 +5249,55 @@ mod tests {
         assert!(renderer.should_render_lyrics_overlay());
         renderer.set_lyrics_overlay_enabled(false);
         assert!(!renderer.should_render_lyrics_overlay());
+    }
+
+    #[test]
+    fn warmup_manifest_drift_rewrites_manifest_and_next_check_matches() {
+        let dir = std::env::temp_dir().join(format!(
+            "rune_warmup_manifest_drift_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let initial = WarmupManifest::new(
+            "ARM",
+            "Immortalis-G715",
+            "OpenGL ES 3.2 v1.r44",
+            GlslDialect::Es300,
+            DeviceTier::T2,
+        );
+        initial.write_atomic(&dir).unwrap();
+
+        // Simulate driver / GL version drift.
+        let first_check = reconcile_warmup_manifest_on_init(
+            &dir,
+            "ARM",
+            "Immortalis-G715",
+            "OpenGL ES 3.2 v1.r49",
+            GlslDialect::Es300,
+            DeviceTier::T3,
+        );
+        assert!(matches!(first_check, WarmupManifestCheck::Mismatch { .. }));
+
+        // On-disk manifest is now updated to the new GL version while preserving tier T2.
+        let persisted = WarmupManifest::read_from(&dir)
+            .unwrap()
+            .expect("manifest persisted");
+        assert_eq!(persisted.gl_version, "OpenGL ES 3.2 v1.r49");
+        assert_eq!(persisted.tier, "T2");
+
+        // Subsequent context initialization matches cleanly with zero drift.
+        let second_check = reconcile_warmup_manifest_on_init(
+            &dir,
+            "ARM",
+            "Immortalis-G715",
+            "OpenGL ES 3.2 v1.r49",
+            GlslDialect::Es300,
+            DeviceTier::T3,
+        );
+        assert!(matches!(second_check, WarmupManifestCheck::Matched(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

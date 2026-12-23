@@ -29,6 +29,196 @@ const String kUnifiedCoverWallGlSceneId = 'cover_wall';
 /// Maximum dimension of the rasterized static cover-wall mosaic uploaded to GL.
 const int kMaxCoverWallMosaicDimension = 2048;
 
+/// Grace period to retain a released [RuneGlTextureController] so a route
+/// replacement (`/cover_wall` <-> `/lyrics`) claims the live EGL context and
+/// uploaded cover mosaic without disposing and recreating them.
+const Duration kCoverWallGlLeaseGraceDuration = Duration(milliseconds: 500);
+
+/// Process-local lease holding at most one live `cover_wall` GL controller so
+/// synchronous `$replace('/lyrics')` / `$replace('/cover_wall')` transitions
+/// reuse the same `EGLContext`, window surface, and uploaded mosaic texture.
+class _SharedCoverWallGlLease {
+  _SharedCoverWallGlLease._();
+
+  static RuneGlTextureController? controller;
+  static int? textureId;
+  static int physW = 0;
+  static int physH = 0;
+  static RuneGlCoverWallParams? lastParams;
+  static bool? lastOverlayEnabled;
+  static bool? lastPaused;
+  static List<String>? coverPaths;
+  static bool pathsLoaded = false;
+  static String? lastMosaicKey;
+  static double lastMosaicW = -1;
+  static double lastMosaicH = -1;
+  static double lastMosaicDpr = -1;
+  static int lastMosaicSeed = -1;
+  static int lastMosaicGap = -1;
+
+  static bool owned = false;
+  static Timer? releaseTimer;
+
+  static bool get canClaim =>
+      !owned &&
+      controller != null &&
+      !controller!.isDisposed &&
+      textureId != null;
+
+  static bool isCurrent(RuneGlTextureController? candidate) =>
+      candidate != null && identical(controller, candidate);
+
+  static void cancelReleaseTimer() {
+    releaseTimer?.cancel();
+    releaseTimer = null;
+  }
+
+  static void registerOwned({
+    required RuneGlTextureController newController,
+    required int newTextureId,
+    required int newPhysW,
+    required int newPhysH,
+    required RuneGlCoverWallParams? params,
+    required bool? overlayEnabled,
+    required bool? paused,
+  }) {
+    // Only take the shared lease slot when no other mounted surface owns it.
+    if (owned && controller != null && !identical(controller, newController)) {
+      return;
+    }
+    cancelReleaseTimer();
+    if (controller != null && !identical(controller, newController)) {
+      final stale = controller!;
+      if (!stale.isDisposed) {
+        unawaited(stale.dispose().catchError((Object _) {}));
+      }
+    }
+    controller = newController;
+    textureId = newTextureId;
+    physW = newPhysW;
+    physH = newPhysH;
+    lastParams = params;
+    lastOverlayEnabled = overlayEnabled;
+    lastPaused = paused;
+    coverPaths = null;
+    pathsLoaded = false;
+    lastMosaicKey = null;
+    lastMosaicW = -1;
+    lastMosaicH = -1;
+    lastMosaicDpr = -1;
+    lastMosaicSeed = -1;
+    lastMosaicGap = -1;
+    owned = true;
+  }
+
+  static void syncSnapshot({
+    required RuneGlTextureController owner,
+    required int newPhysW,
+    required int newPhysH,
+    required RuneGlCoverWallParams? params,
+    required bool? overlayEnabled,
+    required bool? paused,
+    required List<String>? paths,
+    required bool newPathsLoaded,
+    required String? mosaicKey,
+    required double mosaicW,
+    required double mosaicH,
+    required double mosaicDpr,
+    required int mosaicSeed,
+    required int mosaicGap,
+  }) {
+    if (!identical(controller, owner)) return;
+    physW = newPhysW;
+    physH = newPhysH;
+    lastParams = params;
+    lastOverlayEnabled = overlayEnabled;
+    lastPaused = paused;
+    coverPaths = paths;
+    pathsLoaded = newPathsLoaded;
+    lastMosaicKey = mosaicKey;
+    lastMosaicW = mosaicW;
+    lastMosaicH = mosaicH;
+    lastMosaicDpr = mosaicDpr;
+    lastMosaicSeed = mosaicSeed;
+    lastMosaicGap = mosaicGap;
+  }
+
+  static void release({
+    required RuneGlTextureController owner,
+    required int newPhysW,
+    required int newPhysH,
+    required RuneGlCoverWallParams? params,
+    required bool? overlayEnabled,
+    required bool? paused,
+    required List<String>? paths,
+    required bool newPathsLoaded,
+    required String? mosaicKey,
+    required double mosaicW,
+    required double mosaicH,
+    required double mosaicDpr,
+    required int mosaicSeed,
+    required int mosaicGap,
+  }) {
+    if (!identical(controller, owner)) {
+      if (!owner.isDisposed) {
+        unawaited(owner.dispose().catchError((Object _) {}));
+      }
+      return;
+    }
+    if (owner.isDisposed || textureId == null) {
+      reset(disposeController: true);
+      return;
+    }
+    syncSnapshot(
+      owner: owner,
+      newPhysW: newPhysW,
+      newPhysH: newPhysH,
+      params: params,
+      overlayEnabled: overlayEnabled,
+      paused: paused,
+      paths: paths,
+      newPathsLoaded: newPathsLoaded,
+      mosaicKey: mosaicKey,
+      mosaicW: mosaicW,
+      mosaicH: mosaicH,
+      mosaicDpr: mosaicDpr,
+      mosaicSeed: mosaicSeed,
+      mosaicGap: mosaicGap,
+    );
+    owned = false;
+    cancelReleaseTimer();
+    releaseTimer = Timer(kCoverWallGlLeaseGraceDuration, () {
+      if (!owned) {
+        reset(disposeController: true);
+      }
+    });
+  }
+
+  static void reset({bool disposeController = true}) {
+    cancelReleaseTimer();
+    final old = controller;
+    controller = null;
+    textureId = null;
+    physW = 0;
+    physH = 0;
+    lastParams = null;
+    lastOverlayEnabled = null;
+    lastPaused = null;
+    coverPaths = null;
+    pathsLoaded = false;
+    lastMosaicKey = null;
+    lastMosaicW = -1;
+    lastMosaicH = -1;
+    lastMosaicDpr = -1;
+    lastMosaicSeed = -1;
+    lastMosaicGap = -1;
+    owned = false;
+    if (disposeController && old != null && !old.isDisposed) {
+      unawaited(old.dispose().catchError((Object _) {}));
+    }
+  }
+}
+
 /// Returns whether unified native GL cover wall rendering is enabled by
 /// default on the current platform.
 bool get isUnifiedCoverWallGlSupportedByPlatform =>
@@ -217,6 +407,11 @@ class UnifiedCoverWallGlSurface extends StatefulWidget {
   @visibleForTesting
   final Future<ui.Image> Function(String path, int decodeSize)? loadImage;
 
+  /// Clears the process-local shared GL controller lease for isolated tests.
+  @visibleForTesting
+  static void debugResetSharedLease({bool disposeController = true}) =>
+      _SharedCoverWallGlLease.reset(disposeController: disposeController);
+
   @override
   State<UnifiedCoverWallGlSurface> createState() =>
       _UnifiedCoverWallGlSurfaceState();
@@ -318,6 +513,33 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _appPaused = _isBackgroundState(WidgetsBinding.instance.lifecycleState);
+    _tryClaimSharedLease();
+  }
+
+  bool _tryClaimSharedLease() {
+    if (!_nativeGlEnabled || !_SharedCoverWallGlLease.canClaim) return false;
+    _SharedCoverWallGlLease.cancelReleaseTimer();
+    final leasedController = _SharedCoverWallGlLease.controller!;
+    final leasedTextureId = _SharedCoverWallGlLease.textureId!;
+    _SharedCoverWallGlLease.owned = true;
+    _controller = leasedController;
+    _textureId = leasedTextureId;
+    _lastPhysW = _SharedCoverWallGlLease.physW;
+    _lastPhysH = _SharedCoverWallGlLease.physH;
+    _lastParams = _SharedCoverWallGlLease.lastParams;
+    _lastOverlayEnabled = _SharedCoverWallGlLease.lastOverlayEnabled;
+    _lastPaused = _SharedCoverWallGlLease.lastPaused;
+    _coverPaths = _SharedCoverWallGlLease.coverPaths;
+    _pathsLoaded = _SharedCoverWallGlLease.pathsLoaded;
+    _lastMosaicKey = _SharedCoverWallGlLease.lastMosaicKey;
+    _lastMosaicW = _SharedCoverWallGlLease.lastMosaicW;
+    _lastMosaicH = _SharedCoverWallGlLease.lastMosaicH;
+    _lastMosaicDpr = _SharedCoverWallGlLease.lastMosaicDpr;
+    _lastMosaicSeed = _SharedCoverWallGlLease.lastMosaicSeed;
+    _lastMosaicGap = _SharedCoverWallGlLease.lastMosaicGap;
+    _syncParams();
+    _syncOverlayEnabled();
+    return true;
   }
 
   @override
@@ -349,11 +571,33 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
     _mosaicEpoch++;
     WidgetsBinding.instance.removeObserver(this);
     final controller = _controller;
+    final textureId = _textureId;
     _controller = null;
     _textureId = null;
     _lastPaused = null;
     if (controller != null) {
-      unawaited(controller.dispose().catchError((Object _) {}));
+      if (textureId != null &&
+          !controller.isDisposed &&
+          _SharedCoverWallGlLease.isCurrent(controller)) {
+        _SharedCoverWallGlLease.release(
+          owner: controller,
+          newPhysW: _lastPhysW,
+          newPhysH: _lastPhysH,
+          params: _lastParams,
+          overlayEnabled: _lastOverlayEnabled,
+          paused: _lastPaused,
+          paths: _coverPaths,
+          newPathsLoaded: _pathsLoaded,
+          mosaicKey: _lastMosaicKey,
+          mosaicW: _lastMosaicW,
+          mosaicH: _lastMosaicH,
+          mosaicDpr: _lastMosaicDpr,
+          mosaicSeed: _lastMosaicSeed,
+          mosaicGap: _lastMosaicGap,
+        );
+      } else if (!controller.isDisposed) {
+        unawaited(controller.dispose().catchError((Object _) {}));
+      }
     }
     super.dispose();
   }
@@ -374,6 +618,15 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
 
   void _maybeInitController(double logicalW, double logicalH, double dpr) {
     if (!_nativeGlEnabled || _initFailed || _initializing || _textureId != null) {
+      return;
+    }
+    if (_tryClaimSharedLease()) {
+      _syncSize(logicalW, logicalH, dpr);
+      _syncPaused();
+      if (mounted && !_disposed) {
+        setState(() {});
+      }
+      _ensureCoverPathsAndMosaic(logicalW, logicalH, dpr);
       return;
     }
     final physW = clampRuneGlDimension((logicalW * dpr).round());
@@ -426,6 +679,15 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
         await controller.dispose().catchError((Object _) {});
         return;
       }
+      _SharedCoverWallGlLease.registerOwned(
+        newController: controller,
+        newTextureId: id,
+        newPhysW: physW,
+        newPhysH: physH,
+        params: params,
+        overlayEnabled: widget.enableLyricsOverlay,
+        paused: false,
+      );
       setState(() {
         _textureId = id;
         _initializing = false;

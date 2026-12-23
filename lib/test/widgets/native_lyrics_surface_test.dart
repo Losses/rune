@@ -49,6 +49,8 @@ class _FakeGlController extends RuneGlTextureController {
   int markFrameCalls = 0;
   int setPausedCalls = 0;
   bool? lastPaused;
+  int createCalls = 0;
+  int disposeCalls = 0;
 
   @override
   int? get textureId => _fakeTextureId;
@@ -65,6 +67,7 @@ class _FakeGlController extends RuneGlTextureController {
     String? cacheDir,
     String sceneId = 'growth',
   }) async {
+    createCalls++;
     if (throwOnCreate != null) {
       throw throwOnCreate!;
     }
@@ -142,12 +145,15 @@ class _FakeGlController extends RuneGlTextureController {
 
   @override
   Future<void> dispose() async {
+    disposeCalls++;
     _fakeDisposed = true;
     _fakeTextureId = null;
   }
 }
 
 void main() {
+  tearDown(() => UnifiedCoverWallGlSurface.debugResetSharedLease());
+
   test('encodeLyricGlFrame matches Rust binary layout byte-for-byte', () {
     final lines = [
       const LyricGlLinePayload(
@@ -602,6 +608,7 @@ void main() {
           Tristate.isTrue,
         );
       } finally {
+        UnifiedCoverWallGlSurface.debugResetSharedLease();
         semanticsHandle.dispose();
       }
     },
@@ -745,6 +752,7 @@ void main() {
       expect(childFactoryCalls, 0);
       expect(find.byType(Texture), findsOneWidget);
       expect(find.byType(NativeLyricsSurface), findsOneWidget);
+      UnifiedCoverWallGlSurface.debugResetSharedLease();
     },
   );
 
@@ -841,6 +849,99 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 20));
       expect(surfaceState.debugExternalOffsetLookups, 2);
+    },
+  );
+
+  testWidgets(
+    'UnifiedCoverWallGlSurface reuses shared controller on route replacement and disposes after grace window',
+    (tester) async {
+      final sharedController = _FakeGlController();
+      var factoryCalls = 0;
+
+      Widget buildSurface({
+        required Key key,
+        required bool enableLyricsOverlay,
+      }) {
+        return FluentApp(
+          home: SizedBox(
+            width: 800,
+            height: 600,
+            child: UnifiedCoverWallGlSurface(
+              key: key,
+              gradientParams: const GradientParams(
+                multX: 2.0,
+                multY: 2.0,
+                brightness: 1.0,
+              ),
+              effectParams: const EffectParams(
+                mouseInfluence: -0.2,
+                scale: 1.25,
+                noise: 1.5,
+                bw: 0.0,
+              ),
+              color: Colors.blue,
+              color2: Colors.black,
+              shadowColor: Colors.black,
+              backgroundColor: Colors.black,
+              isDark: true,
+              scrimFrom: 170 / 255,
+              enableLyricsOverlay: enableLyricsOverlay,
+              enableNativeGl: true,
+              glControllerFactory: () {
+                factoryCalls++;
+                return sharedController;
+              },
+              loadPaths: () async => const [],
+              builder: (context, handle) => Text(
+                handle == null ? 'fallback' : 'tex-${handle.textureId}',
+              ),
+            ),
+          ),
+        );
+      }
+
+      // Mount /cover_wall route (overlay disabled).
+      await tester.pumpWidget(
+        buildSurface(key: const ValueKey('cover_wall'), enableLyricsOverlay: false),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(factoryCalls, 1);
+      expect(sharedController.createCalls, 1);
+      expect(sharedController.disposeCalls, 0);
+      expect(sharedController.lastOverlayEnabled, isFalse);
+      expect(sharedController.clearCoverWallTexCalls, 1);
+      expect(find.text('tex-42'), findsOneWidget);
+
+      // Simulate $replace('/lyrics'): distinct widget key, overlay enabled.
+      await tester.pumpWidget(
+        buildSurface(key: const ValueKey('lyrics'), enableLyricsOverlay: true),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(factoryCalls, 1);
+      expect(sharedController.createCalls, 1);
+      expect(sharedController.disposeCalls, 0);
+      expect(sharedController.isDisposed, isFalse);
+      expect(sharedController.lastOverlayEnabled, isTrue);
+      expect(sharedController.setOverlayCalls, 2);
+      // Duplicate mosaic clear/upload is skipped on handoff.
+      expect(sharedController.clearCoverWallTexCalls, 1);
+      expect(sharedController.lastPaused, isFalse);
+      expect(find.text('tex-42'), findsOneWidget);
+
+      // Navigating away to /library retains the lease during the grace window.
+      await tester.pumpWidget(const FluentApp(home: SizedBox.shrink()));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(sharedController.disposeCalls, 0);
+      expect(sharedController.isDisposed, isFalse);
+
+      // After the grace window elapses, the controller is cleanly disposed.
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(sharedController.disposeCalls, 1);
+      expect(sharedController.isDisposed, isTrue);
     },
   );
 }
