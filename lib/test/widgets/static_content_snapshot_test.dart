@@ -360,6 +360,42 @@ void main() {
     },
   );
 
+  testWidgets('snapshots library detail routes after 500ms settle delay', (
+    tester,
+  ) async {
+    final status = _TestPlaybackStatusProvider(
+      initialState: PlaybackState.playing,
+    );
+    addTearDown(status.dispose);
+
+    const detailRoutes = [
+      '/artists/detail',
+      '/artists/section',
+      '/artists/albums',
+      '/albums/detail',
+      '/genres/detail',
+      '/playlists/detail',
+    ];
+
+    for (final route in detailRoutes) {
+      await tester.pumpWidget(
+        _wrap(status: status, path: route, child: const SizedBox.expand()),
+      );
+      final controller = _findController(tester);
+      expect(
+        controller.allowSnapshotting,
+        isFalse,
+        reason: 'route $route must wait for settle delay',
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(
+        controller.allowSnapshotting,
+        isTrue,
+        reason: 'route $route must snapshot once settled',
+      );
+    }
+  });
+
   testWidgets('disposes internal controller and pending timer cleanly', (
     tester,
   ) async {

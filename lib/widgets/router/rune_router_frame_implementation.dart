@@ -27,6 +27,7 @@ import '../../widgets/playback_controller/playback_controller.dart';
 import '../../widgets/status_bar_style.dart';
 
 import '../../providers/crash.dart';
+import '../../providers/status.dart';
 import '../../providers/router_path.dart';
 import '../../providers/library_open_state.dart';
 import '../../providers/responsive_providers.dart';
@@ -175,12 +176,22 @@ class _RuneRouterFrameImplementationState
     }
 
     final path = Provider.of<RouterPathProvider>(context).path;
+    final mainContentInvalidationKey = context.select<
+      PlaybackStatusProvider,
+      ({String? item, PlaybackState state})
+    >(
+      (p) => (item: p.playbackStatus.item, state: p.playbackStatus.state),
+    );
     final mainContent = KeyedSubtree(
       key: _mainContentKey,
       child: RepaintBoundary(
         child: FocusTraversalOrder(
           order: const NumericFocusOrder(2),
-          child: StaticContentSnapshot(path: path, child: widget.child),
+          child: StaticContentSnapshot(
+            path: path,
+            invalidationKey: mainContentInvalidationKey,
+            child: widget.child,
+          ),
         ),
       ),
     );

@@ -18,9 +18,15 @@ const Duration kStaticContentSnapshotSettleDelay = Duration(milliseconds: 500);
 const Set<String> eligibleStaticSnapshotRoutes = {
   '/library',
   '/artists',
+  '/artists/detail',
+  '/artists/section',
+  '/artists/albums',
   '/albums',
+  '/albums/detail',
   '/genres',
+  '/genres/detail',
   '/playlists',
+  '/playlists/detail',
   '/tracks',
   '/collections',
 };

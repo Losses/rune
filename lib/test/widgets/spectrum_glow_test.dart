@@ -516,6 +516,8 @@ void main() {
     expect(uploaded[0], 0.5 * (_height / 2));
     expect(uploaded[10], 0.75 * (_height / 2));
     expect(uploaded[20], 0.25 * (_height / 2));
+    expect(uploaded[SpectrumGlow.maxBars + 8], 0.0);
+    expect(uploaded[SpectrumGlow.maxBars + 9], 20.0);
     final snapshot = Map<int, double>.of(uploaded);
 
     // Second identical paint: zero FFI setFloat calls.
@@ -524,14 +526,17 @@ void main() {
     expect(setFloatCalls, 0);
     expect(uploaded, equals(snapshot));
 
-    // Third paint modifying 2 bars: only 2 FFI setFloat calls.
+    // Third paint modifying 2 bars (expanding active max from 20 to 200):
+    // 2 bar slots + 2 bar window slots = 4 FFI setFloat calls.
     values[10] = 0.9;
     values[200] = 0.4;
     setFloatCalls = 0;
     paintOnce();
-    expect(setFloatCalls, 2);
+    expect(setFloatCalls, 4);
     expect(uploaded[10], 0.9 * (_height / 2));
     expect(uploaded[200], 0.4 * (_height / 2));
+    expect(uploaded[SpectrumGlow.maxBars + 8], 0.0);
+    expect(uploaded[SpectrumGlow.maxBars + 9], 200.0);
 
     // A freshly created SpectrumGlow re-uploads every slot.
     var freshCalls = 0;

@@ -614,11 +614,13 @@ class SpectrumGlow {
       _setFloat(_paramsSlot + 2, middle);
     }
 
-    if (_lastFirstVisible != firstVisible || _lastLastVisible != lastVisible) {
-      _lastFirstVisible = firstVisible;
-      _lastLastVisible = lastVisible;
-      _setFloat(_barWindowSlot, firstVisible.toDouble());
-      _setFloat(_barWindowSlot + 1, lastVisible.toDouble());
+    final windowFirst = minActive;
+    final windowLast = maxActive;
+    if (_lastFirstVisible != windowFirst || _lastLastVisible != windowLast) {
+      _lastFirstVisible = windowFirst;
+      _lastLastVisible = windowLast;
+      _setFloat(_barWindowSlot, windowFirst.toDouble());
+      _setFloat(_barWindowSlot + 1, windowLast.toDouble());
     }
 
     final cached = _cachedActiveRect;
