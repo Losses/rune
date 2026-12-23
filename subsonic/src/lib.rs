@@ -1,6 +1,6 @@
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
 use discovery::endpoint::{EndpointUrl, HttpTransport};
@@ -154,11 +154,19 @@ impl SubsonicProbe {
     }
 }
 
+struct VersionedCredentials {
+    epoch: u64,
+    credentials: SubsonicCredentials,
+}
+
+type AuthRejectionHook = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// A Subsonic client with caller-owned credentials and HTTP clients.
 pub struct SubsonicClient {
     base_url: Url,
-    credentials: ArcSwap<SubsonicCredentials>,
-    credentials_epoch: AtomicU64,
+    credentials: ArcSwap<VersionedCredentials>,
+    next_epoch: AtomicU64,
+    on_auth_rejection: OnceLock<AuthRejectionHook>,
     http: Client,
     stream_http: Client,
 }
@@ -168,8 +176,12 @@ impl SubsonicClient {
         let stream_http = http.clone();
         Self {
             base_url,
-            credentials: ArcSwap::from_pointee(credentials),
-            credentials_epoch: AtomicU64::new(0),
+            credentials: ArcSwap::from_pointee(VersionedCredentials {
+                epoch: 0,
+                credentials,
+            }),
+            next_epoch: AtomicU64::new(1),
+            on_auth_rejection: OnceLock::new(),
             http,
             stream_http,
         }
@@ -182,20 +194,37 @@ impl SubsonicClient {
         self
     }
 
+    /// Registers a hook invoked when the server rejects credentials for the epoch carried by a
+    /// request. Subsequent calls are ignored once a hook is set.
+    pub fn set_auth_rejection_hook(&self, hook: AuthRejectionHook) {
+        let _ = self.on_auth_rejection.set(hook);
+    }
+
+    fn notify_auth_rejection(&self, epoch: u64) {
+        if let Some(hook) = self.on_auth_rejection.get() {
+            hook(epoch);
+        }
+    }
+
     /// Use a verified replacement for subsequent requests, including from existing players.
     pub fn replace_credentials(&self, credentials: SubsonicCredentials) {
-        self.credentials.store(Arc::new(credentials));
-        self.credentials_epoch.fetch_add(1, Ordering::AcqRel);
+        let epoch = self.next_epoch.fetch_add(1, Ordering::AcqRel);
+        self.credentials
+            .store(Arc::new(VersionedCredentials { epoch, credentials }));
     }
 
     /// Return the current credentials generation counter, incremented by [`Self::replace_credentials`].
     pub fn credentials_epoch(&self) -> u64 {
-        self.credentials_epoch.load(Ordering::Acquire)
+        self.credentials.load().epoch
     }
 
     /// Return the account name the requests are made for, when the credentials carry one.
     pub fn user(&self) -> Option<String> {
-        self.credentials.load().user().map(str::to_owned)
+        self.credentials
+            .load()
+            .credentials
+            .user()
+            .map(str::to_owned)
     }
 
     pub fn from_endpoint(
@@ -222,7 +251,12 @@ impl SubsonicClient {
     /// authenticated account lookup (tokenInfo followed by getUser for API keys).
     pub async fn probe(&self) -> Result<SubsonicProbe, SubsonicError> {
         let ping: PingResponse = self.call("ping", &[]).await?;
-        let cached_user = self.credentials.load().user().map(str::to_owned);
+        let cached_user = self
+            .credentials
+            .load()
+            .credentials
+            .user()
+            .map(str::to_owned);
         let (extensions, username) = match (ping.open_subsonic, cached_user) {
             (true, None) => {
                 let (ext_res, token_res): (ExtensionsResponse, TokenInfoResponse) = tokio::try_join!(
@@ -323,7 +357,7 @@ impl SubsonicClient {
         let existing_keys: Vec<String> =
             url.query_pairs().map(|(key, _)| key.into_owned()).collect();
         let mut query = url.query_pairs_mut();
-        for (key, value) in Self::auth_query(&self.credentials.load()) {
+        for (key, value) in Self::auth_query(&self.credentials.load().credentials) {
             if !existing_keys.iter().any(|existing| existing == key) {
                 query.append_pair(key, &value);
             }
@@ -707,10 +741,14 @@ impl SubsonicClient {
         self.call("jukeboxControl", &jukebox_params).await
     }
 
-    /// Build a stream URL with the same authentication parameters used by requests.
-    pub fn stream_url(&self, song_id: &str, options: StreamOptions) -> Url {
+    fn build_stream_url(
+        &self,
+        credentials: &SubsonicCredentials,
+        song_id: &str,
+        options: StreamOptions,
+    ) -> Url {
         let mut url = self.endpoint_url("stream");
-        let mut query = Self::auth_query(&self.credentials.load());
+        let mut query = Self::auth_query(credentials);
         query.push(("id", song_id.to_owned()));
         if let Some(format) = options.format {
             query.push(("format", format));
@@ -722,13 +760,20 @@ impl SubsonicClient {
         url
     }
 
+    /// Build a stream URL with the same authentication parameters used by requests.
+    pub fn stream_url(&self, song_id: &str, options: StreamOptions) -> Url {
+        let snapshot = self.credentials.load_full();
+        self.build_stream_url(&snapshot.credentials, song_id, options)
+    }
+
     /// Fetch stream bytes without returning or exposing the authenticated URL.
     pub async fn stream(
         &self,
         song_id: &str,
         range: Option<(u64, Option<u64>)>,
     ) -> Result<reqwest::Response, StreamError> {
-        let url = self.stream_url(song_id, StreamOptions::default());
+        let snapshot = self.credentials.load_full();
+        let url = self.build_stream_url(&snapshot.credentials, song_id, StreamOptions::default());
         let mut request = self.stream_http.get(url);
         if let Some((start, end)) = range {
             let value = match end {
@@ -740,6 +785,7 @@ impl SubsonicClient {
         let mut response = request.send().await.map_err(|_| StreamError::Unreachable)?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            self.notify_auth_rejection(snapshot.epoch);
             return Err(StreamError::CredentialsRejected);
         }
         if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
@@ -784,7 +830,10 @@ impl SubsonicClient {
                             SubsonicServerError::WrongCredentials
                             | SubsonicServerError::NotAuthorized
                             | SubsonicServerError::InvalidApiKey,
-                        ) => StreamError::CredentialsRejected,
+                        ) => {
+                            self.notify_auth_rejection(snapshot.epoch);
+                            StreamError::CredentialsRejected
+                        }
                         Some(SubsonicServerError::NotFound) => StreamError::TrackGone,
                         _ => StreamError::Rejected,
                     },
@@ -798,7 +847,7 @@ impl SubsonicClient {
     /// Build a cover-art URL with the same authentication parameters used by requests.
     pub fn cover_art_url(&self, id: &str, size: Option<u32>) -> Url {
         let mut url = self.endpoint_url("getCoverArt");
-        let mut query = Self::auth_query(&self.credentials.load());
+        let mut query = Self::auth_query(&self.credentials.load().credentials);
         query.push(("id", id.to_owned()));
         if let Some(size) = size {
             query.push(("size", size.to_string()));
@@ -809,9 +858,10 @@ impl SubsonicClient {
 
     /// Fetch cover art bytes without exposing the authenticated URL to callers.
     pub async fn cover_art(&self, id: &str, size: Option<u32>) -> Result<Vec<u8>, SubsonicError> {
-        let credentials = self.credentials.load_full();
+        let snapshot = self.credentials.load_full();
+        let credentials = &snapshot.credentials;
         let mut url = self.endpoint_url("getCoverArt");
-        let mut query = Self::auth_query(&credentials);
+        let mut query = Self::auth_query(credentials);
         query.push(("id", id.to_owned()));
         if let Some(size) = size {
             query.push(("size", size.to_string()));
@@ -826,6 +876,9 @@ impl SubsonicClient {
             .map_err(|error| SubsonicError::Transport(error.without_url().to_string()))?;
         let status = response.status();
         if !status.is_success() {
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                self.notify_auth_rejection(snapshot.epoch);
+            }
             return Err(SubsonicError::HttpStatus(status));
         }
         if response
@@ -861,11 +914,17 @@ impl SubsonicClient {
                 let error = envelope.response.error.ok_or_else(|| {
                     SubsonicError::Malformed("failed response omitted error".into())
                 })?;
-                let message = Self::redact_secrets(&credentials, &query, &error.message);
-                return Err(SubsonicError::Server {
-                    kind: error.code.into(),
-                    message,
-                });
+                let message = Self::redact_secrets(credentials, &query, &error.message);
+                let kind = SubsonicServerError::from(error.code);
+                if matches!(
+                    kind,
+                    SubsonicServerError::WrongCredentials
+                        | SubsonicServerError::NotAuthorized
+                        | SubsonicServerError::InvalidApiKey
+                ) {
+                    self.notify_auth_rejection(snapshot.epoch);
+                }
+                return Err(SubsonicError::Server { kind, message });
             }
             return Err(SubsonicError::Malformed(
                 "cover art returned JSON response".into(),
@@ -928,9 +987,11 @@ impl SubsonicClient {
         params: &[(&str, &str)],
     ) -> Result<T, SubsonicError> {
         let url = self.endpoint_url(endpoint);
-        // A response must redact the secret that signed its request, even across a re-login.
-        let credentials = self.credentials.load_full();
-        let mut query = Self::auth_query(&credentials);
+        // A response must redact the secret and report auth rejections for the exact snapshot
+        // that signed its request, even across a re-login.
+        let snapshot = self.credentials.load_full();
+        let credentials = &snapshot.credentials;
+        let mut query = Self::auth_query(credentials);
         query.extend(
             params
                 .iter()
@@ -945,6 +1006,9 @@ impl SubsonicClient {
             .map_err(|error| SubsonicError::Transport(error.without_url().to_string()))?;
         let status = response.status();
         if !status.is_success() {
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                self.notify_auth_rejection(snapshot.epoch);
+            }
             if endpoint == "jukeboxControl"
                 && matches!(status, StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED)
             {
@@ -979,7 +1043,7 @@ impl SubsonicClient {
         }
         let envelope: RawEnvelope = serde_json::from_slice(&bytes).map_err(|error| {
             SubsonicError::Malformed(Self::redact_secrets(
-                &credentials,
+                credentials,
                 &query,
                 &error.to_string(),
             ))
@@ -989,24 +1053,30 @@ impl SubsonicClient {
                 .response
                 .error
                 .ok_or_else(|| SubsonicError::Malformed("failed response omitted error".into()))?;
-            let message = Self::redact_secrets(&credentials, &query, &error.message);
+            let message = Self::redact_secrets(credentials, &query, &error.message);
             if endpoint == "jukeboxControl"
                 && matches!(error.code, 0 | 70)
                 && message.to_ascii_lowercase().contains("jukebox")
             {
                 return Err(SubsonicError::JukeboxUnsupported);
             }
-            return Err(SubsonicError::Server {
-                kind: error.code.into(),
-                message,
-            });
+            let kind = SubsonicServerError::from(error.code);
+            if matches!(
+                kind,
+                SubsonicServerError::WrongCredentials
+                    | SubsonicServerError::NotAuthorized
+                    | SubsonicServerError::InvalidApiKey
+            ) {
+                self.notify_auth_rejection(snapshot.epoch);
+            }
+            return Err(SubsonicError::Server { kind, message });
         }
         if envelope.response.status != "ok" {
             return Err(SubsonicError::Malformed("unknown response status".into()));
         }
         serde_json::from_value(Value::Object(envelope.response.data)).map_err(|error| {
             SubsonicError::Malformed(Self::redact_secrets(
-                &credentials,
+                credentials,
                 &query,
                 &error.to_string(),
             ))

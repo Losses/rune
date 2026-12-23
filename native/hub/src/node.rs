@@ -2482,6 +2482,21 @@ impl NodeContext {
         params.main_token.cancel();
     }
 
+    pub(crate) async fn close_open_service_catalog_if(&self, library_id: Uuid) {
+        let matched = self.ui_library.lock().is_ok_and(|ui| {
+            matches!(
+                &*ui,
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::Service(binding),
+                    ..
+                }) if binding.library_id() == library_id
+            )
+        });
+        if matched {
+            self.leave_remote_ui().await;
+        }
+    }
+
     async fn leave_remote_ui(&self) {
         let previous_player = self.current_player_snapshot().ok();
         let (remote, service) = self.ui_library.lock().map_or((false, None), |mut ui| {

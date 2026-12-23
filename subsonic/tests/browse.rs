@@ -418,3 +418,50 @@ fn credentials_epoch_increments_on_replace() {
     });
     assert_eq!(c.credentials_epoch(), 1);
 }
+
+#[tokio::test]
+async fn auth_rejection_hook_reports_snapshot_epoch_for_call_stream_and_cover_art() {
+    use axum::http::header::CONTENT_TYPE;
+    use std::sync::{Arc, Mutex};
+
+    let app = Router::new()
+        .route(
+            "/rest/getSong.view",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/json")],
+                    r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"denied"}}}"#,
+                )
+            }),
+        )
+        .route(
+            "/rest/stream.view",
+            get(|| async { (StatusCode::FORBIDDEN, "denied") }),
+        )
+        .route(
+            "/rest/getCoverArt.view",
+            get(|| async { (StatusCode::UNAUTHORIZED, "denied") }),
+        );
+    let server = support::serve(app).await;
+    let c = client(server.url.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_hook = Arc::clone(&seen);
+    c.set_auth_rejection_hook(Arc::new(move |epoch| {
+        seen_hook.lock().unwrap().push(epoch);
+    }));
+
+    assert!(bounded(c.song("s1")).await.is_err());
+    c.replace_credentials(SubsonicCredentials::Password {
+        user: "bob".into(),
+        password: "pw2".into(),
+    });
+    assert!(bounded(c.stream("s1", None)).await.is_err());
+    c.replace_credentials(SubsonicCredentials::Password {
+        user: "carol".into(),
+        password: "pw3".into(),
+    });
+    assert!(bounded(c.cover_art("c1", None)).await.is_err());
+
+    assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2]);
+}

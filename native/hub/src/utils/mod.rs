@@ -122,6 +122,7 @@ use crate::request_error::ExpectedRequestError;
 use crate::request_owner::Implementation;
 use crate::server::ServerManager;
 use crate::service::ServiceBinding;
+use crate::service::folder::delete_service_library_folder;
 use crate::service::lists::delete_kept_lists;
 use crate::service::registry::VerifiedSignIn;
 use crate::subsonic_binding::SubsonicBinding;
@@ -2646,6 +2647,18 @@ async fn open_subsonic_record(
         .await
         .map_err(|error| (OpenLibraryFailureKind::Storage, error))?;
     drop(commit);
+    if !service_record_still_active(node, config_dir, library_id) {
+        binding.close();
+        node.revoke_and_purge_offline_cache(config_dir, library_id);
+        node.close_open_service_catalog_if(library_id).await;
+        node.close_ui(&params.main_token).await;
+        let _ = delete_service_library_folder(config_dir, library_id, false).await;
+        return Err((
+            OpenLibraryFailureKind::RecordNotFound,
+            Error::new(RemoteAudioError::LibraryUnavailable)
+                .context("Library record was removed while opening"),
+        ));
+    }
     listen_local_gui(&params, &params.main_token);
     if kept_probe.is_some() {
         check_subsonic_server(node, &binding);
@@ -2882,6 +2895,13 @@ async fn build_peer_service_binding(
     if start_worker {
         node.register_offline_worker(library_id, &binding.offline_worker);
     }
+    if !service_record_still_active(node, config_dir, library_id) {
+        binding.close();
+        node.revoke_and_purge_offline_cache(config_dir, library_id);
+        let _ = delete_service_library_folder(config_dir, library_id, false).await;
+        return Err(Error::new(RemoteAudioError::LibraryUnavailable)
+            .context("Library record was removed while opening"));
+    }
     Ok(binding)
 }
 
@@ -2964,6 +2984,19 @@ async fn open_peer_service_record(
             return Err((OpenLibraryFailureKind::Storage, error));
         }
     };
+    let config_dir = Path::new(&*node.config_path);
+    if !service_record_still_active(node, config_dir, library_id) {
+        binding.close();
+        node.revoke_and_purge_offline_cache(config_dir, library_id);
+        node.close_open_service_catalog_if(library_id).await;
+        node.close_ui(&params.main_token).await;
+        let _ = delete_service_library_folder(config_dir, library_id, false).await;
+        return Err((
+            OpenLibraryFailureKind::RecordNotFound,
+            Error::new(RemoteAudioError::LibraryUnavailable)
+                .context("Library record was removed while opening"),
+        ));
+    }
     listen_local_gui(&params, &params.main_token);
     Ok((generation, Arc::clone(&params.main_token)))
 }
@@ -3105,6 +3138,13 @@ async fn subsonic_binding_from_record(
     }
     // Register the cover cache so removal cancels it before deleting files.
     node.register_cover_cache(library_id, &binding.covers);
+    if !service_record_still_active(node, config_dir, library_id) {
+        binding.close();
+        node.revoke_and_purge_offline_cache(config_dir, library_id);
+        let _ = delete_service_library_folder(config_dir, library_id, false).await;
+        return Err(Error::new(RemoteAudioError::LibraryUnavailable)
+            .context("Library record was removed while opening"));
+    }
     Ok(binding)
 }
 

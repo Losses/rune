@@ -548,10 +548,31 @@ impl ServiceOfflineCache {
                     ..OfflineStateFile::default()
                 }
             }
-            None => OfflineStateFile {
-                account_scope,
-                ..OfflineStateFile::default()
-            },
+            None => {
+                let has_residual_files = match fs::read_dir(&root) {
+                    Ok(mut entries) => entries.next().is_some(),
+                    Err(error) if error.kind() == ErrorKind::NotFound => false,
+                    Err(error) => {
+                        log::warn!(
+                            "Could not inspect offline cache {}: {error}",
+                            root.display()
+                        );
+                        revoked = true;
+                        false
+                    }
+                };
+                if has_residual_files && let Err(error) = Self::purge_dir(&root) {
+                    log::warn!(
+                        "Could not purge unverified offline cache {}: {error}",
+                        root.display()
+                    );
+                    revoked = true;
+                }
+                OfflineStateFile {
+                    account_scope,
+                    ..OfflineStateFile::default()
+                }
+            }
         };
         let closed = CancellationToken::new();
         let epoch_cancel = closed.child_token();
@@ -1039,11 +1060,13 @@ impl ServiceOfflineCache {
             ..OfflineStateFile::default()
         };
         self.revision.fetch_add(1, Ordering::Release);
-        Self::purge_dir(&self.root)?;
-        self.purge_completed.store(false, Ordering::Release);
-        self.revoked.store(false, Ordering::Release);
+        let purge_result = Self::purge_dir(&self.root);
+        if purge_result.is_ok() {
+            self.purge_completed.store(false, Ordering::Release);
+            self.revoked.store(false, Ordering::Release);
+        }
         self.notify_changed();
-        Ok(())
+        purge_result
     }
 
     /// Cancels in-flight downloads for the current epoch, clears state, and deletes `offline/`.
@@ -1066,11 +1089,11 @@ impl ServiceOfflineCache {
             ..OfflineStateFile::default()
         };
         self.revision.fetch_add(1, Ordering::Release);
-        Self::purge_dir(&self.root)?;
+        let purge_result = Self::purge_dir(&self.root);
         if notify {
             self.notify_changed();
         }
-        Ok(())
+        purge_result
     }
 
     /// Streams `response` into `audio/<sha256(track_key)>.<ext>.part`, validates `Content-Length`
@@ -1185,8 +1208,14 @@ impl ServiceOfflineCache {
                 }
                 (None, _) => None,
             };
+            let overwrites_committed = lock(&self.state)
+                .tracks
+                .values()
+                .any(|entry| entry.rel_audio_path == rel_audio_path);
             fs::rename(&part_path, &final_path).context("failed committing offline audio file")?;
             part_guard.disarm();
+            let mut final_guard =
+                (!overwrites_committed).then(|| PartFileGuard::new(final_path.clone()));
             let mut candidate = lock(&self.state).clone();
             let existing_peer_id = candidate
                 .catalog
@@ -1214,6 +1243,9 @@ impl ServiceOfflineCache {
                 },
             );
             save_state_atomically(&self.root, &candidate)?;
+            if let Some(guard) = final_guard.as_mut() {
+                guard.disarm();
+            }
             *lock(&self.state) = candidate;
             true
         };
@@ -1680,6 +1712,7 @@ pub(crate) struct ServiceReach {
     on_online: Mutex<Option<OnOnlineFn>>,
     probe_backoff: Vec<Duration>,
     probe_cancel: Mutex<Option<CancellationToken>>,
+    probe_stopped: AtomicBool,
     closed: CancellationToken,
 }
 
@@ -1693,6 +1726,7 @@ impl ServiceReach {
             on_online: Mutex::new(None),
             probe_backoff: DEFAULT_PROBE_BACKOFF.to_vec(),
             probe_cancel: Mutex::new(None),
+            probe_stopped: AtomicBool::new(false),
             closed: CancellationToken::new(),
         })
     }
@@ -1710,6 +1744,7 @@ impl ServiceReach {
             on_online: Mutex::new(None),
             probe_backoff: backoff,
             probe_cancel: Mutex::new(None),
+            probe_stopped: AtomicBool::new(false),
             closed: CancellationToken::new(),
         })
     }
@@ -1764,17 +1799,26 @@ impl ServiceReach {
         false
     }
 
-    /// Stops any active reconnect probe loop without permanently closing reachability.
+    /// Stops any active reconnect probe loop without permanently closing reachability or
+    /// discarding the probe callback, so [`Self::resume_probe`] can re-enable it.
     pub(crate) fn stop_probe(&self) {
-        *lock(&self.probe) = None;
+        self.probe_stopped.store(true, Ordering::Release);
         if let Some(cancel) = lock(&self.probe_cancel).take() {
             cancel.cancel();
         }
     }
 
+    /// Re-enables reconnect probing after a previous [`Self::stop_probe`].
+    pub(crate) fn resume_probe(&self) {
+        self.probe_stopped.store(false, Ordering::Release);
+    }
+
     /// Ensures the reconnect probe loop is running when initialized in offline state.
     pub(crate) fn ensure_probe_running(self: &Arc<Self>) {
-        if self.closed.is_cancelled() || self.is_online() {
+        if self.closed.is_cancelled()
+            || self.is_online()
+            || self.probe_stopped.load(Ordering::Acquire)
+        {
             return;
         }
         if tokio::runtime::Handle::try_current().is_err() {
@@ -1786,7 +1830,10 @@ impl ServiceReach {
         };
         let cancel = {
             let mut guard = lock(&self.probe_cancel);
-            if self.closed.is_cancelled() || self.is_online() {
+            if self.closed.is_cancelled()
+                || self.is_online()
+                || self.probe_stopped.load(Ordering::Acquire)
+            {
                 return;
             }
             if guard.as_ref().is_some_and(|t| !t.is_cancelled()) {
@@ -1951,6 +1998,14 @@ mod tests {
         fs::write(root.join("covers/c.img.part"), b"partial").unwrap();
         fs::write(root.join("covers/d.img.tmp"), b"temp").unwrap();
         fs::write(root.join("covers/e.img"), b"kept").unwrap();
+        save_state_atomically(
+            &root,
+            &OfflineStateFile {
+                account_scope: "test-scope".to_owned(),
+                ..OfflineStateFile::default()
+            },
+        )
+        .unwrap();
 
         let _cache = ServiceOfflineCache::open(
             root.clone(),
@@ -2770,6 +2825,195 @@ mod tests {
                 ("lib::query".into(), "beta".into()),
             ]),
             vec!["t2"]
+        );
+    }
+
+    #[test]
+    fn open_scoped_purges_residual_files_when_state_is_missing_or_corrupt() {
+        for corrupt in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().join("offline");
+            let cover = root.join("covers").join("leftover.img");
+            fs::create_dir_all(cover.parent().unwrap()).unwrap();
+            fs::write(&cover, b"stale-cover").unwrap();
+            if corrupt {
+                fs::write(root.join("state.json"), b"{not-json").unwrap();
+            }
+            let cache = ServiceOfflineCache::open_scoped(
+                root.clone(),
+                Uuid::new_v4(),
+                "scope-a".into(),
+                Arc::new(CountingBroadcaster::default()),
+            );
+            assert!(!cache.is_revoked());
+            assert!(!cover.exists(), "residual cover should be purged");
+            assert!(!root.exists(), "unverified directory should be purged");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_purge_still_broadcasts_once_and_retry_does_not_repeat() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let locked_parent = dir.path().join("locked");
+        let root = locked_parent.join("offline");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("marker"), b"x").unwrap();
+
+        let broadcaster = Arc::new(CountingBroadcaster::default());
+        let cache = ServiceOfflineCache::open_scoped(
+            root.clone(),
+            Uuid::new_v4(),
+            "scope-a".into(),
+            Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
+        );
+        // Make the parent read-only so `remove_dir_all` fails for non-root users.
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let first = cache.revoke_and_purge();
+        if first.is_err() {
+            assert_eq!(
+                broadcaster.0.load(Ordering::Acquire),
+                1,
+                "first failed purge must still broadcast once"
+            );
+            assert!(cache.revoke_and_purge().is_err());
+            assert_eq!(
+                broadcaster.0.load(Ordering::Acquire),
+                1,
+                "retried failed purge must not broadcast again"
+            );
+            assert!(cache.reset_account_scope("scope-b".into()).is_err());
+            assert_eq!(
+                broadcaster.0.load(Ordering::Acquire),
+                2,
+                "failed reset_account_scope must still broadcast"
+            );
+            assert!(cache.is_revoked());
+        }
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn commit_streamed_track_rolls_back_only_uncommitted_final_audio_on_state_save_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/audio",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(axum_header::CONTENT_TYPE, "audio/mpeg")
+                    .header(axum_header::CONTENT_LENGTH, "8")
+                    .body(Body::from(vec![7u8; 8]))
+                    .unwrap()
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let cache = ServiceOfflineCache::open_scoped(
+            root.clone(),
+            Uuid::new_v4(),
+            "scope-a".into(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        cache
+            .set_rule(
+                vec![("lib::track".into(), "new-track".into())],
+                None,
+                true,
+                vec!["new-track".into(), "existing-track".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        // Commit `existing-track` first so overwriting it must preserve the committed file.
+        let resp_ok = reqwest::Client::new()
+            .get(format!("http://{addr}/audio"))
+            .send()
+            .await
+            .unwrap();
+        cache
+            .commit_streamed_track(
+                "existing-track",
+                resp_ok,
+                StreamedTrackPayload {
+                    summary: summary("Existing"),
+                    preferred_ext: Some("mp3".into()),
+                    cover_key: None,
+                    cover_bytes: None,
+                    lyrics: None,
+                },
+                cache.generation(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let existing_path = cache.audio_path("existing-track").unwrap();
+        assert!(existing_path.is_file());
+
+        // Replace `state.json` with a directory so renaming temp state over it fails with EISDIR.
+        fs::remove_file(root.join("state.json")).unwrap();
+        fs::create_dir(root.join("state.json")).unwrap();
+
+        let resp_new = reqwest::Client::new()
+            .get(format!("http://{addr}/audio"))
+            .send()
+            .await
+            .unwrap();
+        let err = cache
+            .commit_streamed_track(
+                "new-track",
+                resp_new,
+                StreamedTrackPayload {
+                    summary: summary("New"),
+                    preferred_ext: Some("mp3".into()),
+                    cover_key: None,
+                    cover_bytes: None,
+                    lyrics: None,
+                },
+                cache.generation(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(err.is_err());
+        let orphan_path = root
+            .join("audio")
+            .join(format!("{}.mp3", sha256_hex("new-track")));
+        assert!(
+            !orphan_path.exists(),
+            "new uncommitted final audio must be removed on state save failure"
+        );
+
+        let resp_overwrite = reqwest::Client::new()
+            .get(format!("http://{addr}/audio"))
+            .send()
+            .await
+            .unwrap();
+        let overwrite_err = cache
+            .commit_streamed_track(
+                "existing-track",
+                resp_overwrite,
+                StreamedTrackPayload {
+                    summary: summary("Existing Updated"),
+                    preferred_ext: Some("mp3".into()),
+                    cover_key: None,
+                    cover_bytes: None,
+                    lyrics: None,
+                },
+                cache.generation(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(overwrite_err.is_err());
+        assert!(
+            existing_path.is_file(),
+            "previously committed audio must not be deleted when state save fails"
         );
     }
 }
