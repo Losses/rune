@@ -124,31 +124,30 @@ class LyricsLayoutState extends State<LyricsLayout> {
           enableLyricsOverlay: true,
           builder: (context, glHandle) {
             final useUnifiedGl = glHandle != null;
-            final coverArtWall = ClipRect(
-              child: OverflowBox(
-                alignment: Alignment.topLeft,
-                maxWidth: (crossAxisCount * gridSize).toDouble(),
-                maxHeight: (mainAxisCount * gridSize).toDouble(),
-                child: Center(
-                  child: SizedBox.expand(
-                    child: GradientContainer(
-                      gradientParams: gradientParams,
-                      effectParams: effectParams,
-                      color: primaryColor,
-                      color2: secondaryColor,
-                      child: const CoverWallBackground(seed: 42, gap: 2),
-                    ),
-                  ),
-                ),
-              ),
-            );
 
             return Stack(
               alignment: Alignment.bottomCenter,
               children: [
                 if (!useUnifiedGl) ...[
                   Container(color: bgColor),
-                  coverArtWall,
+                  ClipRect(
+                    child: OverflowBox(
+                      alignment: Alignment.topLeft,
+                      maxWidth: (crossAxisCount * gridSize).toDouble(),
+                      maxHeight: (mainAxisCount * gridSize).toDouble(),
+                      child: Center(
+                        child: SizedBox.expand(
+                          child: GradientContainer(
+                            gradientParams: gradientParams,
+                            effectParams: effectParams,
+                            color: primaryColor,
+                            color2: secondaryColor,
+                            child: const CoverWallBackground(seed: 42, gap: 2),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                   Container(
                     decoration: BoxDecoration(
                       gradient: fadeRadialGradient(

@@ -55,22 +55,32 @@ class UnifiedCoverWallGlScope extends InheritedWidget {
   const UnifiedCoverWallGlScope({
     super.key,
     required this.handle,
+    this.isInitializing = false,
     required super.child,
   });
 
   final UnifiedCoverWallGlHandle? handle;
 
-  static UnifiedCoverWallGlHandle? maybeOf(BuildContext context) {
+  /// Whether the enclosing [UnifiedCoverWallGlSurface] is still initializing
+  /// its shared GL controller. Descendants such as `LyricsDisplay` must wait
+  /// rather than spawning a second standalone EGL context.
+  final bool isInitializing;
+
+  static UnifiedCoverWallGlScope? maybeScopeOf(BuildContext context) {
     return context
-        .dependOnInheritedWidgetOfExactType<UnifiedCoverWallGlScope>()
-        ?.handle;
+        .dependOnInheritedWidgetOfExactType<UnifiedCoverWallGlScope>();
+  }
+
+  static UnifiedCoverWallGlHandle? maybeOf(BuildContext context) {
+    return maybeScopeOf(context)?.handle;
   }
 
   @override
   bool updateShouldNotify(covariant UnifiedCoverWallGlScope oldWidget) =>
       oldWidget.handle?.controller != handle?.controller ||
       oldWidget.handle?.textureId != handle?.textureId ||
-      oldWidget.handle?.backdropKey != handle?.backdropKey;
+      oldWidget.handle?.backdropKey != handle?.backdropKey ||
+      oldWidget.isInitializing != isInitializing;
 }
 
 /// Builds the exact [RuneGlCoverWallParams] matching Flutter's
@@ -235,6 +245,11 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
   bool _loadingPaths = false;
   int _mosaicEpoch = 0;
   String? _lastMosaicKey;
+  double _lastMosaicW = -1;
+  double _lastMosaicH = -1;
+  double _lastMosaicDpr = -1;
+  int _lastMosaicSeed = -1;
+  int _lastMosaicGap = -1;
 
   bool get _nativeGlEnabled =>
       widget.enableNativeGl ?? isUnifiedCoverWallGlSupportedByPlatform;
@@ -529,6 +544,11 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
 
     final key =
         '${paths.length}|${logicalW.round()}x${logicalH.round()}|${dpr.toStringAsFixed(2)}|${widget.seed}|${widget.gap}|${paths.join(',')}';
+    _lastMosaicW = logicalW;
+    _lastMosaicH = logicalH;
+    _lastMosaicDpr = dpr;
+    _lastMosaicSeed = widget.seed;
+    _lastMosaicGap = widget.gap;
     if (_lastMosaicKey == key) return;
     _lastMosaicKey = key;
 
@@ -679,10 +699,19 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
             _syncSize(width, height, dpr);
             _syncParams();
             _syncOverlayEnabled();
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted || _disposed) return;
-              _ensureCoverPathsAndMosaic(width, height, dpr);
-            });
+            final needsMosaicCheck =
+                (!_pathsLoaded && !_loadingPaths) ||
+                _lastMosaicW != width ||
+                _lastMosaicH != height ||
+                _lastMosaicDpr != dpr ||
+                _lastMosaicSeed != widget.seed ||
+                _lastMosaicGap != widget.gap;
+            if (needsMosaicCheck) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!mounted || _disposed) return;
+                _ensureCoverPathsAndMosaic(width, height, dpr);
+              });
+            }
           }
         }
 
@@ -699,6 +728,7 @@ class _UnifiedCoverWallGlSurfaceState extends State<UnifiedCoverWallGlSurface>
         if (handle == null) {
           return UnifiedCoverWallGlScope(
             handle: null,
+            isInitializing: true,
             child: widget.builder(context, null),
           );
         }

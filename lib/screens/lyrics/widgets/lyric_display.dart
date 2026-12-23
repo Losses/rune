@@ -421,10 +421,21 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
         }
 
         final dpr = MediaQuery.devicePixelRatioOf(context);
-        final externalHandle =
-            widget.externalGlHandle ?? UnifiedCoverWallGlScope.maybeOf(context);
+        final scope = UnifiedCoverWallGlScope.maybeScopeOf(context);
+        final externalHandle = widget.externalGlHandle ?? scope?.handle;
+        final waitingForParentGl =
+            externalHandle == null && (scope?.isInitializing ?? false);
 
         if (externalHandle != null) {
+          // Defensive cleanup if a standalone controller was ever started
+          // before the shared handle became available.
+          if (_nativeController != null) {
+            final stale = _nativeController!;
+            _nativeController = null;
+            _nativeTextureId = null;
+            _nativeInitializing = false;
+            unawaited(stale.dispose().catchError((Object _) {}));
+          }
           if (_lastConstraints != constraints) {
             _lastConstraints = constraints;
             _snapPending = true;
@@ -457,6 +468,10 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
               viewportHeight: constraints.maxHeight,
             ),
           );
+        }
+
+        if (waitingForParentGl) {
+          return const SizedBox.shrink();
         }
 
         final nativeController = _nativeController;

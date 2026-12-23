@@ -357,7 +357,7 @@ class NativeLyricsSurface extends StatefulWidget {
 }
 
 class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final Ticker _ticker = createTicker(_onTick);
   final Stopwatch _clock = Stopwatch()..start();
 
@@ -368,6 +368,8 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
   final Map<int, _LineAnimState> _lineAnims = {};
   final Map<int, String> _cachedLineKeys = {};
   final Map<int, String> _cachedFullText = {};
+  final List<int> _visibleLineIndices = [];
+  final List<double> _visibleLeadingEdges = [];
 
   int _rasterEpoch = 0;
   double _lastDpr = 0.0;
@@ -380,23 +382,53 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
   Uint8List? _lastSentPacket;
   int _lastSentLen = 0;
   Uint8List _encodeBuffer = Uint8List(0);
+  ByteData _encodeByteData = ByteData(0);
   RuneGlAndroidLyricsFfi? _ffi;
   int? _ffiHandle;
   int _ffiBufAddr = 0;
   int _ffiBufCap = 0;
   Uint8List? _ffiBufView;
+  ByteData? _ffiByteData;
+  Offset? _cachedExternalOffset;
+  int _externalOffsetLookups = 0;
+  bool _hasActiveWordTimed = false;
   bool _dirty = true;
   bool _disposed = false;
   bool _frameInFlight = false;
 
+  @visibleForTesting
+  int get debugExternalOffsetLookups => _externalOffsetLookups;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.itemPositionsListener.itemPositions.addListener(_onPositionsChanged);
     widget.interpolatedTime.addListener(_onInterpolatedTimeChanged);
+    _recomputeHasActiveWordTimed();
     _updateLineAnimTargets(snap: true);
     _initDirectFfi();
     _scheduleFrame();
+  }
+
+  @override
+  void didChangeMetrics() {
+    _cachedExternalOffset = null;
+    _dirty = true;
+    _scheduleFrame();
+  }
+
+  void _recomputeHasActiveWordTimed() {
+    var hasWordTimed = false;
+    for (final lineIndex in widget.activeLinesSet) {
+      if (lineIndex >= 0 &&
+          lineIndex < widget.lyrics.length &&
+          widget.lyrics[lineIndex].sections.length > 1) {
+        hasWordTimed = true;
+        break;
+      }
+    }
+    _hasActiveWordTimed = hasWordTimed;
   }
 
   void _initDirectFfi() {
@@ -419,6 +451,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     _ffiBufAddr = 0;
     _ffiBufCap = 0;
     _ffiBufView = null;
+    _ffiByteData = null;
   }
 
   Uint8List? _ensureFfiBuffer(int requiredBytes) {
@@ -433,8 +466,10 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     if (addr == 0) return null;
     _ffiBufAddr = addr;
     _ffiBufCap = nextCap;
-    _ffiBufView = ffi.Pointer<ffi.Uint8>.fromAddress(addr).asTypedList(nextCap);
-    return _ffiBufView;
+    final view = ffi.Pointer<ffi.Uint8>.fromAddress(addr).asTypedList(nextCap);
+    _ffiBufView = view;
+    _ffiByteData = ByteData.sublistView(view);
+    return view;
   }
 
   Uint8List _ensureEncodeBuffer(int requiredBytes) {
@@ -443,6 +478,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     }
     final nextCap = requiredBytes < 4096 ? 4096 : requiredBytes * 2;
     _encodeBuffer = Uint8List(nextCap);
+    _encodeByteData = ByteData.sublistView(_encodeBuffer);
     return _encodeBuffer;
   }
 
@@ -476,6 +512,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     _lastDpr = dpr;
     _lastMaxWidth = widget.viewportWidth;
     _lastFontSize = widget.sectionFontSize;
+    _cachedExternalOffset = null;
     _syncTextureSize(dpr);
     if (changed) {
       _resetRasterCache();
@@ -506,12 +543,25 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     final layoutChanged =
         oldWidget.viewportWidth != widget.viewportWidth ||
         oldWidget.sectionFontSize != widget.sectionFontSize;
+    final offsetChanged =
+        oldWidget.usesExternalController != widget.usesExternalController ||
+        oldWidget.externalBackdropKey != widget.externalBackdropKey ||
+        oldWidget.viewportWidth != widget.viewportWidth ||
+        oldWidget.viewportHeight != widget.viewportHeight;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+
+    if (offsetChanged) {
+      _cachedExternalOffset = null;
+    }
 
     _lastMaxWidth = widget.viewportWidth;
     _lastFontSize = widget.sectionFontSize;
     _lastDpr = dpr;
     _syncTextureSize(dpr);
+
+    if (lyricsChanged || oldWidget.activeLinesSet != widget.activeLinesSet) {
+      _recomputeHasActiveWordTimed();
+    }
 
     if (lyricsChanged || layoutChanged) {
       _resetRasterCache();
@@ -536,6 +586,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
   void dispose() {
     _disposed = true;
     _rasterEpoch++;
+    WidgetsBinding.instance.removeObserver(this);
     widget.itemPositionsListener.itemPositions.removeListener(
       _onPositionsChanged,
     );
@@ -549,6 +600,8 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     _lineAnims.clear();
     _cachedLineKeys.clear();
     _cachedFullText.clear();
+    _visibleLineIndices.clear();
+    _visibleLeadingEdges.clear();
     _lastSentPacket = null;
     _lastSentLen = 0;
     _releaseFfiBuffer();
@@ -573,6 +626,8 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
   /// [externalBackdropKey]'s coordinate space so lyrics align 1:1 with the
   /// transparent Flutter overlay inside a shared full-screen GL surface.
   Offset _computeExternalOffset() {
+    final cached = _cachedExternalOffset;
+    if (cached != null) return cached;
     final backdropKey = widget.externalBackdropKey;
     if (backdropKey == null || !mounted) return Offset.zero;
     final selfObject = context.findRenderObject();
@@ -585,7 +640,13 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
         !backdropObject.hasSize) {
       return Offset.zero;
     }
-    return selfObject.localToGlobal(Offset.zero, ancestor: backdropObject);
+    _externalOffsetLookups++;
+    final offset = selfObject.localToGlobal(
+      Offset.zero,
+      ancestor: backdropObject,
+    );
+    _cachedExternalOffset = offset;
+    return offset;
   }
 
   void _resetRasterCache() {
@@ -608,18 +669,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
   }
 
   void _onInterpolatedTimeChanged() {
-    if (_disposed || widget.activeLinesSet.isEmpty) return;
-    // Non-word-timed (single-section) lines never animate with interpolatedTime.
-    var hasActiveWordTimed = false;
-    for (final lineIndex in widget.activeLinesSet) {
-      if (lineIndex >= 0 &&
-          lineIndex < widget.lyrics.length &&
-          widget.lyrics[lineIndex].sections.length > 1) {
-        hasActiveWordTimed = true;
-        break;
-      }
-    }
-    if (!hasActiveWordTimed) return;
+    if (_disposed || !_hasActiveWordTimed) return;
     _dirty = true;
     _scheduleFrame();
   }
@@ -963,8 +1013,9 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     final positions = widget.itemPositionsListener.itemPositions.value;
 
     var anyAnimating = false;
-    var lineCount = 0;
     var wordCount = 0;
+    final visibleLineIndices = _visibleLineIndices..clear();
+    final visibleLeadingEdges = _visibleLeadingEdges..clear();
 
     for (final pos in positions) {
       final lineIndex = pos.index - 1;
@@ -978,7 +1029,8 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
         anyAnimating = true;
       }
 
-      lineCount++;
+      visibleLineIndices.add(lineIndex);
+      visibleLeadingEdges.add(pos.itemLeadingEdge);
       final line = widget.lyrics[lineIndex];
       if (line.sections.length > 1) {
         final maxWords = line.sections.length < uploaded.wordBoxesPhys.length
@@ -990,6 +1042,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       }
     }
 
+    final lineCount = visibleLineIndices.length;
     final totalBytes =
         kLyricGlHeaderBytes +
         lineCount * kLyricGlLineBytes +
@@ -1006,7 +1059,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
         : _ensureEncodeBuffer(totalBytes);
     final usingFfiBuf = useFfi && identical(targetBuf, _ffiBufView);
 
-    final data = ByteData.sublistView(targetBuf, 0, totalBytes);
+    final data = usingFfiBuf ? _ffiByteData! : _encodeByteData;
     data.setUint32(0, kLyricGlFrameVersion, Endian.little);
     data.setFloat32(4, dpr, Endian.little);
     data.setFloat32(8, kLyricGlDefaultFadeFraction, Endian.little);
@@ -1017,12 +1070,10 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     var wordOff = kLyricGlHeaderBytes + lineCount * kLyricGlLineBytes;
     var wordIndex = 0;
 
-    for (final pos in positions) {
-      final lineIndex = pos.index - 1;
-      if (lineIndex < 0 || lineIndex >= widget.lyrics.length) continue;
-
-      final uploaded = _uploadedLines[lineIndex];
-      if (uploaded == null) continue;
+    for (var i = 0; i < lineCount; i++) {
+      final lineIndex = visibleLineIndices[i];
+      final leadingEdge = visibleLeadingEdges[i];
+      final uploaded = _uploadedLines[lineIndex]!;
 
       final line = widget.lyrics[lineIndex];
       final anim = _lineAnims[lineIndex];
@@ -1047,7 +1098,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
         highlightAlpha = 160.0 / 255.0;
       }
 
-      final yPhys = offsetYPhys + pos.itemLeadingEdge * viewportHeight * dpr;
+      final yPhys = offsetYPhys + leadingEdge * viewportHeight * dpr;
       final lineWordOffset = wordIndex;
       var lineWordCount = 0;
 

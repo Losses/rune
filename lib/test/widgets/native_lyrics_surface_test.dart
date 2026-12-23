@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' show Tristate;
 
@@ -30,9 +31,10 @@ class _Desktop extends ChangeNotifier implements ResponsiveProvider {
 }
 
 class _FakeGlController extends RuneGlTextureController {
-  _FakeGlController({this.throwOnCreate});
+  _FakeGlController({this.throwOnCreate, this.createGate});
 
   final Object? throwOnCreate;
+  final Completer<int>? createGate;
   int? _fakeTextureId;
   bool _fakeDisposed = false;
   String? lastScene;
@@ -66,9 +68,10 @@ class _FakeGlController extends RuneGlTextureController {
     if (throwOnCreate != null) {
       throw throwOnCreate!;
     }
-    _fakeTextureId = 42;
+    final id = createGate != null ? await createGate!.future : 42;
+    _fakeTextureId = id;
     lastScene = sceneId;
-    return 42;
+    return id;
   }
 
   @override
@@ -648,6 +651,196 @@ void main() {
 
       expect(find.byType(Texture), findsNothing);
       expect(find.text('flutter-fallback'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'LyricsDisplay waits for initializing UnifiedCoverWallGlScope without spawning a second controller',
+    (tester) async {
+      final createGate = Completer<int>();
+      final sharedController = _FakeGlController(createGate: createGate);
+      var parentFactoryCalls = 0;
+      var childFactoryCalls = 0;
+      final interpolated = ValueNotifier<double>(500.0);
+      addTearDown(interpolated.dispose);
+
+      final lyrics = [
+        LyricContentLine(
+          startTime: 0,
+          endTime: 3000,
+          sections: [
+            LyricContentLineSection(
+              startTime: 0,
+              endTime: 3000,
+              content: 'Waiting line',
+            ),
+          ],
+        ),
+      ];
+
+      await tester.pumpWidget(
+        FluentApp(
+          home: ChangeNotifierProvider<ResponsiveProvider>.value(
+            value: _Desktop(),
+            child: SizedBox(
+              width: 800,
+              height: 600,
+              child: UnifiedCoverWallGlSurface(
+                gradientParams: const GradientParams(
+                  multX: 2.0,
+                  multY: 2.0,
+                  brightness: 1.0,
+                ),
+                effectParams: const EffectParams(
+                  mouseInfluence: -0.2,
+                  scale: 1.25,
+                  noise: 1.5,
+                  bw: 0.0,
+                ),
+                color: Colors.blue,
+                color2: Colors.black,
+                shadowColor: Colors.black,
+                backgroundColor: Colors.black,
+                isDark: true,
+                scrimFrom: 170 / 255,
+                enableLyricsOverlay: true,
+                enableNativeGl: true,
+                glControllerFactory: () {
+                  parentFactoryCalls++;
+                  return sharedController;
+                },
+                loadPaths: () async => const [],
+                builder: (context, handle) => LyricsDisplay(
+                  lyrics: lyrics,
+                  currentTimeMilliseconds: 500,
+                  activeLines: const [0],
+                  interpolatedTime: interpolated,
+                  enableNativeGl: true,
+                  glControllerFactory: () {
+                    childFactoryCalls++;
+                    return _FakeGlController();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Flush post-frame init while create() is still pending.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(parentFactoryCalls, 1);
+      expect(childFactoryCalls, 0);
+      expect(find.byType(LyricLine), findsNothing);
+      expect(find.byType(NativeLyricsSurface), findsNothing);
+
+      // Complete shared controller initialization.
+      createGate.complete(99);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(parentFactoryCalls, 1);
+      expect(childFactoryCalls, 0);
+      expect(find.byType(Texture), findsOneWidget);
+      expect(find.byType(NativeLyricsSurface), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'NativeLyricsSurface caches external backdrop offset across word-timed ticks',
+    (tester) async {
+      final fakeController = _FakeGlController();
+      await fakeController.create(
+        width: 800,
+        height: 600,
+        shaderDir: '',
+        assetDir: '',
+        sceneId: kUnifiedCoverWallGlSceneId,
+      );
+      addTearDown(fakeController.dispose);
+
+      final backdropKey = GlobalKey();
+      final interpolated = ValueNotifier<double>(500.0);
+      addTearDown(interpolated.dispose);
+      final lyrics = [
+        LyricContentLine(
+          startTime: 0,
+          endTime: 3000,
+          sections: [
+            LyricContentLineSection(
+              startTime: 0,
+              endTime: 1500,
+              content: 'Alpha ',
+            ),
+            LyricContentLineSection(
+              startTime: 1500,
+              endTime: 3000,
+              content: 'Beta',
+            ),
+          ],
+        ),
+      ];
+
+      Widget buildTree(double width) {
+        return FluentApp(
+          home: ChangeNotifierProvider<ResponsiveProvider>.value(
+            value: _Desktop(),
+            child: SizedBox(
+              width: width,
+              height: 600,
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: SizedBox.expand(key: backdropKey),
+                  ),
+                  Positioned(
+                    left: 200,
+                    top: 60,
+                    width: width - 200,
+                    height: 540,
+                    child: LyricsDisplay(
+                      lyrics: lyrics,
+                      currentTimeMilliseconds: 500,
+                      activeLines: const [0],
+                      interpolatedTime: interpolated,
+                      enableNativeGl: true,
+                      externalGlHandle: UnifiedCoverWallGlHandle(
+                        controller: fakeController,
+                        textureId: 42,
+                        backdropKey: backdropKey,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildTree(800));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+
+      final dynamic surfaceState = tester.state(
+        find.byType(NativeLyricsSurface),
+      );
+      expect(surfaceState.debugExternalOffsetLookups, 1);
+
+      // Multiple interpolatedTime updates must reuse the cached offset.
+      for (var i = 1; i <= 5; i++) {
+        interpolated.value = 500.0 + i * 50.0;
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(surfaceState.debugExternalOffsetLookups, 1);
+
+      // Resizing the viewport invalidates and recomputes the cached offset.
+      await tester.pumpWidget(buildTree(900));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(surfaceState.debugExternalOffsetLookups, 2);
     },
   );
 }
