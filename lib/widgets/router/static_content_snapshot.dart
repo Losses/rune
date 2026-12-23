@@ -126,6 +126,7 @@ class _StaticContentSnapshotGateState
   late bool _ownsController;
   Timer? _settleTimer;
   int _activePointers = 0;
+  bool _isScrolling = false;
 
   Brightness? _lastBrightness;
   Size? _lastSize;
@@ -136,7 +137,8 @@ class _StaticContentSnapshotGateState
       widget.isPlaying &&
       (widget.ignoreRouteAllowlist ||
           isEligibleStaticSnapshotRoute(widget.path)) &&
-      _activePointers == 0;
+      _activePointers == 0 &&
+      !_isScrolling;
 
   @override
   void initState() {
@@ -191,6 +193,9 @@ class _StaticContentSnapshotGateState
         oldWidget.controller != widget.controller ||
         oldWidget.ignoreRouteAllowlist != widget.ignoreRouteAllowlist ||
         oldWidget.invalidationKey != widget.invalidationKey) {
+      if (oldWidget.path != widget.path) {
+        _isScrolling = false;
+      }
       _invalidateAndReschedule();
     }
   }
@@ -239,8 +244,28 @@ class _StaticContentSnapshotGateState
     _invalidateAndReschedule();
   }
 
-  bool _handleScrollNotification(ScrollNotification _) {
-    _invalidateAndReschedule();
+  void _invalidateWithoutReschedule() {
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    if (_controller.allowSnapshotting) {
+      _controller.allowSnapshotting = false;
+    }
+  }
+
+  bool _handleScrollNotification(ScrollNotification notification) {
+    if (notification is ScrollStartNotification) {
+      _isScrolling = true;
+      _invalidateWithoutReschedule();
+    } else if (notification is ScrollEndNotification) {
+      _isScrolling = false;
+      _invalidateAndReschedule();
+    } else if (_isScrolling) {
+      if (_controller.allowSnapshotting || _settleTimer != null) {
+        _invalidateWithoutReschedule();
+      }
+    } else {
+      _invalidateAndReschedule();
+    }
     return false;
   }
 

@@ -396,6 +396,46 @@ void main() {
     }
   });
 
+  testWidgets(
+    'stays live during active scroll and resets scrolling state on route change',
+    (tester) async {
+      final status = _TestPlaybackStatusProvider(
+        initialState: PlaybackState.playing,
+      );
+      addTearDown(status.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          status: status,
+          path: '/tracks',
+          child: ListView.builder(
+            itemCount: 40,
+            itemBuilder: (_, i) => SizedBox(height: 50, child: Text('Track $i')),
+          ),
+        ),
+      );
+      final controller = _findController(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.allowSnapshotting, isTrue);
+
+      final gesture = await tester.startGesture(const Offset(100, 300));
+      await gesture.moveBy(const Offset(0, -100));
+      await tester.pump();
+      await gesture.up();
+      await tester.pump();
+      expect(controller.allowSnapshotting, isFalse);
+
+      // Route change mid-scroll must clear scrolling state so the new route
+      // can snapshot after the normal settle delay.
+      await tester.pumpWidget(
+        _wrap(status: status, path: '/library', child: const SizedBox.expand()),
+      );
+      expect(controller.allowSnapshotting, isFalse);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.allowSnapshotting, isTrue);
+    },
+  );
+
   testWidgets('disposes internal controller and pending timer cleanly', (
     tester,
   ) async {

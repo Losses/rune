@@ -103,10 +103,10 @@ class _AxRevealState extends State<AxReveal> {
         listenable: _controller!,
         builder: (context, child) {
           final localPosition = _controller!.localPosition;
-          final logicFrame = _controller!.mouseDownAnimateLogicFrame;
-          if (localPosition == null && logicFrame <= 0) {
+          if (localPosition == null) {
             return child!;
           }
+          final logicFrame = _controller!.mouseDownAnimateLogicFrame;
           final renderBox =
               _controller!.widgetKey.currentContext?.findRenderObject()
                   as RenderBox?;
