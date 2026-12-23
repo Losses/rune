@@ -365,6 +365,20 @@ struct OfflineRegistry {
     offline_caches: HashMap<Uuid, Weak<ServiceOfflineCache>>,
     offline_workers: HashMap<Uuid, Vec<Weak<ServiceOfflineWorker>>>,
     removing_libraries: HashSet<Uuid>,
+    revoking_libraries: HashSet<Uuid>,
+}
+
+/// Keeps `library_id` marked as revoking until cache and directory purge finish.
+struct LibraryRevokingGuard {
+    registry: Arc<StdMutex<OfflineRegistry>>,
+    library_id: Uuid,
+}
+
+impl Drop for LibraryRevokingGuard {
+    fn drop(&mut self) {
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.revoking_libraries.remove(&self.library_id);
+    }
 }
 
 /// Keeps `library_id` marked as being removed until folder deletion completes.
@@ -2618,7 +2632,9 @@ impl NodeContext {
             .offline_registry
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if registry.removing_libraries.contains(&library_id) {
+        if registry.removing_libraries.contains(&library_id)
+            || registry.revoking_libraries.contains(&library_id)
+        {
             return ServiceOfflineCache::closed_empty(root, library_id, account_scope, broadcaster);
         }
         let stale_cache = if let Some(existing) = registry
@@ -2649,17 +2665,31 @@ impl NodeContext {
         cache
     }
 
-    /// Revokes and purges any live offline cache for `library_id` and cancels its workers.
-    pub(crate) fn revoke_and_purge_offline_cache(&self, library_id: Uuid) {
+    /// Returns whether `library_id` is currently being removed.
+    pub(crate) fn is_removing_service_library(&self, library_id: Uuid) -> bool {
+        let registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.removing_libraries.contains(&library_id)
+    }
+
+    /// Revokes and purges any live offline cache and on-disk offline directory for `library_id`,
+    /// holding `revoking_libraries` until disk purge finishes so concurrent opens fail closed.
+    pub(crate) fn revoke_and_purge_offline_cache(&self, config_dir: &Path, library_id: Uuid) {
         let (cache, workers) = {
             let mut registry = self
                 .offline_registry
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            registry.revoking_libraries.insert(library_id);
             let cache = registry
                 .offline_caches
                 .remove(&library_id)
                 .and_then(|w| w.upgrade());
+            if let Some(ref cache) = cache {
+                cache.mark_revoked_only();
+            }
             let workers: Vec<Arc<ServiceOfflineWorker>> = registry
                 .offline_workers
                 .remove(&library_id)
@@ -2667,12 +2697,22 @@ impl NodeContext {
                 .unwrap_or_default();
             (cache, workers)
         };
+        let _guard = LibraryRevokingGuard {
+            registry: Arc::clone(&self.offline_registry),
+            library_id,
+        };
         for worker in workers {
             worker.cancel();
         }
         if let Some(cache) = cache {
-            let _ = cache.revoke_and_purge();
+            if let Err(error) = cache.revoke_and_purge() {
+                log::warn!("Could not purge offline cache of library {library_id}: {error}");
+            }
             cache.cancel();
+        } else if let Err(error) =
+            ServiceOfflineCache::purge_dir(&offline_cache_root(config_dir, library_id))
+        {
+            log::warn!("Could not delete offline directory of library {library_id}: {error}");
         }
     }
 

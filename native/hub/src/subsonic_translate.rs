@@ -6630,7 +6630,9 @@ mod tests {
             .report_track_started_at("song-42", 1_700_000_123_456)
             .await;
 
-        assert_eq!(server.broadcasts.load(Ordering::SeqCst), 1);
+        assert!(binding.offline.is_revoked());
+        // 1 LibraryContentChanged from clearing kept lists on first revocation + 1 relogin failure.
+        assert_eq!(server.broadcasts.load(Ordering::SeqCst), 2);
     }
 
     fn subsonic_load(

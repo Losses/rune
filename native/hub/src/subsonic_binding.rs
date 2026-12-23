@@ -641,9 +641,12 @@ pub(crate) fn subsonic_account_scope(username: Option<&str>) -> String {
 }
 
 fn reject_subsonic_auth(offline: &ServiceOfflineCache, kept: &ServiceLists, reach: &ServiceReach) {
-    let _ = offline.revoke_and_purge();
-    kept.clear(None);
-    reach.stop_probe();
+    // Only clear kept lists (which broadcasts LibraryContentChanged) and stop probing on the
+    // first active -> revoked transition so repeated 401/403 answers never trigger a refresh loop.
+    if offline.revoke_and_purge().unwrap_or(false) {
+        kept.clear(None);
+        reach.stop_probe();
+    }
 }
 
 struct SubsonicOfflineSource {
@@ -732,6 +735,9 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
         let client = Arc::clone(&self.client);
         let probe = (self.probe)();
         let track = track_key.to_owned();
+        let offline = Arc::clone(&self.offline);
+        let kept = Arc::clone(&self.kept);
+        let reach = Arc::clone(&self.reach);
         Box::pin(async move {
             let needs_extension = probe
                 .extensions
@@ -740,19 +746,31 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
             let lyrics = if needs_extension {
                 client.lyrics_by_song_id(&track).await
             } else {
-                let Ok(song) = client.song(&track).await else {
-                    return Ok(None);
-                };
-                client
-                    .lyrics(song.artist.as_deref().unwrap_or_default(), &song.title)
-                    .await
+                match client.song(&track).await {
+                    Ok(song) => {
+                        client
+                            .lyrics(song.artist.as_deref().unwrap_or_default(), &song.title)
+                            .await
+                    }
+                    Err(error) => {
+                        if is_subsonic_auth_rejection(&error) {
+                            reject_subsonic_auth(&offline, &kept, &reach);
+                        }
+                        return Ok(None);
+                    }
+                }
             };
             match lyrics {
                 Ok(lyrics) => {
                     let lines = subsonic_lyrics_to_lines(lyrics);
                     Ok((!lines.is_empty()).then_some(lines))
                 }
-                Err(_) => Ok(None),
+                Err(error) => {
+                    if is_subsonic_auth_rejection(&error) {
+                        reject_subsonic_auth(&offline, &kept, &reach);
+                    }
+                    Ok(None)
+                }
             }
         })
     }
@@ -1542,15 +1560,8 @@ impl SubsonicBinding {
         }
         if let Err(error) = self.client.scrobble(track_id, time, submission).await {
             log::warn!("Subsonic scrobble failed: {error:?}");
-            if matches!(
-                error,
-                SubsonicError::Server {
-                    kind: SubsonicServerError::WrongCredentials
-                        | SubsonicServerError::NotAuthorized
-                        | SubsonicServerError::InvalidApiKey,
-                    ..
-                }
-            ) {
+            if is_subsonic_auth_rejection(&error) {
+                self.handle_auth_rejection();
                 self.ask_for_sign_in("Subsonic scrobble");
             }
         }
@@ -4296,5 +4307,64 @@ mod visualizer_feed_tests {
         drop(bob);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn repeated_subsonic_auth_rejections_broadcast_content_changed_only_once() {
+        use crate::service::ServiceBinding;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Default)]
+        struct CountBroadcaster(AtomicUsize);
+
+        impl Broadcaster for CountBroadcaster {
+            fn broadcast(&self, _message: &dyn crate::utils::RinfRustSignal) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let broadcaster = Arc::new(CountBroadcaster::default());
+        let client = SubsonicClient::new(
+            Url::parse("http://127.0.0.1:9").unwrap(),
+            SubsonicCredentials::Password {
+                user: "alice".into(),
+                password: "pw".into(),
+            },
+            Client::new(),
+        );
+        let binding = Arc::new(SubsonicBinding::new(
+            client,
+            subsonic::SubsonicProbe {
+                api_version: "1.16.1".into(),
+                server_type: None,
+                server_version: None,
+                open_subsonic: false,
+                roles: subsonic::SubsonicRoles::default(),
+                roles_known: true,
+                extensions: Vec::new(),
+            },
+            dir.path().to_path_buf(),
+            Uuid::new_v4(),
+            true,
+            Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
+            Arc::new(Visualizer::new()),
+        ));
+
+        binding.handle_auth_rejection();
+        tokio_time::sleep(Duration::from_millis(80)).await;
+        let after_first = broadcaster.0.load(Ordering::Acquire);
+        assert!(after_first >= 1, "first rejection must notify UI");
+
+        binding.handle_auth_rejection();
+        binding.handle_auth_rejection();
+        tokio_time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            broadcaster.0.load(Ordering::Acquire),
+            after_first,
+            "repeated auth rejections must not re-broadcast LibraryContentChanged"
+        );
+
+        binding.close();
     }
 }

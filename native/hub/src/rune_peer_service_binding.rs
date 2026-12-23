@@ -1296,6 +1296,8 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
         let transport = Arc::clone(&self.transport);
         let has_lyrics = self.has_lyrics;
         let track = track_key.to_owned();
+        let offline = Arc::clone(&self.offline);
+        let reach = Arc::clone(&self.reach);
         Box::pin(async move {
             if !has_lyrics {
                 return Ok(None);
@@ -1309,6 +1311,13 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
             };
             match transport.call_ws(&req).await {
                 Ok(resp) if !resp.lines.is_empty() => Ok(Some(resp.lines)),
+                Err(err) => {
+                    if is_remote_auth_error(&err) {
+                        let _ = offline.revoke_and_purge();
+                        reach.stop_probe();
+                    }
+                    Ok(None)
+                }
                 _ => Ok(None),
             }
         })
@@ -1501,9 +1510,10 @@ impl RunePeerServiceBinding {
     }
 
     fn handle_access_revoked(&self) {
-        let _ = self.offline.revoke_and_purge();
-        self.offline_worker.cancel();
-        self.reach.close();
+        if self.offline.revoke_and_purge().unwrap_or(false) {
+            self.offline_worker.cancel();
+            self.reach.close();
+        }
     }
 
     async fn ensure_peer_trusted(&self) -> Result<()> {
@@ -1886,9 +1896,10 @@ impl RunePeerServiceBinding {
     async fn canonicalize_track_queries(
         &self,
         queries: &[(String, String)],
-    ) -> Vec<(String, String)> {
+    ) -> Result<Vec<(String, String)>> {
         let snapshot = self.offline.catalog_snapshot();
-        let ordered_keys: Vec<String> = snapshot.tracks.keys().cloned().collect();
+        let ordered_entries: Vec<(&String, &OfflineCatalogTrack)> =
+            snapshot.tracks.iter().collect();
         let mut out = Vec::with_capacity(queries.len());
         let mut unresolved_ids = Vec::new();
         for (op, param) in queries {
@@ -1909,8 +1920,10 @@ impl RunePeerServiceBinding {
                         out.push((op.clone(), track.track_key.clone()));
                         continue;
                     }
-                    if let Some(key) = ordered_keys.get((id - 1) as usize) {
-                        out.push((op.clone(), key.clone()));
+                    if let Some((key, track)) = ordered_entries.get((id - 1) as usize)
+                        && track.peer_id.is_none()
+                    {
+                        out.push((op.clone(), (*key).clone()));
                         continue;
                     }
                     unresolved_ids.push((out.len(), id));
@@ -1918,30 +1931,41 @@ impl RunePeerServiceBinding {
             }
             out.push((op.clone(), param.clone()));
         }
-        if !unresolved_ids.is_empty() && self.reach.is_online() {
+        if !unresolved_ids.is_empty() {
+            if !self.reach.is_online() {
+                return Err(ExpectedRequestError::InvalidInput {
+                    detail: format!(
+                        "Cannot resolve offline track id(s) {:?}",
+                        unresolved_ids.iter().map(|(_, id)| *id).collect::<Vec<_>>()
+                    ),
+                }
+                .into());
+            }
             let ids: Vec<i32> = unresolved_ids.iter().map(|(_, id)| *id).collect();
-            if let Ok(resp) = self
+            let resp = self
                 .call_ws_tracked(&FetchMediaFileByIdsRequest {
                     ids,
                     bake_cover_arts: false,
                     call_id: None,
                 })
-                .await
-            {
-                let by_id: HashMap<i32, String> = resp
-                    .media_files
-                    .into_iter()
-                    .filter(|file| !file.track.is_empty())
-                    .map(|file| (file.id, file.track))
-                    .collect();
-                for (slot, id) in unresolved_ids {
-                    if let Some(track_key) = by_id.get(&id) {
-                        out[slot].1 = track_key.clone();
+                .await?;
+            let by_id: HashMap<i32, String> = resp
+                .media_files
+                .into_iter()
+                .filter(|file| !file.track.is_empty())
+                .map(|file| (file.id, file.track))
+                .collect();
+            for (slot, id) in unresolved_ids {
+                let Some(track_key) = by_id.get(&id) else {
+                    return Err(ExpectedRequestError::InvalidInput {
+                        detail: format!("Remote peer did not return track for id {id}"),
                     }
-                }
+                    .into());
+                };
+                out[slot].1 = track_key.clone();
             }
         }
-        out
+        Ok(out)
     }
 
     fn has_capability(&self, cap: RemoteServiceCapability) -> bool {
@@ -2376,7 +2400,7 @@ impl ServiceBinding for RunePeerServiceBinding {
             } else {
                 Vec::new()
             };
-            let canonical_queries = self.canonicalize_track_queries(&queries).await;
+            let canonical_queries = self.canonicalize_track_queries(&queries).await?;
             let rule_id = self.offline.set_rule_for_gen(
                 Some(start_gen),
                 canonical_queries,
@@ -2415,14 +2439,19 @@ impl ServiceBinding for RunePeerServiceBinding {
             if tracks.is_empty() {
                 return;
             }
-            if let Ok(list) = self.transport.track_summaries(&tracks).await {
-                // The answer may reorder or omit tracks, but a summary the batch did not ask for
-                // is not cached.
-                let requested: HashSet<&str> = tracks.iter().map(String::as_str).collect();
-                for s in list {
-                    if requested.contains(s.track.as_str()) {
-                        self.cache_remote_summary(s);
+            match self.transport.track_summaries(&tracks).await {
+                Ok(list) => {
+                    // The answer may reorder or omit tracks, but a summary the batch did not ask for
+                    // is not cached.
+                    let requested: HashSet<&str> = tracks.iter().map(String::as_str).collect();
+                    for s in list {
+                        if requested.contains(s.track.as_str()) {
+                            self.cache_remote_summary(s);
+                        }
                     }
+                }
+                Err(err) => {
+                    self.note_peer_error(&err);
                 }
             }
         })
@@ -2635,7 +2664,12 @@ async fn forward_fetch_media_file_by_ids(
             .iter()
             .find(|(_, track)| track.peer_id == Some(id))
             .copied()
-            .or_else(|| ordered.get((id - 1) as usize).copied());
+            .or_else(|| {
+                ordered
+                    .get((id - 1) as usize)
+                    .copied()
+                    .filter(|(_, track)| track.peer_id.is_none())
+            });
         if let Some((key, track)) = matched {
             let file = binding.offline_media_file(id, track);
             let file_id = file.id;
@@ -3378,19 +3412,19 @@ async fn forward_get_lyric(
             binding.rewrite_item_to_local(&mut resp.item);
             Ok(resp)
         }
-        Err(err)
-            if is_remote_unreachable_error(&err)
-                && local_track
-                    .as_deref()
-                    .and_then(|t| binding.offline.lyrics_for_track(t))
-                    .is_some() =>
-        {
-            let track = local_track.expect("checked");
-            Ok(GetLyricByTrackIdResponse {
-                item: request.item.clone().expect("local_track implies Some"),
-                lines: binding.offline.lyrics_for_track(&track).unwrap_or_default(),
-                call_id: request.call_id,
-            })
+        Err(err) if is_remote_unreachable_error(&err) => {
+            binding.ensure_peer_trusted().await?;
+            if let Some(lines) = local_track
+                .as_deref()
+                .and_then(|t| binding.offline.lyrics_for_track(t))
+            {
+                return Ok(GetLyricByTrackIdResponse {
+                    item: request.item.clone().expect("local_track implies Some"),
+                    lines,
+                    call_id: request.call_id,
+                });
+            }
+            Err(err)
         }
         Err(err) => Err(err),
     }
@@ -6279,6 +6313,141 @@ mod tests {
         assert!(reopened.is_cached("svc:keep"));
 
         drop(ui_binding);
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_disable_unmatched_track_id_does_not_delete_explicit_peer_id_tracks()
+    -> Result<()> {
+        use crate::service::offline::StreamedTrackPayload;
+        let dir = tempfile::tempdir()?;
+        let config_dir = dir.path();
+        let library_id = Uuid::new_v4();
+        let remote_library_id = Uuid::new_v4();
+        let (node, own_fp, _own_cert, own_key) = setup_client_node(config_dir).await?;
+        let transport = Arc::new(PeerServiceTransport::new(
+            "peer-r2-fp".into(),
+            remote_library_id,
+            own_fp,
+            own_key,
+            config_dir.to_path_buf(),
+            Arc::clone(&node.cert_validator),
+            node.sync_tokens.clone(),
+        ));
+        let info = RemoteServiceInfo {
+            capabilities: vec![RemoteServiceCapability::Browse],
+            service_name: None,
+        };
+        let binding = RunePeerServiceBinding::new_with_reach(
+            library_id,
+            remote_library_id,
+            transport,
+            &info,
+            config_dir,
+            Arc::clone(&node.gui_broadcaster),
+            false,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = Router::new().route(
+            "/a",
+            get(|| async {
+                Response::builder()
+                    .status(AxumStatus::OK)
+                    .header(axum_header::CONTENT_TYPE, "audio/mpeg")
+                    .header(axum_header::CONTENT_LENGTH, "16")
+                    .body(Body::from(vec![3u8; 16]))
+                    .unwrap()
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let http = reqwest::Client::new();
+        for (key, peer_id) in [("svc:ten", 10), ("svc:twenty", 20)] {
+            binding.offline.set_rule(
+                vec![("lib::track".into(), key.into())],
+                None,
+                true,
+                vec![key.into()],
+                false,
+                &HashSet::new(),
+            )?;
+            let resp = http.get(format!("http://{addr}/a")).send().await?;
+            binding
+                .offline
+                .commit_streamed_track(
+                    key,
+                    resp,
+                    StreamedTrackPayload {
+                        summary: OfflineTrackSummary {
+                            title: key.into(),
+                            artist: "Art".into(),
+                            album: "Alb".into(),
+                            duration: 60.0,
+                            track_number: 1,
+                        },
+                        preferred_ext: Some("mp3".into()),
+                        cover_key: None,
+                        cover_bytes: None,
+                        lyrics: None,
+                    },
+                    binding.offline.generation(),
+                    &CancellationToken::new(),
+                )
+                .await?;
+            binding.offline.update_catalog(|cat| {
+                cat.upsert_track(OfflineCatalogTrack {
+                    track_key: key.into(),
+                    peer_id: Some(peer_id),
+                    summary: OfflineTrackSummary {
+                        title: key.into(),
+                        artist: "Art".into(),
+                        album: "Alb".into(),
+                        duration: 60.0,
+                        track_number: 1,
+                    },
+                    cover_key: None,
+                });
+            })?;
+        }
+        srv.abort();
+
+        // `matching_track_keys` must NOT treat explicit peer_id=10 as synthetic 1.
+        assert!(
+            binding
+                .offline
+                .catalog_snapshot()
+                .matching_track_keys(&[("lib::track".into(), "1".into())])
+                .is_empty()
+        );
+
+        // Disabling `("lib::track", "1")` offline must error and leave both tracks untouched.
+        let err = binding
+            .set_download_rule(
+                vec![("lib::track".into(), "1".into())],
+                None,
+                false,
+                true,
+                HashSet::new(),
+            )
+            .context("disable rule supported")?
+            .await
+            .err()
+            .context("unresolved offline track id must fail")?;
+        assert!(matches!(
+            err.downcast_ref::<ExpectedRequestError>(),
+            Some(ExpectedRequestError::InvalidInput { .. })
+        ));
+        assert!(binding.offline.is_cached("svc:ten"));
+        assert!(binding.offline.is_cached("svc:twenty"));
+        assert_eq!(
+            binding.offline.rules().iter().filter(|r| r.enabled).count(),
+            2
+        );
+
+        drop(binding);
         node.shutdown().await?;
         Ok(())
     }

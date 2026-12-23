@@ -356,9 +356,11 @@ impl OfflineCatalogSnapshot {
                                 {
                                     matched.push(track.track_key.clone());
                                 } else if id > 0
-                                    && let Some(key) = self.tracks.keys().nth((id - 1) as usize)
+                                    && let Some((_, track)) =
+                                        self.tracks.iter().nth((id - 1) as usize)
+                                    && track.peer_id.is_none()
                                 {
-                                    matched.push(key.clone());
+                                    matched.push(track.track_key.clone());
                                 }
                             }
                         }
@@ -513,6 +515,8 @@ pub(crate) struct ServiceOfflineCache {
     in_flight: Arc<Mutex<HashSet<String>>>,
     /// When set, all reads fail closed until account scope is explicitly reset.
     revoked: AtomicBool,
+    /// Tracks whether the disk purge for the current revoked state completed successfully.
+    purge_completed: AtomicBool,
     /// Cancelled permanently on close/drop.
     closed: CancellationToken,
     /// Active purge-scoped cancellation token; swapped on `purge()`.
@@ -569,6 +573,7 @@ impl ServiceOfflineCache {
             generation: AtomicU64::new(0),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             revoked: AtomicBool::new(revoked),
+            purge_completed: AtomicBool::new(false),
             closed,
             epoch_cancel: Mutex::new(epoch_cancel),
         })
@@ -599,6 +604,7 @@ impl ServiceOfflineCache {
             generation: AtomicU64::new(0),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             revoked: AtomicBool::new(true),
+            purge_completed: AtomicBool::new(true),
             closed,
             epoch_cancel: Mutex::new(epoch_cancel),
         })
@@ -996,16 +1002,37 @@ impl ServiceOfflineCache {
         }
     }
 
-    /// Marks the cache revoked (fail-closed) and purges state and files on disk.
-    pub(crate) fn revoke_and_purge(&self) -> Result<()> {
+    /// Marks this cache revoked immediately (fail-closed) without touching disk.
+    pub(crate) fn mark_revoked_only(&self) {
         self.revoked.store(true, Ordering::Release);
-        self.purge()
+    }
+
+    /// Marks the cache revoked (fail-closed) and purges state and files on disk.
+    /// Returns `Ok(true)` only on the first transition from active to revoked so callers
+    /// do not trigger repeated `LibraryContentChanged` storms on subsequent auth failures.
+    /// If the initial disk deletion fails, subsequent calls retry deletion without re-broadcasting.
+    pub(crate) fn revoke_and_purge(&self) -> Result<bool> {
+        let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
+        if was_revoked && self.purge_completed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        match self.purge_inner(!was_revoked) {
+            Ok(()) => {
+                self.purge_completed.store(true, Ordering::Release);
+                Ok(!was_revoked)
+            }
+            Err(error) => {
+                self.purge_completed.store(false, Ordering::Release);
+                Err(error)
+            }
+        }
     }
 
     /// Purges the old account's cache and switches to `new_scope`. Keeps `revoked = true`
     /// if deleting the old directory fails so old files are never exposed.
     pub(crate) fn reset_account_scope(&self, new_scope: String) -> Result<()> {
         self.revoked.store(true, Ordering::Release);
+        self.purge_completed.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         {
             let mut token = lock(&self.epoch_cancel);
@@ -1019,13 +1046,19 @@ impl ServiceOfflineCache {
         };
         self.revision.fetch_add(1, Ordering::Release);
         Self::purge_dir(&self.root)?;
+        self.purge_completed.store(false, Ordering::Release);
         self.revoked.store(false, Ordering::Release);
         self.notify_changed();
         Ok(())
     }
 
     /// Cancels in-flight downloads for the current epoch, clears state, and deletes `offline/`.
+    #[cfg(test)]
     pub(crate) fn purge(&self) -> Result<()> {
+        self.purge_inner(true)
+    }
+
+    fn purge_inner(&self, notify: bool) -> Result<()> {
         self.generation.fetch_add(1, Ordering::AcqRel);
         {
             let mut token = lock(&self.epoch_cancel);
@@ -1040,7 +1073,9 @@ impl ServiceOfflineCache {
         };
         self.revision.fetch_add(1, Ordering::Release);
         Self::purge_dir(&self.root)?;
-        self.notify_changed();
+        if notify {
+            self.notify_changed();
+        }
         Ok(())
     }
 
