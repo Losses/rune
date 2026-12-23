@@ -718,4 +718,31 @@ void main() {
 
     expect(_names(), ['/library', _search, _album]);
   });
+
+  testWidgets('opening a modal closes an open context menu underneath it', (
+    tester,
+  ) async {
+    final expected = await _start(tester);
+
+    await tester.tap(
+      find.byKey(const ValueKey('row $_search')),
+      buttons: kSecondaryButton,
+    );
+    await tester.pumpAndSettle();
+    expect(_routes.names.last, 'flyout');
+
+    unawaited(
+      $showModal<void>(
+        tester.element(find.byType(_Page)),
+        (context, close) => const Text('a dialog'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(_names(), ['/library', _search, 'modal']);
+    expect(_routes.names, ['/library', _search, 'modal']);
+
+    expect($pop(), isTrue);
+    await tester.pumpAndSettle();
+    expected.check();
+  });
 }

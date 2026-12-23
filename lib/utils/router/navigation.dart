@@ -140,6 +140,8 @@ Future<T?> $showModal<T extends Object?>(
   bool staysUsableWhenShrunk = true,
   bool useRootNavigator = true,
 }) async {
+  _closeContextMenus();
+
   // A dialog already open when the window shrinks stays mounted and scrolls,
   // so what the user typed survives. Dialogs with their own answer to a small
   // layout ([UnavailableDialogOnBand], [RemoveDialogOnBand]) opt out.
