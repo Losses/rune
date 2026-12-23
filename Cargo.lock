@@ -4497,7 +4497,7 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 [[package]]
 name = "ndk-saf"
 version = "0.1.11"
-source = "git+https://github.com/Losses/Rust-SAF#63120b74b33498b05127c0ed7cac27868b03dd5b"
+source = "git+https://github.com/Losses/Rust-SAF#877d8d6140202947840c2a33c81b5026a9d0e7b5"
 dependencies = [
  "anyhow",
  "jni 0.21.1",
