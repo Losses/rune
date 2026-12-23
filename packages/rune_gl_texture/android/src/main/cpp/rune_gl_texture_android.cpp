@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <jni.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -31,6 +32,57 @@ namespace {
 constexpr const char* kLogTag = "RuneGlTextureAndroid";
 constexpr uint32_t kSurfaceFlagFlipY = 1u;
 constexpr auto kCoverWallFrameInterval = std::chrono::microseconds(33333);
+
+std::atomic<JavaVM*> g_java_vm{nullptr};
+
+// Attaches the calling native thread to the JVM once for its lifetime so any
+// internal ART/framework/driver JNI calls on this thread reuse the attachment
+// instead of repeatedly creating and destroying transient Thread-N entries.
+class ScopedJniThreadAttach {
+ public:
+  explicit ScopedJniThreadAttach(const char* thread_name) {
+    JavaVM* vm = g_java_vm.load(std::memory_order_acquire);
+    if (vm == nullptr) {
+      return;
+    }
+    JNIEnv* env = nullptr;
+    const jint status =
+        vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (status == JNI_EDETACHED) {
+      JavaVMAttachArgs args{};
+      args.version = JNI_VERSION_1_6;
+      args.name = const_cast<char*>(thread_name);
+      args.group = nullptr;
+      if (vm->AttachCurrentThread(&env, &args) == JNI_OK && env != nullptr) {
+        vm_ = vm;
+        env_ = env;
+        attached_ = true;
+      } else {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "AttachCurrentThread failed for '%s'", thread_name);
+      }
+    } else if (status == JNI_OK) {
+      vm_ = vm;
+      env_ = env;
+    }
+  }
+
+  ~ScopedJniThreadAttach() {
+    if (attached_ && vm_ != nullptr) {
+      vm_->DetachCurrentThread();
+    }
+  }
+
+  ScopedJniThreadAttach(const ScopedJniThreadAttach&) = delete;
+  ScopedJniThreadAttach& operator=(const ScopedJniThreadAttach&) = delete;
+
+  JNIEnv* env() const { return env_; }
+
+ private:
+  JavaVM* vm_ = nullptr;
+  JNIEnv* env_ = nullptr;
+  bool attached_ = false;
+};
 
 bool IsCoverWallScene(const std::string& scene_id) {
   return scene_id == "cover_wall" || scene_id == "coverwall";
@@ -843,6 +895,7 @@ class RuneGlTextureAndroid {
   }
 
   void RenderThreadMain() {
+    ScopedJniThreadAttach jni_attach("rune-gl-render");
     const bool ok = InitializeOnRenderThread();
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -1568,6 +1621,7 @@ const JNINativeMethod kNativeMethods[] = {
 }  // namespace rune_gl
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
+  rune_gl::g_java_vm.store(vm, std::memory_order_release);
   JNIEnv* env = nullptr;
   if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK ||
       env == nullptr) {
