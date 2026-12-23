@@ -1,4 +1,5 @@
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/gestures.dart';
 
 import '../collection_item.dart';
 import 'utils/reveal_config.dart';
@@ -23,6 +24,8 @@ class AxReveal extends StatefulWidget {
 class _AxRevealState extends State<AxReveal> {
   RevealEffectController? _controller;
   Offset? _mouseDownPosition;
+  int? _activeTouchPointer;
+  bool _touchCancelled = false;
 
   @override
   didChangeDependencies() {
@@ -46,13 +49,46 @@ class _AxRevealState extends State<AxReveal> {
     super.dispose();
   }
 
-  void _handleMouseDown(PointerEvent event) {
+  void _handleMouseDown(PointerDownEvent event) {
     _mouseDownPosition = event.position;
+    if (event.kind == PointerDeviceKind.touch) {
+      _activeTouchPointer = event.pointer;
+      _touchCancelled = false;
+    } else {
+      _activeTouchPointer = null;
+      _touchCancelled = false;
+    }
     _controller!.mouseDown();
   }
 
-  void _handleMouseUp(PointerEvent event) {
+  void _handlePointerMove(PointerMoveEvent event) {
+    if (event.pointer == _activeTouchPointer &&
+        !_touchCancelled &&
+        _mouseDownPosition != null &&
+        (event.position - _mouseDownPosition!).distance > kTouchSlop) {
+      _touchCancelled = true;
+      _mouseDownPosition = null;
+      _controller!.cancelPress();
+    }
+  }
+
+  void _handleMouseUp(PointerUpEvent event) {
+    if (event.pointer == _activeTouchPointer) {
+      final wasCancelled = _touchCancelled;
+      _activeTouchPointer = null;
+      _touchCancelled = false;
+      if (wasCancelled) return;
+    }
     _controller!.mouseUp();
+  }
+
+  void _handlePointerCancel(PointerCancelEvent event) {
+    if (event.pointer == _activeTouchPointer) {
+      _activeTouchPointer = null;
+      _touchCancelled = false;
+      _mouseDownPosition = null;
+    }
+    _controller!.cancelPress();
   }
 
   @override
@@ -60,7 +96,9 @@ class _AxRevealState extends State<AxReveal> {
     return Listener(
       key: _controller!.widgetKey,
       onPointerDown: _handleMouseDown,
+      onPointerMove: _handlePointerMove,
       onPointerUp: _handleMouseUp,
+      onPointerCancel: _handlePointerCancel,
       child: ListenableBuilder(
         listenable: _controller!,
         builder: (context, child) {

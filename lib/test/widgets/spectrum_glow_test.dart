@@ -406,9 +406,11 @@ void main() {
     final glow = glows();
     addTearDown(glow.dispose);
 
-    // 64 bars over 640 pixels are 10 wide, and the bar of 0.6 reaches 48 up
-    // and down from the middle at 80. Padded by 3 * sigma (36):
-    // X: [-41, 671], Y: [-4, 164].
+    // 64 bars over 640 pixels are 10 wide, and the lone bar at index 20
+    // (0.6 height) reaches 48 up and down from the middle at 80.
+    // Horizontally tightened to the active bar plus 4 * sigma (48):
+    // X: [195 - 48, 205 + 48] = [147, 253].
+    // Vertically padded by 3 * sigma (36): Y: [-4, 164].
     final bars = FFTBars()..values = cases['a lone bar']!;
     addTearDown(bars.dispose);
     await tester.pumpWidget(
@@ -417,7 +419,7 @@ void main() {
         CustomPaint(painter: FFTPainter(bars, _color, glow)),
       ),
     );
-    expect(glow.lastActiveRect, const Rect.fromLTRB(-41, -4, 671, 164));
+    expect(glow.lastActiveRect, const Rect.fromLTRB(147, -4, 253, 164));
 
     // All-zero spectrum produces zero draw calls (null active rect).
     final silent = FFTBars()..values = List<double>.filled(64, 0.0);

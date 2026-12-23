@@ -344,57 +344,64 @@ class _QueueState extends State<Queue> {
                     title: Text(S.of(context).noItemsInPlaylist),
                     onPressed: () {},
                   )
-                : CustomScrollView(
-                    controller: _scrollController,
-                    slivers: [
-                      if (canMove)
-                        SliverReorderableList(
-                          onReorderItem: onReorderItem,
-                          proxyDecorator: _proxyDecorator,
-                          itemCount: playlistProvider.items.length,
-                          itemBuilder: (BuildContext context, int index) {
-                            final x = playlistProvider.items[index];
-                            final isCurrent =
-                                playbackStatusProvider.$1 == x.index &&
-                                playbackStatusProvider.$2 == x.item;
-                            final row = PlaylistQueueItem(
-                              entry: x,
-                              isCurrent: isCurrent,
-                              onPlay: () => playlistProvider.playItem(x.index),
-                            );
-                            return PointerAdaptiveReorderableDragStartListener(
-                              key: ValueKey(x.entry.item),
-                              index: index,
-                              enabled: !_revealing,
-                              child: isCurrent && _revealing
+                : RepaintBoundary(
+                    child: CustomScrollView(
+                      controller: _scrollController,
+                      slivers: [
+                        if (canMove)
+                          SliverReorderableList(
+                            onReorderItem: onReorderItem,
+                            proxyDecorator: _proxyDecorator,
+                            itemCount: playlistProvider.items.length,
+                            itemBuilder: (BuildContext context, int index) {
+                              final x = playlistProvider.items[index];
+                              final isCurrent =
+                                  playbackStatusProvider.$1 == x.index &&
+                                  playbackStatusProvider.$2 == x.item;
+                              final row = PlaylistQueueItem(
+                                entry: x,
+                                isCurrent: isCurrent,
+                                onPlay: () =>
+                                    playlistProvider.playItem(x.index),
+                              );
+                              return PointerAdaptiveReorderableDragStartListener(
+                                key: ValueKey(x.entry.item),
+                                index: index,
+                                enabled: !_revealing,
+                                child: isCurrent && _revealing
+                                    ? KeyedSubtree(
+                                        key: _currentRowKey,
+                                        child: row,
+                                      )
+                                    : row,
+                              );
+                            },
+                          )
+                        else
+                          SliverList.builder(
+                            itemCount: playlistProvider.items.length,
+                            itemBuilder: (context, index) {
+                              final x = playlistProvider.items[index];
+                              final isCurrent =
+                                  playbackStatusProvider.$1 == x.index &&
+                                  playbackStatusProvider.$2 == x.item;
+                              final row = PlaylistQueueItem(
+                                key: ValueKey(x.entry.item),
+                                entry: x,
+                                isCurrent: isCurrent,
+                                onPlay: () =>
+                                    playlistProvider.playItem(x.index),
+                              );
+                              return isCurrent && _revealing
                                   ? KeyedSubtree(
                                       key: _currentRowKey,
                                       child: row,
                                     )
-                                  : row,
-                            );
-                          },
-                        )
-                      else
-                        SliverList.builder(
-                          itemCount: playlistProvider.items.length,
-                          itemBuilder: (context, index) {
-                            final x = playlistProvider.items[index];
-                            final isCurrent =
-                                playbackStatusProvider.$1 == x.index &&
-                                playbackStatusProvider.$2 == x.item;
-                            final row = PlaylistQueueItem(
-                              key: ValueKey(x.entry.item),
-                              entry: x,
-                              isCurrent: isCurrent,
-                              onPlay: () => playlistProvider.playItem(x.index),
-                            );
-                            return isCurrent && _revealing
-                                ? KeyedSubtree(key: _currentRowKey, child: row)
-                                : row;
-                          },
-                        ),
-                    ],
+                                  : row;
+                            },
+                          ),
+                      ],
+                    ),
                   );
           },
         );

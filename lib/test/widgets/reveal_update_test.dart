@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rune/widgets/ax_reveal/ax_reveal.dart';
 import 'package:rune/widgets/ax_reveal/utils/reveal_config.dart';
 import 'package:rune/widgets/ax_reveal/utils/reveal_effect_controller.dart';
 import 'package:rune/widgets/ax_reveal/widgets/reveal_effect_context.dart';
@@ -93,6 +94,91 @@ void main() {
     expect(near.currentState!.controller!.localPosition, isNull);
     expect(near.currentState!.notifications, 1);
     expect(far.currentState!.notifications, 0);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('touch drag past kTouchSlop cancels press reveal while tap plays', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const FluentApp(
+        home: RevealEffectContext(
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 120,
+              height: 120,
+              child: AxReveal(
+                child: ColoredBox(color: Colors.transparent),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final state = tester.state<RevealEffectContextState>(
+      find.byType(RevealEffectContext),
+    );
+    final controller = tester
+        .widgetList<ListenableBuilder>(
+          find.descendant(
+            of: find.byType(AxReveal),
+            matching: find.byType(ListenableBuilder),
+          ),
+        )
+        .map((widget) => widget.listenable)
+        .whereType<RevealEffectController>()
+        .single;
+
+    // 1. Touch drag exceeding kTouchSlop cancels the press reveal immediately.
+    final drag = await tester.startGesture(
+      const Offset(50, 50),
+      kind: PointerDeviceKind.touch,
+    );
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(state.hasActiveAnimations, isTrue);
+
+    await drag.moveBy(const Offset(0, kTouchSlop + 4));
+    await tester.pump();
+    expect(state.hasActiveAnimations, isFalse);
+    expect(controller.mouseDownAnimateLogicFrame, 0);
+    expect(tester.binding.transientCallbackCount, 0);
+
+    await drag.up();
+    await tester.pump();
+    expect(state.hasActiveAnimations, isFalse);
+    expect(controller.mouseDownAnimateLogicFrame, 0);
+
+    // 2. Pointer cancel event cancels the press reveal immediately.
+    final cancelled = await tester.startGesture(
+      const Offset(50, 50),
+      kind: PointerDeviceKind.touch,
+    );
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(state.hasActiveAnimations, isTrue);
+
+    await cancelled.cancel();
+    await tester.pump();
+    expect(state.hasActiveAnimations, isFalse);
+    expect(controller.mouseDownAnimateLogicFrame, 0);
+    expect(tester.binding.transientCallbackCount, 0);
+
+    // 3. Real touch tap within kTouchSlop plays the press reveal animation.
+    final tap = await tester.startGesture(
+      const Offset(50, 50),
+      kind: PointerDeviceKind.touch,
+    );
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(state.hasActiveAnimations, isTrue);
+    expect(controller.mouseDownAnimateLogicFrame, greaterThan(0));
+
+    await tap.up();
+    await tester.pumpAndSettle();
+    expect(state.hasActiveAnimations, isFalse);
+    expect(controller.mouseDownAnimateLogicFrame, 0);
+
     await tester.pumpWidget(const SizedBox());
   });
 }

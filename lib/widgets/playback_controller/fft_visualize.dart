@@ -557,18 +557,33 @@ class SpectrumGlow {
     if (lastVisible > count - 1) lastVisible = count - 1;
     if (firstVisible > lastVisible) return;
 
-    // Scan the tallest visible bar and upload only changed half-heights in
-    // one pass over the visible window.
+    // Scan the tallest visible bar and the active horizontal span, and upload
+    // only changed half-heights in one pass over the visible window.
     var tallest = 0.0;
+    var minActive = -1;
+    var maxActive = -1;
     for (int i = firstVisible; i <= lastVisible; i++) {
       final halfHeight = (values[i] * halfSizeHeight).abs();
-      if (halfHeight > tallest) tallest = halfHeight;
+      if (halfHeight > 0) {
+        if (halfHeight > tallest) tallest = halfHeight;
+        if (minActive < 0) minActive = i;
+        maxActive = i;
+      }
       if (halfHeight != _lastHalfHeights[i]) {
         _lastHalfHeights[i] = halfHeight;
         _setFloat(i, halfHeight);
       }
     }
     if (tallest == 0) return;
+
+    // Tighten horizontally to the active bars plus 4 * blurSigma (Gaussian tail
+    // < 0.00004, mathematically 0/255 pixel difference).
+    const activeReach = 4 * blurSigma;
+    final activeLeft = (minActive - 0.5) * barWidth - activeReach;
+    final activeRight = (maxActive + 0.5) * barWidth + activeReach;
+    if (activeLeft > left) left = activeLeft;
+    if (activeRight < right) right = activeRight;
+    if (left >= right) return;
 
     var top = middle - (tallest + reach);
     var bottom = middle + (tallest + reach);
