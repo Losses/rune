@@ -34,19 +34,21 @@ class _QueueButtonState extends State<QueueButton> {
         preferredMode: FlyoutPlacementMode.topCenter,
       ),
       builder: (context) {
-        return FlyoutContent(
-          child: LayoutBuilder(
-            builder: (BuildContext context, BoxConstraints constraints) {
-              double maxHeight = constraints.maxHeight - 100;
+        return RepaintBoundary(
+          child: FlyoutContent(
+            child: LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                double maxHeight = constraints.maxHeight - 100;
 
-              return ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: maxHeight,
-                  maxWidth: 380,
-                ),
-                child: const Queue(),
-              );
-            },
+                return ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: maxHeight,
+                    maxWidth: 380,
+                  ),
+                  child: const Queue(),
+                );
+              },
+            ),
           ),
         );
       },

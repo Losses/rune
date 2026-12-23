@@ -81,42 +81,57 @@ void main() {
   if (firstBarF <= lastBarF) {
     int firstChunk = int(floor(firstBarF * 0.25));
     int lastChunk = int(floor(lastBarF * 0.25));
+    int firstRun = firstChunk / 8;
+    int lastRun = lastChunk / 8;
+    float barWidthInvSigma = barWidth * invSigma;
+    vec4 stepInvSigma = vec4(1.0, 2.0, 3.0, 4.0) * barWidthInvSigma;
+    float minBarHeight = max(0.0, dy - reach);
 
-    for (int chunk = 0; chunk < 128; chunk++) {
-      if (chunk < firstChunk) {
+    // Group chunks into 16 runs of 8 vec4 entries (32 bars) so SkSL keeps
+    // constant loop bounds and run * 8 + entry array indices while fragments
+    // skip inactive regions in coarse steps instead of walking from chunk 0.
+    for (int run = 0; run < 16; run++) {
+      if (run < firstRun) {
         continue;
       }
-      if (chunk > lastChunk) {
+      if (run > lastRun) {
         break;
       }
 
-      vec4 h = u_half_heights[chunk];
-      float maxH = max(max(h.x, h.y), max(h.z, h.w));
-      if (maxH <= 0.0 || maxH + reach <= dy) {
-        continue;
+      for (int entry = 0; entry < 8; entry++) {
+        int chunk = run * 8 + entry;
+        if (chunk < firstChunk) {
+          continue;
+        }
+        if (chunk > lastChunk) {
+          break;
+        }
+
+        vec4 h = u_half_heights[run * 8 + entry];
+        float maxH = max(max(h.x, h.y), max(h.z, h.w));
+        if (maxH <= minBarHeight) {
+          continue;
+        }
+
+        float first = 4.0 * float(chunk);
+        vec4 idx = vec4(first, first + 1.0, first + 2.0, first + 3.0);
+        vec4 mask = step(vec4(firstBarF), idx) * step(idx, vec4(lastBarF));
+        mask *= step(vec4(dy), h + reach) * vec4(greaterThan(h, vec4(0.0)));
+        if (max(max(mask.x, mask.y), max(mask.z, mask.w)) <= 0.0) {
+          continue;
+        }
+
+        float e0 = ((first - 0.5) * barWidth - p.x) * invSigma;
+        float leftPhi0 = (prevEdgeIdx == first) ? prevPhiX : phi(e0);
+        vec4 rightPhi = phi4(e0 + stepInvSigma);
+        vec4 leftPhi = vec4(leftPhi0, rightPhi.xyz);
+        prevPhiX = rightPhi.w;
+        prevEdgeIdx = first + 4.0;
+
+        vec4 across = rightPhi - leftPhi;
+        vec4 along = phi4((h - dy) * invSigma) - phi4((-h - dy) * invSigma);
+        total += dot(across * mask, along);
       }
-
-      float first = 4.0 * float(chunk);
-      vec4 idx = vec4(first, first + 1.0, first + 2.0, first + 3.0);
-      vec4 mask = step(vec4(firstBarF), idx) * step(idx, vec4(lastBarF));
-      mask *= step(vec4(dy), h + reach) * vec4(greaterThan(h, vec4(0.0)));
-      if (max(max(mask.x, mask.y), max(mask.z, mask.w)) <= 0.0) {
-        continue;
-      }
-
-      float e0 = (first - 0.5) * barWidth;
-      float leftPhi0 = (prevEdgeIdx == first)
-          ? prevPhiX
-          : phi((e0 - p.x) * invSigma);
-      vec4 rightPhi = phi4(
-          (e0 + vec4(1.0, 2.0, 3.0, 4.0) * barWidth - p.x) * invSigma);
-      vec4 leftPhi = vec4(leftPhi0, rightPhi.xyz);
-      prevPhiX = rightPhi.w;
-      prevEdgeIdx = first + 4.0;
-
-      vec4 across = rightPhi - leftPhi;
-      vec4 along = phi4((h - dy) * invSigma) - phi4((-h - dy) * invSigma);
-      total += dot(across * mask, along);
     }
   }
 

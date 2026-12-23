@@ -279,19 +279,21 @@ class _ControllerButtonsState extends State<ControllerButtons> {
 
                   _menuController.showFlyout(
                     builder: (context) {
-                      return Container(
-                        constraints: const BoxConstraints(maxWidth: 200),
-                        child: MenuFlyout(
-                          items:
-                              ((miniLayout && !coverArtWallLayout)
-                                      ? entries
-                                      : hiddenEntries)
-                                  .map(
-                                    (x) =>
-                                        flyoutItems[x.id] ??
-                                        unavailableMenuEntry(context),
-                                  )
-                                  .toList(),
+                      return RepaintBoundary(
+                        child: Container(
+                          constraints: const BoxConstraints(maxWidth: 200),
+                          child: MenuFlyout(
+                            items:
+                                ((miniLayout && !coverArtWallLayout)
+                                        ? entries
+                                        : hiddenEntries)
+                                    .map(
+                                      (x) =>
+                                          flyoutItems[x.id] ??
+                                          unavailableMenuEntry(context),
+                                    )
+                                    .toList(),
+                          ),
                         ),
                       );
                     },
