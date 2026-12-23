@@ -75,7 +75,7 @@ void main() {
           )
           .first,
     );
-    Matrix4 transform() => tester
+    Matrix4? transform() => tester
         .widget<Container>(
           find
               .descendant(
@@ -84,18 +84,19 @@ void main() {
               )
               .first,
         )
-        .transform!;
+        .transform;
+    expect(transform(), isNull);
     listener().onPointerDown!(const PointerDownEvent(position: Offset(80, 50)));
     await tester.pump();
-    expect(transform().entry(0, 2).abs(), greaterThan(0.001));
+    expect(transform()!.entry(0, 2).abs(), greaterThan(0.001));
     await tester.pumpWidget(build(2));
-    expect(transform().entry(0, 2), 0);
+    expect(transform(), isNull);
     listener().onPointerMove!(const PointerMoveEvent(position: Offset(90, 50)));
     await tester.pump();
-    expect(transform().entry(0, 2), 0);
+    expect(transform(), isNull);
     listener().onPointerUp!(const PointerUpEvent(position: Offset(90, 50)));
     listener().onPointerDown!(const PointerDownEvent(position: Offset(80, 50)));
     await tester.pump();
-    expect(transform().entry(0, 2).abs(), greaterThan(0.001));
+    expect(transform()!.entry(0, 2).abs(), greaterThan(0.001));
   });
 }

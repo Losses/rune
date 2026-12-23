@@ -59,7 +59,10 @@ class AxPressureState extends State<AxPressure> {
   }
 
   void _resetTransform() {
-    _transform = Matrix4.identity()..setEntry(3, 2, 1 / widget.perspective);
+    // At rest (no rotation or Z translation), every 2D vertex has z == 0 so
+    // the perspective entry (3, 2) has zero effect. Leave transform null so
+    // Container omits the TransformLayer entirely when idle.
+    _transform = null;
   }
 
   void _updateTransform(Offset localPosition, Size size) {
