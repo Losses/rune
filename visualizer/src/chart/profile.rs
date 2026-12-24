@@ -207,7 +207,7 @@ fn mean_over(
             n += 1;
         }
     }
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 /// The frames of a curve of `len` frames a `hop` apart that can lie in `[start, end]`, a little
