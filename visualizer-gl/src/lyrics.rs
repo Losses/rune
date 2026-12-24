@@ -1177,42 +1177,38 @@ impl LyricsGlRenderer {
             unsafe { gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut prev_clear) };
         }
 
-        // Clear output framebuffer to transparent premultiplied black when
-        // running standalone; preserve background contents in overlay mode.
-        unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-            gl.viewport(0, 0, width as i32, height as i32);
-            if clear_target {
-                gl.clear_color(0.0, 0.0, 0.0, 0.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-            }
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-            gl.bind_vertex_array(Some(empty_vao));
-        }
+        let mut vao_bound = false;
 
         if let Some(frame) = self.current_frame.as_ref() {
             let vp_w = width as f32;
             let vp_h = height as f32;
             let flip_y_f = if flip_y { 1.0_f32 } else { 0.0_f32 };
-            let mut words_buf = [0.0_f32; MAX_WORDS_PER_LINE * 4];
-            let mut progress_buf = [0.0_f32; MAX_WORDS_PER_LINE];
-            let mut one_tap = [0.0_f32; MAX_BLUR_RADIUS + 1];
-            one_tap[0] = 1.0;
 
-            // Track bound program and whether the output FBO is currently bound
-            // to skip redundant state changes across visible lines.
-            #[derive(Clone, Copy, PartialEq, Eq)]
-            enum ActiveProg {
-                None,
-                Sharp,
-                Blur,
+            enum DrawItem {
+                Sharp {
+                    line_idx: usize,
+                    line_tex: Texture,
+                },
+                Blur {
+                    line_idx: usize,
+                    pad_px: f32,
+                    padded_w_f: f32,
+                    padded_h_f: f32,
+                    padded_w: u32,
+                    padded_h: u32,
+                    sigma_px: f32,
+                    cache_hit: bool,
+                },
             }
-            let mut active_prog = ActiveProg::None;
-            let mut target_bound = true;
-            let mut scratch_a_dirty = false;
 
-            for line in &frame.lines {
+            let mut draw_list = Vec::with_capacity(frame.lines.len());
+            let mut max_scratch_w = 0_u32;
+            let mut max_scratch_h = 0_u32;
+            let mut has_blur_miss = false;
+
+            // Scan visible lines once to separate offscreen blur preparation
+            // from the final composite pass into `target_fbo`.
+            for (line_idx, line) in frame.lines.iter().enumerate() {
                 if line.opacity <= 0.001 || line.width <= 0.0 || line.height <= 0.0 {
                     continue;
                 }
@@ -1232,94 +1228,8 @@ impl LyricsGlRenderer {
                     if !line_intersects_viewport(line.y, line.height, glow_pad, vp_h) {
                         continue;
                     }
-
-                    // Sharp / active line pass with word-timed highlight + optional glow.
-                    let u = &gpu.sharp_uniforms;
-                    let word_count = if line.whole_line() {
-                        0usize
-                    } else {
-                        (line.word_count as usize).min(MAX_WORDS_PER_LINE)
-                    };
-                    if word_count > 0 {
-                        let start = line.word_offset as usize;
-                        for i in 0..word_count {
-                            if let Some(w) = frame.words.get(start + i) {
-                                words_buf[i * 4] = w.x;
-                                words_buf[i * 4 + 1] = w.y;
-                                words_buf[i * 4 + 2] = w.w;
-                                words_buf[i * 4 + 3] = w.h;
-                                progress_buf[i] = w.progress;
-                            }
-                        }
-                    }
-
-                    unsafe {
-                        if !target_bound {
-                            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-                            gl.viewport(0, 0, width as i32, height as i32);
-                            gl.enable(glow::BLEND);
-                            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                            target_bound = true;
-                        }
-                        if active_prog != ActiveProg::Sharp {
-                            gl.use_program(Some(gpu.sharp_program));
-                            if let Some(loc) = u.line_tex.as_ref() {
-                                gl.uniform_1_i32(Some(loc), 0);
-                            }
-                            if let Some(loc) = u.viewport.as_ref() {
-                                gl.uniform_2_f32(Some(loc), vp_w, vp_h);
-                            }
-                            if let Some(loc) = u.flip_y.as_ref() {
-                                gl.uniform_1_f32(Some(loc), flip_y_f);
-                            }
-                            if let Some(loc) = u.dpr.as_ref() {
-                                gl.uniform_1_f32(Some(loc), frame.dpr);
-                            }
-                            if let Some(loc) = u.fade_fraction.as_ref() {
-                                gl.uniform_1_f32(Some(loc), frame.fade_fraction);
-                            }
-                            active_prog = ActiveProg::Sharp;
-                        }
-                        gl.active_texture(glow::TEXTURE0);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(line_tex));
-                        if let Some(loc) = u.quad_rect.as_ref() {
-                            gl.uniform_4_f32(Some(loc), line.x, line.y, line.width, line.height);
-                        }
-                        if let Some(loc) = u.line_size.as_ref() {
-                            gl.uniform_2_f32(Some(loc), line.width, line.height);
-                        }
-                        if let Some(loc) = u.opacity.as_ref() {
-                            gl.uniform_1_f32(Some(loc), line.opacity.clamp(0.0, 1.0));
-                        }
-                        if let Some(loc) = u.base_alpha.as_ref() {
-                            gl.uniform_1_f32(Some(loc), line.base_alpha.clamp(0.0, 1.0));
-                        }
-                        if let Some(loc) = u.highlight_alpha.as_ref() {
-                            gl.uniform_1_f32(Some(loc), line.highlight_alpha.clamp(0.0, 1.0));
-                        }
-                        if let Some(loc) = u.glow_strength.as_ref() {
-                            gl.uniform_1_f32(Some(loc), line.glow_strength.clamp(0.0, 5.0));
-                        }
-                        if let Some(loc) = u.whole_line.as_ref() {
-                            gl.uniform_1_i32(Some(loc), i32::from(line.whole_line()));
-                        }
-                        if let Some(loc) = u.word_count.as_ref() {
-                            gl.uniform_1_i32(Some(loc), word_count as i32);
-                        }
-                        if word_count > 0 {
-                            if let Some(loc) = u.words.as_ref() {
-                                gl.uniform_4_f32_slice(Some(loc), &words_buf[..word_count * 4]);
-                            }
-                            if let Some(loc) = u.word_progress.as_ref() {
-                                gl.uniform_1_f32_slice(Some(loc), &progress_buf[..word_count]);
-                            }
-                        }
-                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
-                    }
+                    draw_list.push(DrawItem::Sharp { line_idx, line_tex });
                 } else {
-                    // Per-line cached 2-pass separable Gaussian blur stored in GL_R8
-                    // (4x smaller than RGBA8). Settled blurred lines execute only a
-                    // single 1-tap composite draw per frame instead of re-blurring.
                     let pad_px = (3.0 * sigma_px).ceil().max(1.0);
                     if !line_intersects_viewport(line.y, line.height, pad_px, vp_h) {
                         continue;
@@ -1328,8 +1238,6 @@ impl LyricsGlRenderer {
                     let padded_h_f = line.height + 2.0 * pad_px;
                     let padded_w = (padded_w_f.ceil() as u32).max(2);
                     let padded_h = (padded_h_f.ceil() as u32).max(2);
-                    let bu = &gpu.blur_uniforms;
-
                     let cache_hit = slot.cached_blur.as_ref().is_some_and(|c| {
                         blur_cache_matches(
                             c.sigma_bits,
@@ -1340,256 +1248,420 @@ impl LyricsGlRenderer {
                             padded_h,
                         )
                     });
-
                     if !cache_hit {
-                        let grow_scratch = match gpu.scratch_a.as_ref() {
-                            Some(s) => padded_w > s.width || padded_h > s.height,
-                            None => true,
-                        };
-                        if grow_scratch {
-                            let new_w = gpu
-                                .scratch_a
-                                .as_ref()
-                                .map_or(padded_w, |s| s.width.max(padded_w));
-                            let new_h = gpu
-                                .scratch_a
-                                .as_ref()
-                                .map_or(padded_h, |s| s.height.max(padded_h));
-                            if let Some(old) = gpu.scratch_a.take() {
-                                unsafe { old.destroy(gl) };
-                            }
-                            gpu.scratch_a = Some(unsafe { AlphaTarget::create(gl, new_w, new_h) }?);
-                        }
-
-                        // Reuse the existing per-line R8 target whenever its capacity fits.
-                        let needs_new_target = slot
-                            .cached_blur
-                            .as_ref()
-                            .is_none_or(|c| c.target.width < padded_w || c.target.height < padded_h);
-                        if needs_new_target {
-                            let alloc_w = slot
-                                .cached_blur
-                                .as_ref()
-                                .map_or(padded_w, |c| c.target.width.max(padded_w));
-                            let alloc_h = slot
-                                .cached_blur
-                                .as_ref()
-                                .map_or(padded_h, |c| c.target.height.max(padded_h));
-                            unsafe { slot.destroy_blur(gl) };
-                            let target = unsafe { AlphaTarget::create(gl, alloc_w, alloc_h) }?;
-                            slot.cached_blur = Some(CachedBlur {
-                                target,
-                                sigma_bits: sigma_px.to_bits(),
-                                pad_px,
-                                used_w: padded_w,
-                                used_h: padded_h,
-                            });
-                        } else if let Some(cached) = slot.cached_blur.as_mut() {
-                            cached.sigma_bits = sigma_px.to_bits();
-                            cached.pad_px = pad_px;
-                            cached.used_w = padded_w;
-                            cached.used_h = padded_h;
-                        }
-
-                        let (Some(scratch_a), Some(cached)) =
-                            (gpu.scratch_a.as_ref(), slot.cached_blur.as_ref())
-                        else {
-                            continue;
-                        };
-                        let scratch_w = scratch_a.width as f32;
-                        let scratch_h = scratch_a.height as f32;
-                        let cached_w = cached.target.width as f32;
-                        let cached_h = cached.target.height as f32;
-                        let (weights, radius, step_px) = compute_gaussian_kernel(sigma_px);
-                        let uv_pad_x = pad_px / line.width.max(1.0);
-                        let uv_pad_y = pad_px / line.height.max(1.0);
-
-                        unsafe {
-                            // Pass 1: Horizontal blur from line_tex (R8 .r) -> scratch_a (R8 .r).
-                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scratch_a.fbo));
-                            gl.viewport(0, 0, scratch_a.width as i32, scratch_a.height as i32);
-                            gl.disable(glow::BLEND);
-                            target_bound = false;
-                            if active_prog != ActiveProg::Blur {
-                                gl.use_program(Some(gpu.blur_program));
-                                if let Some(loc) = bu.src_tex.as_ref() {
-                                    gl.uniform_1_i32(Some(loc), 0);
-                                }
-                                if let Some(loc) = bu.fade_fraction.as_ref() {
-                                    gl.uniform_1_f32(Some(loc), frame.fade_fraction);
-                                }
-                                active_prog = ActiveProg::Blur;
-                            }
-                            gl.active_texture(glow::TEXTURE0);
-                            gl.bind_texture(glow::TEXTURE_2D, Some(line_tex));
-                            if let Some(loc) = bu.quad_rect.as_ref() {
-                                gl.uniform_4_f32(Some(loc), 0.0, 0.0, padded_w_f, padded_h_f);
-                            }
-                            if let Some(loc) = bu.viewport.as_ref() {
-                                gl.uniform_2_f32(Some(loc), scratch_w, scratch_h);
-                            }
-                            if let Some(loc) = bu.flip_y.as_ref() {
-                                gl.uniform_1_f32(Some(loc), 1.0);
-                            }
-                            if let Some(loc) = bu.src_uv_min.as_ref() {
-                                gl.uniform_2_f32(Some(loc), -uv_pad_x, -uv_pad_y);
-                            }
-                            if let Some(loc) = bu.src_uv_max.as_ref() {
-                                gl.uniform_2_f32(Some(loc), 1.0 + uv_pad_x, 1.0 + uv_pad_y);
-                            }
-                            if let Some(loc) = bu.direction.as_ref() {
-                                gl.uniform_2_f32(Some(loc), 1.0 / line.width.max(1.0), 0.0);
-                            }
-                            if let Some(loc) = bu.step_px.as_ref() {
-                                gl.uniform_1_f32(Some(loc), step_px);
-                            }
-                            if let Some(loc) = bu.radius.as_ref() {
-                                gl.uniform_1_i32(Some(loc), radius as i32);
-                            }
-                            if let Some(loc) = bu.weights.as_ref() {
-                                gl.uniform_1_f32_slice(Some(loc), &weights);
-                            }
-                            if let Some(loc) = bu.apply_composite.as_ref() {
-                                gl.uniform_1_i32(Some(loc), 0);
-                            }
-                            if let Some(loc) = bu.read_red.as_ref() {
-                                gl.uniform_1_i32(Some(loc), 1);
-                            }
-                            if let Some(loc) = bu.output_red.as_ref() {
-                                gl.uniform_1_i32(Some(loc), 1);
-                            }
-                            gl.draw_arrays(glow::TRIANGLES, 0, 6);
-
-                            // Pass 2: Vertical blur from scratch_a (R8 .r) -> per-line cached R8 target.
-                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(cached.target.fbo));
-                            gl.viewport(
-                                0,
-                                0,
-                                cached.target.width as i32,
-                                cached.target.height as i32,
-                            );
-                            gl.active_texture(glow::TEXTURE0);
-                            gl.bind_texture(glow::TEXTURE_2D, Some(scratch_a.texture));
-                            if let Some(loc) = bu.quad_rect.as_ref() {
-                                gl.uniform_4_f32(Some(loc), 0.0, 0.0, padded_w_f, padded_h_f);
-                            }
-                            if let Some(loc) = bu.viewport.as_ref() {
-                                gl.uniform_2_f32(Some(loc), cached_w, cached_h);
-                            }
-                            if let Some(loc) = bu.flip_y.as_ref() {
-                                gl.uniform_1_f32(Some(loc), 1.0);
-                            }
-                            if let Some(loc) = bu.src_uv_min.as_ref() {
-                                gl.uniform_2_f32(Some(loc), 0.0, 0.0);
-                            }
-                            if let Some(loc) = bu.src_uv_max.as_ref() {
-                                gl.uniform_2_f32(
-                                    Some(loc),
-                                    padded_w_f / scratch_w,
-                                    padded_h_f / scratch_h,
-                                );
-                            }
-                            if let Some(loc) = bu.direction.as_ref() {
-                                gl.uniform_2_f32(Some(loc), 0.0, 1.0 / scratch_h);
-                            }
-                            if let Some(loc) = bu.read_red.as_ref() {
-                                gl.uniform_1_i32(Some(loc), 1);
-                            }
-                            if let Some(loc) = bu.output_red.as_ref() {
-                                gl.uniform_1_i32(Some(loc), 1);
-                            }
-                            gl.draw_arrays(glow::TRIANGLES, 0, 6);
-                            scratch_a_dirty = true;
-                        }
+                        has_blur_miss = true;
+                        max_scratch_w = max_scratch_w.max(padded_w);
+                        max_scratch_h = max_scratch_h.max(padded_h);
                     }
+                    draw_list.push(DrawItem::Blur {
+                        line_idx,
+                        pad_px,
+                        padded_w_f,
+                        padded_h_f,
+                        padded_w,
+                        padded_h,
+                        sigma_px,
+                        cache_hit,
+                    });
+                }
+            }
 
-                    // Composite cached R8 blurred alpha map -> target_fbo in 1 tap.
-                    let Some(cached) = slot.cached_blur.as_ref() else {
+            // Phase 1: Render all missing per-line blurred R8 alpha maps BEFORE
+            // binding `target_fbo`. On tile-based GPUs (Adreno 640 TBDR), switching
+            // away from and back to the full-screen `target_fbo` mid-frame forces
+            // full-screen GMEM tile store+reload round-trips to DRAM.
+            if has_blur_miss {
+                let grow_scratch = match gpu.scratch_a.as_ref() {
+                    Some(s) => max_scratch_w > s.width || max_scratch_h > s.height,
+                    None => true,
+                };
+                if grow_scratch {
+                    let new_w = gpu
+                        .scratch_a
+                        .as_ref()
+                        .map_or(max_scratch_w, |s| s.width.max(max_scratch_w));
+                    let new_h = gpu
+                        .scratch_a
+                        .as_ref()
+                        .map_or(max_scratch_h, |s| s.height.max(max_scratch_h));
+                    if let Some(old) = gpu.scratch_a.take() {
+                        unsafe { old.destroy(gl) };
+                    }
+                    gpu.scratch_a = Some(unsafe { AlphaTarget::create(gl, new_w, new_h) }?);
+                }
+
+                let bu = &gpu.blur_uniforms;
+                unsafe {
+                    gl.bind_vertex_array(Some(empty_vao));
+                    vao_bound = true;
+                    gl.disable(glow::BLEND);
+                    gl.use_program(Some(gpu.blur_program));
+                    gl.active_texture(glow::TEXTURE0);
+                    if let Some(loc) = bu.src_tex.as_ref() {
+                        gl.uniform_1_i32(Some(loc), 0);
+                    }
+                    if let Some(loc) = bu.fade_fraction.as_ref() {
+                        gl.uniform_1_f32(Some(loc), frame.fade_fraction);
+                    }
+                    if let Some(loc) = bu.flip_y.as_ref() {
+                        gl.uniform_1_f32(Some(loc), 1.0);
+                    }
+                    if let Some(loc) = bu.apply_composite.as_ref() {
+                        gl.uniform_1_i32(Some(loc), 0);
+                    }
+                    if let Some(loc) = bu.read_red.as_ref() {
+                        gl.uniform_1_i32(Some(loc), 1);
+                    }
+                    if let Some(loc) = bu.output_red.as_ref() {
+                        gl.uniform_1_i32(Some(loc), 1);
+                    }
+                }
+
+                let mut scratch_a_dirty = false;
+                for item in &draw_list {
+                    let DrawItem::Blur {
+                        line_idx,
+                        pad_px,
+                        padded_w_f,
+                        padded_h_f,
+                        padded_w,
+                        padded_h,
+                        sigma_px,
+                        cache_hit: false,
+                    } = *item
+                    else {
                         continue;
                     };
-                    let cached_uv_max_x = (padded_w_f / cached.target.width as f32).clamp(0.0, 1.0);
-                    let cached_uv_max_y = (padded_h_f / cached.target.height as f32).clamp(0.0, 1.0);
+                    let line = &frame.lines[line_idx];
+                    let Some(slot) = gpu.textures.get_mut(&line.line_id) else {
+                        continue;
+                    };
+                    let line_tex = slot.texture;
+
+                    // Reuse the existing per-line R8 target whenever its capacity fits.
+                    let needs_new_target = slot
+                        .cached_blur
+                        .as_ref()
+                        .is_none_or(|c| c.target.width < padded_w || c.target.height < padded_h);
+                    if needs_new_target {
+                        let alloc_w = slot
+                            .cached_blur
+                            .as_ref()
+                            .map_or(padded_w, |c| c.target.width.max(padded_w));
+                        let alloc_h = slot
+                            .cached_blur
+                            .as_ref()
+                            .map_or(padded_h, |c| c.target.height.max(padded_h));
+                        unsafe { slot.destroy_blur(gl) };
+                        let target = unsafe { AlphaTarget::create(gl, alloc_w, alloc_h) }?;
+                        slot.cached_blur = Some(CachedBlur {
+                            target,
+                            sigma_bits: sigma_px.to_bits(),
+                            pad_px,
+                            used_w: padded_w,
+                            used_h: padded_h,
+                        });
+                    } else if let Some(cached) = slot.cached_blur.as_mut() {
+                        cached.sigma_bits = sigma_px.to_bits();
+                        cached.pad_px = pad_px;
+                        cached.used_w = padded_w;
+                        cached.used_h = padded_h;
+                    }
+
+                    let (Some(scratch_a), Some(cached)) =
+                        (gpu.scratch_a.as_ref(), slot.cached_blur.as_ref())
+                    else {
+                        continue;
+                    };
+                    let scratch_w = scratch_a.width as f32;
+                    let scratch_h = scratch_a.height as f32;
+                    let cached_w = cached.target.width as f32;
+                    let cached_h = cached.target.height as f32;
+                    let (weights, radius, step_px) = compute_gaussian_kernel(sigma_px);
+                    let uv_pad_x = pad_px / line.width.max(1.0);
+                    let uv_pad_y = pad_px / line.height.max(1.0);
+
                     unsafe {
-                        if !target_bound {
-                            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-                            gl.viewport(0, 0, width as i32, height as i32);
-                            gl.enable(glow::BLEND);
-                            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                            target_bound = true;
+                        if let Some(loc) = bu.step_px.as_ref() {
+                            gl.uniform_1_f32(Some(loc), step_px);
                         }
-                        if active_prog != ActiveProg::Blur {
-                            gl.use_program(Some(gpu.blur_program));
-                            if let Some(loc) = bu.src_tex.as_ref() {
-                                gl.uniform_1_i32(Some(loc), 0);
-                            }
-                            if let Some(loc) = bu.fade_fraction.as_ref() {
-                                gl.uniform_1_f32(Some(loc), frame.fade_fraction);
-                            }
-                            active_prog = ActiveProg::Blur;
+                        if let Some(loc) = bu.radius.as_ref() {
+                            gl.uniform_1_i32(Some(loc), radius as i32);
                         }
-                        gl.active_texture(glow::TEXTURE0);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(cached.target.texture));
+                        if let Some(loc) = bu.weights.as_ref() {
+                            gl.uniform_1_f32_slice(Some(loc), &weights);
+                        }
+
+                        // Pass 1: Horizontal blur from line_tex (R8 .r) -> scratch_a (R8 .r).
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scratch_a.fbo));
+                        if gpu.supports_invalidate {
+                            invalidate_color_attachments(gl, 1);
+                        }
+                        gl.viewport(0, 0, scratch_a.width as i32, scratch_a.height as i32);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(line_tex));
                         if let Some(loc) = bu.quad_rect.as_ref() {
-                            gl.uniform_4_f32(
-                                Some(loc),
-                                line.x - cached.pad_px,
-                                line.y - cached.pad_px,
-                                padded_w_f,
-                                padded_h_f,
-                            );
+                            gl.uniform_4_f32(Some(loc), 0.0, 0.0, padded_w_f, padded_h_f);
                         }
                         if let Some(loc) = bu.viewport.as_ref() {
-                            gl.uniform_2_f32(Some(loc), vp_w, vp_h);
+                            gl.uniform_2_f32(Some(loc), scratch_w, scratch_h);
                         }
-                        if let Some(loc) = bu.flip_y.as_ref() {
-                            gl.uniform_1_f32(Some(loc), flip_y_f);
+                        if let Some(loc) = bu.src_uv_min.as_ref() {
+                            gl.uniform_2_f32(Some(loc), -uv_pad_x, -uv_pad_y);
+                        }
+                        if let Some(loc) = bu.src_uv_max.as_ref() {
+                            gl.uniform_2_f32(Some(loc), 1.0 + uv_pad_x, 1.0 + uv_pad_y);
+                        }
+                        if let Some(loc) = bu.direction.as_ref() {
+                            gl.uniform_2_f32(Some(loc), 1.0 / line.width.max(1.0), 0.0);
+                        }
+                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+
+                        // Pass 2: Vertical blur from scratch_a (R8 .r) -> per-line cached R8 target.
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(cached.target.fbo));
+                        if gpu.supports_invalidate {
+                            invalidate_color_attachments(gl, 1);
+                        }
+                        gl.viewport(
+                            0,
+                            0,
+                            cached.target.width as i32,
+                            cached.target.height as i32,
+                        );
+                        gl.bind_texture(glow::TEXTURE_2D, Some(scratch_a.texture));
+                        if let Some(loc) = bu.quad_rect.as_ref() {
+                            gl.uniform_4_f32(Some(loc), 0.0, 0.0, padded_w_f, padded_h_f);
+                        }
+                        if let Some(loc) = bu.viewport.as_ref() {
+                            gl.uniform_2_f32(Some(loc), cached_w, cached_h);
                         }
                         if let Some(loc) = bu.src_uv_min.as_ref() {
                             gl.uniform_2_f32(Some(loc), 0.0, 0.0);
                         }
                         if let Some(loc) = bu.src_uv_max.as_ref() {
-                            gl.uniform_2_f32(Some(loc), cached_uv_max_x, cached_uv_max_y);
+                            gl.uniform_2_f32(
+                                Some(loc),
+                                padded_w_f / scratch_w,
+                                padded_h_f / scratch_h,
+                            );
                         }
                         if let Some(loc) = bu.direction.as_ref() {
-                            gl.uniform_2_f32(Some(loc), 0.0, 0.0);
-                        }
-                        if let Some(loc) = bu.step_px.as_ref() {
-                            gl.uniform_1_f32(Some(loc), 1.0);
-                        }
-                        if let Some(loc) = bu.radius.as_ref() {
-                            gl.uniform_1_i32(Some(loc), 0);
-                        }
-                        if let Some(loc) = bu.weights.as_ref() {
-                            gl.uniform_1_f32_slice(Some(loc), &one_tap);
-                        }
-                        if let Some(loc) = bu.apply_composite.as_ref() {
-                            gl.uniform_1_i32(Some(loc), 1);
-                        }
-                        if let Some(loc) = bu.read_red.as_ref() {
-                            gl.uniform_1_i32(Some(loc), 1);
-                        }
-                        if let Some(loc) = bu.output_red.as_ref() {
-                            gl.uniform_1_i32(Some(loc), 0);
-                        }
-                        if let Some(loc) = bu.opacity.as_ref() {
-                            gl.uniform_1_f32(Some(loc), line.opacity.clamp(0.0, 1.0));
-                        }
-                        if let Some(loc) = bu.base_alpha.as_ref() {
-                            gl.uniform_1_f32(Some(loc), line.base_alpha.clamp(0.0, 1.0));
+                            gl.uniform_2_f32(Some(loc), 0.0, 1.0 / scratch_h);
                         }
                         gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                        scratch_a_dirty = true;
+                    }
+                }
+
+                if scratch_a_dirty
+                    && gpu.supports_invalidate
+                    && let Some(scratch_a) = gpu.scratch_a.as_ref()
+                {
+                    unsafe {
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scratch_a.fbo));
+                        invalidate_color_attachments(gl, 1);
                     }
                 }
             }
 
-            if scratch_a_dirty
-                && gpu.supports_invalidate
-                && let Some(scratch_a) = gpu.scratch_a.as_ref()
-            {
-                unsafe {
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scratch_a.fbo));
-                    invalidate_color_attachments(gl, 1);
+            // Phase 2: Bind `target_fbo` EXACTLY ONCE and composite all visible
+            // lines in original draw order with zero mid-frame FBO switches.
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                gl.viewport(0, 0, width as i32, height as i32);
+                if clear_target {
+                    gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
                 }
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                if !vao_bound {
+                    gl.bind_vertex_array(Some(empty_vao));
+                }
+                gl.active_texture(glow::TEXTURE0);
+            }
+
+            let mut words_buf = [0.0_f32; MAX_WORDS_PER_LINE * 4];
+            let mut progress_buf = [0.0_f32; MAX_WORDS_PER_LINE];
+            let mut one_tap = [0.0_f32; MAX_BLUR_RADIUS + 1];
+            one_tap[0] = 1.0;
+
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum ActiveProg {
+                None,
+                Sharp,
+                BlurComposite,
+            }
+            let mut active_prog = ActiveProg::None;
+
+            for item in &draw_list {
+                match *item {
+                    DrawItem::Sharp { line_idx, line_tex } => {
+                        let line = &frame.lines[line_idx];
+                        let u = &gpu.sharp_uniforms;
+                        let word_count = if line.whole_line() {
+                            0usize
+                        } else {
+                            (line.word_count as usize).min(MAX_WORDS_PER_LINE)
+                        };
+                        if word_count > 0 {
+                            let start = line.word_offset as usize;
+                            for i in 0..word_count {
+                                if let Some(w) = frame.words.get(start + i) {
+                                    words_buf[i * 4] = w.x;
+                                    words_buf[i * 4 + 1] = w.y;
+                                    words_buf[i * 4 + 2] = w.w;
+                                    words_buf[i * 4 + 3] = w.h;
+                                    progress_buf[i] = w.progress;
+                                }
+                            }
+                        }
+
+                        unsafe {
+                            if active_prog != ActiveProg::Sharp {
+                                gl.use_program(Some(gpu.sharp_program));
+                                if let Some(loc) = u.line_tex.as_ref() {
+                                    gl.uniform_1_i32(Some(loc), 0);
+                                }
+                                if let Some(loc) = u.viewport.as_ref() {
+                                    gl.uniform_2_f32(Some(loc), vp_w, vp_h);
+                                }
+                                if let Some(loc) = u.flip_y.as_ref() {
+                                    gl.uniform_1_f32(Some(loc), flip_y_f);
+                                }
+                                if let Some(loc) = u.dpr.as_ref() {
+                                    gl.uniform_1_f32(Some(loc), frame.dpr);
+                                }
+                                if let Some(loc) = u.fade_fraction.as_ref() {
+                                    gl.uniform_1_f32(Some(loc), frame.fade_fraction);
+                                }
+                                active_prog = ActiveProg::Sharp;
+                            }
+                            gl.bind_texture(glow::TEXTURE_2D, Some(line_tex));
+                            if let Some(loc) = u.quad_rect.as_ref() {
+                                gl.uniform_4_f32(Some(loc), line.x, line.y, line.width, line.height);
+                            }
+                            if let Some(loc) = u.line_size.as_ref() {
+                                gl.uniform_2_f32(Some(loc), line.width, line.height);
+                            }
+                            if let Some(loc) = u.opacity.as_ref() {
+                                gl.uniform_1_f32(Some(loc), line.opacity.clamp(0.0, 1.0));
+                            }
+                            if let Some(loc) = u.base_alpha.as_ref() {
+                                gl.uniform_1_f32(Some(loc), line.base_alpha.clamp(0.0, 1.0));
+                            }
+                            if let Some(loc) = u.highlight_alpha.as_ref() {
+                                gl.uniform_1_f32(Some(loc), line.highlight_alpha.clamp(0.0, 1.0));
+                            }
+                            if let Some(loc) = u.glow_strength.as_ref() {
+                                gl.uniform_1_f32(Some(loc), line.glow_strength.clamp(0.0, 5.0));
+                            }
+                            if let Some(loc) = u.whole_line.as_ref() {
+                                gl.uniform_1_i32(Some(loc), i32::from(line.whole_line()));
+                            }
+                            if let Some(loc) = u.word_count.as_ref() {
+                                gl.uniform_1_i32(Some(loc), word_count as i32);
+                            }
+                            if word_count > 0 {
+                                if let Some(loc) = u.words.as_ref() {
+                                    gl.uniform_4_f32_slice(Some(loc), &words_buf[..word_count * 4]);
+                                }
+                                if let Some(loc) = u.word_progress.as_ref() {
+                                    gl.uniform_1_f32_slice(Some(loc), &progress_buf[..word_count]);
+                                }
+                            }
+                            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                        }
+                    }
+                    DrawItem::Blur {
+                        line_idx,
+                        padded_w_f,
+                        padded_h_f,
+                        ..
+                    } => {
+                        let line = &frame.lines[line_idx];
+                        let Some(slot) = gpu.textures.get(&line.line_id) else {
+                            continue;
+                        };
+                        let Some(cached) = slot.cached_blur.as_ref() else {
+                            continue;
+                        };
+                        let cached_uv_max_x =
+                            (padded_w_f / cached.target.width as f32).clamp(0.0, 1.0);
+                        let cached_uv_max_y =
+                            (padded_h_f / cached.target.height as f32).clamp(0.0, 1.0);
+                        let bu = &gpu.blur_uniforms;
+
+                        unsafe {
+                            if active_prog != ActiveProg::BlurComposite {
+                                gl.use_program(Some(gpu.blur_program));
+                                if let Some(loc) = bu.src_tex.as_ref() {
+                                    gl.uniform_1_i32(Some(loc), 0);
+                                }
+                                if let Some(loc) = bu.viewport.as_ref() {
+                                    gl.uniform_2_f32(Some(loc), vp_w, vp_h);
+                                }
+                                if let Some(loc) = bu.flip_y.as_ref() {
+                                    gl.uniform_1_f32(Some(loc), flip_y_f);
+                                }
+                                if let Some(loc) = bu.fade_fraction.as_ref() {
+                                    gl.uniform_1_f32(Some(loc), frame.fade_fraction);
+                                }
+                                if let Some(loc) = bu.src_uv_min.as_ref() {
+                                    gl.uniform_2_f32(Some(loc), 0.0, 0.0);
+                                }
+                                if let Some(loc) = bu.direction.as_ref() {
+                                    gl.uniform_2_f32(Some(loc), 0.0, 0.0);
+                                }
+                                if let Some(loc) = bu.step_px.as_ref() {
+                                    gl.uniform_1_f32(Some(loc), 1.0);
+                                }
+                                if let Some(loc) = bu.radius.as_ref() {
+                                    gl.uniform_1_i32(Some(loc), 0);
+                                }
+                                if let Some(loc) = bu.weights.as_ref() {
+                                    gl.uniform_1_f32_slice(Some(loc), &one_tap);
+                                }
+                                if let Some(loc) = bu.apply_composite.as_ref() {
+                                    gl.uniform_1_i32(Some(loc), 1);
+                                }
+                                if let Some(loc) = bu.read_red.as_ref() {
+                                    gl.uniform_1_i32(Some(loc), 1);
+                                }
+                                if let Some(loc) = bu.output_red.as_ref() {
+                                    gl.uniform_1_i32(Some(loc), 0);
+                                }
+                                active_prog = ActiveProg::BlurComposite;
+                            }
+                            gl.bind_texture(glow::TEXTURE_2D, Some(cached.target.texture));
+                            if let Some(loc) = bu.quad_rect.as_ref() {
+                                gl.uniform_4_f32(
+                                    Some(loc),
+                                    line.x - cached.pad_px,
+                                    line.y - cached.pad_px,
+                                    padded_w_f,
+                                    padded_h_f,
+                                );
+                            }
+                            if let Some(loc) = bu.src_uv_max.as_ref() {
+                                gl.uniform_2_f32(Some(loc), cached_uv_max_x, cached_uv_max_y);
+                            }
+                            if let Some(loc) = bu.opacity.as_ref() {
+                                gl.uniform_1_f32(Some(loc), line.opacity.clamp(0.0, 1.0));
+                            }
+                            if let Some(loc) = bu.base_alpha.as_ref() {
+                                gl.uniform_1_f32(Some(loc), line.base_alpha.clamp(0.0, 1.0));
+                            }
+                            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                        }
+                    }
+                }
+            }
+        } else if clear_target {
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                gl.viewport(0, 0, width as i32, height as i32);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
             }
         }
 
