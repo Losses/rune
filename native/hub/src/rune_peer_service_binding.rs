@@ -1057,7 +1057,7 @@ impl AudioRequest for PeerServiceAudioRequest {
                             reach.mark_offline();
                         }
                         PeerStreamError::AccessRevoked => {
-                            let _ = offline.revoke_and_purge();
+                            let _ = offline.revoke_and_purge_async().await;
                             reach.close();
                         }
                         PeerStreamError::TrackGone | PeerStreamError::Protocol(_) => {}
@@ -1127,7 +1127,7 @@ impl AudioRequest for PeerServiceAudioRequest {
                             reach.mark_offline();
                         }
                         PeerStreamError::AccessRevoked => {
-                            let _ = offline.revoke_and_purge();
+                            let _ = offline.revoke_and_purge_async().await;
                             reach.close();
                         }
                         PeerStreamError::TrackGone | PeerStreamError::Protocol(_) => {}
@@ -1249,7 +1249,7 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                 }
                 Err(err) => {
                     if is_remote_auth_error(&err) {
-                        let _ = self.offline.revoke_and_purge();
+                        let _ = self.offline.revoke_and_purge_async().await;
                         self.reach.close();
                     } else if is_remote_unreachable_error(&err) {
                         self.reach.mark_offline();
@@ -1283,7 +1283,7 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                     Err(Error::new(RemoteConnectError::Unreachable).context(msg))
                 }
                 Err(PeerStreamError::AccessRevoked) => {
-                    let _ = self.offline.revoke_and_purge();
+                    let _ = self.offline.revoke_and_purge_async().await;
                     self.reach.close();
                     Err(Error::new(RemoteConnectError::NotAuthorized))
                 }
@@ -1308,7 +1308,7 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                 }
                 Err(err) => {
                     if is_remote_auth_error(&err) {
-                        let _ = offline.revoke_and_purge();
+                        let _ = offline.revoke_and_purge_async().await;
                         reach.stop_probe();
                     } else if is_remote_unreachable_error(&err) {
                         reach.mark_offline();
@@ -1322,6 +1322,7 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
     fn fetch_lyrics<'a>(
         &'a self,
         track_key: &'a str,
+        _meta: &'a OfflineTrackMeta,
     ) -> BoxFuture<'a, Result<Option<Vec<LyricContentLine>>>> {
         let transport = Arc::clone(&self.transport);
         let has_lyrics = self.has_lyrics;
@@ -1343,7 +1344,7 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                 Ok(resp) if !resp.lines.is_empty() => Ok(Some(resp.lines)),
                 Err(err) => {
                     if is_remote_auth_error(&err) {
-                        let _ = offline.revoke_and_purge();
+                        let _ = offline.revoke_and_purge_async().await;
                         reach.stop_probe();
                     }
                     Ok(None)
@@ -1385,7 +1386,7 @@ impl CoverSource for PeerServiceCoverSource {
                 Err(err) => {
                     if is_remote_auth_error(&err) {
                         if let Some(offline) = offline.upgrade() {
-                            let _ = offline.revoke_and_purge();
+                            let _ = offline.revoke_and_purge_async().await;
                         }
                         if let Some(reach) = reach.upgrade() {
                             reach.stop_probe();
@@ -1511,7 +1512,7 @@ impl RunePeerServiceBinding {
             let config_dir = probe_config_dir.clone();
             Box::pin(async move {
                 if !transport.is_peer_trusted().await {
-                    let _ = offline.revoke_and_purge();
+                    let _ = offline.revoke_and_purge_async().await;
                     if let Some(reach) = reach.upgrade() {
                         reach.close();
                     }
@@ -1530,7 +1531,7 @@ impl RunePeerServiceBinding {
                     }
                     Err(error) => {
                         if is_remote_auth_error(&error) {
-                            let _ = offline.revoke_and_purge();
+                            let _ = offline.revoke_and_purge_async().await;
                             if let Some(reach) = reach.upgrade() {
                                 reach.close();
                             }
@@ -1589,8 +1590,8 @@ impl RunePeerServiceBinding {
         })
     }
 
-    fn handle_access_revoked(&self) {
-        if self.offline.revoke_and_purge().unwrap_or(false) {
+    async fn handle_access_revoked(&self) {
+        if self.offline.revoke_and_purge_async().await.unwrap_or(false) {
             self.offline_worker.cancel();
             self.reach.close();
         }
@@ -1598,7 +1599,7 @@ impl RunePeerServiceBinding {
 
     async fn ensure_peer_trusted(&self) -> Result<()> {
         if !self.transport.is_peer_trusted().await {
-            self.handle_access_revoked();
+            self.handle_access_revoked().await;
             return Err(remote_connect_to_expected(
                 RemoteConnectError::UntrustedEndpoint,
             ));
@@ -1606,9 +1607,9 @@ impl RunePeerServiceBinding {
         Ok(())
     }
 
-    fn note_peer_error(&self, err: &Error) {
+    async fn note_peer_error(&self, err: &Error) {
         if is_remote_auth_error(err) {
-            self.handle_access_revoked();
+            self.handle_access_revoked().await;
         } else if is_remote_unreachable_error(err) {
             self.reach.mark_offline();
         }
@@ -1639,7 +1640,7 @@ impl RunePeerServiceBinding {
                 Ok(resp)
             }
             Err(err) => {
-                self.note_peer_error(&err);
+                self.note_peer_error(&err).await;
                 Err(err)
             }
         }
@@ -1788,10 +1789,14 @@ impl RunePeerServiceBinding {
         page_size: i32,
         max_pages: usize,
     ) -> Result<Vec<String>> {
+        if page_size <= 0 {
+            return Err(ExpectedRequestError::invalid_input("invalid page size").into());
+        }
         let mut cursor = 0i32;
         let mut keys = Vec::new();
         let mut seen = HashSet::new();
-        for _ in 0..max_pages {
+        let mut hit_page_cap = false;
+        for page_idx in 0..max_pages {
             let req = MixQueryRequest {
                 queries: vec![MixQuery {
                     operator: operator.to_owned(),
@@ -1806,15 +1811,57 @@ impl RunePeerServiceBinding {
             };
             let resp = self.call_ws_tracked(&req).await?;
             let count = resp.files.len();
+            if count == 0 {
+                break;
+            }
+            let mut added = 0usize;
             for file in resp.files {
                 if !file.track.is_empty() && seen.insert(file.track.clone()) {
                     keys.push(file.track);
+                    added += 1;
                 }
             }
             if count < page_size as usize {
                 break;
             }
-            cursor = cursor.saturating_add(count as i32);
+            if added == 0 {
+                return Err(ExpectedRequestError::UnexpectedResponse {
+                    expected: "advancing peer collection page".into(),
+                    actual: "repeated collection page".into(),
+                }
+                .into());
+            }
+            let step = i32::try_from(count).map_err(|_| {
+                ExpectedRequestError::invalid_input("collection page size exceeds supported range")
+            })?;
+            cursor = cursor.checked_add(step).ok_or_else(|| {
+                ExpectedRequestError::invalid_input("collection offset exceeds supported range")
+            })?;
+            if page_idx + 1 == max_pages {
+                hit_page_cap = true;
+            }
+        }
+        if hit_page_cap {
+            let probe_req = MixQueryRequest {
+                queries: vec![MixQuery {
+                    operator: operator.to_owned(),
+                    parameter: parameter.to_owned(),
+                }],
+                cursor,
+                page_size: 1,
+                bake_cover_arts: false,
+                queue: CallerQueue::default(),
+                random_seed: None,
+                call_id: None,
+            };
+            let probe_resp = self.call_ws_tracked(&probe_req).await?;
+            if !probe_resp.files.is_empty() {
+                let max_tracks = (max_pages as u64).saturating_mul(page_size.max(0) as u64);
+                return Err(ExpectedRequestError::invalid_input(format!(
+                    "download rule exceeds maximum supported track count ({max_tracks})"
+                ))
+                .into());
+            }
         }
         Ok(keys)
     }
@@ -1825,9 +1872,13 @@ impl RunePeerServiceBinding {
         page_size: i32,
         max_pages: usize,
     ) -> Result<Vec<String>> {
-        let mut after = None;
+        if page_size <= 0 {
+            return Err(ExpectedRequestError::invalid_input("invalid page size").into());
+        }
+        let mut after: Option<PlaylistOccurrenceCursor> = None;
+        let mut seen_cursors: HashSet<(i32, String)> = HashSet::new();
         let mut keys = Vec::new();
-        for _ in 0..max_pages {
+        for page_idx in 0..max_pages {
             let req = FetchPlaylistOccurrencesRequest {
                 request_id: String::new(),
                 playlist_id,
@@ -1843,10 +1894,37 @@ impl RunePeerServiceBinding {
                     keys.push(entry.track_uuid);
                 }
             }
-            if resp.next.is_none() || count == 0 {
-                break;
+            match resp.next {
+                None => break,
+                Some(next) => {
+                    let cursor_key = (next.position, next.occurrence_id.clone());
+                    if !seen_cursors.insert(cursor_key) {
+                        return Err(ExpectedRequestError::UnexpectedResponse {
+                            expected: "advancing playlist cursor".into(),
+                            actual: format!(
+                                "repeated cursor ({}, {})",
+                                next.position, next.occurrence_id
+                            ),
+                        }
+                        .into());
+                    }
+                    if count == 0 {
+                        return Err(ExpectedRequestError::UnexpectedResponse {
+                            expected: "non-empty playlist page before cursor end".into(),
+                            actual: "empty page with next cursor".into(),
+                        }
+                        .into());
+                    }
+                    if page_idx + 1 == max_pages {
+                        let max_tracks = (max_pages as u64).saturating_mul(page_size.max(0) as u64);
+                        return Err(ExpectedRequestError::invalid_input(format!(
+                            "download rule exceeds maximum supported track count ({max_tracks})"
+                        ))
+                        .into());
+                    }
+                    after = Some(next);
+                }
             }
-            after = resp.next;
         }
         Ok(keys)
     }
@@ -1859,6 +1937,9 @@ impl RunePeerServiceBinding {
         page_size: i32,
         max_pages: usize,
     ) -> Result<Vec<String>> {
+        if page_size <= 0 {
+            return Err(ExpectedRequestError::invalid_input("invalid page size").into());
+        }
         let mut mix_queries: Vec<MixQuery> = queries
             .iter()
             .map(|(operator, parameter)| MixQuery {
@@ -1901,6 +1982,10 @@ impl RunePeerServiceBinding {
             };
             let resp = self.call_ws_tracked(&req).await?;
             let count = resp.files.len();
+            if count == 0 {
+                break;
+            }
+            let mut added = 0usize;
             for file in resp.files {
                 if file.track.is_empty() || !seen.insert(file.track.clone()) {
                     continue;
@@ -1923,11 +2008,24 @@ impl RunePeerServiceBinding {
                     cover_key,
                 });
                 track_keys.push(file.track);
+                added += 1;
             }
             if count < page_size as usize {
                 break;
             }
-            cursor = cursor.saturating_add(count as i32);
+            if added == 0 {
+                return Err(ExpectedRequestError::UnexpectedResponse {
+                    expected: "advancing peer rule page".into(),
+                    actual: "repeated rule page".into(),
+                }
+                .into());
+            }
+            let step = i32::try_from(count).map_err(|_| {
+                ExpectedRequestError::invalid_input("download rule page size exceeds range")
+            })?;
+            cursor = cursor.checked_add(step).ok_or_else(|| {
+                ExpectedRequestError::invalid_input("download rule offset exceeds range")
+            })?;
             if page_idx + 1 == max_pages {
                 hit_page_cap = true;
             }
@@ -2211,7 +2309,7 @@ impl RunePeerServiceBinding {
             }
         }
         self.offline
-            .update_catalog_for_gen(Some(expected_gen), |catalog| {
+            .update_catalog_for_gen_async(Some(expected_gen), |catalog| {
                 for track in snapshot_tracks {
                     catalog.upsert_track(track);
                 }
@@ -2230,7 +2328,8 @@ impl RunePeerServiceBinding {
                 for rec in col_artists {
                     catalog.upsert_artist(rec);
                 }
-            })?;
+            })
+            .await?;
         Ok(track_keys)
     }
 
@@ -2515,7 +2614,7 @@ impl RunePeerServiceBinding {
                 remote
             }
             Err(err) => {
-                self.note_peer_error(&err);
+                self.note_peer_error(&err).await;
                 return Err(err);
             }
         };
@@ -2719,6 +2818,29 @@ impl ServiceBinding for RunePeerServiceBinding {
         })
     }
 
+    fn playback_source_remote<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, ServiceTarget> {
+        Box::pin(async move {
+            self.ensure_peer_trusted().await?;
+            let cancellation = CancellationToken::new();
+            let failure_reason = Arc::new(Mutex::new(None));
+            Ok(ServiceTarget::Stream(RemoteAudioSource {
+                request: Arc::new(PeerServiceAudioRequest {
+                    transport: Arc::clone(&self.transport),
+                    reach: Arc::clone(&self.reach),
+                    offline: Arc::clone(&self.offline),
+                    track: track.to_owned(),
+                    failure_reason: Arc::clone(&failure_reason),
+                    size: Arc::new(OnceLock::new()),
+                }),
+                url: "https://rune-peer-service.invalid/stream".to_owned(),
+                extension: "audio".to_owned(),
+                size: 0,
+                cancellation,
+                failure_reason,
+            }))
+        })
+    }
+
     fn set_download_rule<'a>(
         &'a self,
         queries: Vec<(String, String)>,
@@ -2745,15 +2867,18 @@ impl ServiceBinding for RunePeerServiceBinding {
             } else {
                 HashSet::new()
             };
-            let rule_id = self.offline.set_rule_for_gen(
-                Some(start_gen),
-                canonical_queries,
-                mix_id,
-                enabled,
-                track_keys,
-                delete_unselected_files,
-                &protected,
-            )?;
+            let rule_id = self
+                .offline
+                .set_rule_for_gen_async(
+                    Some(start_gen),
+                    canonical_queries,
+                    mix_id,
+                    enabled,
+                    track_keys,
+                    delete_unselected_files,
+                    protected,
+                )
+                .await?;
             if enabled {
                 self.offline_worker.wake();
             }
@@ -2778,7 +2903,8 @@ impl ServiceBinding for RunePeerServiceBinding {
                 HashSet::new()
             };
             self.offline
-                .remove_rule(rule_id, delete_unselected_files, &protected)?;
+                .remove_rule_async(rule_id.to_owned(), delete_unselected_files, protected)
+                .await?;
             Ok(())
         }))
     }
@@ -2800,7 +2926,7 @@ impl ServiceBinding for RunePeerServiceBinding {
                     }
                 }
                 Err(err) => {
-                    self.note_peer_error(&err);
+                    self.note_peer_error(&err).await;
                 }
             }
         })
@@ -3784,20 +3910,20 @@ async fn forward_get_lyric(
         .into());
     }
     let local_track = match request.item.as_ref() {
-        Some(PlayingItemRef::LibraryTrack { library_id, track })
+        Some(item @ PlayingItemRef::LibraryTrack { library_id, track })
             if Uuid::parse_str(library_id).ok() == Some(binding.library_id) =>
         {
-            Some(track.clone())
+            Some((item.clone(), track.clone()))
         }
         _ => None,
     };
     if !binding.reach.is_online()
-        && let Some(track) = &local_track
+        && let Some((item, track)) = &local_track
     {
         binding.ensure_peer_trusted().await?;
         if let Some(lines) = binding.offline.lyrics_for_track(track) {
             return Ok(GetLyricByTrackIdResponse {
-                item: request.item.clone().expect("local_track implies Some"),
+                item: item.clone(),
                 lines,
                 call_id: request.call_id,
             });
@@ -3814,12 +3940,11 @@ async fn forward_get_lyric(
         }
         Err(err) if is_remote_unreachable_error(&err) => {
             binding.ensure_peer_trusted().await?;
-            if let Some(lines) = local_track
-                .as_deref()
-                .and_then(|t| binding.offline.lyrics_for_track(t))
+            if let Some((item, track)) = &local_track
+                && let Some(lines) = binding.offline.lyrics_for_track(track)
             {
                 return Ok(GetLyricByTrackIdResponse {
-                    item: request.item.clone().expect("local_track implies Some"),
+                    item: item.clone(),
                     lines,
                     call_id: request.call_id,
                 });
@@ -6610,12 +6735,14 @@ mod tests {
             ))
         };
 
-        let ui_cache = node.open_or_reuse_offline_cache(
-            config_dir,
-            library_id,
-            scope.clone(),
-            Arc::clone(&node.gui_broadcaster),
-        );
+        let ui_cache = node
+            .open_or_reuse_offline_cache(
+                config_dir,
+                library_id,
+                scope.clone(),
+                Arc::clone(&node.gui_broadcaster),
+            )
+            .await;
         let ui_binding = RunePeerServiceBinding::new_with_cache(
             library_id,
             remote_library_id,
@@ -6679,12 +6806,14 @@ mod tests {
         srv.abort();
 
         // A temporary background binding reuses the same cache without starting a worker.
-        let temp_cache = node.open_or_reuse_offline_cache(
-            config_dir,
-            library_id,
-            scope.clone(),
-            Arc::clone(&node.gui_broadcaster),
-        );
+        let temp_cache = node
+            .open_or_reuse_offline_cache(
+                config_dir,
+                library_id,
+                scope.clone(),
+                Arc::clone(&node.gui_broadcaster),
+            )
+            .await;
         assert!(Arc::ptr_eq(&ui_cache, &temp_cache));
         let temp_binding = RunePeerServiceBinding::new_with_cache(
             library_id,
@@ -6707,12 +6836,14 @@ mod tests {
 
         // Re-opening a closed same-scope cache must NOT purge cached audio on disk.
         ui_cache.cancel();
-        let reopened = node.open_or_reuse_offline_cache(
-            config_dir,
-            library_id,
-            scope,
-            Arc::clone(&node.gui_broadcaster),
-        );
+        let reopened = node
+            .open_or_reuse_offline_cache(
+                config_dir,
+                library_id,
+                scope,
+                Arc::clone(&node.gui_broadcaster),
+            )
+            .await;
         assert!(!reopened.is_closed());
         assert!(!reopened.is_revoked());
         assert!(reopened.is_cached("svc:keep"));
@@ -7634,6 +7765,261 @@ mod tests {
         assert_eq!(non_instant.start_index, None);
 
         drop(binding);
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pagination_helpers_reject_truncation_and_repeated_cursors() -> Result<()> {
+        async fn custom_ws(ws: WebSocketUpgrade, State(lib_id): State<Uuid>) -> Response {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static(PROTOCOL_VERSION_HEADER),
+                HeaderValue::from_str(&PROTOCOL_VERSION.to_string()).unwrap(),
+            );
+            headers.insert(
+                HeaderName::from_static(DEVICE_ALIAS_HEADER),
+                HeaderValue::from_static("Pagination Peer"),
+            );
+            (
+                headers,
+                ws.on_upgrade(move |socket| handle_ws(socket, lib_id)),
+            )
+                .into_response()
+        }
+
+        async fn handle_ws(mut socket: WebSocket, lib_id: Uuid) {
+            let make_file = |id: i32, key: &str| MediaFile {
+                id,
+                library_id: lib_id.to_string(),
+                track: key.into(),
+                path: String::new(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                title: key.into(),
+                duration: 60.0,
+                cover_art_id: None,
+                track_number: Some(id),
+                audio_availability: AudioAvailability::RemoteOnly,
+                audio_origin: AudioOrigin::Remote,
+            };
+            while let Some(Ok(AxumWsMsg::Binary(bytes))) = socket.recv().await {
+                let Some((name, payload, req_id, _)) = decode_message_with_library_id(&bytes)
+                else {
+                    continue;
+                };
+                let reply: Option<(&str, Vec<u8>)> = match name.as_str() {
+                    "MixQueryRequest" => {
+                        let req: MixQueryRequest = rinf::deserialize(&payload).unwrap();
+                        let files = if req.queries.iter().any(|q| q.parameter == "repeat") {
+                            vec![make_file(1, "same-1"), make_file(2, "same-2")]
+                        } else {
+                            let all = [make_file(1, "t1"), make_file(2, "t2"), make_file(3, "t3")];
+                            let start = req.cursor.max(0) as usize;
+                            let end = (start + req.page_size.max(0) as usize).min(all.len());
+                            all[start..end].to_vec()
+                        };
+                        let resp = MixQueryResponse {
+                            files,
+                            cover_art_map: HashMap::new(),
+                            call_id: req.call_id,
+                        };
+                        Some(("MixQueryResponse", rinf::serialize(&resp).unwrap()))
+                    }
+                    "FetchPlaylistOccurrencesRequest" => {
+                        let req: FetchPlaylistOccurrencesRequest =
+                            rinf::deserialize(&payload).unwrap();
+                        let (entries, next) = if req.playlist_id == 99 {
+                            // Repeated cursor loop.
+                            (
+                                vec![PlaylistOccurrence {
+                                    occurrence_id: "occ".into(),
+                                    position: 0,
+                                    track_uuid: "A".into(),
+                                    file: Some(make_file(1, "A")),
+                                }],
+                                Some(PlaylistOccurrenceCursor {
+                                    position: 0,
+                                    occurrence_id: "loop-cursor".to_owned(),
+                                }),
+                            )
+                        } else {
+                            // Always advertises another page to trigger max_pages cap.
+                            let pos = req.after.as_ref().map_or(0, |c| c.position + 1);
+                            let next = PlaylistOccurrenceCursor {
+                                position: pos,
+                                occurrence_id: format!("c-{pos}"),
+                            };
+                            (
+                                vec![PlaylistOccurrence {
+                                    occurrence_id: format!("occ-{pos}"),
+                                    position: pos,
+                                    track_uuid: format!("T-{pos}"),
+                                    file: Some(make_file(1, "A")),
+                                }],
+                                Some(next),
+                            )
+                        };
+                        let resp = FetchPlaylistOccurrencesResponse {
+                            request_id: req.request_id,
+                            entries,
+                            next,
+                            cover_art_map: HashMap::new(),
+                            call_id: req.call_id,
+                        };
+                        Some((
+                            "FetchPlaylistOccurrencesResponse",
+                            rinf::serialize(&resp).unwrap(),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some((resp_name, resp_payload)) = reply {
+                    let frame = encode_message(resp_name, &resp_payload, Some(req_id));
+                    if socket.send(AxumWsMsg::Binary(frame.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let client_dir = tempfile::tempdir()?;
+        let server_dir = tempfile::tempdir()?;
+        let remote_library_id = Uuid::new_v4();
+        let (node, own_fp, own_cert, own_key) = setup_client_node(client_dir.path()).await?;
+
+        let server_cert = generate_self_signed_cert("PaginationPeer", "test", "US", 30)?;
+        let perms = Arc::new(RwLock::new(PermissionManager::new(server_dir.path())?));
+        {
+            let pm = perms.write().await;
+            pm.add_user(
+                own_cert.clone(),
+                own_fp.clone(),
+                "TestClient".into(),
+                "Test".into(),
+                DeviceType::Desktop,
+                "127.0.0.1".into(),
+            )
+            .await?;
+            pm.change_user_status(&own_fp, UserStatus::Approved).await?;
+        }
+        let sync_auth = SyncAuth::new(
+            Arc::clone(&perms),
+            server_cert.public_key_fingerprint.clone(),
+        );
+        let mock_state = MockRemoteServerState::new(remote_library_id);
+        let protected = Router::new()
+            .route("/libraries/{id}/service-info", get(mock_service_info))
+            .with_state(mock_state)
+            .route(
+                "/libraries/{id}/ws",
+                get({
+                    let lib_id = remote_library_id;
+                    move |ws: WebSocketUpgrade| custom_ws(ws, State(lib_id))
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |ws: WebSocketUpgrade| custom_ws(ws, State(remote_library_id))),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                sync_auth.clone(),
+                require_auth,
+            ));
+        let app = sync_auth.router().merge(protected);
+        let tls = RustlsConfig::from_pem(
+            server_cert.certificate.as_bytes().to_vec(),
+            server_cert.private_key.as_bytes().to_vec(),
+        )
+        .await?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let handle = axum_server::Handle::new();
+        let srv_handle = handle.clone();
+        tokio::spawn(async move {
+            let _ = axum_server::from_tcp_rustls(listener, tls)
+                .handle(srv_handle)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await;
+        });
+        let server_fp = server_cert.public_key_fingerprint;
+        node.cert_validator
+            .read()
+            .await
+            .add_trusted_domains(vec![format!("127.0.0.1:{}", addr.port())], &server_fp)
+            .await?;
+
+        let transport = Arc::new(PeerServiceTransport::new(
+            server_fp,
+            remote_library_id,
+            own_fp,
+            own_key,
+            client_dir.path().to_path_buf(),
+            Arc::clone(&node.cert_validator),
+            node.sync_tokens.clone(),
+        ));
+        let mut info = transport.service_info().await?;
+        info.capabilities
+            .push(RemoteServiceCapability::PlaylistsRead);
+        let binding = RunePeerServiceBinding::new(
+            Uuid::new_v4(),
+            remote_library_id,
+            transport,
+            &info,
+            client_dir.path(),
+            Arc::clone(&node.gui_broadcaster),
+        );
+
+        let col_overflow = binding
+            .fetch_collection_track_keys_with_limits("lib::all", "true", 1, 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                col_overflow.downcast_ref::<ExpectedRequestError>(),
+                Some(ExpectedRequestError::InvalidInput { .. })
+            ),
+            "expected InvalidInput for col_overflow, got: {col_overflow:#}"
+        );
+
+        let col_repeat = binding
+            .fetch_collection_track_keys_with_limits("lib::playlist", "repeat", 2, 3)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                col_repeat.downcast_ref::<ExpectedRequestError>(),
+                Some(ExpectedRequestError::UnexpectedResponse { .. })
+            ),
+            "expected UnexpectedResponse for col_repeat, got: {col_repeat:#}"
+        );
+
+        let pl_overflow = binding
+            .fetch_playlist_occurrence_keys_with_limits(10, 1, 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                pl_overflow.downcast_ref::<ExpectedRequestError>(),
+                Some(ExpectedRequestError::InvalidInput { .. })
+            ),
+            "expected InvalidInput for pl_overflow, got: {pl_overflow:#}"
+        );
+
+        let pl_loop = binding
+            .fetch_playlist_occurrence_keys_with_limits(99, 1, 4)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                pl_loop.downcast_ref::<ExpectedRequestError>(),
+                Some(ExpectedRequestError::UnexpectedResponse { .. })
+            ),
+            "expected UnexpectedResponse for pl_loop, got: {pl_loop:#}"
+        );
+
+        drop(binding);
+        handle.shutdown();
         node.shutdown().await?;
         Ok(())
     }

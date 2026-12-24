@@ -164,6 +164,12 @@ pub(crate) trait ServiceBinding: RequestTranslator + Send + Sync {
     /// the service declares for it.
     fn playback_source<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, ServiceTarget>;
 
+    /// How this device plays a track directly from the remote service, bypassing any locally
+    /// cached offline file. Used as a fallback if opening a cached file fails.
+    fn playback_source_remote<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, ServiceTarget> {
+        self.playback_source(track)
+    }
+
     /// This device started playing a track at `start_time`, in milliseconds since the epoch.
     fn track_started<'a>(&'a self, _track: &'a str, _start_time: u64) -> BoxFuture<'a, ()> {
         Box::pin(async {})

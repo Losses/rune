@@ -38,6 +38,9 @@ use crate::utils::Broadcaster;
 /// On-disk state format version.
 pub(crate) const OFFLINE_STATE_FORMAT: u32 = 1;
 
+/// Marker written when a cache directory purge fails so revocation survives restarts.
+pub(crate) const PURGE_TOMBSTONE_FILE: &str = ".purge-pending";
+
 /// Maximum concurrent streaming audio downloads.
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 
@@ -490,6 +493,10 @@ impl Default for OfflineStateFile {
 }
 
 /// Persistent offline cache for a single streaming service library.
+///
+/// Storage is currently bounded by the user's explicitly enabled download rules. Global byte
+/// quotas and free-disk-space thresholds are intentionally deferred to a separate follow-up PR
+/// to keep this change focused.
 pub(crate) struct ServiceOfflineCache {
     root: PathBuf,
     library_id: Uuid,
@@ -521,26 +528,21 @@ pub(crate) struct ServiceOfflineCache {
 
 impl ServiceOfflineCache {
     /// Opens (or initializes) the offline cache in `root` for `account_scope`, removing leftover
-    /// `.part`/`.tmp` files. If persisted state belongs to a different (or missing) scope,
-    /// deletes the directory and fails closed if deletion fails.
+    /// `.part`/`.tmp` files. If a purge tombstone is present or persisted state belongs to a
+    /// different (or missing) scope, deletes the directory and fails closed if deletion fails.
     pub(crate) fn open_scoped(
         root: PathBuf,
         library_id: Uuid,
         account_scope: String,
         broadcaster: Arc<dyn Broadcaster>,
     ) -> Arc<Self> {
-        cleanup_orphan_temps(&root);
-        cleanup_orphan_temps(&root.join("audio"));
-        cleanup_orphan_temps(&root.join("covers"));
         let mut revoked = false;
-        let state = match load_state(&root.join("state.json")) {
-            Some(loaded) if !account_scope.is_empty() && loaded.account_scope == account_scope => {
-                loaded
-            }
-            Some(_) => {
+        let tombstone_state = fs::symlink_metadata(root.join(PURGE_TOMBSTONE_FILE));
+        let state = match tombstone_state {
+            Ok(_) => {
                 if let Err(error) = Self::purge_dir(&root) {
                     log::warn!(
-                        "Could not purge offline cache of another account {}: {error}",
+                        "Could not retry pending purge of offline cache {}: {error}",
                         root.display()
                     );
                     revoked = true;
@@ -550,26 +552,62 @@ impl ServiceOfflineCache {
                     ..OfflineStateFile::default()
                 }
             }
-            None => {
-                let has_residual_files = match fs::read_dir(&root) {
-                    Ok(mut entries) => entries.next().is_some(),
-                    Err(error) if error.kind() == ErrorKind::NotFound => false,
-                    Err(error) => {
-                        log::warn!(
-                            "Could not inspect offline cache {}: {error}",
-                            root.display()
-                        );
-                        revoked = true;
-                        false
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                cleanup_orphan_temps(&root);
+                cleanup_orphan_temps(&root.join("audio"));
+                cleanup_orphan_temps(&root.join("covers"));
+                match load_state(&root.join("state.json")) {
+                    Some(loaded)
+                        if !account_scope.is_empty() && loaded.account_scope == account_scope =>
+                    {
+                        loaded
                     }
-                };
-                if has_residual_files && let Err(error) = Self::purge_dir(&root) {
-                    log::warn!(
-                        "Could not purge unverified offline cache {}: {error}",
-                        root.display()
-                    );
-                    revoked = true;
+                    Some(_) => {
+                        if let Err(error) = Self::purge_dir(&root) {
+                            log::warn!(
+                                "Could not purge offline cache of another account {}: {error}",
+                                root.display()
+                            );
+                            revoked = true;
+                        }
+                        OfflineStateFile {
+                            account_scope,
+                            ..OfflineStateFile::default()
+                        }
+                    }
+                    None => {
+                        let has_residual_files = match fs::read_dir(&root) {
+                            Ok(mut entries) => entries.next().is_some(),
+                            Err(error) if error.kind() == ErrorKind::NotFound => false,
+                            Err(error) => {
+                                log::warn!(
+                                    "Could not inspect offline cache {}: {error}",
+                                    root.display()
+                                );
+                                revoked = true;
+                                false
+                            }
+                        };
+                        if has_residual_files && let Err(error) = Self::purge_dir(&root) {
+                            log::warn!(
+                                "Could not purge unverified offline cache {}: {error}",
+                                root.display()
+                            );
+                            revoked = true;
+                        }
+                        OfflineStateFile {
+                            account_scope,
+                            ..OfflineStateFile::default()
+                        }
+                    }
                 }
+            }
+            Err(error) => {
+                log::warn!(
+                    "Could not inspect purge tombstone for offline cache {}: {error}",
+                    root.display()
+                );
+                revoked = true;
                 OfflineStateFile {
                     account_scope,
                     ..OfflineStateFile::default()
@@ -793,6 +831,22 @@ impl ServiceOfflineCache {
         Ok(())
     }
 
+    /// Updates the offline catalogue snapshot on a blocking thread so async callers never block
+    /// Tokio workers on serialization or filesystem writes.
+    pub(crate) async fn update_catalog_for_gen_async<F>(
+        self: &Arc<Self>,
+        expected_gen: Option<u64>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut OfflineCatalogSnapshot) + Send + 'static,
+    {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || cache.update_catalog_for_gen(expected_gen, f))
+            .await
+            .context("offline catalog update task failed")?
+    }
+
     /// Returns whether `track_key` is selected by at least one enabled rule.
     pub(crate) fn is_track_selected(&self, track_key: &str) -> bool {
         if self.is_revoked() {
@@ -922,6 +976,34 @@ impl ServiceOfflineCache {
         Ok(rule_id)
     }
 
+    /// Creates or updates a download rule on a blocking thread.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn set_rule_for_gen_async(
+        self: &Arc<Self>,
+        expected_gen: Option<u64>,
+        queries: Vec<(String, String)>,
+        mix_id: Option<i32>,
+        enabled: bool,
+        track_keys: Vec<String>,
+        delete_unselected_files: bool,
+        protected_tracks: HashSet<String>,
+    ) -> Result<String> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            cache.set_rule_for_gen(
+                expected_gen,
+                queries,
+                mix_id,
+                enabled,
+                track_keys,
+                delete_unselected_files,
+                &protected_tracks,
+            )
+        })
+        .await
+        .context("offline rule update task failed")?
+    }
+
     /// Removes the rule identified by `rule_id`.
     /// Persists `state.json` first before removing unselected audio and cover files.
     pub(crate) fn remove_rule(
@@ -949,6 +1031,21 @@ impl ServiceOfflineCache {
             self.notify_changed();
         }
         Ok(())
+    }
+
+    /// Removes a download rule on a blocking thread.
+    pub(crate) async fn remove_rule_async(
+        self: &Arc<Self>,
+        rule_id: String,
+        delete_unselected_files: bool,
+        protected_tracks: HashSet<String>,
+    ) -> Result<()> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            cache.remove_rule(&rule_id, delete_unselected_files, &protected_tracks)
+        })
+        .await
+        .context("offline rule removal task failed")?
     }
 
     fn collect_unselected_removals(
@@ -981,15 +1078,18 @@ impl ServiceOfflineCache {
         let mut removed_any = false;
         for rel in rel_paths {
             let path = self.root.join(rel);
-            if let Err(error) = fs::remove_file(&path)
-                && error.kind() != ErrorKind::NotFound
-            {
-                log::warn!(
-                    "Could not remove unselected offline audio {}: {error}",
-                    path.display()
-                );
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    removed_any = true;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    log::warn!(
+                        "Could not remove unselected offline audio {}: {error}",
+                        path.display()
+                    );
+                }
             }
-            removed_any = true;
         }
         let referenced_covers: HashSet<String> = state
             .tracks
@@ -997,27 +1097,55 @@ impl ServiceOfflineCache {
             .filter_map(|entry| entry.cover_rel_path.clone())
             .collect();
         let covers_dir = self.root.join("covers");
-        if let Ok(entries) = fs::read_dir(&covers_dir) {
-            for entry in entries.flatten() {
-                let file_name = entry.file_name().to_string_lossy().into_owned();
-                if !file_name.ends_with(".img") {
-                    continue;
+        match fs::read_dir(&covers_dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let file_name = entry.file_name().to_string_lossy().into_owned();
+                    if !file_name.ends_with(".img") {
+                        continue;
+                    }
+                    let rel = format!("covers/{file_name}");
+                    if !referenced_covers.contains(&rel) {
+                        match fs::remove_file(entry.path()) {
+                            Ok(()) => {
+                                removed_any = true;
+                            }
+                            Err(error) if error.kind() == ErrorKind::NotFound => {}
+                            Err(error) => {
+                                log::warn!(
+                                    "Could not remove unselected offline cover {}: {error}",
+                                    entry.path().display()
+                                );
+                            }
+                        }
+                    }
                 }
-                let rel = format!("covers/{file_name}");
-                if !referenced_covers.contains(&rel) {
-                    let _ = fs::remove_file(entry.path());
-                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                log::warn!(
+                    "Could not inspect offline covers directory {}: {error}",
+                    covers_dir.display()
+                );
             }
         }
         removed_any
     }
 
     /// Removes an offline cache directory when authorization is revoked before a binding opens.
+    ///
+    /// If `remove_dir_all` fails (for example due to an open file lock on Windows or read-only
+    /// parent permissions), removes any unlocked entries best-effort, deletes `state.json`, and
+    /// writes `.purge-pending` so subsequent startups stay fail-closed and retry the purge.
     pub(crate) fn purge_dir(root: &Path) -> Result<()> {
         match fs::remove_dir_all(root) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                remove_unlocked_entries(root, true);
+                write_purge_tombstone(root);
+                Err(error.into())
+            }
         }
     }
 
@@ -1048,47 +1176,70 @@ impl ServiceOfflineCache {
     /// do not trigger repeated `LibraryContentChanged` storms on subsequent auth failures.
     /// If the initial disk deletion fails, subsequent calls retry deletion without re-broadcasting.
     pub(crate) fn revoke_and_purge(&self) -> Result<bool> {
-        let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
-        if was_revoked && self.purge_completed.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        match self.purge_inner(!was_revoked) {
-            Ok(()) => {
-                self.purge_completed.store(true, Ordering::Release);
-                self.record_purge_result(true);
-                Ok(!was_revoked)
+        let (was_revoked, purge_result) = {
+            let _io = lock(&self.io_lock);
+            let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
+            if was_revoked && self.purge_completed.load(Ordering::Acquire) {
+                return Ok(false);
             }
-            Err(error) => {
-                self.purge_completed.store(false, Ordering::Release);
-                self.record_purge_result(false);
-                Err(error)
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            {
+                let mut token = lock(&self.epoch_cancel);
+                token.cancel();
+                *token = self.closed.child_token();
             }
+            let account_scope = lock(&self.state).account_scope.clone();
+            *lock(&self.state) = OfflineStateFile {
+                account_scope,
+                ..OfflineStateFile::default()
+            };
+            self.revision.fetch_add(1, Ordering::Release);
+            let purge_result = Self::purge_dir(&self.root);
+            let succeeded = purge_result.is_ok();
+            self.purge_completed.store(succeeded, Ordering::Release);
+            self.record_purge_result(succeeded);
+            (was_revoked, purge_result)
+        };
+        if !was_revoked {
+            self.notify_changed();
         }
+        purge_result.map(|()| !was_revoked)
+    }
+
+    /// Marks the cache revoked and purges disk state on a blocking thread.
+    pub(crate) async fn revoke_and_purge_async(self: &Arc<Self>) -> Result<bool> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || cache.revoke_and_purge())
+            .await
+            .context("offline revoke and purge task failed")?
     }
 
     /// Purges the old account's cache and switches to `new_scope`. Keeps `revoked = true`
     /// if deleting the old directory fails so old files are never exposed.
     pub(crate) fn reset_account_scope(&self, new_scope: String) -> Result<()> {
-        self.revoked.store(true, Ordering::Release);
-        self.purge_completed.store(false, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        {
-            let mut token = lock(&self.epoch_cancel);
-            token.cancel();
-            *token = self.closed.child_token();
-        }
-        let _io = lock(&self.io_lock);
-        *lock(&self.state) = OfflineStateFile {
-            account_scope: new_scope,
-            ..OfflineStateFile::default()
-        };
-        self.revision.fetch_add(1, Ordering::Release);
-        let purge_result = Self::purge_dir(&self.root);
-        if purge_result.is_ok() {
+        let purge_result = {
+            let _io = lock(&self.io_lock);
+            self.revoked.store(true, Ordering::Release);
             self.purge_completed.store(false, Ordering::Release);
-            self.revoked.store(false, Ordering::Release);
-        }
-        self.record_purge_result(purge_result.is_ok());
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            {
+                let mut token = lock(&self.epoch_cancel);
+                token.cancel();
+                *token = self.closed.child_token();
+            }
+            *lock(&self.state) = OfflineStateFile {
+                account_scope: new_scope,
+                ..OfflineStateFile::default()
+            };
+            self.revision.fetch_add(1, Ordering::Release);
+            let purge_result = Self::purge_dir(&self.root);
+            if purge_result.is_ok() {
+                self.purge_completed.store(false, Ordering::Release);
+                self.revoked.store(false, Ordering::Release);
+            }
+            self.record_purge_result(purge_result.is_ok());
+            purge_result
+        };
         self.notify_changed();
         purge_result
     }
@@ -1099,21 +1250,28 @@ impl ServiceOfflineCache {
         self.purge_inner(true)
     }
 
+    #[cfg(test)]
     fn purge_inner(&self, notify: bool) -> Result<()> {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        {
-            let mut token = lock(&self.epoch_cancel);
-            token.cancel();
-            *token = self.closed.child_token();
-        }
-        let _io = lock(&self.io_lock);
-        let account_scope = lock(&self.state).account_scope.clone();
-        *lock(&self.state) = OfflineStateFile {
-            account_scope,
-            ..OfflineStateFile::default()
+        let purge_result = {
+            let _io = lock(&self.io_lock);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            {
+                let mut token = lock(&self.epoch_cancel);
+                token.cancel();
+                *token = self.closed.child_token();
+            }
+            let account_scope = lock(&self.state).account_scope.clone();
+            *lock(&self.state) = OfflineStateFile {
+                account_scope,
+                ..OfflineStateFile::default()
+            };
+            self.revision.fetch_add(1, Ordering::Release);
+            let purge_result = Self::purge_dir(&self.root);
+            let succeeded = purge_result.is_ok();
+            self.purge_completed.store(succeeded, Ordering::Release);
+            self.record_purge_result(succeeded);
+            purge_result
         };
-        self.revision.fetch_add(1, Ordering::Release);
-        let purge_result = Self::purge_dir(&self.root);
         if notify {
             self.notify_changed();
         }
@@ -1154,26 +1312,41 @@ impl ServiceOfflineCache {
         let part_path = audio_dir.join(format!("{hash}.{ext}.part"));
         let final_path = audio_dir.join(format!("{hash}.{ext}"));
 
-        // Create private directories and the `.part` file atomically under the I/O lock after
-        // checking cancellation, generation, and rule selection.
+        // Create private directories and the `.part` file on a blocking thread after checking
+        // cancellation, generation, rule selection, and whether the track is already cached.
         let part_file = {
-            let _io = lock(&self.io_lock);
-            if self.closed.is_cancelled()
-                || self.is_revoked()
-                || cancel.is_cancelled()
-                || self.generation.load(Ordering::Acquire) != generation
-                || !self.is_track_selected(track_key)
-            {
-                return Ok(false);
-            }
-            if let Some(parent) = self.root.parent()
-                && !parent.exists()
-            {
-                return Ok(false);
-            }
-            create_private_dir(&self.root)?;
-            create_private_dir(&audio_dir)?;
-            create_private_file(&part_path)?
+            let cache = Arc::clone(self);
+            let track_key = track_key.to_owned();
+            let cancel = cancel.clone();
+            let audio_dir = audio_dir.clone();
+            let part_path = part_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<Option<fs::File>> {
+                let _io = lock(&cache.io_lock);
+                if cache.closed.is_cancelled()
+                    || cache.is_revoked()
+                    || cancel.is_cancelled()
+                    || cache.generation.load(Ordering::Acquire) != generation
+                    || !cache.is_track_selected(&track_key)
+                {
+                    return Ok(None);
+                }
+                if cache.is_cached(&track_key) {
+                    return Ok(None);
+                }
+                if let Some(parent) = cache.root.parent()
+                    && !parent.exists()
+                {
+                    return Ok(None);
+                }
+                create_private_dir(&cache.root)?;
+                create_private_dir(&audio_dir)?;
+                Ok(Some(create_private_file(&part_path)?))
+            })
+            .await
+            .context("offline part file creation task failed")??
+        };
+        let Some(part_file) = part_file else {
+            return Ok(false);
         };
         let mut part_guard = PartFileGuard::new(part_path.clone());
         let mut writer =
@@ -1183,6 +1356,7 @@ impl ServiceOfflineCache {
 
         while let Some(chunk) = stream.next().await {
             if self.closed.is_cancelled()
+                || self.is_revoked()
                 || cancel.is_cancelled()
                 || self.generation.load(Ordering::Acquire) != generation
             {
@@ -1197,7 +1371,10 @@ impl ServiceOfflineCache {
         }
         writer.flush().await.context("failed flushing audio file")?;
         let inner = writer.into_inner();
-        inner.sync_all().await.ok();
+        inner
+            .sync_all()
+            .await
+            .context("failed syncing audio file")?;
         if written == 0 {
             bail!("downloaded audio stream was empty");
         }
@@ -1207,76 +1384,167 @@ impl ServiceOfflineCache {
             bail!("downloaded audio size mismatch: expected {expected} bytes, got {written} bytes");
         }
 
-        // Re-check cancellation, generation, and rule selection under the I/O lock right before
-        // committing the cover, renamed audio file, and state.json together so cleanup/purge
-        // cannot race with cover writes or commits.
+        // Re-check cancellation, generation, and rule selection under the I/O lock on a blocking
+        // thread right before committing the cover, renamed audio file, and state.json together.
+        part_guard.disarm();
         let committed = {
-            let _io = lock(&self.io_lock);
-            if self.closed.is_cancelled()
-                || self.is_revoked()
-                || cancel.is_cancelled()
-                || self.generation.load(Ordering::Acquire) != generation
-                || !self.is_track_selected(track_key)
-            {
-                return Ok(false);
-            }
-            let cover_rel_path = match (&cover_key, cover_bytes) {
-                (Some(key), Some(bytes)) if !bytes.is_empty() && bytes.len() <= MAX_COVER_BYTES => {
-                    self.write_offline_cover_unlocked(key, &bytes)
-                        .ok()
-                        .flatten()
-                }
-                (Some(key), _) => {
-                    let rel = format!("covers/{}.img", sha256_hex(key));
-                    self.root.join(&rel).is_file().then_some(rel)
-                }
-                (None, _) => None,
-            };
-            let overwrites_committed = lock(&self.state)
-                .tracks
-                .values()
-                .any(|entry| entry.rel_audio_path == rel_audio_path);
-            fs::rename(&part_path, &final_path).context("failed committing offline audio file")?;
-            part_guard.disarm();
-            let mut final_guard =
-                (!overwrites_committed).then(|| PartFileGuard::new(final_path.clone()));
-            let mut candidate = lock(&self.state).clone();
-            let existing_peer_id = candidate
-                .catalog
-                .tracks
-                .get(track_key)
-                .and_then(|t| t.peer_id);
-            candidate.catalog.upsert_track(OfflineCatalogTrack {
-                track_key: track_key.to_owned(),
-                peer_id: existing_peer_id,
-                summary: summary.clone(),
-                cover_key: cover_key.clone(),
-            });
-            candidate.tracks.insert(
-                track_key.to_owned(),
-                OfflineTrackEntry {
-                    track_key: track_key.to_owned(),
+            let cache = Arc::clone(self);
+            let track_key = track_key.to_owned();
+            let cancel = cancel.clone();
+            tokio::task::spawn_blocking(move || -> Result<bool> {
+                cache.commit_audio_unlocked(
+                    &track_key,
+                    part_path,
+                    final_path,
                     rel_audio_path,
                     ext,
-                    size_bytes: written,
+                    hash,
+                    written,
                     summary,
                     cover_key,
-                    cover_rel_path,
+                    cover_bytes,
                     lyrics,
-                    cached_at: now_unix_secs(),
-                },
-            );
-            save_state_atomically(&self.root, &candidate)?;
-            if let Some(guard) = final_guard.as_mut() {
-                guard.disarm();
-            }
-            *lock(&self.state) = candidate;
-            true
+                    generation,
+                    &cancel,
+                    true,
+                )
+            })
+            .await
+            .context("offline audio commit task failed")??
         };
         if committed {
             self.notify_changed();
         }
         Ok(committed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_audio_unlocked(
+        &self,
+        track_key: &str,
+        part_path: PathBuf,
+        final_path: PathBuf,
+        rel_audio_path: String,
+        ext: String,
+        hash: String,
+        written: u64,
+        summary: OfflineTrackSummary,
+        cover_key: Option<String>,
+        cover_bytes: Option<Vec<u8>>,
+        lyrics: Option<Vec<LyricContentLine>>,
+        generation: u64,
+        cancel: &CancellationToken,
+        skip_if_cached: bool,
+    ) -> Result<bool> {
+        let mut part_guard = PartFileGuard::new(part_path.clone());
+        let _io = lock(&self.io_lock);
+        if self.closed.is_cancelled()
+            || self.is_revoked()
+            || cancel.is_cancelled()
+            || self.generation.load(Ordering::Acquire) != generation
+            || !self.is_track_selected(track_key)
+        {
+            return Ok(false);
+        }
+        if skip_if_cached && self.is_cached(track_key) {
+            return Ok(false);
+        }
+        let cover_rel_path = match (&cover_key, cover_bytes) {
+            (Some(key), Some(bytes)) if !bytes.is_empty() && bytes.len() <= MAX_COVER_BYTES => {
+                match self.write_offline_cover_unlocked(key, &bytes) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        log::warn!("Could not write offline cover for key {key}: {error:#}");
+                        None
+                    }
+                }
+            }
+            (Some(key), _) => {
+                let rel = format!("covers/{}.img", sha256_hex(key));
+                self.root.join(&rel).is_file().then_some(rel)
+            }
+            (None, _) => None,
+        };
+        let (final_path, rel_audio_path) = match rename_replacing(&part_path, &final_path) {
+            Ok(()) => (final_path, rel_audio_path),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
+                ) && final_path.is_file() =>
+            {
+                let short = Uuid::new_v4().simple().to_string();
+                let alt_name = format!("{hash}-{}.{ext}", &short[..8]);
+                let alt_rel = format!("audio/{alt_name}");
+                let alt_path = self.root.join("audio").join(alt_name);
+                fs::rename(&part_path, &alt_path)
+                    .context("failed committing offline audio file to fallback path")?;
+                (alt_path, alt_rel)
+            }
+            Err(error) => {
+                return Err(error).context("failed committing offline audio file");
+            }
+        };
+        part_guard.disarm();
+        let overwrites_committed = lock(&self.state)
+            .tracks
+            .values()
+            .any(|entry| entry.rel_audio_path == rel_audio_path);
+        let mut final_guard =
+            (!overwrites_committed).then(|| PartFileGuard::new(final_path.clone()));
+        let mut candidate = lock(&self.state).clone();
+        let prev_rel_audio_path = candidate
+            .tracks
+            .get(track_key)
+            .map(|entry| entry.rel_audio_path.clone());
+        let existing_peer_id = candidate
+            .catalog
+            .tracks
+            .get(track_key)
+            .and_then(|t| t.peer_id);
+        candidate.catalog.upsert_track(OfflineCatalogTrack {
+            track_key: track_key.to_owned(),
+            peer_id: existing_peer_id,
+            summary: summary.clone(),
+            cover_key: cover_key.clone(),
+        });
+        candidate.tracks.insert(
+            track_key.to_owned(),
+            OfflineTrackEntry {
+                track_key: track_key.to_owned(),
+                rel_audio_path: rel_audio_path.clone(),
+                ext,
+                size_bytes: written,
+                summary,
+                cover_key,
+                cover_rel_path,
+                lyrics,
+                cached_at: now_unix_secs(),
+            },
+        );
+        save_state_atomically(&self.root, &candidate)?;
+        if let Some(guard) = final_guard.as_mut() {
+            guard.disarm();
+        }
+        if let Some(prev_rel) = prev_rel_audio_path
+            && prev_rel != rel_audio_path
+            && !candidate
+                .tracks
+                .values()
+                .any(|entry| entry.rel_audio_path == prev_rel)
+        {
+            let prev_path = self.root.join(&prev_rel);
+            if let Err(error) = fs::remove_file(&prev_path)
+                && error.kind() != ErrorKind::NotFound
+            {
+                log::warn!(
+                    "Could not remove replaced offline audio {}: {error}",
+                    prev_path.display()
+                );
+            }
+        }
+        *lock(&self.state) = candidate;
+        Ok(true)
     }
 
     fn write_offline_cover_unlocked(
@@ -1298,8 +1566,20 @@ impl ServiceOfflineCache {
         let written = (|| -> io::Result<()> {
             let mut file = create_private_file(&part_path)?;
             file.write_all(bytes)?;
-            file.sync_all().ok();
-            fs::rename(&part_path, &final_path)
+            file.sync_all()?;
+            match rename_replacing(&part_path, &final_path) {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
+                    ) && final_path.is_file() =>
+                {
+                    let _ = fs::remove_file(&part_path);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
         })();
         if let Err(error) = written {
             let _ = fs::remove_file(&part_path);
@@ -1367,6 +1647,7 @@ pub(crate) trait OfflineDownloadSource: Send + Sync + 'static {
     fn fetch_lyrics<'a>(
         &'a self,
         _track_key: &'a str,
+        _meta: &'a OfflineTrackMeta,
     ) -> BoxFuture<'a, Result<Option<Vec<LyricContentLine>>>> {
         Box::pin(async { Ok(None) })
     }
@@ -1566,6 +1847,7 @@ impl ServiceOfflineWorker {
                     let worker_cancel = self.cancel.clone();
                     let epoch_cancel = cache.epoch_token();
                     let generation = cache.generation();
+                    let start_revision = cache.revision();
                     let wake = Arc::clone(&self.wake);
                     let in_flight_clone = Arc::clone(&in_flight);
                     let retry_state_clone = Arc::clone(&retry_state);
@@ -1603,9 +1885,41 @@ impl ServiceOfflineWorker {
                                 ) => Some(res),
                             };
                             match outcome {
-                                Some(Ok(())) => {
+                                Some(Ok(true)) => {
                                     lock(&retry_state_clone).remove(&key_for_task);
                                     true
+                                }
+                                Some(Ok(false)) => {
+                                    let changed = cache.generation() != generation
+                                        || cache.revision() != start_revision;
+                                    if changed && !cancelled() {
+                                        true
+                                    } else if !cancelled()
+                                        && cache.is_track_selected(&key_for_task)
+                                        && !cache.is_cached(&key_for_task)
+                                    {
+                                        let mut retries = lock(&retry_state_clone);
+                                        let attempts = retries
+                                            .get(&key_for_task)
+                                            .map_or(0u32, |(count, _)| *count);
+                                        let delay = backoff
+                                            .get(
+                                                (attempts as usize)
+                                                    .min(backoff.len().saturating_sub(1)),
+                                            )
+                                            .copied()
+                                            .unwrap_or(Duration::from_secs(300));
+                                        retries.insert(
+                                            key_for_task.clone(),
+                                            (
+                                                attempts.saturating_add(1),
+                                                tokio_time::Instant::now() + delay,
+                                            ),
+                                        );
+                                        false
+                                    } else {
+                                        false
+                                    }
                                 }
                                 Some(Err(error)) => {
                                     if !source.is_unreachable_error(&error) {
@@ -1635,7 +1949,12 @@ impl ServiceOfflineWorker {
                                     }
                                     false
                                 }
-                                None => true,
+                                None => {
+                                    epoch_cancel.is_cancelled()
+                                        && !worker_cancel.is_cancelled()
+                                        && !cache.is_closed()
+                                        && !cache.is_revoked()
+                                }
                             }
                         } else {
                             false
@@ -1678,7 +1997,7 @@ async fn download_one(
     track_key: &str,
     generation: u64,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<bool> {
     // 1. Fetch metadata first (no audio stream held open).
     let meta = source.prepare_track(track_key).await?;
     // 2. Fetch best-effort cover and lyrics before opening the audio response.
@@ -1692,9 +2011,9 @@ async fn download_one(
         }
         None => None,
     };
-    let lyrics = source.fetch_lyrics(track_key).await.ok().flatten();
+    let lyrics = source.fetch_lyrics(track_key, &meta).await.ok().flatten();
     if cancel.is_cancelled() || cache.is_revoked() || cache.generation() != generation {
-        return Ok(());
+        return Ok(false);
     }
     // 3. Open audio stream and immediately stream to disk.
     let response = source.open_stream(track_key).await?;
@@ -1712,8 +2031,7 @@ async fn download_one(
             generation,
             cancel,
         )
-        .await?;
-    Ok(())
+        .await
 }
 
 /// Outcome returned by a [`ServiceReach`] reconnect probe.
@@ -1948,6 +2266,74 @@ fn load_state(path: &Path) -> Option<OfflineStateFile> {
     }
 }
 
+fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
+            ) && to.is_file() =>
+        {
+            for delay_ms in [10u64, 25, 50] {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                if fs::rename(from, to).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_unlocked_entries(dir: &Path, is_root: bool) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_root && entry.file_name() == PURGE_TOMBSTONE_FILE {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => {
+                remove_unlocked_entries(&path, false);
+                let _ = fs::remove_dir(&path);
+            }
+            Ok(_) | Err(_) => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn write_purge_tombstone(root: &Path) {
+    let _ = fs::remove_file(root.join("state.json"));
+    let _ = create_private_dir(root);
+    let tombstone = root.join(PURGE_TOMBSTONE_FILE);
+    match create_private_file(&tombstone) {
+        Ok(mut file) => {
+            if let Err(error) = file
+                .write_all(b"purge-pending\n")
+                .and_then(|()| file.sync_all())
+            {
+                log::warn!(
+                    "Could not persist offline purge tombstone {}: {error}",
+                    tombstone.display()
+                );
+            }
+        }
+        Err(error) => {
+            log::warn!(
+                "Could not create offline purge tombstone {}: {error}",
+                tombstone.display()
+            );
+        }
+    }
+}
+
 fn save_state_atomically(root: &Path, state: &OfflineStateFile) -> Result<()> {
     create_private_dir(root)?;
     let bytes = serde_json::to_vec(state).context("failed encoding offline cache state")?;
@@ -1956,8 +2342,8 @@ fn save_state_atomically(root: &Path, state: &OfflineStateFile) -> Result<()> {
     let written = (|| -> io::Result<()> {
         let mut file = create_private_file(&temporary)?;
         file.write_all(&bytes)?;
-        file.sync_all().ok();
-        fs::rename(&temporary, &path)
+        file.sync_all()?;
+        rename_replacing(&temporary, &path)
     })();
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary);
@@ -1967,13 +2353,27 @@ fn save_state_atomically(root: &Path, state: &OfflineStateFile) -> Result<()> {
 }
 
 fn cleanup_orphan_temps(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => {
+            log::warn!(
+                "Could not inspect offline directory {} for orphan temp files: {error}",
+                dir.display()
+            );
+            return;
+        }
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".part") || name.ends_with(".tmp") {
-            let _ = fs::remove_file(entry.path());
+        if (name.ends_with(".part") || name.ends_with(".tmp"))
+            && let Err(error) = fs::remove_file(entry.path())
+            && error.kind() != ErrorKind::NotFound
+        {
+            log::warn!(
+                "Could not remove orphan temp file {}: {error}",
+                entry.path().display()
+            );
         }
     }
 }
@@ -3034,15 +3434,15 @@ mod tests {
             "new uncommitted final audio must be removed on state save failure"
         );
 
-        let resp_overwrite = reqwest::Client::new()
+        let resp_existing = reqwest::Client::new()
             .get(format!("http://{addr}/audio"))
             .send()
             .await
             .unwrap();
-        let overwrite_err = cache
+        let skipped = cache
             .commit_streamed_track(
                 "existing-track",
-                resp_overwrite,
+                resp_existing,
                 StreamedTrackPayload {
                     summary: summary("Existing Updated"),
                     preferred_ext: Some("mp3".into()),
@@ -3053,11 +3453,373 @@ mod tests {
                 cache.generation(),
                 &CancellationToken::new(),
             )
-            .await;
+            .await
+            .unwrap();
+        assert!(!skipped, "already cached track must be skipped");
+        assert!(existing_path.is_file());
+
+        let part_overwrite = root.join("audio/overwrite.part");
+        fs::write(&part_overwrite, b"new-data").unwrap();
+        let hash = sha256_hex("existing-track");
+        let overwrite_err = cache.commit_audio_unlocked(
+            "existing-track",
+            part_overwrite,
+            existing_path.clone(),
+            format!("audio/{hash}.mp3"),
+            "mp3".into(),
+            hash,
+            8,
+            summary("Existing Updated"),
+            None,
+            None,
+            None,
+            cache.generation(),
+            &CancellationToken::new(),
+            false,
+        );
         assert!(overwrite_err.is_err());
         assert!(
             existing_path.is_file(),
             "previously committed audio must not be deleted when state save fails"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_tombstone_blocks_same_scope_reopen_and_recovers_after_purge() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let locked_parent = dir.path().join("locked");
+        let root = locked_parent.join("offline");
+        fs::create_dir_all(&root).unwrap();
+        save_state_atomically(
+            &root,
+            &OfflineStateFile {
+                account_scope: "scope-same".into(),
+                ..OfflineStateFile::default()
+            },
+        )
+        .unwrap();
+        fs::write(root.join(PURGE_TOMBSTONE_FILE), b"purge-pending\n").unwrap();
+
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = ServiceOfflineCache::open_scoped(
+            root.clone(),
+            Uuid::new_v4(),
+            "scope-same".into(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        assert!(
+            blocked.is_revoked(),
+            "tombstone must keep same-scope reopen revoked while purge fails"
+        );
+        assert!(root.join(PURGE_TOMBSTONE_FILE).exists());
+
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let recovered = ServiceOfflineCache::open_scoped(
+            root.clone(),
+            Uuid::new_v4(),
+            "scope-same".into(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        assert!(!recovered.is_revoked());
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn worker_does_not_spin_when_download_returns_false() {
+        struct UncommittedSource {
+            attempts: AtomicUsize,
+            url: String,
+        }
+
+        impl OfflineDownloadSource for UncommittedSource {
+            fn prepare_track<'a>(
+                &'a self,
+                _track_key: &'a str,
+            ) -> BoxFuture<'a, Result<OfflineTrackMeta>> {
+                Box::pin(async move {
+                    self.attempts.fetch_add(1, Ordering::AcqRel);
+                    Ok(OfflineTrackMeta {
+                        summary: summary("Uncommitted"),
+                        preferred_ext: Some("mp3".into()),
+                        cover_key: None,
+                    })
+                })
+            }
+
+            fn open_stream<'a>(
+                &'a self,
+                _track_key: &'a str,
+            ) -> BoxFuture<'a, Result<reqwest::Response>> {
+                let url = self.url.clone();
+                Box::pin(async move { Ok(reqwest::Client::new().get(url).send().await?) })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/audio",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(axum_header::CONTENT_TYPE, "audio/mpeg")
+                    .header(axum_header::CONTENT_LENGTH, "8")
+                    .body(Body::from(vec![1u8; 8]))
+                    .unwrap()
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let cache = ServiceOfflineCache::open(
+            root,
+            Uuid::new_v4(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        cache
+            .set_rule(
+                vec![("lib::track".into(), "svc:spin".into())],
+                None,
+                true,
+                vec!["svc:spin".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let source = Arc::new(UncommittedSource {
+            attempts: AtomicUsize::new(0),
+            url: format!("http://{addr}/audio"),
+        });
+        // Wrap a source that removes the track? No: simulate `Ok(false)` by holding a missing
+        // parent folder on disk so `commit_streamed_track` returns `Ok(false)` without changing
+        // generation or revision.
+        fs::remove_dir_all(dir.path()).unwrap();
+
+        let worker = ServiceOfflineWorker::with_retry_backoff(
+            Arc::clone(&cache),
+            vec![Duration::from_secs(60)],
+        );
+        worker.start(Arc::clone(&source) as Arc<dyn OfflineDownloadSource>);
+        tokio_time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            source.attempts.load(Ordering::Acquire),
+            1,
+            "Ok(false) with unchanged revision must back off instead of hot-spinning"
+        );
+        worker.close_and_wait().await;
+    }
+
+    #[test]
+    fn commit_audio_cleans_old_extension_orphan_file() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let cache = ServiceOfflineCache::open(
+            root.clone(),
+            Uuid::new_v4(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        cache
+            .set_rule(
+                vec![("lib::track".into(), "svc:ext".into())],
+                None,
+                true,
+                vec!["svc:ext".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let hash = sha256_hex("svc:ext");
+        fs::create_dir_all(root.join("audio")).unwrap();
+        let part_flac = root.join(format!("audio/{hash}.flac.part"));
+        let final_flac = root.join(format!("audio/{hash}.flac"));
+        fs::write(&part_flac, b"flac-data").unwrap();
+        assert!(
+            cache
+                .commit_audio_unlocked(
+                    "svc:ext",
+                    part_flac,
+                    final_flac.clone(),
+                    format!("audio/{hash}.flac"),
+                    "flac".into(),
+                    hash.clone(),
+                    9,
+                    summary("Ext"),
+                    None,
+                    None,
+                    None,
+                    cache.generation(),
+                    &CancellationToken::new(),
+                    false,
+                )
+                .unwrap()
+        );
+        assert!(final_flac.is_file());
+
+        let part_mp3 = root.join(format!("audio/{hash}.mp3.part"));
+        let final_mp3 = root.join(format!("audio/{hash}.mp3"));
+        fs::write(&part_mp3, b"mp3-data").unwrap();
+        assert!(
+            cache
+                .commit_audio_unlocked(
+                    "svc:ext",
+                    part_mp3,
+                    final_mp3.clone(),
+                    format!("audio/{hash}.mp3"),
+                    "mp3".into(),
+                    hash,
+                    8,
+                    summary("Ext"),
+                    None,
+                    None,
+                    None,
+                    cache.generation(),
+                    &CancellationToken::new(),
+                    false,
+                )
+                .unwrap()
+        );
+        assert!(final_mp3.is_file());
+        assert!(
+            !final_flac.exists(),
+            "old extension file must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn delete_unselected_files_does_not_report_removed_for_missing_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let cache = ServiceOfflineCache::open(
+            root.clone(),
+            Uuid::new_v4(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        let state = OfflineStateFile::default();
+        assert!(
+            !cache.delete_unselected_files(&state, vec!["audio/does-not-exist.mp3".into()]),
+            "missing file must not report removed_any = true"
+        );
+        fs::create_dir_all(root.join("covers")).unwrap();
+        let orphan_cover = root.join("covers/orphan.img");
+        fs::write(&orphan_cover, b"img").unwrap();
+        assert!(cache.delete_unselected_files(&state, Vec::new()));
+        assert!(!orphan_cover.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_streamed_track_aborts_when_revoked_mid_stream() {
+        use futures::stream;
+        use tokio::sync::Notify;
+
+        let chunk_sent = Arc::new(Notify::new());
+        let chunk_sent_route = Arc::clone(&chunk_sent);
+        let send_second = Arc::new(Notify::new());
+        let send_second_route = Arc::clone(&send_second);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/revoke",
+            get(move || {
+                let sent = Arc::clone(&chunk_sent_route);
+                let next = Arc::clone(&send_second_route);
+                async move {
+                    let s = stream::unfold((0u8, sent, next), |(step, sent, next)| async move {
+                        match step {
+                            0 => {
+                                sent.notify_one();
+                                Some((Ok::<_, io::Error>(&b"abcd"[..]), (1, sent, next)))
+                            }
+                            1 => {
+                                next.notified().await;
+                                Some((Ok::<_, io::Error>(&b"efgh"[..]), (2, sent, next)))
+                            }
+                            _ => None,
+                        }
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(axum_header::CONTENT_TYPE, "audio/mpeg")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let cache = ServiceOfflineCache::open(
+            root.clone(),
+            Uuid::new_v4(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        cache
+            .set_rule(
+                vec![("lib::track".into(), "svc:rev".into())],
+                None,
+                true,
+                vec!["svc:rev".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/revoke"))
+            .send()
+            .await
+            .unwrap();
+        let cache_for_task = Arc::clone(&cache);
+        let task = tokio::spawn(async move {
+            cache_for_task
+                .commit_streamed_track(
+                    "svc:rev",
+                    resp,
+                    StreamedTrackPayload {
+                        summary: summary("Revoke"),
+                        preferred_ext: Some("mp3".into()),
+                        cover_key: None,
+                        cover_bytes: None,
+                        lyrics: None,
+                    },
+                    cache_for_task.generation(),
+                    &CancellationToken::new(),
+                )
+                .await
+        });
+        chunk_sent.notified().await;
+        let part_path = root
+            .join("audio")
+            .join(format!("{}.mp3.part", sha256_hex("svc:rev")));
+        tokio_time::timeout(Duration::from_secs(2), async {
+            while !part_path.exists() {
+                tokio_time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(".part file must be created before revoking");
+        cache.mark_revoked_only();
+        send_second.notify_one();
+        let outcome = task.await.unwrap();
+        assert!(
+            outcome.is_err(),
+            "revoking mid-stream must abort download, got {outcome:?}"
+        );
+        assert!(!cache.is_cached("svc:rev"));
+        let leftovers: Vec<_> = fs::read_dir(root.join("audio"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

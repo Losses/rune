@@ -544,6 +544,15 @@ pub trait PlaybackSourceResolver: Send + Sync {
     fn resolve_service(&self, _item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
         Box::pin(async { anyhow::bail!("Service playback resolver unavailable") })
     }
+
+    /// Resolves a streaming service track directly from the remote service, bypassing any
+    /// locally cached offline file. Used as a fallback when opening a cached file fails.
+    fn resolve_service_remote(
+        &self,
+        _item: ServiceItem,
+    ) -> BoxFuture<'static, Result<ServiceTarget>> {
+        Box::pin(async { anyhow::bail!("Remote service playback fallback unavailable") })
+    }
 }
 
 #[derive(Debug, Clone)]

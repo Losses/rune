@@ -804,10 +804,13 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
     fn fetch_lyrics<'a>(
         &'a self,
         track_key: &'a str,
+        meta: &'a OfflineTrackMeta,
     ) -> BoxFuture<'a, Result<Option<Vec<LyricContentLine>>>> {
         let client = Arc::clone(&self.client);
         let probe = (self.probe)();
         let track = track_key.to_owned();
+        let artist = meta.summary.artist.clone();
+        let title = meta.summary.title.clone();
         Box::pin(async move {
             let needs_extension = probe
                 .extensions
@@ -816,14 +819,7 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
             let lyrics = if needs_extension {
                 client.lyrics_by_song_id(&track).await
             } else {
-                match client.song(&track).await {
-                    Ok(song) => {
-                        client
-                            .lyrics(song.artist.as_deref().unwrap_or_default(), &song.title)
-                            .await
-                    }
-                    Err(_) => return Ok(None),
-                }
+                client.lyrics(&artist, &title).await
             };
             match lyrics {
                 Ok(lyrics) => {
@@ -1268,8 +1264,10 @@ impl SubsonicBinding {
             });
             track_keys.push(song.id);
         }
+        let album_track_keys = col_album.as_ref().map(|_| track_keys.clone());
+        let artist_track_keys = col_artist.as_ref().map(|_| track_keys.clone());
         self.offline
-            .update_catalog_for_gen(Some(expected_gen), |catalog| {
+            .update_catalog_for_gen_async(Some(expected_gen), move |catalog| {
                 for track in snapshot_tracks {
                     catalog.upsert_track(track);
                 }
@@ -1286,7 +1284,7 @@ impl SubsonicBinding {
                         id,
                         remote_id: Some(remote_id),
                         name,
-                        track_keys: track_keys.clone(),
+                        track_keys: album_track_keys.unwrap_or_default(),
                     });
                 }
                 if let Some((id, remote_id, name)) = col_artist {
@@ -1294,10 +1292,11 @@ impl SubsonicBinding {
                         id,
                         remote_id: Some(remote_id),
                         name,
-                        track_keys: track_keys.clone(),
+                        track_keys: artist_track_keys.unwrap_or_default(),
                     });
                 }
-            })?;
+            })
+            .await?;
         // Lock order matches `renew_sign_in`: `auth_lock` before `fetched_songs`.
         let _auth = self
             .auth_lock
@@ -1986,6 +1985,12 @@ impl ServiceBinding for SubsonicBinding {
             {
                 return Ok(ServiceTarget::LocalFile(path));
             }
+            self.playback_source_remote(track).await
+        })
+    }
+
+    fn playback_source_remote<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, ServiceTarget> {
+        Box::pin(async move {
             let song = match self.client.song(track).await {
                 Ok(song) => {
                     self.reach.mark_online();
@@ -2048,15 +2053,18 @@ impl ServiceBinding for SubsonicBinding {
             } else {
                 HashSet::new()
             };
-            let rule_id = self.offline.set_rule_for_gen(
-                Some(start_gen),
-                queries,
-                mix_id,
-                enabled,
-                track_keys,
-                delete_unselected_files,
-                &protected,
-            )?;
+            let rule_id = self
+                .offline
+                .set_rule_for_gen_async(
+                    Some(start_gen),
+                    queries,
+                    mix_id,
+                    enabled,
+                    track_keys,
+                    delete_unselected_files,
+                    protected,
+                )
+                .await?;
             if enabled {
                 self.offline_worker.wake();
             }
@@ -2081,7 +2089,8 @@ impl ServiceBinding for SubsonicBinding {
                 HashSet::new()
             };
             self.offline
-                .remove_rule(rule_id, delete_unselected_files, &protected)?;
+                .remove_rule_async(rule_id.to_owned(), delete_unselected_files, protected)
+                .await?;
             Ok(())
         }))
     }
@@ -5463,6 +5472,93 @@ mod visualizer_feed_tests {
             .unwrap();
         assert_eq!(artist.track_keys, vec!["d1t1", "d1t2", "d2t1"]);
         binding.close();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn subsonic_fetch_lyrics_without_song_lyrics_extension_does_not_refetch_song() {
+        use super::{OfflineDownloadSource, ServiceReach, SubsonicOfflineSource};
+        use axum::Router;
+        use axum::response::Json;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let song_calls = Arc::new(AtomicUsize::new(0));
+        let song_calls_route = Arc::clone(&song_calls);
+        let app = Router::new()
+            .route(
+                "/rest/getSong.view",
+                get(move || {
+                    song_calls_route.fetch_add(1, Ordering::AcqRel);
+                    async {
+                        Json(serde_json::json!({
+                            "subsonic-response": {
+                                "status": "ok",
+                                "version": "1.16.1",
+                                "song": {
+                                    "id": "s-1",
+                                    "title": "Song Title",
+                                    "artist": "Song Artist",
+                                    "album": "Song Album",
+                                    "duration": 180
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/rest/getLyrics.view",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "subsonic-response": {
+                            "status": "ok",
+                            "version": "1.16.1",
+                            "lyrics": {
+                                "artist": "Song Artist",
+                                "title": "Song Title",
+                                "value": "Hello world"
+                            }
+                        }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(SubsonicClient::new(
+            Url::parse(&format!("http://{addr}")).unwrap(),
+            SubsonicCredentials::Password {
+                user: "alice".into(),
+                password: "pw".into(),
+            },
+            Client::new(),
+        ));
+        let probe = subsonic::SubsonicProbe {
+            api_version: "1.16.1".into(),
+            server_type: None,
+            server_version: None,
+            open_subsonic: false,
+            roles: subsonic::SubsonicRoles::default(),
+            roles_known: true,
+            extensions: Vec::new(),
+        };
+        let source = SubsonicOfflineSource {
+            client,
+            probe: Arc::new(move || probe.clone()),
+            reach: ServiceReach::new(Arc::new(Signals::default()), true),
+        };
+        let meta = source.prepare_track("s-1").await.unwrap();
+        let lines = source.fetch_lyrics("s-1", &meta).await.unwrap().unwrap();
+        assert!(!lines.is_empty());
+        assert_eq!(
+            song_calls.load(Ordering::Acquire),
+            1,
+            "getSong must be called only once across prepare_track and fetch_lyrics"
+        );
         server.abort();
     }
 }
