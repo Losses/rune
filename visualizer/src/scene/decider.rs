@@ -338,6 +338,13 @@ impl Decider {
         if let Some(director) = &mut self.director {
             director.set_song_ahead(chart.map(|c| c.later_rise as f32));
             director.set_song(chart.and_then(|c| c.song.as_ref()));
+            director.set_section_feel_pace(chart.map_or(1.0, |c| {
+                super::signals::section_feel_sway(
+                    c.section_feel,
+                    c.song_feel,
+                    c.section_audible.unwrap_or(1.0),
+                ) as f32
+            }));
             cut = director
                 .tick(dt, music)
                 .map(|cut| CutInfo {
@@ -596,5 +603,90 @@ mod tests {
         assert_eq!(fresh.settings().look, Some(1));
         assert_eq!(fresh.look_on, None);
         assert_eq!(fresh.director().unwrap().state().cuts, 0);
+    }
+
+    #[test]
+    fn level_b_modulates_cadence_and_level_c_resets_section_feel_pace() {
+        let chart = fixtures::chart_felt(&[(0.0, 40.0, 0.5)], 120.0, 4.0, &[7.0]);
+        let state = chart.at(10.0);
+        let level_b = crate::bind::forced_chart(Some(crate::bind::Level::B), Some(state));
+        assert_eq!(level_b.as_ref().unwrap().section_audible, Some(1.0));
+        let mut decider = Decider::new(&fixtures::manifest());
+        let music = MusicValues {
+            has_chart: 1,
+            level: 0.5,
+            section_energy: 0.5,
+            section_label: 1.0,
+            sections: 1,
+            cues: 1,
+            cue: 1.0,
+            ..MusicValues::default()
+        };
+        decider.step(1.0 / 60.0, &music, level_b.as_ref(), 1, None, 1.0);
+        let fast_len = decider.director().unwrap().state().length;
+        assert!(
+            fast_len < 16.0,
+            "expected Level B fast length < 16.0, got {fast_len}"
+        );
+
+        let level_c = crate::bind::forced_chart(Some(crate::bind::Level::C), None);
+        let next_section = MusicValues {
+            has_chart: 0,
+            level: 0.5,
+            section_energy: 0.5,
+            section_label: 2.0,
+            sections: 1,
+            cues: 1,
+            cue: 1.0,
+            ..MusicValues::default()
+        };
+        decider.step(10.0, &next_section, level_c.as_ref(), 2, None, 1.0);
+        let reset_len = decider.director().unwrap().state().length;
+        assert!(
+            (reset_len - 16.0).abs() < 1e-4,
+            "expected Level C reset length 16.0, got {reset_len}"
+        );
+    }
+
+    #[test]
+    fn the_cadence_reads_the_sections_own_feel_and_audibility() {
+        let length = |section_audible| {
+            let state = ChartState {
+                section_feel: 7.0,
+                section_feel_smooth: 4.0,
+                song_feel: 4.0,
+                audible_smooth: Some(0.5),
+                section_audible,
+                ..ChartState::default()
+            };
+            let music = MusicValues {
+                has_chart: 1,
+                level: 0.5,
+                section_energy: 0.5,
+                sections: 1,
+                cues: 1,
+                cue: 1.0,
+                ..MusicValues::default()
+            };
+            let mut decider = Decider::new(&fixtures::manifest());
+            decider.step(1.0 / 60.0, &music, Some(&state), 1, None, 1.0);
+            decider.director().unwrap().state().length
+        };
+        let want =
+            |audible| 16.0 / super::super::signals::section_feel_sway(7.0, 4.0, audible) as f32;
+        for audible in [0.0, 0.25, 1.0] {
+            let got = length(Some(audible));
+            let expected = want(audible);
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "audible {audible}: got {got}, expected {expected}"
+            );
+        }
+        let none_got = length(None);
+        let none_expected = want(1.0);
+        assert!(
+            (none_got - none_expected).abs() < 1e-4,
+            "audible None: got {none_got}, expected {none_expected}"
+        );
     }
 }

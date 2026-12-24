@@ -919,6 +919,10 @@ pub struct ChartState {
     /// Zero-phase box-smoothed audibility around now (half-width `feel_win / 4`), 0 to 1; `None`
     /// when the chart has no valid loudness curve (or in a state not made by [`Chart::at`]).
     pub audible_smooth: Option<f64>,
+    /// How much of the section around now is heard, 0 to 1 (`audible_of(section_energy,
+    /// loudness_p10)`); `None` when the chart has no sections (or in a state not made by
+    /// [`Chart::at`]).
+    pub section_audible: Option<f64>,
     /// The grid beat as the scenes count it where [`ChartState::visual_pace_slow`] is set: a
     /// whole number at each beat at position 0 of its bar, `1 / divisor` more at each beat. Else
     /// it is `grid_beat`.
@@ -2198,6 +2202,7 @@ impl Chart {
         state.section_label = s.label;
         state.section_repeat = s.repeat;
         state.section_energy = s.energy;
+        state.section_audible = Some(audible_of(s.energy, self.loudness_p10));
         state.section_feel = self.section_feel.get(j).copied().unwrap_or(0.0);
         state.section_rank = s.rank;
         let next = sections.get(j + 1).unwrap_or(s);
@@ -7062,5 +7067,41 @@ mod tests {
             assert_eq!(curve(&values, 0.5, t), 0.0, "t {t}");
         }
         assert_eq!(curve(&[], 0.5, 0.25), 0.0);
+    }
+
+    #[test]
+    fn section_audible_tracks_section_energy_and_handles_legacy_and_empty_charts() {
+        let with_p10 = |energy: f64, p10: f64| {
+            let mut c = geared(&[(0.0, 20.0, energy)], &[4.0], 120.0, 4.0, 1.0, 4);
+            c.loudness_p10 = p10;
+            c.finish().at(10.0)
+        };
+        assert_eq!(with_p10(0.8, 0.5).section_audible, Some(1.0));
+        assert_eq!(with_p10(0.25, 0.5).section_audible, Some(0.5));
+        assert_eq!(with_p10(0.0, 0.5).section_audible, Some(0.0));
+        // Legacy charts (loudness_p10 == 0.0) treat any positive energy as fully heard.
+        assert_eq!(with_p10(0.4, 0.0).section_audible, Some(1.0));
+        assert_eq!(with_p10(0.0, 0.0).section_audible, Some(0.0));
+        // A chart without sections leaves section_audible None.
+        let mut empty = geared(&[(0.0, 20.0, 0.5)], &[4.0], 120.0, 4.0, 1.0, 4);
+        empty.sections.clear();
+        empty.loudness_p10 = 0.5;
+        assert_eq!(empty.finish().at(0.0).section_audible, None);
+        assert_eq!(ChartState::default().section_audible, None);
+        // A silent section with section_feel == 0.0 produces sway == 1.0 even with aud == 1.0.
+        let mut silent = geared(&[(0.0, 20.0, 0.5)], &[4.0], 120.0, 4.0, 1.0, 4);
+        silent.curves.feel = vec![0.0; 41];
+        silent.loudness_p10 = 0.0;
+        let state = silent.finish().at(10.0);
+        assert_eq!(state.section_audible, Some(1.0));
+        assert_eq!(state.section_feel, 0.0);
+        assert_eq!(
+            crate::scene::signals::section_feel_sway(
+                state.section_feel,
+                state.song_feel,
+                state.section_audible.unwrap_or(1.0),
+            ),
+            1.0
+        );
     }
 }

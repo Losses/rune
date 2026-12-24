@@ -979,7 +979,8 @@ mod tests {
     #[test]
     fn section_feel_trims_interior_weights_by_loudness_and_falls_back() {
         // Section [0, 20): 4 s edges carry bleed (9.0 Hz) from a loud neighbour; interior [4, 16)
-        // is 3.0 Hz, so trimming rejects the edges.
+        // is 3.0 Hz, so trimming rejects the edges. Give the edges higher loudness than the
+        // interior so removing interior trimming would pick 9.0 Hz instead of 3.0 Hz.
         let mut chart = fixtures::chart(&[(0.0, 20.0, 0.5)]);
         chart.curves.hop = 0.5;
         chart.curves.feel = (0..=40)
@@ -988,7 +989,12 @@ mod tests {
                 if !(4.0..16.0).contains(&t) { 9.0 } else { 3.0 }
             })
             .collect();
-        chart.curves.loudness = vec![1.0; 41];
+        chart.curves.loudness = (0..=40)
+            .map(|k| {
+                let t = k as f64 * 0.5;
+                if !(4.0..16.0).contains(&t) { 1.0 } else { 0.2 }
+            })
+            .collect();
         assert_eq!(chart.finish().section_feel_of(0), Some(3.0));
 
         // Loudness weighting picks the loud core (2.0 Hz) over a longer quiet tail (8.0 Hz).

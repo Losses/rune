@@ -275,8 +275,9 @@ pub struct Director {
     /// Cuts since the section started, counting its establishing shot.
     in_section: u32,
     /// The shot this section's own sequence cut to last (none before its first): what the next
-    /// pick differs from, so that a section's shots follow from its label alone and every chorus
-    /// cuts the same way, whatever was on before it.
+    /// pick differs from, so that a section's shot choices follow from its label alone and every
+    /// chorus picks the same shots in order, whatever was on before it (while cadence timing can
+    /// still scale with the section's relative `feel`).
     seq_prev: Option<usize>,
     /// The section's tier as of the last frame: which shots suit it.
     tier_now: Tier,
@@ -322,6 +323,10 @@ pub struct Director {
     shown: Vec<bool>,
     /// The song time of the last frame, which going back tells a new song (or a seek) by.
     last_song_time: f32,
+    /// Multiplier on cadence cutting rate from the current section's relative `feel` (above 1 cuts
+    /// sooner, below 1 waits longer; 1 without a chart or within one `TEMPO_JND`). Does not affect
+    /// tier, shot sizes, looks, or `Pace::Sections`.
+    section_feel_pace: f32,
     /// The runtime's decisions the director reads (`director.*` and what a section start is),
     /// from `runtime.toml`.
     binds: Arc<DirectorBinds>,
@@ -391,6 +396,7 @@ impl Director {
             promised: vec![None; ordinary],
             shown: vec![false; ordinary],
             last_song_time: 0.0,
+            section_feel_pace: 1.0,
             binds: Arc::default(),
             moments: Arc::default(),
         };
@@ -455,6 +461,18 @@ impl Director {
     /// burst of a song waits for.
     pub fn set_song_ahead(&mut self, later_rise: Option<f32>) {
         self.later_rise = later_rise;
+    }
+
+    /// Scale the cadence's cutting rate for the current section's relative `feel` (above 1 cuts
+    /// sooner, below 1 waits longer; clamped to `[1 / FEEL_SWAY, FEEL_SWAY]`, or `1.0` when not a
+    /// positive finite number). Does not change the section's tier, shot sizes, or looks.
+    pub fn set_section_feel_pace(&mut self, pace: f32) {
+        let max = super::signals::FEEL_SWAY as f32;
+        self.section_feel_pace = if pace.is_finite() && pace > 0.0 {
+            pace.clamp(1.0 / max, max)
+        } else {
+            1.0
+        };
     }
 
     /// Tell the director the sections of the song with their levels (`ChartState::song`), or none
@@ -804,8 +822,8 @@ impl Director {
     }
 
     /// Seconds between two cadence cuts: the section's at the scene's pace (`calm` by
-    /// [`PACE_FACTOR`] more, `busy` by it less), but at least the gap. None for a scene that cuts
-    /// only at a section's start.
+    /// [`PACE_FACTOR`] more, `busy` by it less), divided by `section_feel_pace` and clamped below
+    /// by `self.min_gap()`. None for a scene that cuts only at a section's start.
     fn cadence_seconds(&self, tier: Tier) -> Option<f32> {
         let seconds = tier.seconds(&self.binds);
         let seconds = match self.pace() {
@@ -814,7 +832,7 @@ impl Director {
             Pace::Normal => seconds,
             Pace::Busy => seconds / PACE_FACTOR,
         };
-        Some(seconds.max(self.min_gap()))
+        Some((seconds / self.section_feel_pace).max(self.min_gap()))
     }
 
     /// How long shot `index` waits for the next cut by the cadence: the section's seconds at the
@@ -3620,8 +3638,13 @@ mod tests {
     /// second through the runtime's own path (the chart's state, the trusted rhythm, the music's
     /// raw values and signals), as the app does, and return each cut with its song time.
     fn play_chart(director: &mut Director, chart: &str, until: f64) -> Vec<(f64, Cut)> {
-        use crate::scene::inputs::{EventCounter, Levels, music};
         let chart = Chart::from_analysis(serde_json::from_str(chart).unwrap());
+        play_built_chart(director, &chart, until)
+    }
+
+    /// [`play_chart`] for an already constructed [`Chart`].
+    fn play_built_chart(director: &mut Director, chart: &Chart, until: f64) -> Vec<(f64, Cut)> {
+        use crate::scene::inputs::{EventCounter, Levels, music};
         let dt = 1.0 / 60.0;
         let mut events = EventCounter::default();
         let mut cuts = Vec::new();
@@ -3639,6 +3662,11 @@ mod tests {
             );
             director.set_song_ahead(Some(state.later_rise as f32));
             director.set_song(state.song.as_ref());
+            director.set_section_feel_pace(crate::scene::signals::section_feel_sway(
+                state.section_feel,
+                state.song_feel,
+                state.section_audible.unwrap_or(1.0),
+            ) as f32);
             if let Some(cut) = director.tick(dt as f32, &m) {
                 cuts.push((t, cut));
             }
@@ -3671,5 +3699,132 @@ mod tests {
         assert!((18.0..18.05).contains(at), "{cuts:?}");
         assert_eq!((after.fill, after.strong), (0, true));
         assert!((after.index as usize) < director.ordinary);
+    }
+
+    #[test]
+    fn set_section_feel_pace_clamps_and_sanitizes() {
+        let mut director = Director::new(camera(0.0), &each_size());
+        let max = crate::scene::signals::FEEL_SWAY as f32;
+        director.set_section_feel_pace(5.0);
+        assert_eq!(director.section_feel_pace, max);
+        director.set_section_feel_pace(0.1);
+        assert_eq!(director.section_feel_pace, 1.0 / max);
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            director.set_section_feel_pace(bad);
+            assert_eq!(director.section_feel_pace, 1.0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn builtin_tier_cadence_ranges_do_not_overlap_under_feel_sway() {
+        let binds = DirectorBinds::default();
+        let sway = crate::scene::signals::FEEL_SWAY as f32;
+        let high = Tier::High.seconds(&binds);
+        let normal = Tier::Normal.seconds(&binds);
+        let quiet = Tier::Quiet.seconds(&binds);
+        assert!(high * sway < normal / sway, "{high} vs {normal}");
+        assert!(normal * sway < quiet / sway, "{normal} vs {quiet}");
+    }
+
+    #[test]
+    fn section_feel_pace_scales_cadence_and_preserves_tier_and_min_gap() {
+        let make = |pace, hold| {
+            Director::new(
+                Camera {
+                    pace,
+                    hold,
+                    ..camera(0.0)
+                },
+                &each_size(),
+            )
+        };
+        let sway = crate::scene::signals::FEEL_SWAY as f32;
+        let mut d = make(Pace::Normal, 0.0);
+        let base = d.cadence_seconds(Tier::Normal).unwrap();
+        d.set_section_feel_pace(sway);
+        let fast = d.cadence_seconds(Tier::Normal).unwrap();
+        d.set_section_feel_pace(1.0 / sway);
+        let slow = d.cadence_seconds(Tier::Normal).unwrap();
+        assert!((fast - base / sway).abs() < 1e-4, "{fast} vs {base}");
+        assert!((slow - base * sway).abs() < 1e-4, "{slow} vs {base}");
+
+        // Respects min_gap (hold > tier seconds / pace).
+        let mut held_d = make(Pace::Busy, 12.0);
+        held_d.set_section_feel_pace(sway);
+        assert_eq!(held_d.cadence_seconds(Tier::High), Some(12.0));
+
+        // Pace::Sections stays None; Calm and Busy scale around normal.
+        let mut sections = make(Pace::Sections, 0.0);
+        sections.set_section_feel_pace(sway);
+        assert_eq!(sections.cadence_seconds(Tier::Normal), None);
+
+        let mut calm = make(Pace::Calm, 0.0);
+        calm.set_section_feel_pace(sway);
+        assert!(
+            (calm.cadence_seconds(Tier::Normal).unwrap() - base * PACE_FACTOR / sway).abs() < 1e-4
+        );
+
+        let mut busy = make(Pace::Busy, 0.0);
+        busy.set_section_feel_pace(sway);
+        assert!(
+            (busy.cadence_seconds(Tier::Normal).unwrap() - base / PACE_FACTOR / sway).abs() < 1e-4
+        );
+
+        // ShotState::length reflects the modulated wait at section entry, while tier stays fixed.
+        let m = start(1.0, song(0.5));
+        let mut fast_d = make(Pace::Normal, 0.0);
+        fast_d.set_section_feel_pace(sway);
+        let _ = fast_d.tick(0.5, &m);
+        assert_eq!(fast_d.tier_now, Tier::Normal);
+        assert!((fast_d.state().length - base / sway).abs() < 1e-4);
+
+        let mut slow_d = make(Pace::Normal, 0.0);
+        slow_d.set_section_feel_pace(1.0 / sway);
+        let _ = slow_d.tick(0.5, &m);
+        assert_eq!(slow_d.tier_now, Tier::Normal);
+        assert!((slow_d.state().length - base * sway).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sparse_feel_pace_triggers_hurries_for_owed_shot() {
+        let mut d = Director::new(camera(0.0), &promised_shots(&["normal"]));
+        let chart = sections_of(&[(26.0, 0.5)]);
+        d.set_song(Some(&chart));
+        let base_wait = d.cadence_seconds(Tier::Normal).unwrap();
+        let m = MusicValues {
+            section: 0.0,
+            section_energy: 0.5,
+            next_energy: 0.5,
+            cue_in: 26.0,
+            song_time: 0.0,
+            beats: 1,
+            bars: 1,
+            ..song(0.5)
+        };
+        let _ = d.tick(0.5, &start(0.0, m));
+        assert!(!d.hurries(Some(base_wait), &m));
+        let sway = crate::scene::signals::FEEL_SWAY as f32;
+        d.set_section_feel_pace(1.0 / sway);
+        let slow_wait = d.cadence_seconds(Tier::Normal).unwrap();
+        assert!(d.hurries(Some(slow_wait), &m));
+    }
+
+    #[test]
+    fn play_chart_forwards_section_feel_pace_end_to_end() {
+        let chart = crate::scene::fixtures::chart_felt(&[(0.0, 40.0, 0.5)], 120.0, 4.0, &[7.0]);
+        let mut d = Director::new(camera(0.0), &each_size());
+        let cuts = play_built_chart(&mut d, &chart, 30.0);
+        assert!(
+            d.section_feel_pace > 1.0,
+            "expected forwarded pace > 1.0, got {}",
+            d.section_feel_pace
+        );
+        // The first cadence cut after the opening at 0 s should happen before 16 s.
+        let first_cadence = cuts
+            .iter()
+            .find(|(t, _)| *t > 1.0)
+            .map(|(t, _)| *t)
+            .unwrap();
+        assert!(first_cadence < 16.0, "first cadence cut at {first_cadence}");
     }
 }

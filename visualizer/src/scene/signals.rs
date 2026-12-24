@@ -233,7 +233,8 @@ pub const TEMPO_GLIDE_TIME: f64 = 5.0;
 /// The most the motion speed `tempo` sways with the music's `feel` against the `feel` of its
 /// section, as a factor: it runs from `1 / FEEL_SWAY` to `FEEL_SWAY` times the grid's speed, so
 /// that a faster passage in a section moves 20 % faster at most and a slower one 20 % slower
-/// (the same ratio each way, on a logarithmic scale).
+/// (the same ratio each way, on a logarithmic scale). It also bounds how far a section's relative
+/// `feel` scales the director's cadence cutting rate (see [`section_feel_sway`]).
 pub const FEEL_SWAY: f64 = 1.2;
 /// The tempo (bpm) told when nothing is known of how fast the music is.
 const TEMPO_DEFAULT: f64 = 90.0;
@@ -516,6 +517,14 @@ fn feel_sway(feel: f64, section_feel: f64, song_feel: f64, audible: f64) -> f64 
     } else {
         1.0
     }
+}
+
+/// The inter-section `feel` sway factor (inside `[1 / FEEL_SWAY, FEEL_SWAY]`, strictly inside
+/// `(1 / FEEL_SWAY, FEEL_SWAY)` for moderate ratios): 1 when either `feel` is unknown, inside
+/// one [`TEMPO_JND`] of equal, or silenced by `audible` (`audible <= 0.0`; non-finite `audible`
+/// falls back to `1.0`, as in [`feel_sway`]).
+pub(crate) fn section_feel_sway(section_feel: f64, song_feel: f64, audible: f64) -> f64 {
+    feel_sway(section_feel, section_feel, song_feel, audible)
 }
 
 /// A tempo (bpm) that is told as it comes, and glides to a new target when the source switches
@@ -2093,6 +2102,42 @@ mod tests {
         assert!(feel_sway(1e308, 1e-308, 1e-308, f64::NAN).is_finite());
         assert_eq!(feel_sway(6.0, 3.0, 2.0, 0.0), 1.0);
         assert_eq!(feel_sway(6.0, 3.0, 2.0, -5.0), 1.0);
+    }
+
+    #[test]
+    fn section_feel_sway_bounds_ratios_and_handles_invalid_inputs() {
+        for bad in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(section_feel_sway(bad, 4.0, 1.0), 1.0, "section {bad}");
+            assert_eq!(section_feel_sway(4.0, bad, 1.0), 1.0, "song {bad}");
+        }
+        // Within one TEMPO_JND (4 %) of equal.
+        assert_eq!(section_feel_sway(4.0 * 1.03, 4.0, 1.0), 1.0);
+        assert_eq!(section_feel_sway(4.0 / 1.03, 4.0, 1.0), 1.0);
+        // Zero or negative audibility silences sway; non-finite audibility falls back to 1.0.
+        assert_eq!(section_feel_sway(7.0, 4.0, 0.0), 1.0);
+        assert_eq!(section_feel_sway(7.0, 4.0, -1.0), 1.0);
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                section_feel_sway(7.0, 4.0, non_finite),
+                section_feel_sway(7.0, 4.0, 1.0)
+            );
+        }
+        // Moderate ratios sit strictly inside (1 / FEEL_SWAY, FEEL_SWAY).
+        let fast = section_feel_sway(7.0, 4.0, 1.0);
+        let slow = section_feel_sway(2.5, 4.0, 1.0);
+        assert!(fast > 1.0 && fast < FEEL_SWAY, "{fast}");
+        assert!(slow < 1.0 && slow > 1.0 / FEEL_SWAY, "{slow}");
+        // Extreme finite ratios saturate finitely inside [1 / FEEL_SWAY, FEEL_SWAY].
+        let hi = section_feel_sway(1e308, 1e-308, 1.0);
+        let lo = section_feel_sway(1e-308, 1e308, 1.0);
+        assert!(
+            hi.is_finite() && (1.0 / FEEL_SWAY..=FEEL_SWAY).contains(&hi),
+            "{hi}"
+        );
+        assert!(
+            lo.is_finite() && (1.0 / FEEL_SWAY..=FEEL_SWAY).contains(&lo),
+            "{lo}"
+        );
     }
 
     #[test]
