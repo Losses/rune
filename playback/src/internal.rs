@@ -2214,7 +2214,13 @@ impl PlayerInternal {
                                             match resolver.resolve_service_remote(item).await {
                                                 Ok(ServiceTarget::Stream(remote)) => {
                                                     let (source, remote_path) =
-                                                        open_service_stream(remote).await?;
+                                                        open_service_stream(remote)
+                                                            .await
+                                                            .with_context(|| {
+                                                                format!(
+                                                                    "Failed to open cached service file {path:?} ({local_error:#}) and remote playback fallback failed"
+                                                                )
+                                                            })?;
                                                     Ok((
                                                         source.into(),
                                                         remote_path,
@@ -2237,7 +2243,7 @@ impl PlayerInternal {
                                                     .await
                                                     .with_context(|| {
                                                         format!(
-                                                            "Failed to open file: {fallback_path:?}"
+                                                            "Failed to open cached service file {path:?} ({local_error:#}) and remote playback fallback failed ({fallback_path:?})"
                                                         )
                                                     })?;
                                                     Ok((

@@ -1057,8 +1057,8 @@ impl AudioRequest for PeerServiceAudioRequest {
                             reach.mark_offline();
                         }
                         PeerStreamError::AccessRevoked => {
-                            let _ = offline.revoke_and_purge_async().await;
                             reach.close();
+                            let _ = offline.revoke_and_purge_async().await;
                         }
                         PeerStreamError::TrackGone | PeerStreamError::Protocol(_) => {}
                     }
@@ -1127,8 +1127,8 @@ impl AudioRequest for PeerServiceAudioRequest {
                             reach.mark_offline();
                         }
                         PeerStreamError::AccessRevoked => {
-                            let _ = offline.revoke_and_purge_async().await;
                             reach.close();
+                            let _ = offline.revoke_and_purge_async().await;
                         }
                         PeerStreamError::TrackGone | PeerStreamError::Protocol(_) => {}
                     }
@@ -1249,8 +1249,8 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                 }
                 Err(err) => {
                     if is_remote_auth_error(&err) {
-                        let _ = self.offline.revoke_and_purge_async().await;
                         self.reach.close();
+                        let _ = self.offline.revoke_and_purge_async().await;
                     } else if is_remote_unreachable_error(&err) {
                         self.reach.mark_offline();
                     }
@@ -1267,6 +1267,8 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                 },
                 preferred_ext: None,
                 cover_key: summary.cover_id.filter(|c| !c.is_empty()),
+                raw_artist: None,
+                raw_title: None,
             })
         })
     }
@@ -1283,8 +1285,8 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                     Err(Error::new(RemoteConnectError::Unreachable).context(msg))
                 }
                 Err(PeerStreamError::AccessRevoked) => {
-                    let _ = self.offline.revoke_and_purge_async().await;
                     self.reach.close();
+                    let _ = self.offline.revoke_and_purge_async().await;
                     Err(Error::new(RemoteConnectError::NotAuthorized))
                 }
                 Err(PeerStreamError::TrackGone) => Err(Error::new(RemoteAudioError::TrackGone)),
@@ -1308,8 +1310,8 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                 }
                 Err(err) => {
                     if is_remote_auth_error(&err) {
-                        let _ = offline.revoke_and_purge_async().await;
                         reach.stop_probe();
+                        let _ = offline.revoke_and_purge_async().await;
                     } else if is_remote_unreachable_error(&err) {
                         reach.mark_offline();
                     }
@@ -1344,8 +1346,8 @@ impl OfflineDownloadSource for PeerServiceOfflineSource {
                 Ok(resp) if !resp.lines.is_empty() => Ok(Some(resp.lines)),
                 Err(err) => {
                     if is_remote_auth_error(&err) {
-                        let _ = offline.revoke_and_purge_async().await;
                         reach.stop_probe();
+                        let _ = offline.revoke_and_purge_async().await;
                     }
                     Ok(None)
                 }
@@ -1385,11 +1387,11 @@ impl CoverSource for PeerServiceCoverSource {
                 }
                 Err(err) => {
                     if is_remote_auth_error(&err) {
-                        if let Some(offline) = offline.upgrade() {
-                            let _ = offline.revoke_and_purge_async().await;
-                        }
                         if let Some(reach) = reach.upgrade() {
                             reach.stop_probe();
+                        }
+                        if let Some(offline) = offline.upgrade() {
+                            let _ = offline.revoke_and_purge_async().await;
                         }
                     } else if is_remote_unreachable_error(&err)
                         && let Some(reach) = reach.upgrade()
@@ -1512,10 +1514,10 @@ impl RunePeerServiceBinding {
             let config_dir = probe_config_dir.clone();
             Box::pin(async move {
                 if !transport.is_peer_trusted().await {
-                    let _ = offline.revoke_and_purge_async().await;
                     if let Some(reach) = reach.upgrade() {
                         reach.close();
                     }
+                    let _ = offline.revoke_and_purge_async().await;
                     return ProbeOutcome::Stop;
                 }
                 match transport.service_info().await {
@@ -1531,10 +1533,10 @@ impl RunePeerServiceBinding {
                     }
                     Err(error) => {
                         if is_remote_auth_error(&error) {
-                            let _ = offline.revoke_and_purge_async().await;
                             if let Some(reach) = reach.upgrade() {
                                 reach.close();
                             }
+                            let _ = offline.revoke_and_purge_async().await;
                             return ProbeOutcome::Stop;
                         }
                         ProbeOutcome::Offline
@@ -1591,10 +1593,9 @@ impl RunePeerServiceBinding {
     }
 
     async fn handle_access_revoked(&self) {
-        if self.offline.revoke_and_purge_async().await.unwrap_or(false) {
-            self.offline_worker.cancel();
-            self.reach.close();
-        }
+        self.offline_worker.cancel();
+        self.reach.close();
+        let _ = self.offline.revoke_and_purge_async().await;
     }
 
     async fn ensure_peer_trusted(&self) -> Result<()> {
@@ -1795,6 +1796,7 @@ impl RunePeerServiceBinding {
         let mut cursor = 0i32;
         let mut keys = Vec::new();
         let mut seen = HashSet::new();
+        let mut prev_page_tracks: Option<Vec<String>> = None;
         let mut hit_page_cap = false;
         for page_idx in 0..max_pages {
             let req = MixQueryRequest {
@@ -1814,23 +1816,24 @@ impl RunePeerServiceBinding {
             if count == 0 {
                 break;
             }
-            let mut added = 0usize;
+            let mut page_tracks = Vec::with_capacity(count);
             for file in resp.files {
+                page_tracks.push(file.track.clone());
                 if !file.track.is_empty() && seen.insert(file.track.clone()) {
                     keys.push(file.track);
-                    added += 1;
                 }
             }
             if count < page_size as usize {
                 break;
             }
-            if added == 0 {
+            if prev_page_tracks.as_deref() == Some(page_tracks.as_slice()) {
                 return Err(ExpectedRequestError::UnexpectedResponse {
                     expected: "advancing peer collection page".into(),
                     actual: "repeated collection page".into(),
                 }
                 .into());
             }
+            prev_page_tracks = Some(page_tracks);
             let step = i32::try_from(count).map_err(|_| {
                 ExpectedRequestError::invalid_input("collection page size exceeds supported range")
             })?;
@@ -1969,6 +1972,7 @@ impl RunePeerServiceBinding {
         let mut seen = HashSet::new();
         let mut cursor = 0i32;
         let mut snapshot_tracks = Vec::new();
+        let mut prev_page_tracks: Option<Vec<String>> = None;
         let mut hit_page_cap = false;
         for page_idx in 0..max_pages {
             let req = MixQueryRequest {
@@ -1985,8 +1989,9 @@ impl RunePeerServiceBinding {
             if count == 0 {
                 break;
             }
-            let mut added = 0usize;
+            let mut page_tracks = Vec::with_capacity(count);
             for file in resp.files {
+                page_tracks.push(file.track.clone());
                 if file.track.is_empty() || !seen.insert(file.track.clone()) {
                     continue;
                 }
@@ -2008,18 +2013,18 @@ impl RunePeerServiceBinding {
                     cover_key,
                 });
                 track_keys.push(file.track);
-                added += 1;
             }
             if count < page_size as usize {
                 break;
             }
-            if added == 0 {
+            if prev_page_tracks.as_deref() == Some(page_tracks.as_slice()) {
                 return Err(ExpectedRequestError::UnexpectedResponse {
                     expected: "advancing peer rule page".into(),
                     actual: "repeated rule page".into(),
                 }
                 .into());
             }
+            prev_page_tracks = Some(page_tracks);
             let step = i32::try_from(count).map_err(|_| {
                 ExpectedRequestError::invalid_input("download rule page size exceeds range")
             })?;
@@ -7813,6 +7818,12 @@ mod tests {
                         let req: MixQueryRequest = rinf::deserialize(&payload).unwrap();
                         let files = if req.queries.iter().any(|q| q.parameter == "repeat") {
                             vec![make_file(1, "same-1"), make_file(2, "same-2")]
+                        } else if req.queries.iter().any(|q| q.parameter == "overlap") {
+                            match req.cursor {
+                                0 => vec![make_file(1, "A"), make_file(2, "B")],
+                                2 => vec![make_file(2, "B"), make_file(1, "A")],
+                                _ => Vec::new(),
+                            }
                         } else {
                             let all = [make_file(1, "t1"), make_file(2, "t2"), make_file(3, "t3")];
                             let start = req.cursor.max(0) as usize;
@@ -7993,6 +8004,11 @@ mod tests {
             ),
             "expected UnexpectedResponse for col_repeat, got: {col_repeat:#}"
         );
+
+        let col_overlap = binding
+            .fetch_collection_track_keys_with_limits("lib::playlist", "overlap", 2, 4)
+            .await?;
+        assert_eq!(col_overlap, vec!["A", "B"]);
 
         let pl_overflow = binding
             .fetch_playlist_occurrence_keys_with_limits(10, 1, 2)

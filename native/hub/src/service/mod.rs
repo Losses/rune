@@ -200,7 +200,9 @@ pub(crate) trait ServiceBinding: RequestTranslator + Send + Sync {
     /// now on, without the library being opened again. A credential of another account clears the
     /// lists the binding keeps, on disk too; one of the same account keeps them. A service that
     /// does not sign in with a kept credential has nothing to renew.
-    fn renew_sign_in(&self, _credential: &Credential) {}
+    fn renew_sign_in<'a>(&'a self, _credential: &'a Credential) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 
     /// Adds or updates a device-local offline download rule for this service library.
     /// Returns `None` when the service does not support offline download rules.

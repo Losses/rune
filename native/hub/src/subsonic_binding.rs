@@ -647,18 +647,24 @@ pub(crate) fn reject_subsonic_auth_for_epoch(
     client: &SubsonicClient,
     auth_lock: &Mutex<()>,
     expected_epoch: Option<u64>,
-    offline: &ServiceOfflineCache,
+    offline: &Arc<ServiceOfflineCache>,
     reach: Option<&ServiceReach>,
 ) -> bool {
-    let _auth = auth_lock.lock().unwrap_or_else(PoisonError::into_inner);
-    if expected_epoch.is_some_and(|epoch| client.credentials_epoch() != epoch) {
-        return false;
-    }
-    // Stop probing on any current-epoch auth rejection even if disk purge fails.
-    // Same-account rejections keep `lists.kept` intact, and `stop_probe` is idempotent.
-    let _ = offline.revoke_and_purge();
-    if let Some(reach) = reach {
-        reach.stop_probe();
+    let newly_revoked = {
+        let _auth = auth_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if expected_epoch.is_some_and(|epoch| client.credentials_epoch() != epoch) {
+            return false;
+        }
+        // Stop probing on any current-epoch auth rejection without acquiring `io_lock` or
+        // running disk I/O while `auth_lock` (or `probe`) is held.
+        let newly_revoked = offline.revoke_in_memory_and_spawn_purge();
+        if let Some(reach) = reach {
+            reach.stop_probe();
+        }
+        newly_revoked
+    };
+    if newly_revoked {
+        offline.notify_changed();
     }
     true
 }
@@ -734,6 +740,8 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
                     return Err(error.into());
                 }
             };
+            let raw_artist = song.artist.clone().unwrap_or_default();
+            let raw_title = song.title.clone();
             Ok(OfflineTrackMeta {
                 summary: OfflineTrackSummary {
                     title: if song.title.is_empty() {
@@ -751,6 +759,8 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
                 },
                 preferred_ext: song.suffix,
                 cover_key: song.cover_art.filter(|c| !c.is_empty()),
+                raw_artist: Some(raw_artist),
+                raw_title: Some(raw_title),
             })
         })
     }
@@ -809,8 +819,16 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
         let client = Arc::clone(&self.client);
         let probe = (self.probe)();
         let track = track_key.to_owned();
-        let artist = meta.summary.artist.clone();
-        let title = meta.summary.title.clone();
+        let artist = meta
+            .raw_artist
+            .as_deref()
+            .unwrap_or(&meta.summary.artist)
+            .to_owned();
+        let title = meta
+            .raw_title
+            .as_deref()
+            .unwrap_or(&meta.summary.title)
+            .to_owned();
         Box::pin(async move {
             let needs_extension = probe
                 .extensions
@@ -2111,61 +2129,72 @@ impl ServiceBinding for SubsonicBinding {
         }
     }
 
-    fn renew_sign_in(&self, credential: &Credential) {
-        // The kept credential holds the password a sign-in was verified with.
-        let Ok(password) = str::from_utf8(credential.secret.as_bytes()) else {
-            return;
-        };
-        // Lock order: always acquire `self.probe` before `self.auth_lock` so credential
-        // rotation and any in-flight rejection from the previous epoch never interleave.
-        let _probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
-        let _auth = self
-            .auth_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // Another username is another account, whose lists the kept ones are not. A new
-        // password for the same account keeps them.
-        let other_account = self.client.user().as_deref() != Some(credential.username.as_str());
-        self.client
-            .replace_credentials(SubsonicCredentials::Password {
-                user: credential.username.clone(),
-                password: password.to_owned(),
-            });
-        self.check_over.cancel();
-        let new_scope = subsonic_account_scope(Some(&credential.username));
-        if other_account {
-            // Reset offline scope and purge previous account's data so it never leaks.
-            if let Err(error) = self.offline.reset_account_scope(new_scope) {
-                log::warn!("Could not reset offline cache for another Subsonic account: {error}");
-            } else {
+    fn renew_sign_in<'a>(&'a self, credential: &'a Credential) -> BoxFuture<'a, ()> {
+        let username = credential.username.clone();
+        let password = str::from_utf8(credential.secret.as_bytes())
+            .ok()
+            .map(str::to_owned);
+        Box::pin(async move {
+            let Some(password) = password else {
+                return;
+            };
+            // Lock order: always acquire `self.probe` before `self.auth_lock` so credential
+            // rotation and any in-flight rejection from the previous epoch never interleave.
+            // Disk purge runs outside both locks on Tokio's blocking pool.
+            let (expected_cred_epoch, reset_gen) = {
+                let _probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+                let _auth = self
+                    .auth_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let other_account = self.client.user().as_deref() != Some(username.as_str());
+                self.client
+                    .replace_credentials(SubsonicCredentials::Password {
+                        user: username.clone(),
+                        password,
+                    });
+                self.check_over.cancel();
+                let expected_cred_epoch = self.client.credentials_epoch();
+                let new_scope = subsonic_account_scope(Some(&username));
+                if other_account {
+                    let reset_gen = self.offline.begin_reset_account_scope_in_memory(new_scope);
+                    self.lists.kept.clear(Some(&username));
+                    self.catalog
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .forget_metadata();
+                    self.fetched_songs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clear();
+                    (expected_cred_epoch, Some(reset_gen))
+                } else if self.offline.is_revoked() {
+                    let reset_gen = self.offline.begin_reset_account_scope_in_memory(new_scope);
+                    (expected_cred_epoch, Some(reset_gen))
+                } else {
+                    (expected_cred_epoch, None)
+                }
+            };
+            if let Some(expected_gen) = reset_gen
+                && let Err(error) = self
+                    .offline
+                    .finish_reset_account_scope_async(expected_gen)
+                    .await
+            {
+                log::warn!("Could not reset offline cache after Subsonic sign-in: {error}");
+            }
+            let should_resume = {
+                let _auth = self
+                    .auth_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.client.credentials_epoch() == expected_cred_epoch && !self.offline.is_revoked()
+            };
+            if should_resume {
                 self.reach.resume_probe();
                 self.reach.mark_online();
             }
-            self.lists.kept.clear(Some(&credential.username));
-            self.catalog
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .forget_metadata();
-            self.fetched_songs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-        } else if self.offline.is_revoked() {
-            match self.offline.reset_account_scope(new_scope) {
-                Ok(()) => {
-                    self.reach.resume_probe();
-                    self.reach.mark_online();
-                }
-                Err(error) => {
-                    log::warn!(
-                        "Could not reset revoked offline cache after Subsonic sign-in: {error}"
-                    );
-                }
-            }
-        } else {
-            self.reach.resume_probe();
-            self.reach.mark_online();
-        }
+        })
     }
 
     fn close(&self) {
@@ -3909,10 +3938,12 @@ mod visualizer_feed_tests {
         );
 
         // Switching to a different account purges offline downloads.
-        binding.renew_sign_in(&Credential {
-            username: "bob".into(),
-            secret: Secret::new(b"pw2".to_vec()),
-        });
+        binding
+            .renew_sign_in(&Credential {
+                username: "bob".into(),
+                secret: Secret::new(b"pw2".to_vec()),
+            })
+            .await;
         assert!(!binding.offline.is_cached("track-1"));
         server.abort();
     }
@@ -4612,10 +4643,12 @@ mod visualizer_feed_tests {
         .unwrap();
 
         let old_epoch = binding.client.credentials_epoch();
-        binding.renew_sign_in(&Credential {
-            username: "alice".into(),
-            secret: Secret::new(b"new".to_vec()),
-        });
+        binding
+            .renew_sign_in(&Credential {
+                username: "alice".into(),
+                secret: Secret::new(b"new".to_vec()),
+            })
+            .await;
         assert_eq!(binding.client.credentials_epoch(), old_epoch + 1);
 
         // Replaying the old epoch's 401/403 must NOT revoke or clear kept lists.
@@ -4952,10 +4985,12 @@ mod visualizer_feed_tests {
         let binding_req = Arc::clone(&binding);
         let task = tokio::spawn(async move { binding_req.client.song("s1").await });
         started_old.notified().await;
-        binding.renew_sign_in(&Credential {
-            username: "alice-old".into(),
-            secret: Secret::new(b"pw-new".to_vec()),
-        });
+        binding
+            .renew_sign_in(&Credential {
+                username: "alice-old".into(),
+                secret: Secret::new(b"pw-new".to_vec()),
+            })
+            .await;
         release_old.notify_one();
         assert!(task.await.unwrap().is_err());
         assert!(
@@ -4981,10 +5016,12 @@ mod visualizer_feed_tests {
             Arc::new(Visualizer::new()),
         ));
         let _observed_before_renew = binding_a.client.credentials_epoch();
-        binding_a.renew_sign_in(&Credential {
-            username: "alice-new".into(),
-            secret: Secret::new(b"pw-new".to_vec()),
-        });
+        binding_a
+            .renew_sign_in(&Credential {
+                username: "alice-new".into(),
+                secret: Secret::new(b"pw-new".to_vec()),
+            })
+            .await;
         assert!(binding_a.client.song("s1").await.is_err());
         assert!(
             binding_a.offline.is_revoked(),
@@ -5018,10 +5055,12 @@ mod visualizer_feed_tests {
                 .await
         });
         started_old.notified().await;
-        binding_c.renew_sign_in(&Credential {
-            username: "alice-old".into(),
-            secret: Secret::new(b"pw-new".to_vec()),
-        });
+        binding_c
+            .renew_sign_in(&Credential {
+                username: "alice-old".into(),
+                secret: Secret::new(b"pw-new".to_vec()),
+            })
+            .await;
         release_old.notify_one();
         assert!(list_task.await.unwrap().is_err());
         assert!(
@@ -5239,10 +5278,12 @@ mod visualizer_feed_tests {
         assert!(binding.offline.is_revoked());
         let calls_after_revoke = probe_calls.load(Ordering::Acquire);
         // Renew sign-in with working credentials; subsequent mark_offline must resume probing.
-        binding.renew_sign_in(&Credential {
-            username: "alice-ok".into(),
-            secret: Secret::new(b"pw".to_vec()),
-        });
+        binding
+            .renew_sign_in(&Credential {
+                username: "alice-ok".into(),
+                secret: Secret::new(b"pw".to_vec()),
+            })
+            .await;
         assert!(!binding.offline.is_revoked());
         assert!(binding.reach.is_online());
         binding.reach.mark_offline();
@@ -5340,10 +5381,12 @@ mod visualizer_feed_tests {
                 .await
         });
         started.notified().await;
-        binding.renew_sign_in(&Credential {
-            username: "bob".into(),
-            secret: Secret::new(b"pw".to_vec()),
-        });
+        binding
+            .renew_sign_in(&Credential {
+                username: "bob".into(),
+                secret: Secret::new(b"pw".to_vec()),
+            })
+            .await;
         release.notify_one();
         assert!(task.await.unwrap().is_err());
         assert!(binding.offline.catalog_snapshot().tracks.is_empty());
@@ -5559,6 +5602,88 @@ mod visualizer_feed_tests {
             1,
             "getSong must be called only once across prepare_track and fetch_lyrics"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn subsonic_fetch_lyrics_passes_empty_artist_when_song_has_no_artist() {
+        use super::{OfflineDownloadSource, ServiceReach, SubsonicOfflineSource};
+        use axum::Router;
+        use axum::extract::Query;
+        use axum::response::Json;
+        use axum::routing::get;
+        use std::collections::HashMap;
+
+        let seen_artist = Arc::new(Mutex::new(None::<String>));
+        let seen_artist_route = Arc::clone(&seen_artist);
+        let app = Router::new()
+            .route(
+                "/rest/getSong.view",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "subsonic-response": {
+                            "status": "ok",
+                            "version": "1.16.1",
+                            "song": {
+                                "id": "s-no-artist",
+                                "title": "Instrumental",
+                                "duration": 120
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/rest/getLyrics.view",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    *seen_artist_route.lock().unwrap() = params.get("artist").cloned();
+                    async {
+                        Json(serde_json::json!({
+                            "subsonic-response": {
+                                "status": "ok",
+                                "version": "1.16.1",
+                                "lyrics": {
+                                    "title": "Instrumental",
+                                    "value": "La la la"
+                                }
+                            }
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(SubsonicClient::new(
+            Url::parse(&format!("http://{addr}")).unwrap(),
+            SubsonicCredentials::Password {
+                user: "alice".into(),
+                password: "pw".into(),
+            },
+            Client::new(),
+        ));
+        let probe = subsonic::SubsonicProbe {
+            api_version: "1.16.1".into(),
+            server_type: None,
+            server_version: None,
+            open_subsonic: false,
+            roles: subsonic::SubsonicRoles::default(),
+            roles_known: true,
+            extensions: Vec::new(),
+        };
+        let source = SubsonicOfflineSource {
+            client,
+            probe: Arc::new(move || probe.clone()),
+            reach: ServiceReach::new(Arc::new(Signals::default()), true),
+        };
+        let meta = source.prepare_track("s-no-artist").await.unwrap();
+        assert_eq!(meta.summary.artist, "Unknown Artist");
+        let lines = source.fetch_lyrics("s-no-artist", &meta).await.unwrap();
+        assert!(lines.is_some());
+        assert_eq!(seen_artist.lock().unwrap().as_deref(), Some(""));
         server.abort();
     }
 }

@@ -4157,3 +4157,124 @@ async fn service_target_local_file_preserves_error_when_remote_fallback_fails() 
         })
         .await
 }
+
+#[tokio::test]
+async fn service_target_local_file_preserves_local_error_when_remote_stream_open_fails()
+-> Result<()> {
+    struct FailingStreamRequest;
+
+    impl AudioRequest for FailingStreamRequest {
+        fn get(
+            &self,
+            _range: Option<(u64, Option<u64>)>,
+        ) -> BoxFuture<'static, Result<reqwest::Response>> {
+            Box::pin(async { anyhow::bail!("stream HTTP 502") })
+        }
+    }
+
+    struct StreamFailResolver {
+        missing_path: PathBuf,
+    }
+
+    impl PlaybackSourceResolver for StreamFailResolver {
+        fn resolve_track(
+            &self,
+            _library_id: String,
+            track: String,
+        ) -> BoxFuture<'static, Result<LibraryTrackKey>> {
+            Box::pin(async move { Ok(LibraryTrackKey::Service(track)) })
+        }
+
+        fn resolve(&self, _id: i32) -> BoxFuture<'static, Result<RemoteAudioSource>> {
+            Box::pin(async { anyhow::bail!("unexpected rune stream") })
+        }
+
+        fn resolve_service(&self, _item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
+            let path = self.missing_path.clone();
+            Box::pin(async move { Ok(ServiceTarget::LocalFile(path)) })
+        }
+
+        fn resolve_service_remote(
+            &self,
+            _item: ServiceItem,
+        ) -> BoxFuture<'static, Result<ServiceTarget>> {
+            Box::pin(async move {
+                Ok(ServiceTarget::Stream(RemoteAudioSource {
+                    request: Arc::new(FailingStreamRequest),
+                    url: "https://service.invalid/stream".to_owned(),
+                    extension: "mp3".to_owned(),
+                    size: 0,
+                    cancellation: CancellationToken::new(),
+                    failure_reason: Arc::new(Mutex::new(None)),
+                }))
+            })
+        }
+    }
+
+    let library_id = Uuid::new_v4();
+    let missing_path =
+        std::env::temp_dir().join(format!("rune-missing-stream-{}.wav", Uuid::new_v4()));
+    let resolver: Arc<dyn PlaybackSourceResolver> = Arc::new(StreamFailResolver {
+        missing_path: missing_path.clone(),
+    });
+    let item = PlayingItem::LibraryTrack {
+        library_id,
+        track: "svc:stream-fail".to_owned(),
+    };
+    let expected_item = item.clone();
+    let (commands_sender, commands) = mpsc::unbounded_channel();
+    let (event_sender, mut events) = mpsc::unbounded_channel();
+    let internal = PlayerInternal::new(
+        commands,
+        event_sender,
+        CancellationToken::new(),
+        commands_sender.clone(),
+        Arc::new(FsIo::new()),
+        PcmTap::new(),
+        Arc::new(RwLock::new(Some(resolver))),
+        Arc::new(TestOutputs::default()),
+    );
+
+    LocalSet::new()
+        .run_until(async move {
+            let mut internal = internal;
+            let runner = tokio::task::spawn_local(async move { internal.run().await });
+            let _ = commands_sender.send(PlayerCommand::AddToPlaylist {
+                tracks: vec![(item, PlaybackSource::LibraryStream)],
+                mode: AddMode::AppendToEnd,
+                revision: None,
+            });
+            let _ = commands_sender.send(PlayerCommand::Switch(0));
+            let (error_msg, unavailable_item) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut log_error = None;
+                    loop {
+                        match events.recv().await {
+                            Some(PlayerEvent::Log(log)) if log.error.contains("failed to load") => {
+                                log_error = Some(log.error);
+                            }
+                            Some(PlayerEvent::Unavailable(u_item, _)) => {
+                                break Ok((log_error.unwrap_or_default(), u_item));
+                            }
+                            Some(PlayerEvent::Playing { .. }) => {
+                                break Err(anyhow::anyhow!("unexpected playback success"));
+                            }
+                            Some(_) => {}
+                            None => break Err(anyhow::anyhow!("player events closed")),
+                        }
+                    }
+                })
+                .await??;
+            assert_eq!(unavailable_item, expected_item);
+            let missing_name = missing_path.file_name().unwrap().to_string_lossy();
+            assert!(
+                error_msg.contains("remote playback fallback failed")
+                    && error_msg.contains(missing_name.as_ref())
+                    && error_msg.contains("stream HTTP 502"),
+                "unexpected error message: {error_msg}"
+            );
+            runner.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+}

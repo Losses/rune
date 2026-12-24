@@ -2684,7 +2684,7 @@ impl NodeContext {
         let op_lock = self.library_op_lock(library_id);
         let _op = op_lock.lock().await;
 
-        let (needs_retry_purge, stale_cache, failed_purges) = {
+        let (needs_retry_purge, existing, failed_purges) = {
             let registry = self
                 .offline_registry
                 .lock()
@@ -2708,19 +2708,23 @@ impl NodeContext {
                 .offline_caches
                 .get(&library_id)
                 .and_then(Weak::upgrade);
-            if let Some(ref existing) = existing
-                && !needs_retry_purge
-                && !existing.is_closed()
-                && !existing.is_revoked()
-                && existing.account_scope() == account_scope
-            {
-                return Arc::clone(existing);
-            }
             (
                 needs_retry_purge,
                 existing,
                 Arc::clone(&registry.failed_purge_libraries),
             )
+        };
+        let stale_cache = if let Some(existing) = existing {
+            if !needs_retry_purge
+                && !existing.is_closed()
+                && !existing.is_revoked()
+                && existing.account_scope() == account_scope
+            {
+                return existing;
+            }
+            Some(existing)
+        } else {
+            None
         };
 
         if needs_retry_purge {
@@ -2830,68 +2834,113 @@ impl NodeContext {
         registry.removing_libraries.contains(&library_id)
     }
 
-    /// Revokes and purges any live offline cache and on-disk offline directory for `library_id`,
-    /// holding `revoking_libraries` and the per-library operation lock until disk purge finishes
-    /// so concurrent opens and removals serialize cleanly.
+    /// Revokes and purges any live offline cache and on-disk offline directory for `library_id`
+    /// inside a detached task so dropping the caller future (such as a playback timeout) cannot
+    /// release `revoking_libraries` or the per-library lock while disk deletion is running.
     pub(crate) async fn revoke_and_purge_offline_cache(&self, config_dir: &Path, library_id: Uuid) {
-        let op_lock = self.library_op_lock(library_id);
-        let _op = op_lock.lock().await;
-        let (cache, newly_revoked, workers, failed_purges) = {
-            let mut registry = self
-                .offline_registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            registry.revoking_libraries.insert(library_id);
-            let cache = registry
-                .offline_caches
-                .remove(&library_id)
-                .and_then(|w| w.upgrade());
-            let newly_revoked = cache
-                .as_ref()
-                .is_some_and(|cache| cache.mark_revoked_only());
-            let workers: Vec<Arc<ServiceOfflineWorker>> = registry
-                .offline_workers
-                .remove(&library_id)
-                .map(|vec| vec.into_iter().filter_map(|w| w.upgrade()).collect())
-                .unwrap_or_default();
-            (
-                cache,
-                newly_revoked,
-                workers,
-                Arc::clone(&registry.failed_purge_libraries),
-            )
-        };
-        let _guard = LibraryRevokingGuard {
-            registry: Arc::clone(&self.offline_registry),
-            library_id,
-        };
-        for worker in workers {
-            worker.cancel();
-        }
-        let purge_result = if let Some(cache) = cache {
-            let result = cache.revoke_and_purge_async().await.map(|_| ());
-            if newly_revoked {
-                cache.notify_changed();
-            }
-            cache.cancel();
-            result
-        } else {
-            let root = offline_cache_root(config_dir, library_id);
-            tokio::task::spawn_blocking(move || ServiceOfflineCache::purge_dir(&root))
-                .await
-                .unwrap_or_else(|error| Err(anyhow::anyhow!("offline purge task failed: {error}")))
-        };
-        {
-            let mut failed_purges = failed_purges.lock().unwrap_or_else(|e| e.into_inner());
-            match purge_result {
-                Ok(()) => {
-                    failed_purges.remove(&library_id);
+        let registry = Arc::clone(&self.offline_registry);
+        let root = offline_cache_root(config_dir, library_id);
+        let task = tokio::spawn(async move {
+            let op_lock = {
+                let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                if reg.library_ops.len() > 64 {
+                    reg.library_ops.retain(|_, weak| weak.strong_count() > 0);
                 }
-                Err(error) => {
+                if let Some(existing) = reg.library_ops.get(&library_id).and_then(Weak::upgrade) {
+                    existing
+                } else {
+                    let op = Arc::new(Mutex::new(()));
+                    reg.library_ops.insert(library_id, Arc::downgrade(&op));
+                    op
+                }
+            };
+            let _op = op_lock.lock().await;
+            let (is_removing, cache, newly_revoked, workers, failed_purges) = {
+                let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                let is_removing = reg.removing_libraries.contains(&library_id);
+                if !is_removing {
+                    reg.revoking_libraries.insert(library_id);
+                }
+                let cache = reg
+                    .offline_caches
+                    .remove(&library_id)
+                    .and_then(|w| w.upgrade());
+                let newly_revoked = cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.mark_revoked_only());
+                let workers: Vec<Arc<ServiceOfflineWorker>> = reg
+                    .offline_workers
+                    .remove(&library_id)
+                    .map(|vec| vec.into_iter().filter_map(|w| w.upgrade()).collect())
+                    .unwrap_or_default();
+                (
+                    is_removing,
+                    cache,
+                    newly_revoked,
+                    workers,
+                    Arc::clone(&reg.failed_purge_libraries),
+                )
+            };
+            if is_removing {
+                // Full directory deletion is owned by library removal; do not write a tombstone
+                // or mark `failed_purge_libraries` here.
+                for worker in workers {
+                    worker.cancel();
+                }
+                if let Some(cache) = cache {
+                    if newly_revoked {
+                        cache.notify_changed();
+                    }
+                    cache.cancel();
+                }
+                return;
+            }
+            let _guard = LibraryRevokingGuard {
+                registry: Arc::clone(&registry),
+                library_id,
+            };
+            for worker in workers {
+                worker.cancel();
+            }
+            if let Some(cache) = cache {
+                // `revoke_and_purge_async` updates `failed_purges` inside `cache.io_lock`;
+                // never remove `library_id` outside that lock.
+                if let Err(error) = cache.revoke_and_purge_async().await {
                     log::warn!("Could not purge offline cache of library {library_id}: {error}");
-                    failed_purges.insert(library_id);
+                    if error.downcast_ref::<tokio::task::JoinError>().is_some() {
+                        failed_purges
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(library_id);
+                    }
+                }
+                if newly_revoked {
+                    cache.notify_changed();
+                }
+                cache.cancel();
+            } else {
+                let purge_result =
+                    tokio::task::spawn_blocking(move || ServiceOfflineCache::purge_dir(&root))
+                        .await
+                        .unwrap_or_else(|error| {
+                            Err(anyhow::anyhow!("offline purge task failed: {error}"))
+                        });
+                let mut failed = failed_purges.lock().unwrap_or_else(|e| e.into_inner());
+                match purge_result {
+                    Ok(()) => {
+                        failed.remove(&library_id);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Could not purge offline cache of library {library_id}: {error}"
+                        );
+                        failed.insert(library_id);
+                    }
                 }
             }
+        });
+        if let Err(error) = task.await {
+            log::warn!("Offline revoke task failed for library {library_id}: {error}");
         }
     }
 
@@ -3972,6 +4021,126 @@ mod tests {
         );
         drop(held);
         tokio::time::timeout(std::time::Duration::from_secs(2), remove_task).await??;
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_revoke_future_still_completes_and_serializes_concurrent_open()
+    -> anyhow::Result<()> {
+        use crate::service::offline::offline_cache_root;
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = Arc::new(
+            NodeContext::new(
+                &path,
+                &path,
+                Arc::new(Quiet(None)),
+                false,
+                RunMode::App,
+                Arc::new(visualizer::Visualizer::new()),
+            )
+            .await?,
+        );
+        let library_id = uuid::Uuid::new_v4();
+        let root = offline_cache_root(dir.path(), library_id);
+        let cache = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("stale"), b"old-data")?;
+
+        // Hold `library_op_lock` briefly so dropping the caller future happens while the detached
+        // revoke task is waiting on the lock, proving it survives cancellation and completes.
+        let op_lock = node.library_op_lock(library_id);
+        let held = op_lock.lock_owned().await;
+        let revoke_fut = node.revoke_and_purge_offline_cache(dir.path(), library_id);
+        tokio::pin!(revoke_fut);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(30), &mut revoke_fut).await;
+        drop(held);
+        // Drop the caller future immediately without polling it to completion.
+        let _ = revoke_fut;
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while root.exists() || !cache.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await?;
+        assert!(cache.is_revoked());
+        let reopened = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        assert!(!reopened.is_revoked());
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoke_while_removing_skips_tombstone_and_failed_purges() -> anyhow::Result<()> {
+        use crate::service::offline::{PURGE_TOMBSTONE_FILE, offline_cache_root};
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = NodeContext::new(
+            &path,
+            &path,
+            Arc::new(Quiet(None)),
+            false,
+            RunMode::App,
+            Arc::new(visualizer::Visualizer::new()),
+        )
+        .await?;
+        let library_id = uuid::Uuid::new_v4();
+        let root = offline_cache_root(dir.path(), library_id);
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("state.json"), b"{}")?;
+        let parent = root.parent().unwrap();
+        let orig_mode = std::fs::metadata(parent)?.permissions().mode();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))?;
+        node.offline_registry
+            .lock()
+            .unwrap()
+            .removing_libraries
+            .insert(library_id);
+
+        node.revoke_and_purge_offline_cache(dir.path(), library_id)
+            .await;
+        assert!(!root.join(PURGE_TOMBSTONE_FILE).exists());
+        assert!(
+            !node
+                .offline_registry
+                .lock()
+                .unwrap()
+                .failed_purge_libraries
+                .lock()
+                .unwrap()
+                .contains(&library_id)
+        );
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(orig_mode))?;
+        node.offline_registry
+            .lock()
+            .unwrap()
+            .removing_libraries
+            .remove(&library_id);
         node.shutdown().await?;
         Ok(())
     }

@@ -7499,7 +7499,9 @@ mod tests {
         };
 
         // A new password for the same account keeps its lists.
-        binding.renew_sign_in(&sign_in("alice", "new-password"));
+        binding
+            .renew_sign_in(&sign_in("alice", "new-password"))
+            .await;
         fetch_collection_group_summary_request(&binding, &summary)
             .await
             .unwrap();
@@ -7508,7 +7510,7 @@ mod tests {
 
         // The lists of another account are not this one's: they go, on disk too, and are read
         // again.
-        binding.renew_sign_in(&sign_in("bob", "password"));
+        binding.renew_sign_in(&sign_in("bob", "password")).await;
         assert!(!kept.exists());
         fetch_collection_group_summary_request(&binding, &summary)
             .await
@@ -7584,10 +7586,12 @@ mod tests {
 
         // What the server told the first account is not the next one's to see: the id the UI
         // holds still names the artist, and the server is asked about it.
-        binding.renew_sign_in(&Credential {
-            username: "bob".into(),
-            secret: Secret::new(b"password".to_vec()),
-        });
+        binding
+            .renew_sign_in(&Credential {
+                username: "bob".into(),
+                secret: Secret::new(b"password".to_vec()),
+            })
+            .await;
         let _ = fetch_collection_by_ids_request(&binding, &fetch).await;
         assert_eq!(endpoint_count(&server, "getArtist"), 1);
     }

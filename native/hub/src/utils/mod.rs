@@ -1940,7 +1940,7 @@ pub(crate) async fn replace_subsonic_credential_on_node(
         let config_dir = Path::new(&*node.config_path);
         let library_id = record.catalog_library_id().unwrap_or(record_id.0);
         match node.service_binding(record_id.0)? {
-            Some(binding) => binding.renew_sign_in(&verified),
+            Some(binding) => binding.renew_sign_in(&verified).await,
             // Another username is another account, whose lists the closed library's kept ones
             // are not. They are never given to it, so a deletion that fails leaves only files
             // nothing reads.
