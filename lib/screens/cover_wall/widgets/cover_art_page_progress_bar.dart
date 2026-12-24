@@ -7,6 +7,7 @@ import '../../../utils/api/seek.dart';
 import '../../../providers/status.dart';
 import '../../../providers/request_capabilities.dart';
 import '../../../widgets/capability_gate.dart';
+import '../../../widgets/playback_controller/conrtoller_progress_bar.dart';
 import '../../../widgets/visualizer/lab/lab_progress_markers.dart';
 
 class CoverArtPageProgressBar extends StatefulWidget {
@@ -45,25 +46,29 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
                   return (duration: s.duration, canSeek: s.canSeek);
                 },
                 builder: (selectorContext, meta, _) {
-                  final ValueChanged<double>? onChanged = meta.canSeek
-                      ? (v) => seek(v, provider.playbackStatus)
-                      : null;
-                  final slider = ValueListenableBuilder<
-                    ({double progressSeconds, double progressPercentage})
-                  >(
-                    valueListenable: provider.progressNotifier,
-                    builder: (_, progress, _) {
-                      return Slider(
-                        value: progress.progressPercentage * 100,
-                        onChanged: onChanged,
-                        style: const SliderThemeData(useThumbBall: false),
-                      );
-                    },
+                  final canAdjust = meta.canSeek;
+                  final seekStatus = provider.playbackStatus;
+                  final sliderValue =
+                      provider.progressNotifier.value.progressPercentage * 100;
+                  final bar = ExcludeSemantics(
+                    child: withLabMarkers(
+                      selectorContext,
+                      duration: meta.duration,
+                      slider: ControllerProgressSlider(
+                        value: sliderValue,
+                        progressNotifier: provider.progressNotifier,
+                        onChanged: canAdjust
+                            ? (v) => seek(v, provider.playbackStatus)
+                            : null,
+                      ),
+                    ),
                   );
-                  return withLabMarkers(
-                    selectorContext,
-                    duration: meta.duration,
-                    slider: slider,
+                  return ProgressSliderSemantics(
+                    sliderValue: sliderValue,
+                    progressNotifier: provider.progressNotifier,
+                    canAdjust: canAdjust,
+                    seekStatus: seekStatus,
+                    child: bar,
                   );
                 },
               ),

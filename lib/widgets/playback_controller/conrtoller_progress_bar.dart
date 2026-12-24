@@ -71,7 +71,7 @@ class ControllerProgressBar extends StatelessWidget {
       return RepaintBoundary(
         child: CapabilityGate(
           capability: seekCapability,
-          child: _ProgressSliderSemantics(
+          child: ProgressSliderSemantics(
             sliderValue: sliderValue,
             progressNotifier: progressNotifier,
             canAdjust: canAdjust,
@@ -727,7 +727,7 @@ class _ControllerProgressBarTimeLabelsState
 /// Exposes slider accessibility semantics using integer-percent strings and
 /// stable callback identities so 10 Hz progress updates only notify Android's
 /// accessibility bridge when the announced percentage or enabled state changes.
-class _ProgressSliderSemantics extends StatefulWidget {
+class ProgressSliderSemantics extends StatefulWidget {
   final double sliderValue;
   final ValueListenable<({double progressSeconds, double progressPercentage})>?
   progressNotifier;
@@ -735,7 +735,8 @@ class _ProgressSliderSemantics extends StatefulWidget {
   final PlaybackStatusState? seekStatus;
   final Widget child;
 
-  const _ProgressSliderSemantics({
+  const ProgressSliderSemantics({
+    super.key,
     required this.sliderValue,
     this.progressNotifier,
     required this.canAdjust,
@@ -744,11 +745,11 @@ class _ProgressSliderSemantics extends StatefulWidget {
   });
 
   @override
-  State<_ProgressSliderSemantics> createState() =>
+  State<ProgressSliderSemantics> createState() =>
       _ProgressSliderSemanticsState();
 }
 
-class _ProgressSliderSemanticsState extends State<_ProgressSliderSemantics> {
+class _ProgressSliderSemanticsState extends State<ProgressSliderSemantics> {
   late int _roundedPercent = _currentRoundedPercent();
 
   double _currentSliderValue() {
@@ -775,7 +776,7 @@ class _ProgressSliderSemanticsState extends State<_ProgressSliderSemantics> {
   }
 
   @override
-  void didUpdateWidget(covariant _ProgressSliderSemantics oldWidget) {
+  void didUpdateWidget(covariant ProgressSliderSemantics oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.progressNotifier != widget.progressNotifier) {
       oldWidget.progressNotifier?.removeListener(_onProgressChanged);

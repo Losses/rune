@@ -151,12 +151,14 @@ double _lastMildSpectrumStep = 0.0;
 
 double _cachedSpectrumStep(bool mild, double framesAt60Hz) {
   if (mild) {
+    if (framesAt60Hz == 1.0) return kMildSpectrumLerp;
     if (_lastMildFramesAt60Hz != framesAt60Hz) {
       _lastMildFramesAt60Hz = framesAt60Hz;
       _lastMildSpectrumStep = spectrumStep(kMildSpectrumLerp, framesAt60Hz);
     }
     return _lastMildSpectrumStep;
   }
+  if (framesAt60Hz == 1.0) return kSpectrumLerp;
   if (_lastNormalFramesAt60Hz != framesAt60Hz) {
     _lastNormalFramesAt60Hz = framesAt60Hz;
     _lastNormalSpectrumStep = spectrumStep(kSpectrumLerp, framesAt60Hz);
@@ -282,7 +284,9 @@ class SpectrumPace {
     final rawFrames = elapsedUs > 0
         ? elapsedUs / _referenceFrameUs
         : 60.0 / refreshRate;
-    _lastDeltaFrames = rawFrames.clamp(0.0, _maxDeltaFrames);
+    _lastDeltaFrames = rawFrames < 0.0
+        ? 0.0
+        : (rawFrames > _maxDeltaFrames ? _maxDeltaFrames : rawFrames);
     if (targetFps == null) return 1;
     return max(
       1,
@@ -576,7 +580,7 @@ class SpectrumGlow {
   int? _lastLastVisible;
   Rect? _lastActiveRect;
   Rect? _cachedActiveRect;
-  final Float64List _lastHalfHeights = Float64List(maxBars);
+  final Float32List _lastHalfHeights = Float32List(maxBars);
 
   /// The clipped local rectangle drawn by the last [paint] call, or null if
   /// nothing was drawn.
@@ -627,9 +631,13 @@ class SpectrumGlow {
         if (minActive < 0) minActive = i;
         maxActive = i;
       }
-      if (halfHeight != _lastHalfHeights[i]) {
+      final prevHalfHeight = _lastHalfHeights[i];
+      if (halfHeight != prevHalfHeight) {
         _lastHalfHeights[i] = halfHeight;
-        _setFloat(i, halfHeight);
+        final storedHalfHeight = _lastHalfHeights[i];
+        if (storedHalfHeight != prevHalfHeight) {
+          _setFloat(i, storedHalfHeight);
+        }
       }
     }
     if (tallest == 0) return;
