@@ -641,19 +641,22 @@ class _LyricsPageState extends State<LyricsPage>
               );
             },
             builder: (context, trackMeta, child) {
-              return ValueListenableBuilder<
-                ({double progressSeconds, double progressPercentage})
-              >(
-                valueListenable: playbackStatus.progressNotifier,
-                builder: (context, progress, _) {
-                  final currentTimeMilliseconds =
-                      (progress.progressSeconds * 1000).round();
-                  return _buildCachedDisplay(
-                    lyrics: trackMeta.lyrics,
-                    currentTimeMilliseconds: currentTimeMilliseconds,
-                    isBandOrDock: isBandOrDock,
-                  );
-                },
+              return _ScopedLyricsProgressBuilder(
+                progressNotifier: playbackStatus.progressNotifier,
+                lyrics: trackMeta.lyrics,
+                item: _cachedPlayingItem,
+                isBandOrDock: isBandOrDock,
+                isPlaying: _isPlaying,
+                hasWordTimedLyrics: _hasWordTimedLyrics,
+                validIntervalProvider: () => (
+                  fromMs: _cachedDisplayValidFromMs,
+                  untilMs: _cachedDisplayValidUntilMs,
+                ),
+                builder: (currentTimeMilliseconds) => _buildCachedDisplay(
+                  lyrics: trackMeta.lyrics,
+                  currentTimeMilliseconds: currentTimeMilliseconds,
+                  isBandOrDock: isBandOrDock,
+                ),
               );
             },
           );
@@ -695,5 +698,82 @@ class _LyricsPageState extends State<LyricsPage>
         );
       },
     );
+  }
+}
+
+/// Listens to [progressNotifier] and only triggers a rebuild when playback
+/// exits the cached display's `[fromMs, untilMs)` validity interval or when
+/// track/layout inputs change.
+class _ScopedLyricsProgressBuilder extends StatefulWidget {
+  final ValueNotifier<({double progressSeconds, double progressPercentage})>
+      progressNotifier;
+  final List<LyricContentLine> lyrics;
+  final PlayingItem? item;
+  final bool isBandOrDock;
+  final bool isPlaying;
+  final bool hasWordTimedLyrics;
+  final ({int fromMs, int untilMs}) Function() validIntervalProvider;
+  final Widget Function(int currentTimeMilliseconds) builder;
+
+  const _ScopedLyricsProgressBuilder({
+    required this.progressNotifier,
+    required this.lyrics,
+    required this.item,
+    required this.isBandOrDock,
+    required this.isPlaying,
+    required this.hasWordTimedLyrics,
+    required this.validIntervalProvider,
+    required this.builder,
+  });
+
+  @override
+  State<_ScopedLyricsProgressBuilder> createState() =>
+      _ScopedLyricsProgressBuilderState();
+}
+
+class _ScopedLyricsProgressBuilderState
+    extends State<_ScopedLyricsProgressBuilder> {
+  late int _currentTimeMs =
+      (widget.progressNotifier.value.progressSeconds * 1000).round();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.progressNotifier.addListener(_onProgressChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ScopedLyricsProgressBuilder oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.progressNotifier, widget.progressNotifier)) {
+      oldWidget.progressNotifier.removeListener(_onProgressChanged);
+      widget.progressNotifier.addListener(_onProgressChanged);
+    }
+    _currentTimeMs =
+        (widget.progressNotifier.value.progressSeconds * 1000).round();
+  }
+
+  @override
+  void dispose() {
+    widget.progressNotifier.removeListener(_onProgressChanged);
+    super.dispose();
+  }
+
+  void _onProgressChanged() {
+    final nextMs =
+        (widget.progressNotifier.value.progressSeconds * 1000).round();
+    final interval = widget.validIntervalProvider();
+    if (nextMs >= interval.fromMs && nextMs < interval.untilMs) {
+      return;
+    }
+    if (nextMs == _currentTimeMs) return;
+    setState(() {
+      _currentTimeMs = nextMs;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return widget.builder(_currentTimeMs);
   }
 }

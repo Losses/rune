@@ -1166,13 +1166,16 @@ impl LyricsGlRenderer {
             RenderDestination::ExternalFbo { fbo, flip_y } => (fbo, 0, flip_y),
         };
 
-        // Save clear color and blend state so we don't disturb caller state.
+        // Save blend state (and clear color only when clearing) so we don't
+        // disturb caller state while avoiding redundant GL queries in overlay mode.
         let mut prev_clear = [0.0_f32; 4];
         let prev_blend_src_rgb = unsafe { gl.get_parameter_i32(glow::BLEND_SRC_RGB) } as u32;
         let prev_blend_dst_rgb = unsafe { gl.get_parameter_i32(glow::BLEND_DST_RGB) } as u32;
         let prev_blend_src_a = unsafe { gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) } as u32;
         let prev_blend_dst_a = unsafe { gl.get_parameter_i32(glow::BLEND_DST_ALPHA) } as u32;
-        unsafe { gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut prev_clear) };
+        if clear_target {
+            unsafe { gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut prev_clear) };
+        }
 
         // Clear output framebuffer to transparent premultiplied black when
         // running standalone; preserve background contents in overlay mode.
@@ -1207,6 +1210,7 @@ impl LyricsGlRenderer {
             }
             let mut active_prog = ActiveProg::None;
             let mut target_bound = true;
+            let mut scratch_a_dirty = false;
 
             for line in &frame.lines {
                 if line.opacity <= 0.001 || line.width <= 0.0 || line.height <= 0.0 {
@@ -1495,11 +1499,7 @@ impl LyricsGlRenderer {
                                 gl.uniform_1_i32(Some(loc), 1);
                             }
                             gl.draw_arrays(glow::TRIANGLES, 0, 6);
-
-                            if gpu.supports_invalidate {
-                                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scratch_a.fbo));
-                                invalidate_color_attachments(gl, 1);
-                            }
+                            scratch_a_dirty = true;
                         }
                     }
 
@@ -1581,11 +1581,23 @@ impl LyricsGlRenderer {
                     }
                 }
             }
+
+            if scratch_a_dirty
+                && gpu.supports_invalidate
+                && let Some(scratch_a) = gpu.scratch_a.as_ref()
+            {
+                unsafe {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scratch_a.fbo));
+                    invalidate_color_attachments(gl, 1);
+                }
+            }
         }
 
-        // Restore caller clear color and blend equations.
+        // Restore caller blend equations (and clear color only when cleared).
         unsafe {
-            gl.clear_color(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+            if clear_target {
+                gl.clear_color(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+            }
             gl.blend_func_separate(
                 prev_blend_src_rgb,
                 prev_blend_dst_rgb,
