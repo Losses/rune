@@ -532,7 +532,7 @@ impl FirstListens {
                 new += agg.plays;
             }
         }
-        (total > 0).then(|| 100.0 * new as f64 / total as f64)
+        (total > 0).then_some(100.0 * new as f64 / total as f64)
     }
 }
 
