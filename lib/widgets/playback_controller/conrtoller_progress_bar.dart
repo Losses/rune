@@ -71,25 +71,13 @@ class ControllerProgressBar extends StatelessWidget {
       return RepaintBoundary(
         child: CapabilityGate(
           capability: seekCapability,
-          child: progressNotifier != null
-              ? ValueListenableBuilder<
-                  ({double progressSeconds, double progressPercentage})
-                >(
-                  valueListenable: progressNotifier,
-                  builder: (_, progress, child) => _ProgressSliderSemantics(
-                    sliderValue: progress.progressPercentage * 100,
-                    canAdjust: canAdjust,
-                    seekStatus: seekStatus,
-                    child: child!,
-                  ),
-                  child: bar,
-                )
-              : _ProgressSliderSemantics(
-                  sliderValue: sliderValue,
-                  canAdjust: canAdjust,
-                  seekStatus: seekStatus,
-                  child: bar,
-                ),
+          child: _ProgressSliderSemantics(
+            sliderValue: sliderValue,
+            progressNotifier: progressNotifier,
+            canAdjust: canAdjust,
+            seekStatus: seekStatus,
+            child: bar,
+          ),
         ),
       );
     }
@@ -741,12 +729,15 @@ class _ControllerProgressBarTimeLabelsState
 /// accessibility bridge when the announced percentage or enabled state changes.
 class _ProgressSliderSemantics extends StatefulWidget {
   final double sliderValue;
+  final ValueListenable<({double progressSeconds, double progressPercentage})>?
+  progressNotifier;
   final bool canAdjust;
   final PlaybackStatusState? seekStatus;
   final Widget child;
 
   const _ProgressSliderSemantics({
     required this.sliderValue,
+    this.progressNotifier,
     required this.canAdjust,
     required this.seekStatus,
     required this.child,
@@ -758,21 +749,62 @@ class _ProgressSliderSemantics extends StatefulWidget {
 }
 
 class _ProgressSliderSemanticsState extends State<_ProgressSliderSemantics> {
+  late int _roundedPercent = _currentRoundedPercent();
+
+  double _currentSliderValue() {
+    final notifier = widget.progressNotifier;
+    return notifier != null
+        ? notifier.value.progressPercentage * 100
+        : widget.sliderValue;
+  }
+
+  int _currentRoundedPercent() => _currentSliderValue().round().clamp(0, 100);
+
+  void _onProgressChanged() {
+    final next = _currentRoundedPercent();
+    if (next == _roundedPercent) return;
+    setState(() {
+      _roundedPercent = next;
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.progressNotifier?.addListener(_onProgressChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ProgressSliderSemantics oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.progressNotifier != widget.progressNotifier) {
+      oldWidget.progressNotifier?.removeListener(_onProgressChanged);
+      widget.progressNotifier?.addListener(_onProgressChanged);
+    }
+    _roundedPercent = _currentRoundedPercent();
+  }
+
+  @override
+  void dispose() {
+    widget.progressNotifier?.removeListener(_onProgressChanged);
+    super.dispose();
+  }
+
   void _handleIncrease() {
     final status = widget.seekStatus;
     if (!widget.canAdjust || status == null) return;
-    seek((widget.sliderValue + 5).clamp(0.0, 100.0), status);
+    seek((_currentSliderValue() + 5).clamp(0.0, 100.0), status);
   }
 
   void _handleDecrease() {
     final status = widget.seekStatus;
     if (!widget.canAdjust || status == null) return;
-    seek((widget.sliderValue - 5).clamp(0.0, 100.0), status);
+    seek((_currentSliderValue() - 5).clamp(0.0, 100.0), status);
   }
 
   @override
   Widget build(BuildContext context) {
-    final roundedPercent = widget.sliderValue.round().clamp(0, 100);
+    final roundedPercent = _roundedPercent;
     return Semantics(
       slider: true,
       enabled: widget.canAdjust,

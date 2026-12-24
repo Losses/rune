@@ -20,7 +20,6 @@ import 'package:rune_gl_texture/rune_gl_texture.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import '../../../bindings/bindings.dart';
-import '../../../providers/request_capabilities.dart';
 import '../../../providers/status.dart';
 import '../../../utils/api/seek_absolute.dart';
 import '../../../utils/l10n.dart';
@@ -1357,53 +1356,63 @@ class _TransparentLyricOverlayItemState
     );
   }
 
+  void _handleSeek() {
+    if (widget.line.sections.isEmpty) return;
+    final startTime = widget.line.sections.first.startTime;
+    seekAbsolute(
+      startTime / 1000,
+      context.read<PlaybackStatusProvider?>()?.playbackStatus,
+    );
+  }
+
+  void _handleHoverEnter(PointerEnterEvent _) => widget.onHoverChanged(true);
+
+  void _handleHoverExit(PointerExitEvent _) => widget.onHoverChanged(false);
+
+  void _handleMiddleClick(Offset _) {}
+
   @override
   Widget build(BuildContext context) {
     final fullText = widget.fullText;
     final canSeek = widget.seekCapability is RequestCapabilityAvailable;
-    final startTime = widget.line.sections.isEmpty
-        ? 0
-        : widget.line.sections.first.startTime;
+    final disabledCapability =
+        widget.seekCapability is RequestCapabilityDisabled
+        ? widget.seekCapability as RequestCapabilityDisabled
+        : null;
 
-    void onSeek() {
-      if (widget.line.sections.isEmpty) return;
-      seekAbsolute(
-        startTime / 1000,
-        context.read<PlaybackStatusProvider?>()?.playbackStatus,
-      );
-    }
+    final interactiveChild = MouseRegion(
+      onEnter: _handleHoverEnter,
+      onExit: _handleHoverExit,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: canSeek ? _handleSeek : null,
+        child: ContextMenuWrapper(
+          onContextMenu: _openContextMenu,
+          onMiddleClick: _handleMiddleClick,
+          contextAttachKey: _contextAttachKey,
+          contextController: _contextController,
+          child: SizedBox(
+            width: double.infinity,
+            height: widget.height,
+          ),
+        ),
+      ),
+    );
 
     return Semantics(
       label: fullText,
       selected: widget.isActive,
       button: canSeek,
-      onTap: canSeek ? onSeek : null,
-      child: Tooltip(
-        message: widget.seekCapability is RequestCapabilityDisabled
-            ? capabilityReasonText(
+      onTap: canSeek ? _handleSeek : null,
+      child: disabledCapability != null
+          ? Tooltip(
+              message: capabilityReasonText(
                 context,
-                (widget.seekCapability as RequestCapabilityDisabled).reason,
-              )
-            : '',
-        child: MouseRegion(
-          onEnter: (_) => widget.onHoverChanged(true),
-          onExit: (_) => widget.onHoverChanged(false),
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: canSeek ? onSeek : null,
-            child: ContextMenuWrapper(
-              onContextMenu: _openContextMenu,
-              onMiddleClick: (_) => {},
-              contextAttachKey: _contextAttachKey,
-              contextController: _contextController,
-              child: SizedBox(
-                width: double.infinity,
-                height: widget.height,
+                disabledCapability.reason,
               ),
-            ),
-          ),
-        ),
-      ),
+              child: interactiveChild,
+            )
+          : interactiveChild,
     );
   }
 }

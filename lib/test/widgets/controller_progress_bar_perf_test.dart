@@ -139,6 +139,7 @@ void main() {
           ),
         );
         final semanticsRenderObject = tester.renderObject(semanticsFinder);
+        final initialSemanticsWidget = tester.widget(semanticsFinder);
         final sliderElement = tester.element(
           find.byType(ControllerProgressSlider),
         );
@@ -150,6 +151,11 @@ void main() {
           sendProgress(0.200 + i * 0.001, 40.0 + i * 0.2);
           tester.binding.buildOwner!.buildScope(
             tester.binding.rootElement!,
+          );
+          expect(
+            identical(tester.widget(semanticsFinder), initialSemanticsWidget),
+            isTrue,
+            reason: 'progress update $i must not rebuild slider semantics',
           );
           expect(
             semanticsRenderObject.debugNeedsSemanticsUpdate,

@@ -326,6 +326,7 @@ void main() {
         expect(find.byType(LyricLine), findsNothing);
         expect(find.byType(ImageFiltered), findsNothing);
         expect(find.byType(ShaderMask), findsNothing);
+        expect(find.byType(Tooltip), findsNothing);
 
         final firstLineSemantics = find.bySemanticsLabel('Hello world');
         expect(firstLineSemantics, findsOneWidget);

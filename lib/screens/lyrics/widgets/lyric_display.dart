@@ -11,7 +11,6 @@ import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import '../../../bindings/bindings.dart';
 import '../../../providers/request_capabilities.dart';
 import '../../../providers/responsive_providers.dart';
-import '../../../widgets/capability_gate.dart';
 import '../../../widgets/cover_wall_background/unified_cover_wall_gl_surface.dart';
 
 import 'lyric_line.dart';
@@ -174,7 +173,8 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
   void didUpdateWidget(LyricsDisplay oldWidget) {
     super.didUpdateWidget(oldWidget);
 
-    if (!identical(oldWidget.activeLines, widget.activeLines)) {
+    if (!identical(oldWidget.activeLines, widget.activeLines) &&
+        !foundation.listEquals(oldWidget.activeLines, widget.activeLines)) {
       _activeLinesSet = widget.activeLines.toSet();
     }
 
