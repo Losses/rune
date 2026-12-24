@@ -1,5 +1,5 @@
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:flutter/semantics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../widgets/section/section_container.dart';
@@ -397,6 +397,78 @@ void main() {
         final rtlBodyRect = tester.getRect(find.byKey(bodyKey));
         expect(rtlWatermarkRect.left, greaterThan(rtlBodyRect.left));
         expect(rtlWatermarkRect.right, greaterThan(rtlBodyRect.right));
+      },
+    );
+
+    testWidgets(
+      'section containers apply title opacity via text color with zero OpacityLayer',
+      (tester) async {
+        int countSubOpacityLayers(Layer? layer) {
+          if (layer == null) return 0;
+          var count =
+              layer is OpacityLayer && (layer.alpha ?? 255) < 255 ? 1 : 0;
+          if (layer is ContainerLayer) {
+            var child = layer.firstChild;
+            while (child != null) {
+              count += countSubOpacityLayers(child);
+              child = child.nextSibling;
+            }
+          }
+          return count;
+        }
+
+        const baseColor = Color(0xFFFFFFFF);
+        await tester.pumpWidget(
+          _wrap(
+            Column(
+              children: [
+                const HorizontalSectionContainer(
+                  title: 'Static',
+                  titleStyle: TextStyle(color: baseColor),
+                  child: SizedBox(width: 100, height: 40),
+                ),
+                HorizontalSectionContainer(
+                  title: 'Clickable',
+                  titleStyle: const TextStyle(color: baseColor),
+                  onTitleTap: () {},
+                  child: const SizedBox(width: 100, height: 40),
+                ),
+                const VerticalSectionContainer(
+                  title: 'Vertical',
+                  titleStyle: TextStyle(color: baseColor),
+                  child: SizedBox(width: 100, height: 80),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          countSubOpacityLayers(
+            RendererBinding.instance.renderViews.first.debugLayer,
+          ),
+          0,
+        );
+        expect(find.byType(Opacity), findsNothing);
+        expect(find.byType(AnimatedOpacity), findsNothing);
+
+        final staticText = tester.widget<Text>(find.text('Static'));
+        final clickableText = tester.widget<Text>(find.text('Clickable'));
+        final verticalText = tester.widget<Text>(find.text('VERTICAL'));
+
+        expect(
+          staticText.style?.color?.a,
+          closeTo(HorizontalSectionContainer.defaultTitleOpacity, 1e-4),
+        );
+        expect(
+          clickableText.style?.color?.a,
+          closeTo(HorizontalSectionContainer.defaultTitleOpacity, 1e-4),
+        );
+        expect(
+          verticalText.style?.color?.a,
+          closeTo(VerticalSectionContainer.defaultTitleOpacity, 1e-4),
+        );
       },
     );
   });

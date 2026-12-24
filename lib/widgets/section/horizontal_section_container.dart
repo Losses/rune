@@ -71,12 +71,6 @@ class HorizontalSectionContainer extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
     final effectiveStyle = titleStyle ?? theme.typography.titleLarge;
-    final titleText = Text(
-      title,
-      style: effectiveStyle,
-      maxLines: titleMaxLines,
-      overflow: titleOverflow,
-    );
 
     return Padding(
       padding: padding,
@@ -89,7 +83,16 @@ class HorizontalSectionContainer extends StatelessWidget {
             onTap: onTitleTap,
             titleOpacity: titleOpacity,
             hoverOpacity: hoverOpacity,
-            child: titleText,
+            builder: (context, opacity) => Text(
+              title,
+              style: resolveSectionTitleStyle(
+                context,
+                effectiveStyle,
+                opacity,
+              ),
+              maxLines: titleMaxLines,
+              overflow: titleOverflow,
+            ),
           ),
           Padding(
             padding: childPadding,

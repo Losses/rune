@@ -1,5 +1,23 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+/// Applies [opacity] directly to [style]'s text color so flat section titles
+/// blend without allocating an offscreen `OpacityLayer` / `saveLayer`.
+TextStyle resolveSectionTitleStyle(
+  BuildContext context,
+  TextStyle? style,
+  double opacity,
+) {
+  final defaultStyle = DefaultTextStyle.of(context).style;
+  final baseStyle = style ?? defaultStyle;
+  final baseColor = baseStyle.color ?? defaultStyle.color;
+  if (baseColor == null) return baseStyle;
+  final clamped = opacity.clamp(0.0, 1.0);
+  if (clamped >= 1.0) return baseStyle;
+  return baseStyle.copyWith(
+    color: baseColor.withValues(alpha: baseColor.a * clamped),
+  );
+}
+
 /// Internal hover, tap, opacity, and semantics wrapper shared by section
 /// containers so hover state changes only rebuild the title chrome.
 class SectionTitleChrome extends StatefulWidget {
@@ -8,7 +26,7 @@ class SectionTitleChrome extends StatefulWidget {
     required this.semanticLabel,
     required this.titleOpacity,
     required this.hoverOpacity,
-    required this.child,
+    required this.builder,
     this.onTap,
   });
 
@@ -16,7 +34,7 @@ class SectionTitleChrome extends StatefulWidget {
   final VoidCallback? onTap;
   final double titleOpacity;
   final double hoverOpacity;
-  final Widget child;
+  final Widget Function(BuildContext context, double opacity) builder;
 
   @override
   State<SectionTitleChrome> createState() => _SectionTitleChromeState();
@@ -80,12 +98,15 @@ class _SectionTitleChromeState extends State<SectionTitleChrome> {
                 alignment: AlignmentDirectional.topStart,
                 widthFactor: 1.0,
                 heightFactor: 1.0,
-                child: AnimatedOpacity(
-                  opacity: isHighlighted
-                      ? widget.hoverOpacity
-                      : widget.titleOpacity,
+                child: TweenAnimationBuilder<double>(
+                  tween: Tween<double>(
+                    end: isHighlighted
+                        ? widget.hoverOpacity
+                        : widget.titleOpacity,
+                  ),
                   duration: const Duration(milliseconds: 100),
-                  child: widget.child,
+                  builder: (context, opacity, _) =>
+                      widget.builder(context, opacity),
                 ),
               ),
             ),
@@ -99,10 +120,7 @@ class _SectionTitleChromeState extends State<SectionTitleChrome> {
       label: widget.semanticLabel,
       excludeSemantics: true,
       child: IgnorePointer(
-        child: Opacity(
-          opacity: widget.titleOpacity,
-          child: widget.child,
-        ),
+        child: widget.builder(context, widget.titleOpacity),
       ),
     );
   }

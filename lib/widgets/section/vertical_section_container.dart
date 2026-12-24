@@ -48,46 +48,51 @@ class VerticalSectionContainer extends StatelessWidget {
     TextStyle? effectiveStyle,
     double maxHeight,
   ) {
-    final Widget content;
-    if (_cjkPattern.hasMatch(title)) {
-      content = ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxHeight),
-        child: Wrap(
-          direction: Axis.vertical,
-          textDirection: TextDirection.rtl,
-          spacing: -2,
-          runSpacing: 0,
-          children: [
-            for (final ch in title.characters)
-              Text(
-                ch,
-                style: effectiveStyle,
-              ),
-          ],
-        ),
-      );
-    } else {
-      content = RotatedBox(
-        quarterTurns: 1,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: maxHeight),
-          child: Text(
-            uppercaseNonCjk ? title.toUpperCase() : title,
-            style: effectiveStyle,
-            maxLines: 2,
-            softWrap: true,
-            overflow: TextOverflow.visible,
-          ),
-        ),
-      );
-    }
+    final isCjk = _cjkPattern.hasMatch(title);
 
     return SectionTitleChrome(
       semanticLabel: title,
       onTap: onTitleTap,
       titleOpacity: titleOpacity,
       hoverOpacity: hoverOpacity,
-      child: content,
+      builder: (context, opacity) {
+        final resolvedStyle = resolveSectionTitleStyle(
+          context,
+          effectiveStyle,
+          opacity,
+        );
+        if (isCjk) {
+          return ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: Wrap(
+              direction: Axis.vertical,
+              textDirection: TextDirection.rtl,
+              spacing: -2,
+              runSpacing: 0,
+              children: [
+                for (final ch in title.characters)
+                  Text(
+                    ch,
+                    style: resolvedStyle,
+                  ),
+              ],
+            ),
+          );
+        }
+        return RotatedBox(
+          quarterTurns: 1,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxHeight),
+            child: Text(
+              uppercaseNonCjk ? title.toUpperCase() : title,
+              style: resolvedStyle,
+              maxLines: 2,
+              softWrap: true,
+              overflow: TextOverflow.visible,
+            ),
+          ),
+        );
+      },
     );
   }
 
