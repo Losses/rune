@@ -167,7 +167,8 @@ impl NodeContext {
             // This task is completing itself; dropping its handle must not abort it.
             task.handle.take();
             if let Some((link, alias)) = connected {
-                if let Err(error) = self.install_renderer_link(link, alias.clone()) {
+                if let Err(error) = self.install_renderer_link(Arc::new(link), alias.clone(), None)
+                {
                     log::warn!("Could not reinstall remote library: {error:#}");
                     None
                 } else {

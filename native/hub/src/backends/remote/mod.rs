@@ -1063,7 +1063,7 @@ pub(crate) async fn open_remote_library_for_fingerprint(
         .attach_remote_ui(&params, fingerprint.to_owned(), record_id)
         .await?;
     let previous_player = node.current_player_snapshot()?;
-    node.install_renderer_link(link, alias)?;
+    node.install_renderer_link(Arc::new(link), alias, None)?;
     node.transition_current_player(previous_player, node.current_player()?)
         .await?;
     if let Some(link) = node.renderer_link()?
