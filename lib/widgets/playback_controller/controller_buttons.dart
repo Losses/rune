@@ -26,6 +26,7 @@ import '../rune_clickable.dart';
 import 'next_button.dart';
 import 'play_pause_button.dart';
 import 'previous_button.dart';
+import 'static_menu_flyout.dart';
 
 class ControllerButtons extends StatefulWidget {
   const ControllerButtons({super.key});
@@ -282,7 +283,8 @@ class _ControllerButtonsState extends State<ControllerButtons> {
                       return RepaintBoundary(
                         child: Container(
                           constraints: const BoxConstraints(maxWidth: 200),
-                          child: MenuFlyout(
+                          child: StaticMenuFlyout(
+                            invalidationKey: _cachedKey,
                             items:
                                 ((miniLayout && !coverArtWallLayout)
                                         ? entries

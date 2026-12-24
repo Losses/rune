@@ -42,6 +42,16 @@ import 'scale_fade_container.dart';
 import 'startup_open_ring.dart';
 import 'static_content_snapshot.dart';
 
+/// Repaint boundary keys exposed so idle flyouts can composite a lossless
+/// snapshot of the layers behind them without re-running BackdropFilter blur
+/// on every frame during playback.
+final GlobalKey mainContentRepaintKey = GlobalKey(
+  debugLabel: 'mainContentRepaintKey',
+);
+final GlobalKey playbackControllerRepaintKey = GlobalKey(
+  debugLabel: 'playbackControllerRepaintKey',
+);
+
 class RuneRouterFrameImplementation extends StatefulWidget {
   const RuneRouterFrameImplementation({super.key, required this.child});
 
@@ -185,6 +195,7 @@ class _RuneRouterFrameImplementationState
     final mainContent = KeyedSubtree(
       key: _mainContentKey,
       child: RepaintBoundary(
+        key: mainContentRepaintKey,
         child: FocusTraversalOrder(
           order: const NumericFocusOrder(2),
           child: StaticContentSnapshot(
@@ -212,13 +223,16 @@ class _RuneRouterFrameImplementationState
     final playbackController = KeyedSubtree(
       key: _playbackControllerKey,
       // Over the visualizer the cover wall is dark, so is the controller.
-      child: VisualizerDarkTheme(
-        enabled: path == '/cover_wall',
-        child: FluentTheme(
-          data: cosmosDarkChrome ? darkVariantOf(appTheme) : appTheme,
-          child: const FocusTraversalOrder(
-            order: NumericFocusOrder(3),
-            child: PlaybackController(),
+      child: RepaintBoundary(
+        key: playbackControllerRepaintKey,
+        child: VisualizerDarkTheme(
+          enabled: path == '/cover_wall',
+          child: FluentTheme(
+            data: cosmosDarkChrome ? darkVariantOf(appTheme) : appTheme,
+            child: const FocusTraversalOrder(
+              order: NumericFocusOrder(3),
+              child: PlaybackController(),
+            ),
           ),
         ),
       ),
