@@ -327,6 +327,10 @@ pub struct Director {
     /// sooner, below 1 waits longer; 1 without a chart or within one `TEMPO_JND`). Does not affect
     /// tier, shot sizes, looks, or `Pace::Sections`.
     section_feel_pace: f32,
+    /// Whether [`Self::set_section_feel_pace`] was called for the coming [`Self::tick`], so a
+    /// backwards seek or track switch resets stale pace for direct callers without clobbering a
+    /// fresh pace set for the same frame (as `Decider::step` does).
+    section_feel_pace_set: bool,
     /// The runtime's decisions the director reads (`director.*` and what a section start is),
     /// from `runtime.toml`.
     binds: Arc<DirectorBinds>,
@@ -397,6 +401,7 @@ impl Director {
             shown: vec![false; ordinary],
             last_song_time: 0.0,
             section_feel_pace: 1.0,
+            section_feel_pace_set: false,
             binds: Arc::default(),
             moments: Arc::default(),
         };
@@ -473,6 +478,7 @@ impl Director {
         } else {
             1.0
         };
+        self.section_feel_pace_set = true;
     }
 
     /// Tell the director the sections of the song with their levels (`ChartState::song`), or none
@@ -689,7 +695,11 @@ impl Director {
         if music.song_time < self.last_song_time - 1.0 {
             self.burst_taken = false;
             self.shown.fill(false);
+            if !self.section_feel_pace_set {
+                self.section_feel_pace = 1.0;
+            }
         }
+        self.section_feel_pace_set = false;
         self.last_song_time = music.song_time;
         if self.held {
             return None;
@@ -3826,5 +3836,47 @@ mod tests {
             .map(|(t, _)| *t)
             .unwrap();
         assert!(first_cadence < 16.0, "first cadence cut at {first_cadence}");
+    }
+
+    #[test]
+    fn backwards_seek_resets_stale_section_feel_pace_unless_updated_for_frame() {
+        let sway = crate::scene::signals::FEEL_SWAY as f32;
+        let mut d = Director::new(camera(0.0), &each_size());
+
+        // Direct caller sets pace at t = 20 s, then seeks back to t = 0 s without calling
+        // `set_section_feel_pace`: the stale pace resets to 1.0 before entering the new shot.
+        d.set_section_feel_pace(sway);
+        let at_20 = MusicValues {
+            song_time: 20.0,
+            ..song(0.5)
+        };
+        let _ = d.tick(1.0 / 60.0, &at_20);
+        assert_eq!(d.section_feel_pace, sway);
+
+        let at_0 = MusicValues {
+            song_time: 0.0,
+            ..start(1.0, song(0.5))
+        };
+        let _ = d.tick(1.0 / 60.0, &at_0);
+        assert_eq!(d.section_feel_pace, 1.0);
+        assert_eq!(d.cadence_seconds(Tier::Normal), Some(16.0));
+        assert!((d.state().length - 16.0).abs() < 1e-4);
+
+        // If a caller (like `Decider::step`) sets a fresh pace right before the backwards seek /
+        // track change frame, that fresh pace is kept for the new shot; a later backwards seek
+        // without setting it resets to 1.0 again.
+        let _ = d.tick(10.0, &at_20);
+        d.set_section_feel_pace(1.0 / sway);
+        let at_0_next = MusicValues {
+            song_time: 0.0,
+            ..start(2.0, song(0.5))
+        };
+        let _ = d.tick(10.0, &at_0_next);
+        assert_eq!(d.section_feel_pace, 1.0 / sway);
+        assert!((d.state().length - 16.0 * sway).abs() < 1e-4);
+
+        let _ = d.tick(10.0, &at_20);
+        let _ = d.tick(10.0, &at_0);
+        assert_eq!(d.section_feel_pace, 1.0);
     }
 }
