@@ -618,7 +618,7 @@ mod tests {
     /// burst, its cuts and its hits land on the beats the scenes count, not on the ones between.
     #[test]
     fn the_plan_of_a_song_with_a_slow_intro_keeps_its_cuts_on_the_visual_grid() {
-        let chart = fixtures::chart_felt(&SECTIONS, 170.0, 4.8, &[5.5, 2.6, 5.5]);
+        let chart = fixtures::chart_felt(&SECTIONS, 170.0, 4.8, &[5.5, 1.5, 5.5]);
         let lab = lab_of(fixtures::lab_scene());
         let plan = planned_with(&chart, &lab, 1);
         // Seconds from `t` to the nearest beat of the visual count.
@@ -651,6 +651,19 @@ mod tests {
             plan.hits
                 .iter()
                 .any(|&t| chart.at(t).visual_pace_divisor == 1)
+        );
+    }
+
+    #[test]
+    fn a_moderate_slow_middle_keeps_the_whole_song_at_full_pace() {
+        let chart = fixtures::chart_felt(&SECTIONS, 170.0, 4.8, &[5.5, 2.6, 5.5]);
+        assert_eq!(chart.visual_pace_divisor(), 1);
+        assert!(
+            chart
+                .profile()
+                .sections
+                .iter()
+                .all(|s| s.visual_pace_divisor == 1)
         );
     }
 

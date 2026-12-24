@@ -237,10 +237,16 @@ pub const TEMPO_GLIDE_TIME: f64 = 5.0;
 pub const FEEL_SWAY: f64 = 1.2;
 /// The tempo (bpm) told when nothing is known of how fast the music is.
 const TEMPO_DEFAULT: f64 = 90.0;
-/// The tempos (bpm) that a `feel` of 3 Hz and of 7 Hz stand for when there is no beat to trust:
-/// slow music is told as slow and fast music as fast, in between linearly.
+/// The `feel` (Hz) anchors and tempos (bpm) they map to when there is no beat to trust:
+/// a smooth log-tanh mapping through geometric center `sqrt(70 * 110)` that hits 70 bpm at 3 Hz
+/// and 110 bpm at 7 Hz exactly.
+const TEMPO_FEEL_LOW_HZ: f64 = 3.0;
+const TEMPO_FEEL_HIGH_HZ: f64 = 7.0;
 const TEMPO_FEEL_SLOW: f64 = 70.0;
 const TEMPO_FEEL_FAST: f64 = 110.0;
+/// Share of the intra-section `feel` deviation added to the inter-section contrast in
+/// [`feel_sway`] (Class E visual feel parameter, analogous to `chart::LEVEL_RANK = 0.5`).
+const FEEL_INTRA_SHARE: f64 = 0.5;
 /// Without a beat to trust each hit moves `clock` on to the next whole beat, easing there in
 /// twice this time (seconds): a cubic Hermite curve that ends on the beat at rest, from where the
 /// clock is and as fast as it moves (see [`Signals::run_clock`]).
@@ -461,29 +467,55 @@ fn hermite_ease(from: f64, speed: f64, to: f64, age: f64) -> (f64, f64) {
     (x, v)
 }
 
-/// The tempo (bpm) that a `feel` (Hz) stands for when no beat is to be trusted.
+/// The tempo (bpm) that a `feel` (Hz) stands for when no beat is to be trusted: a smooth log-tanh
+/// curve around the geometric center of [`TEMPO_FEEL_SLOW`] and [`TEMPO_FEEL_FAST`] that hits them
+/// exactly at [`TEMPO_FEEL_LOW_HZ`] and [`TEMPO_FEEL_HIGH_HZ`].
 fn tempo_from_feel(feel: f64) -> f64 {
-    if feel <= 0.0 {
+    if !feel.is_finite() || feel <= 0.0 {
         return TEMPO_DEFAULT;
     }
-    let fast = ((feel - 3.0) / 4.0).clamp(0.0, 1.0);
-    TEMPO_FEEL_SLOW + (TEMPO_FEEL_FAST - TEMPO_FEEL_SLOW) * fast
+    let t0 = (TEMPO_FEEL_SLOW * TEMPO_FEEL_FAST).sqrt();
+    let ln_f0 = 0.5 * (TEMPO_FEEL_LOW_HZ.ln() + TEMPO_FEEL_HIGH_HZ.ln());
+    let half_span = 0.5 * (TEMPO_FEEL_HIGH_HZ.ln() - TEMPO_FEEL_LOW_HZ.ln());
+    let amp = 0.5 * (TEMPO_FEEL_FAST.ln() - TEMPO_FEEL_SLOW.ln()) / 1.0_f64.tanh();
+    t0 * (amp * ((feel.ln() - ln_f0) / half_span).tanh()).exp()
 }
 
-/// The factor the motion speed sways by where the music feels `feel` Hz and its section
-/// `section_feel` Hz: 1 where either is not a positive finite number, and inside one
-/// [`TEMPO_JND`] of equal; past that dead zone (which the ratio's logarithm is cut by, so it is
-/// continuous) the ratio, held to `1 / FEEL_SWAY` to `FEEL_SWAY`.
-fn feel_sway(feel: f64, section_feel: f64) -> f64 {
+/// The factor the motion speed sways by from the music's `feel`, its smoothed section feel
+/// `section_feel`, and the song's `song_feel` (all Hz), scaled by `audible` (0 to 1): inter-section
+/// contrast plus [`FEEL_INTRA_SHARE`] times intra-section deviation, each past a [`TEMPO_JND`]
+/// dead zone, softly bounded by `tanh` to `(1 / FEEL_SWAY, FEEL_SWAY)`. All log-ratios use
+/// `a.ln() - b.ln()` so finite extreme inputs never overflow to `NaN`.
+fn feel_sway(feel: f64, section_feel: f64, song_feel: f64, audible: f64) -> f64 {
     let known = |v: f64| v.is_finite() && v > 0.0;
-    if !known(feel) || !known(section_feel) {
-        return 1.0;
-    }
-    let r = (feel / section_feel).ln();
+    let aud = if audible.is_finite() {
+        audible.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let dead = (1.0 + TEMPO_JND).ln();
-    let heard = r.signum() * (r.abs() - dead).max(0.0);
     let limit = FEEL_SWAY.ln();
-    heard.clamp(-limit, limit).exp()
+    let deadzone = |x: f64| x.signum() * (x.abs() - dead).max(0.0);
+    let softclip = |x: f64| limit * (x / limit).tanh();
+    if known(section_feel) {
+        let ln_inter = if known(song_feel) {
+            deadzone(section_feel.ln() - song_feel.ln())
+        } else {
+            0.0
+        };
+        let ln_intra = if known(feel) {
+            deadzone(feel.ln() - section_feel.ln())
+        } else {
+            0.0
+        };
+        let raw = aud * (ln_inter + FEEL_INTRA_SHARE * ln_intra);
+        softclip(raw).exp()
+    } else if known(feel) && known(song_feel) {
+        let ln_intra = deadzone(feel.ln() - song_feel.ln());
+        softclip(aud * FEEL_INTRA_SHARE * ln_intra).exp()
+    } else {
+        1.0
+    }
 }
 
 /// A tempo (bpm) that is told as it comes, and glides to a new target when the source switches
@@ -770,8 +802,22 @@ impl Signals {
         elapsed: f64,
     ) {
         let source = (input.trusted, input.chart.is_some());
+        let sway_for = |chart: &ChartState| {
+            let f_sec = if chart.section_feel_smooth.is_finite() && chart.section_feel_smooth > 0.0
+            {
+                chart.section_feel_smooth
+            } else {
+                chart.section_feel
+            };
+            feel_sway(
+                chart.feel,
+                f_sec,
+                chart.song_feel,
+                chart.audible_smooth.unwrap_or(1.0),
+            )
+        };
         let target = match input.chart {
-            Some(chart) if input.trusted => feel_sway(chart.feel, chart.section_feel),
+            Some(chart) if input.trusted => sway_for(chart),
             _ => 1.0,
         };
         self.sway = if first {
@@ -784,7 +830,12 @@ impl Signals {
             let grid = f64::from(m.bpm);
             (grid, grid * 2f64.powi(octave) * self.sway)
         } else {
-            let feel = tempo_from_feel(f64::from(m.feel));
+            let feel = match input.chart {
+                Some(chart) if chart.song_feel.is_finite() && chart.song_feel > 0.0 => {
+                    tempo_from_feel(chart.song_feel) * sway_for(chart)
+                }
+                _ => tempo_from_feel(f64::from(m.feel)),
+            };
             (feel, feel)
         };
         self.beat_tempo
@@ -1648,7 +1699,8 @@ mod tests {
 
     #[test]
     fn the_feel_sway_is_one_where_the_feel_is_the_sections_or_unknown() {
-        assert_eq!(feel_sway(3.1, 3.1), 1.0);
+        assert_eq!(feel_sway(3.1, 3.1, 3.1, 1.0), 1.0);
+        assert_eq!(feel_sway(3.1, 3.1, 0.0, 1.0), 1.0);
         for (feel, section) in [
             (0.0, 3.0),
             (3.0, 0.0),
@@ -1659,19 +1711,29 @@ mod tests {
             (-1.0, 3.0),
             (3.0, -1.0),
         ] {
-            assert_eq!(feel_sway(feel, section), 1.0, "{feel} {section}");
+            assert_eq!(feel_sway(feel, section, 0.0, 1.0), 1.0, "{feel} {section}");
         }
         // Inside one JND of equal nothing sways.
         for ratio in [0.9616, 0.99, 1.0, 1.01, 1.0399] {
-            assert_eq!(feel_sway(3.0 * ratio, 3.0), 1.0, "{ratio}");
+            assert_eq!(feel_sway(3.0 * ratio, 3.0, 0.0, 1.0), 1.0, "{ratio}");
         }
-        // The limits are FEEL_SWAY and its inverse, and nothing goes past them.
-        assert!((feel_sway(300.0, 3.0) - FEEL_SWAY).abs() < 1e-12);
-        assert!((feel_sway(0.03, 3.0) - 1.0 / FEEL_SWAY).abs() < 1e-12);
+        // Soft-clipped by tanh: strictly inside (1 / FEEL_SWAY, FEEL_SWAY) at moderate ratios and
+        // approaching the limits at extreme ones.
+        let hi = feel_sway(300.0, 3.0, 0.0, 1.0);
+        let lo = feel_sway(0.03, 3.0, 0.0, 1.0);
+        assert!(hi <= FEEL_SWAY && (hi - FEEL_SWAY).abs() < 1e-9, "{hi}");
+        assert!(
+            lo >= 1.0 / FEEL_SWAY && (lo - 1.0 / FEEL_SWAY).abs() < 1e-9,
+            "{lo}"
+        );
+        assert!(feel_sway(6.0, 3.0, 0.0, 1.0) < FEEL_SWAY);
+        assert!(feel_sway(1.5, 3.0, 0.0, 1.0) > 1.0 / FEEL_SWAY);
+        // Zero-section chart matches a single-section chart (both use FEEL_INTRA_SHARE = 0.5).
+        assert_eq!(feel_sway(4.5, 0.0, 3.0, 0.8), feel_sway(4.5, 3.0, 3.0, 0.8));
         // Monotone, and continuous at the edge of the dead zone.
         let mut last = 0.0;
         for k in 1..400 {
-            let v = feel_sway(f64::from(k) * 0.02, 3.0);
+            let v = feel_sway(f64::from(k) * 0.02, 3.0, 0.0, 1.0);
             assert!(
                 v >= last && (1.0 / FEEL_SWAY..=FEEL_SWAY).contains(&v),
                 "{k}"
@@ -1680,8 +1742,8 @@ mod tests {
         }
         for edge in [1.0 + TEMPO_JND, 1.0 / (1.0 + TEMPO_JND)] {
             let (a, b) = (
-                feel_sway(3.0 * edge * (1.0 - 1e-12), 3.0),
-                feel_sway(3.0 * edge * (1.0 + 1e-12), 3.0),
+                feel_sway(3.0 * edge * (1.0 - 1e-12), 3.0, 0.0, 1.0),
+                feel_sway(3.0 * edge * (1.0 + 1e-12), 3.0, 0.0, 1.0),
             );
             assert!((a - b).abs() < 1e-9, "{edge}: {a} {b}");
         }
@@ -1755,12 +1817,14 @@ mod tests {
 
     #[test]
     fn a_feel_sway_never_steps_the_tempo_by_a_jnd_in_a_frame() {
+        let want_lo = 120.0 * feel_sway(1.5, 3.0, 0.0, 1.0);
+        let want_hi = 120.0 * feel_sway(6.0, 3.0, 0.0, 1.0);
         // The feel steps from half the section's to twice it, once the sway has settled.
         for dt in [1.0 / 60.0, 1.0 / 15.0] {
             let run = swayed(30.0, dt, |t| if t < 10.0 { 1.5 } else { 6.0 });
             let tempos: Vec<f64> = run.iter().map(|(m, _)| f64::from(m.tempo)).collect();
-            assert!((tempos[(9.0 / dt) as usize] - 100.0).abs() < 0.1);
-            assert!((tempos.last().unwrap() - 144.0).abs() < 0.1);
+            assert!((tempos[(9.0 / dt) as usize] - want_lo).abs() < 0.1);
+            assert!((tempos.last().unwrap() - want_hi).abs() < 0.1);
             for w in tempos.windows(2) {
                 assert!((w[1] - w[0]).abs() < TEMPO_JND * w[1], "{dt}: {w:?}");
             }
@@ -1836,18 +1900,31 @@ mod tests {
             last = m.beat_tempo;
         }
         // Both glides are over: one tempo again.
-        assert_eq!((m.tempo, m.beat_tempo), (90.0, 90.0));
+        let want = tempo_from_feel(5.0) as f32;
+        assert_eq!((m.tempo, m.beat_tempo), (want, want));
     }
 
     #[test]
     fn without_a_beat_the_tempo_comes_from_how_fast_the_music_feels() {
         assert_eq!(tempo_from_feel(0.0), 90.0);
         assert_eq!(tempo_from_feel(-1.0), 90.0);
-        assert_eq!(tempo_from_feel(3.0), 70.0);
-        assert_eq!(tempo_from_feel(1.0), 70.0);
-        assert_eq!(tempo_from_feel(5.0), 90.0);
-        assert_eq!(tempo_from_feel(7.0), 110.0);
-        assert_eq!(tempo_from_feel(12.0), 110.0);
+        assert_eq!(tempo_from_feel(f64::NAN), 90.0);
+        assert!((tempo_from_feel(3.0) - 70.0).abs() < 1e-12);
+        assert!((tempo_from_feel(7.0) - 110.0).abs() < 1e-12);
+        assert_eq!(tempo_from_feel(3.0) as f32, 70.0);
+        assert_eq!(tempo_from_feel(7.0) as f32, 110.0);
+        let lo = tempo_from_feel(1.0);
+        let hi = tempo_from_feel(12.0);
+        assert!(lo > 65.2 && lo < 70.0, "{lo}");
+        assert!(hi > 110.0 && hi < 118.1, "{hi}");
+        let mid = tempo_from_feel(5.0);
+        assert!(mid > 70.0 && mid < 110.0, "{mid}");
+        let mut last = 0.0;
+        for k in 1..200 {
+            let v = tempo_from_feel(f64::from(k) * 0.1);
+            assert!(v > last && v > 65.2 && v < 118.1, "{k}: {v}");
+            last = v;
+        }
         let mut rig = Rig::default();
         let raw = MusicValues {
             feel: 7.0,
@@ -1996,13 +2073,138 @@ mod tests {
             };
             rig.hold(raw, None, &Rhythm::default(), 10.0).flow
         };
-        // At the average level it moves at the tempo (90 bpm here), louder faster, and in
-        // silence not at all.
+        // At the average level it moves at `tempo_from_feel(5.0)`, louder faster, and in silence
+        // not at all.
+        let want = (tempo_from_feel(5.0) / 60.0 * 10.0) as f32;
         let average = flow(1.0);
-        assert!((average - 15.0).abs() < 0.3, "{average}");
+        assert!((average - want).abs() < 0.3, "{average} vs {want}");
         assert!((flow(2.0) - 2.0 * average).abs() < 0.5);
         assert_eq!(flow(0.0), 0.0);
         assert!((flow(9.0) - 3.0 * average).abs() < 0.5);
+    }
+
+    #[test]
+    fn feel_sway_handles_extreme_ratios_and_silent_audibility() {
+        assert_eq!(feel_sway(1e308, 1e-308, 1.0, 0.0), 1.0);
+        let hi = feel_sway(1e308, 1.0, 1e-308, 1.0);
+        let lo = feel_sway(1e-308, 1.0, 1e308, 1.0);
+        assert!(hi.is_finite() && (1.0 / FEEL_SWAY..=FEEL_SWAY).contains(&hi));
+        assert!(lo.is_finite() && (1.0 / FEEL_SWAY..=FEEL_SWAY).contains(&lo));
+        assert!(feel_sway(1e308, 1e-308, 1e-308, f64::NAN).is_finite());
+        assert_eq!(feel_sway(6.0, 3.0, 2.0, 0.0), 1.0);
+        assert_eq!(feel_sway(6.0, 3.0, 2.0, -5.0), 1.0);
+    }
+
+    #[test]
+    fn feel_sway_is_hierarchical_and_monotone_across_a_smoothed_boundary() {
+        // Inter-section contrast moves tempo even when `feel == section_feel`.
+        assert!(feel_sway(4.5, 4.5, 3.0, 1.0) > 1.0);
+        assert!(feel_sway(2.0, 2.0, 3.0, 1.0) < 1.0);
+        // Zero-section chart matches a single-section chart.
+        assert_eq!(feel_sway(5.0, 0.0, 3.0, 0.9), feel_sway(5.0, 3.0, 3.0, 0.9));
+        // As `feel` and `section_feel_smooth` both rise smoothly across a boundary, sway stays
+        // monotone (no snap/whiplash).
+        let mut last = 0.0;
+        for k in 0..=100 {
+            let u = f64::from(k) / 100.0;
+            let smoothstep = u * u * (3.0 - 2.0 * u);
+            let f_sec = (3.0_f64.ln() + (5.0_f64.ln() - 3.0_f64.ln()) * smoothstep).exp();
+            let feel = 3.0 + 2.0 * u;
+            let s = feel_sway(feel, f_sec, 4.0, 1.0);
+            assert!(s >= last - 1e-12, "{k}: {last} -> {s}");
+            last = s;
+        }
+    }
+
+    #[test]
+    fn level_b_anchors_beatless_tempo_to_song_feel_and_resets_sway() {
+        let chart = ChartState {
+            feel: 6.0,
+            section_feel: 5.0,
+            section_feel_smooth: 5.0,
+            song_feel: 4.0,
+            audible_smooth: Some(1.0),
+            ..Default::default()
+        };
+        let raw = MusicValues {
+            feel: 6.0,
+            ..Default::default()
+        };
+        let mut rig = Rig::default();
+        let m = rig.hold(raw, Some(&chart), &Rhythm::default(), 6.0);
+        let want = (tempo_from_feel(4.0) * feel_sway(6.0, 5.0, 4.0, 1.0)) as f32;
+        assert_eq!(m.tempo, m.beat_tempo);
+        assert!((m.tempo - want).abs() < 0.05, "{} vs {want}", m.tempo);
+        assert!((54.3..=141.7).contains(&f64::from(m.tempo)));
+        assert!((rig.signals.sway - 1.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn chart_at_feeds_smoothed_feel_and_audibility_into_signals() {
+        use crate::chart::Chart;
+        let mut json: serde_json::Value =
+            serde_json::from_str(&crate::scene::fixtures::chart_json(&[
+                (0.0, 30.0, 0.5),
+                (30.0, 60.0, 0.5),
+            ]))
+            .unwrap();
+        json["version"] = 3.into();
+        json["tempo"]["feel"] = 4.2.into();
+        json["section_loudness_lu"] = serde_json::json!([0.0, 0.0]);
+        json["loudness_p10"] = 0.5.into();
+        json["silent_spans"] = serde_json::json!([]);
+        let feel: Vec<f64> = (0..=120)
+            .map(|k| if (k as f64 * 0.5) < 30.0 { 3.0 } else { 6.0 })
+            .collect();
+        let loudness: Vec<f64> = (0..=120)
+            .map(|k| if (k as f64 * 0.5) < 30.0 { 0.0 } else { 1.0 })
+            .collect();
+        json["curves"]["hop"] = 0.5.into();
+        json["curves"]["feel"] = feel.into();
+        json["curves"]["loudness"] = loudness.into();
+        let chart = Chart::from_analysis(serde_json::from_value(json).unwrap());
+
+        let st = chart.at(30.0);
+        assert_eq!(st.section_feel, 6.0);
+        assert!(
+            (st.section_feel_smooth - (3.0_f64 * 6.0).sqrt()).abs() < 1e-9,
+            "{}",
+            st.section_feel_smooth
+        );
+        let aud = st.audible_smooth.expect("audible_smooth should be Some");
+        assert!(aud > 0.0 && aud < 1.0, "{aud}");
+
+        let mut rig = Rig::default();
+        let raw = MusicValues {
+            bpm: st.bpm as f32,
+            beat: st.beat as f32,
+            feel: st.feel as f32,
+            bass: 1.0,
+            mids: 1.0,
+            treble: 1.0,
+            ..Default::default()
+        };
+        let m = rig.step(raw, Some(&st), &beating(st.bpm, st.beat));
+        let want = (st.bpm * feel_sway(st.feel, st.section_feel_smooth, st.song_feel, aud)) as f32;
+        let unsmoothed_sec =
+            (st.bpm * feel_sway(st.feel, st.section_feel, st.song_feel, aud)) as f32;
+        let unsmoothed_aud =
+            (st.bpm * feel_sway(st.feel, st.section_feel_smooth, st.song_feel, 1.0)) as f32;
+        assert!(
+            (m.tempo - want).abs() < 1e-4,
+            "tempo {} != want {want}",
+            m.tempo
+        );
+        assert!(
+            (m.tempo - unsmoothed_sec).abs() > 1.0,
+            "tempo {} too close to unsmoothed section_feel {unsmoothed_sec}",
+            m.tempo
+        );
+        assert!(
+            (m.tempo - unsmoothed_aud).abs() > 1.0,
+            "tempo {} too close to audible=1.0 fallback {unsmoothed_aud}",
+            m.tempo
+        );
     }
 
     #[test]
