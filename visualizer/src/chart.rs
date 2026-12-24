@@ -1286,7 +1286,7 @@ impl Chart {
             .map(|i| self.section_feel_of(i).unwrap_or(0.0))
             .collect();
         self.smooth_sections.clear();
-        let mut valid: Vec<(f64, f64, f64)> = self
+        let valid: Vec<(f64, f64, f64)> = self
             .sections
             .iter()
             .zip(&self.section_feel)
@@ -1299,29 +1299,52 @@ impl Chart {
                 )
             })
             .collect();
-        let mut last_pos = 0.0;
-        for entry in &mut valid {
-            if entry.2 > 0.0 {
-                last_pos = entry.2;
-            } else if last_pos > 0.0 {
-                entry.2 = last_pos;
+        let m = valid.len();
+        let mut prev_pos: Vec<Option<usize>> = vec![None; m];
+        let mut last = None;
+        for (i, &(_, _, f)) in valid.iter().enumerate() {
+            if f > 0.0 {
+                last = Some(i);
             }
+            prev_pos[i] = last;
         }
-        let mut next_pos = 0.0;
-        for entry in valid.iter_mut().rev() {
-            if entry.2 > 0.0 {
-                next_pos = entry.2;
-            } else if next_pos > 0.0 {
-                entry.2 = next_pos;
+        let mut next_pos: Vec<Option<usize>> = vec![None; m];
+        let mut next = None;
+        for (i, &(_, _, f)) in valid.iter().enumerate().rev() {
+            if f > 0.0 {
+                next = Some(i);
             }
+            next_pos[i] = next;
         }
-        if valid.iter().any(|entry| entry.2 > 0.0) {
+        if last.is_some() {
             self.smooth_sections = valid
-                .into_iter()
-                .map(|(start, end, feel)| SmoothSection {
-                    start,
-                    end,
-                    ln_feel: feel.ln(),
+                .iter()
+                .enumerate()
+                .map(|(i, &(start, end, f))| {
+                    let feel = if f > 0.0 {
+                        f
+                    } else {
+                        match (prev_pos[i], next_pos[i]) {
+                            (Some(p), Some(q)) => {
+                                let mid = 0.5 * (start + end);
+                                let d_prev = (mid - valid[p].1).max(0.0);
+                                let d_next = (valid[q].0 - mid).max(0.0);
+                                if d_next < d_prev {
+                                    valid[q].2
+                                } else {
+                                    valid[p].2
+                                }
+                            }
+                            (Some(p), None) => valid[p].2,
+                            (None, Some(q)) => valid[q].2,
+                            (None, None) => f,
+                        }
+                    };
+                    SmoothSection {
+                        start,
+                        end,
+                        ln_feel: feel.ln(),
+                    }
                 })
                 .collect();
         }
@@ -1510,8 +1533,12 @@ impl Chart {
         }
         let end_home = dp[n - 1][home];
         let end_other = dp[n - 1][1 - home] - switch_cost;
+        let trailing_unmeasured_tie = emissions[n - 1] == 0.0
+            && n >= 2
+            && prev[n - 1][home] == 1 - home
+            && (end_home - end_other).abs() <= 1e-12;
         let mut path = vec![0usize; n];
-        path[n - 1] = if end_other > end_home + 1e-12 {
+        path[n - 1] = if end_other > end_home + 1e-12 || trailing_unmeasured_tie {
             1 - home
         } else {
             home
@@ -5181,6 +5208,39 @@ mod tests {
             floor.section_gears(&floor_ivs, true),
             vec![true, true, true]
         );
+
+        // Trailing unmeasured section(s) retain the preceding gear on a terminal tie.
+        let mut tail = geared(
+            &[(0.0, 35.0, 0.9), (35.0, 50.0, 0.0), (50.0, 65.0, 0.0)],
+            &[1.5, 0.0, 0.0],
+            170.0,
+            4.8,
+            1.0,
+            4,
+        );
+        tail.silent_spans = vec![[35.0, 65.0]];
+        let tail = tail.finish();
+        let tail_ivs = tail.beat_intervals();
+        assert_eq!(tail.section_gears(&tail_ivs, false), vec![true, true, true]);
+
+        // Missing-feel fill compares both measured neighbors: [2, 0, 0, 8] -> [2, 2, 8, 8].
+        let mut fill = geared(
+            &[
+                (0.0, 20.0, 0.8),
+                (20.0, 40.0, 0.0),
+                (40.0, 60.0, 0.0),
+                (60.0, 80.0, 0.8),
+            ],
+            &[2.0, 0.0, 0.0, 8.0],
+            120.0,
+            4.0,
+            1.0,
+            4,
+        );
+        fill.silent_spans = vec![[20.0, 60.0]];
+        let fill = fill.finish();
+        assert!((fill.section_feel_smooth_at(30.0) - 2.0).abs() < 1e-9);
+        assert!((fill.section_feel_smooth_at(50.0) - 8.0).abs() < 1e-9);
     }
 
     #[test]
