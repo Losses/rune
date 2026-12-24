@@ -123,13 +123,16 @@ void registerSeekProgressControlsTest({
       await tester.pump();
     }
 
-    final sliders = find.byType(Slider);
+    final controllerSlider = find.byType(ControllerProgressSlider);
+    final coverSlider = find.byType(Slider);
     List<bool> enabledControls() {
-      expect(sliders, findsNWidgets(2));
-      return tester
-          .widgetList<Slider>(sliders)
-          .map((slider) => slider.onChanged != null)
-          .toList();
+      expect(controllerSlider, findsOneWidget);
+      expect(coverSlider, findsOneWidget);
+      return [
+        tester.widget<ControllerProgressSlider>(controllerSlider).onChanged !=
+            null,
+        tester.widget<Slider>(coverSlider).onChanged != null,
+      ];
     }
 
     await deliver(PlaybackState.playing, ready: true);
@@ -137,10 +140,10 @@ void registerSeekProgressControlsTest({
     await deliver(PlaybackState.paused, ready: true);
     expect(enabledControls(), [true, true]);
     await deliver(PlaybackState.playing, ready: true);
-    final activeCallbacks = tester
-        .widgetList<Slider>(sliders)
-        .map((slider) => slider.onChanged!)
-        .toList();
+    final activeCallbacks = <ValueChanged<double>>[
+      tester.widget<ControllerProgressSlider>(controllerSlider).onChanged!,
+      tester.widget<Slider>(coverSlider).onChanged!,
+    ];
     await deliver(PlaybackState.stopped, ready: false);
     expect(status.playbackStatus.ready, isTrue, reason: 'retained status');
     expect(enabledControls(), [
@@ -148,10 +151,10 @@ void registerSeekProgressControlsTest({
       false,
     ], reason: 'a stopped queue must disable both seek sliders');
     Future<void> attemptSeeks() async {
-      for (var index = 0; index < 2; index++) {
-        await tester.tap(sliders.at(index), warnIfMissed: false);
-        await tester.pump();
-      }
+      await tester.tap(controllerSlider, warnIfMissed: false);
+      await tester.pump();
+      await tester.tap(coverSlider, warnIfMissed: false);
+      await tester.pump();
       // A drag can still hold a callback from before the stopped update.
       for (final callback in activeCallbacks) {
         expect(() => callback(50), returnsNormally);

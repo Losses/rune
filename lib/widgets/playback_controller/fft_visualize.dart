@@ -128,7 +128,7 @@ double tanh(double angle) {
 /// relayout boundary; layout marks each of them for paint, so the page around
 /// the spectrum would repaint every frame too.
 class FFTBars extends ChangeNotifier {
-  List<double> values = Float64List(0);
+  List<double> values = Float32List(0);
 
   void changed() => notifyListeners();
 }
@@ -177,6 +177,40 @@ bool smoothSpectrumBars(
   final t = _cachedSpectrumStep(mild, framesAt60Hz);
   final count = current.length < target.length ? current.length : target.length;
   var changed = false;
+  if (current is Float32List &&
+      target is Float32List &&
+      (current.offsetInBytes & 15) == 0 &&
+      (target.offsetInBytes & 15) == 0) {
+    final simdLen = count >> 2;
+    if (simdLen > 0) {
+      final cur4 = current.buffer.asFloat32x4List(
+        current.offsetInBytes,
+        simdLen,
+      );
+      final tgt4 = target.buffer.asFloat32x4List(
+        target.offsetInBytes,
+        simdLen,
+      );
+      final t4 = Float32x4.splat(t);
+      for (int i = 0; i < simdLen; i++) {
+        final prev = cur4[i];
+        final next = prev + (tgt4[i] - prev) * t4;
+        if (next.notEqual(prev).signMask != 0) {
+          cur4[i] = next;
+          changed = true;
+        }
+      }
+    }
+    for (int i = simdLen << 2; i < count; i++) {
+      final prev = current[i];
+      final next = prev + (target[i] - prev) * t;
+      if (next != prev) {
+        current[i] = next;
+        changed = true;
+      }
+    }
+    return changed;
+  }
   if (current is Float64List && target is Float32List) {
     for (int i = 0; i < count; i++) {
       final prev = current[i];
@@ -273,8 +307,8 @@ class FFTVisualizeState extends State<FFTVisualize>
   final _sleep = TierTickerSleep();
   SpectrumGlow? _glow;
   List<double> _targetFftValues = const [];
-  Float64List _zeroBuffer = Float64List(0);
-  Float64List _mildBuffer = Float64List(0);
+  Float32List _zeroBuffer = Float32List(0);
+  Float32List _mildBuffer = Float32List(0);
   late final Ticker _ticker = createTicker(_onTick);
   bool _hasData = false;
   bool _dataArrived = false;
@@ -346,7 +380,7 @@ class FFTVisualizeState extends State<FFTVisualize>
       final raw = rustSignal.message.value;
       if (_mildSpectrum) {
         if (_mildBuffer.length != raw.length) {
-          _mildBuffer = Float64List(raw.length);
+          _mildBuffer = Float32List(raw.length);
         }
         for (int i = 0; i < raw.length; i++) {
           _mildBuffer[i] = tanh(raw[i]);
@@ -400,7 +434,7 @@ class FFTVisualizeState extends State<FFTVisualize>
       }
 
       if (_zeroBuffer.length != current.length) {
-        _zeroBuffer = Float64List(current.length);
+        _zeroBuffer = Float32List(current.length);
       }
       _targetFftValues = _zeroBuffer;
       _hasData = false;
@@ -466,7 +500,7 @@ class FFTVisualizeState extends State<FFTVisualize>
     var current = _bars.values;
     var resized = false;
     if (current.length != _targetFftValues.length) {
-      current = _bars.values = Float64List(_targetFftValues.length);
+      current = _bars.values = Float32List(_targetFftValues.length);
       resized = true;
     }
 
@@ -683,4 +717,7 @@ class FFTPainter extends CustomPainter {
       oldDelegate.bars != bars ||
       oldDelegate.color != color ||
       oldDelegate.glow != glow;
+
+  @override
+  bool shouldRebuildSemantics(covariant FFTPainter oldDelegate) => false;
 }

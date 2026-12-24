@@ -108,4 +108,7 @@ class FlipGridPainter extends CustomPainter {
 
     return true;
   }
+
+  @override
+  bool shouldRebuildSemantics(covariant FlipGridPainter oldDelegate) => false;
 }
