@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../router/router_aware_flyout_controller.dart';
+import '../../../../widgets/playback_controller/static_menu_flyout.dart';
 
 /// A subtle button that opens a menu built when it is pressed, so a
 /// folder's subfolders are read only when someone asks for them.
@@ -34,7 +35,7 @@ class FileDialogMenuButtonState extends State<FileDialogMenuButton> {
     if (!mounted || items.isEmpty) return;
     await _controller.showFlyout(
       placementMode: widget.placement,
-      builder: (context) => MenuFlyout(items: items),
+      builder: (context) => StaticMenuFlyout(items: items),
     );
   }
 

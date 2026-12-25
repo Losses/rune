@@ -3,6 +3,7 @@ import 'package:material_symbols_icons/material_symbols_icons.dart';
 
 import '../../../utils/l10n.dart';
 import '../../../utils/router/router_aware_flyout_controller.dart';
+import '../../../widgets/playback_controller/static_menu_flyout.dart';
 
 void openLogItemContextMenu(
   Offset localPosition,
@@ -26,7 +27,7 @@ void openLogItemContextMenu(
 
   contextController.showFlyout(
     position: position,
-    builder: (context) => MenuFlyout(
+    builder: (context) => StaticMenuFlyout(
       items: [
         MenuFlyoutItem(
           leading: const Icon(Symbols.visibility),

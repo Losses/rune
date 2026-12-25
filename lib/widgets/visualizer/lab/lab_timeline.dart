@@ -22,6 +22,7 @@ import 'lab_segmented.dart';
 import 'lab_timeline_math.dart';
 import 'lab_tooltip.dart';
 import 'lab_views.dart';
+import '../../playback_controller/static_menu_flyout.dart';
 
 // Two presses on the edge this close are a double press.
 const _doublePress = Duration(milliseconds: 350);
@@ -910,7 +911,7 @@ class _LabTimelineState extends State<LabTimeline>
       context,
       _menu,
       position: global,
-      builder: (context) => MenuFlyout(
+      builder: (context) => StaticMenuFlyout(
         items: [
           MenuFlyoutItem(
             leading: const Icon(Symbols.visibility_off),

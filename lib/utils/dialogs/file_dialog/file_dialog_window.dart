@@ -29,6 +29,7 @@ import 'widgets/file_dialog_menu_button.dart';
 import 'widgets/items_view.dart';
 import 'widgets/navigation_pane.dart';
 import 'widgets/view_menu.dart';
+import '../../../widgets/playback_controller/static_menu_flyout.dart';
 
 /// Room left above and below the dialog's body for its title, footer and
 /// the window around it.
@@ -271,7 +272,7 @@ class FileDialogWindowState extends State<FileDialogWindow> {
     unawaited(
       _menu.showFlyout(
         position: position,
-        builder: (context) => MenuFlyout(items: items(context)),
+        builder: (context) => StaticMenuFlyout(items: items(context)),
       ),
     );
   }

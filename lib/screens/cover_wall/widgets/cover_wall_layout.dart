@@ -25,6 +25,7 @@ import '../../../providers/visualizer_scenes.dart';
 
 import 'back_button.dart';
 import 'playing_track.dart';
+import '../../../widgets/playback_controller/static_menu_flyout.dart';
 
 class CoverWallLayout extends StatefulWidget {
   const CoverWallLayout({super.key});
@@ -85,7 +86,7 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
       builder: (_) {
         return FluentTheme(
           data: theme,
-          child: MenuFlyout(
+          child: StaticMenuFlyout(
             items: [
               for (final scene in provider.scenes)
                 if (scene.enabled)

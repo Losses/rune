@@ -27,6 +27,7 @@ import '../../providers/request_capabilities.dart';
 import '../settings_library_home/constants/library_home_items.dart';
 
 import './constants/first_column.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 
 const groupTitleLinks = <LibraryHomeDomain, String>{
   LibraryHomeDomain.artists: "artists",
@@ -135,7 +136,7 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
     contextController.showFlyout(
       position: position,
       builder: (flyoutContext) {
-        return MenuFlyout(
+        return StaticMenuFlyout(
           items: [
             MenuFlyoutItem(
               leading: const Icon(Symbols.refresh),

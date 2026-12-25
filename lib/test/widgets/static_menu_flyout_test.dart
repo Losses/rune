@@ -36,6 +36,7 @@ Widget _buildHarness({
   required Widget flyout,
   required GlobalKey mainKey,
   required GlobalKey playbackKey,
+  Key? flyoutKey,
   Brightness brightness = Brightness.dark,
 }) {
   return ChangeNotifierProvider<PlaybackStatusProvider>.value(
@@ -66,6 +67,7 @@ Widget _buildHarness({
               padding: const EdgeInsets.only(right: 16, bottom: 72),
               child: MenuInfoProvider(
                 builder: (context, _, _, _) => Flyout(
+                  key: flyoutKey,
                   builder: (context) => Container(
                     constraints: const BoxConstraints(maxWidth: 200),
                     child: flyout,
@@ -114,6 +116,7 @@ void main() {
         status: status,
         mainKey: mainKey,
         playbackKey: playbackKey,
+        flyoutKey: const ValueKey('base-menu-flyout'),
         flyout: MenuFlyout(items: _sampleItems()),
       ),
     );
@@ -126,11 +129,16 @@ void main() {
       'Box': tester.getRect(find.byType(MenuFlyout)),
     };
 
+    // Unmount so StaticMenuFlyout runs against a clean widget tree.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+
     await tester.pumpWidget(
       _buildHarness(
         status: status,
         mainKey: mainKey,
         playbackKey: playbackKey,
+        flyoutKey: const ValueKey('static-menu-flyout'),
         flyout: StaticMenuFlyout(
           pathOverride: '/library',
           mainContentKey: mainKey,
@@ -141,7 +149,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(tester.getRect(find.byType(StaticMenuFlyout)), baseRects['Box']);
+    expect(
+      tester.getRect(find.byType(StaticMenuFlyout)),
+      baseRects['Box'],
+    );
     for (final label in ['Playlist', 'Settings', 'About']) {
       expect(
         tester.getRect(find.text(label)),

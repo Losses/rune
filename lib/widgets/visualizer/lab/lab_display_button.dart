@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../utils/router/router_aware_flyout_controller.dart';
+import '../../playback_controller/static_menu_flyout.dart';
 import 'lab_data.dart';
 import 'lab_display.dart';
 import 'lab_menu.dart';
@@ -47,8 +48,9 @@ class _LabDisplayButtonState extends State<LabDisplayButton> {
       context,
       _controller,
       placementMode: FlyoutPlacementMode.bottomRight,
-      builder: (context) => FlyoutContent(
+      builder: (context) => StaticFlyoutContent(
         constraints: const BoxConstraints(maxWidth: _flyoutWidth),
+        invalidateOnChildInteraction: false,
         child: LabDisplayContent(
           model: widget.model,
           columns: widget.columns,

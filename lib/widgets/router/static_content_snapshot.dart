@@ -35,6 +35,29 @@ const Set<String> eligibleStaticSnapshotRoutes = {
 bool isEligibleStaticSnapshotRoute(String? path) =>
     path != null && eligibleStaticSnapshotRoutes.contains(path);
 
+/// Routes with live GL or animated full-screen backgrounds where idle flyout
+/// backdrop caching must automatically fall back to live BackdropFilter blur.
+const Set<String> dynamicFlyoutBackgroundRoutes = {
+  '/lyrics',
+  '/cover_wall',
+  '/visualizer',
+  '/history/cosmos',
+};
+
+/// Returns whether [path] is eligible for static flyout backdrop caching.
+///
+/// Allows all non-dynamic routes (including `/search`, `/mixes`, and
+/// `/settings*`) and excludes live GL / animated background routes.
+bool isEligibleStaticFlyoutRoute(String? path) {
+  if (path == null) return false;
+  for (final route in dynamicFlyoutBackgroundRoutes) {
+    if (path == route || path.startsWith('$route/')) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Wraps route content in a lossless [SnapshotWidget] that caches the child at
 /// full native physical resolution (`devicePixelRatio`) only when:
 ///

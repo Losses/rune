@@ -31,6 +31,7 @@ import '../playing_item.dart';
 import 'like_item.dart';
 import 'offers_mixes.dart';
 import 'offline_selection.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 
 Future<void> _showRequestFailure(
   BuildContext context,
@@ -111,7 +112,7 @@ void openTrackItemContextMenu(
   if (fileId <= 0) {
     contextController.showFlyout(
       position: position,
-      builder: (context) => MenuFlyout(
+      builder: (context) => StaticMenuFlyout(
         items: [
           MenuFlyoutItem(
             text: Text(S.of(context).audioUnavailable),
@@ -266,7 +267,7 @@ Widget buildTrackItemContextMenu(
   final libraryState = context.read<LibraryOpenStateProvider>();
   final castLibraryId = libraryState.catalogLibraryId ?? libraryState.openRecord?.recordId;
 
-  return MenuFlyout(
+  return StaticMenuFlyout(
     items: [
       MenuFlyoutItem(
         leading: const Icon(Symbols.play_circle),
@@ -475,7 +476,7 @@ Widget buildTrackItemContextMenu(
   );
 }
 
-FlyoutContent buildBandScreenTrackItemContextMenu(
+StaticFlyoutContent buildBandScreenTrackItemContextMenu(
   BuildContext context,
   FetchParsedMediaFileResponse item,
   bool isBand, {
@@ -585,7 +586,7 @@ FlyoutContent buildBandScreenTrackItemContextMenu(
       ),
   ];
 
-  return FlyoutContent(
+  return StaticFlyoutContent(
     child: Container(
       constraints: const BoxConstraints(maxHeight: 96, maxWidth: 96),
       child: CommandBar(

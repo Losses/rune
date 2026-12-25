@@ -15,6 +15,7 @@ import '../../utils/api/request_failure.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../context_menu_wrapper.dart';
 import '../pointer_adaptive_reorderable_list.dart';
+import 'static_menu_flyout.dart';
 
 String? _unavailableReason(
   BuildContext context,
@@ -76,7 +77,7 @@ class _PlaylistQueueItemState extends State<PlaylistQueueItem> {
 
     _contextController.showFlyout(
       position: position,
-      builder: (context) => MenuFlyout(
+      builder: (context) => StaticMenuFlyout(
         items: [
           MenuFlyoutItem(
             leading: const Icon(Symbols.delete),

@@ -10,6 +10,7 @@ import '../../utils/dialogs/information/error.dart';
 import '../../providers/scrobble.dart';
 
 import 'settings_box_base.dart';
+import '../playback_controller/static_menu_flyout.dart';
 
 class SettingsBoxScrobbleLogin extends StatefulWidget {
   const SettingsBoxScrobbleLogin({
@@ -118,7 +119,7 @@ class _SettingsBoxScrobbleLoginState extends State<SettingsBoxScrobbleLogin> {
 
     _menuController.showFlyout(
       builder: (context) {
-        return MenuFlyout(
+        return StaticMenuFlyout(
           items: [
             MenuFlyoutItem(
               text: Text(s.retryLogin),

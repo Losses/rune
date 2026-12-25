@@ -16,6 +16,7 @@ import 'lab_layout_mode.dart';
 import 'lab_menu.dart';
 import 'lab_rows.dart';
 import 'lab_views.dart';
+import '../../playback_controller/static_menu_flyout.dart';
 
 const _dialogWidth = 800.0;
 // The rounding of fluent's dialog, which the panes inside it keep to.
@@ -711,7 +712,7 @@ Widget _contextMenu(
         context,
         controller,
         position: box.localToGlobal(local),
-        builder: (context) => MenuFlyout(items: items()),
+        builder: (context) => StaticMenuFlyout(items: items()),
       );
     },
     child: child,
@@ -743,7 +744,7 @@ class _MoreMenuState extends State<_MoreMenu> {
       context,
       _controller,
       placementMode: FlyoutPlacementMode.bottomRight,
-      builder: (context) => MenuFlyout(items: widget.items()),
+      builder: (context) => StaticMenuFlyout(items: widget.items()),
     );
   }
 

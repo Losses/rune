@@ -10,6 +10,7 @@ import '../../../utils/router/router_aware_flyout_controller.dart';
 import 'lab_menu.dart';
 import 'lab_section_flow.dart';
 import 'lab_segmented.dart';
+import '../../playback_controller/static_menu_flyout.dart';
 
 // The transitions a cut can wear, strong first, as the Camera line lists
 // them under Cut.
@@ -210,7 +211,7 @@ class _LabScenePickerState extends State<LabScenePicker> {
       context,
       _controller,
       placementMode: FlyoutPlacementMode.bottomLeft,
-      builder: (context) => MenuFlyout(
+      builder: (context) => StaticMenuFlyout(
         items: [
           for (final s in _listed)
             labChoiceItem(

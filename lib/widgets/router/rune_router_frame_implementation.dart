@@ -48,9 +48,13 @@ import 'static_content_snapshot.dart';
 final GlobalKey mainContentRepaintKey = GlobalKey(
   debugLabel: 'mainContentRepaintKey',
 );
+final GlobalKey navigationBarRepaintKey = GlobalKey(
+  debugLabel: 'navigationBarRepaintKey',
+);
 final GlobalKey playbackControllerRepaintKey = GlobalKey(
   debugLabel: 'playbackControllerRepaintKey',
 );
+bool isMainContentBehindChrome = false;
 
 class RuneRouterFrameImplementation extends StatefulWidget {
   const RuneRouterFrameImplementation({super.key, required this.child});
@@ -212,6 +216,7 @@ class _RuneRouterFrameImplementationState
     final isCosmos = path == historyCosmosRoute;
     final mainContentBehindChrome =
         isSpecialLayout || isCosmos || _cosmosHeroPopPending;
+    isMainContentBehindChrome = mainContentBehindChrome;
     final hideOverlayNavigationBar =
         path == '/lyrics' && shouldUseOverlayBackButton(r);
     final labMode = watchVisualizerLabMode(context);
@@ -344,6 +349,7 @@ class _RuneRouterFrameImplementationState
                                       ? darkVariantOf(appTheme)
                                       : appTheme,
                                   child: RepaintBoundary(
+                                    key: navigationBarRepaintKey,
                                     child: StaticContentSnapshot(
                                       path: path,
                                       ignoreRouteAllowlist: true,

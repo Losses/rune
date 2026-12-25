@@ -32,6 +32,7 @@ import 'widgets/large_screen_search_sidebar.dart';
 import 'widgets/band_screen_search_track_list.dart';
 import 'widgets/large_screen_search_track_list.dart';
 import 'widgets/medium_screen_search_track_list.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 
 class SearchPage extends StatefulWidget {
   const SearchPage({super.key});
@@ -356,7 +357,7 @@ class _SearchPageImplementationState extends State<SearchPageImplementation> {
     contextController.showFlyout(
       position: position,
       builder: (context) {
-        return MenuFlyout(
+        return StaticMenuFlyout(
           items: [
             MenuFlyoutItem(
               leading: const Icon(Symbols.refresh),

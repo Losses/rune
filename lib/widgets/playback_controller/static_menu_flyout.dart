@@ -14,6 +14,10 @@ import '../../providers/status.dart';
 import '../router/rune_router_frame_implementation.dart';
 import '../router/static_content_snapshot.dart';
 
+/// Maximum consecutive frames to retry capturing backdrop layers when a
+/// boundary is dirty (`debugNeedsPaint == true`) or not yet laid out.
+const int _kMaxCaptureRetries = 10;
+
 /// Matches [FlyoutContent]'s default shape & hairline border exactly.
 ShapeBorder _defaultFlyoutShape(FluentThemeData theme) => RoundedRectangleBorder(
   borderRadius: BorderRadius.circular(6.0),
@@ -97,40 +101,43 @@ class _MenuScrollBehavior extends FluentScrollBehavior {
       const ClampingScrollPhysics();
 }
 
-/// A pixel-exact drop-in replacement for [MenuFlyout] that keeps a single
+/// A pixel-exact drop-in replacement for [FlyoutContent] that keeps a single
 /// persistent interactive widget tree and swaps only its bottom acrylic
 /// backdrop layer (`BackdropFilter` + `_AcrylicPainter`) to a pre-composited
 /// native-resolution [ui.Image] after [settleDelay] idle while playing on an
-/// eligible static route.
-///
-/// Because the menu content layer stays mounted across live <-> cached
-/// transitions, `pointerDown`/`pointerUp` events are never dropped on first tap.
-class StaticMenuFlyout extends StatelessWidget {
-  const StaticMenuFlyout({
+/// eligible non-dynamic route.
+class StaticFlyoutContent extends StatelessWidget {
+  const StaticFlyoutContent({
     super.key,
-    this.items = const [],
+    required this.child,
     this.color,
     this.shape,
+    this.padding = const EdgeInsets.all(8.0),
     this.shadowColor = Colors.black,
     this.elevation = 8.0,
     this.constraints,
-    this.padding = const EdgeInsetsDirectional.only(top: 8.0),
+    this.useAcrylic = true,
     this.barrierColor,
     this.settleDelay = kStaticContentSnapshotSettleDelay,
     this.invalidationKey,
+    this.invalidateOnChildInteraction = true,
     this.mainContentKey,
+    this.navigationBarKey,
     this.playbackControllerKey,
+    this.mainContentBehindChromeOverride,
     this.pathOverride,
     this.onCacheStateChanged,
+    this.onLayerCaptured,
   });
 
-  final List<MenuFlyoutItemBase> items;
+  final Widget child;
   final Color? color;
   final ShapeBorder? shape;
+  final EdgeInsetsGeometry padding;
   final Color shadowColor;
   final double elevation;
   final BoxConstraints? constraints;
-  final EdgeInsetsGeometry? padding;
+  final bool useAcrylic;
 
   /// Modal barrier color painted behind the flyout by `FlyoutController`.
   /// Defaults to `Colors.black.withValues(alpha: 0.3)` (matching `fluent_ui`).
@@ -139,85 +146,112 @@ class StaticMenuFlyout extends StatelessWidget {
   final Duration settleDelay;
   final Object? invalidationKey;
 
+  /// When false, pointer, hover, scroll, and key events inside the flyout do
+  /// not invalidate the cached static backdrop. Useful for scrollable or
+  /// interactive flyouts such as the playback queue.
+  final bool invalidateOnChildInteraction;
+
   /// Optional overrides for widget tests.
   final GlobalKey? mainContentKey;
+  final GlobalKey? navigationBarKey;
   final GlobalKey? playbackControllerKey;
+  final bool? mainContentBehindChromeOverride;
   final String? pathOverride;
   final ValueChanged<bool>? onCacheStateChanged;
+  final ValueChanged<String>? onLayerCaptured;
 
   @override
   Widget build(BuildContext context) {
     final isPlaying = context.select<PlaybackStatusProvider, bool>(
       (p) => p.playbackStatus.state == PlaybackState.playing,
     );
-    final path = pathOverride ??
+    final path =
+        pathOverride ??
         context.select<RouterPathProvider?, String?>((p) => p?.path);
 
-    return _StaticMenuFlyoutGate(
-      items: items,
+    return _StaticFlyoutContentGate(
       color: color,
       shape: shape,
+      padding: padding,
       shadowColor: shadowColor,
       elevation: elevation,
       constraints: constraints,
-      padding: padding,
+      useAcrylic: useAcrylic,
       barrierColor: barrierColor ?? Colors.black.withValues(alpha: 0.3),
       settleDelay: settleDelay,
       invalidationKey: invalidationKey,
+      invalidateOnChildInteraction: invalidateOnChildInteraction,
       isPlaying: isPlaying,
       path: path,
       mainContentKey: mainContentKey ?? mainContentRepaintKey,
+      navigationBarKey: navigationBarKey ?? navigationBarRepaintKey,
       playbackControllerKey:
           playbackControllerKey ?? playbackControllerRepaintKey,
+      mainContentBehindChromeOverride: mainContentBehindChromeOverride,
       onCacheStateChanged: onCacheStateChanged,
+      onLayerCaptured: onLayerCaptured,
+      child: child,
     );
   }
 }
 
-class _StaticMenuFlyoutGate extends StatefulWidget {
-  const _StaticMenuFlyoutGate({
-    required this.items,
+class _StaticFlyoutContentGate extends StatefulWidget {
+  const _StaticFlyoutContentGate({
+    required this.child,
     required this.color,
     required this.shape,
+    required this.padding,
     required this.shadowColor,
     required this.elevation,
     required this.constraints,
-    required this.padding,
+    required this.useAcrylic,
     required this.barrierColor,
     required this.settleDelay,
     required this.invalidationKey,
+    required this.invalidateOnChildInteraction,
     required this.isPlaying,
     required this.path,
     required this.mainContentKey,
+    required this.navigationBarKey,
     required this.playbackControllerKey,
+    required this.mainContentBehindChromeOverride,
     required this.onCacheStateChanged,
+    required this.onLayerCaptured,
   });
 
-  final List<MenuFlyoutItemBase> items;
+  final Widget child;
   final Color? color;
   final ShapeBorder? shape;
+  final EdgeInsetsGeometry padding;
   final Color shadowColor;
   final double elevation;
   final BoxConstraints? constraints;
-  final EdgeInsetsGeometry? padding;
+  final bool useAcrylic;
   final Color barrierColor;
   final Duration settleDelay;
   final Object? invalidationKey;
+  final bool invalidateOnChildInteraction;
   final bool isPlaying;
   final String? path;
   final GlobalKey mainContentKey;
+  final GlobalKey navigationBarKey;
   final GlobalKey playbackControllerKey;
+  final bool? mainContentBehindChromeOverride;
   final ValueChanged<bool>? onCacheStateChanged;
+  final ValueChanged<String>? onLayerCaptured;
 
   @override
-  State<_StaticMenuFlyoutGate> createState() => _StaticMenuFlyoutGateState();
+  State<_StaticFlyoutContentGate> createState() =>
+      _StaticFlyoutContentGateState();
 }
 
-class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
-  final _flyoutBoxKey = GlobalKey(debugLabel: 'staticMenuFlyoutBox');
+class _StaticFlyoutContentGateState extends State<_StaticFlyoutContentGate> {
+  final _flyoutBoxKey = GlobalKey(debugLabel: 'staticFlyoutContentBox');
   Timer? _settleTimer;
   ui.Image? _cachedBackdrop;
   int _captureGeneration = 0;
+  int _captureRetryCount = 0;
+  bool _captureRetryScheduled = false;
   int _activePointers = 0;
   bool _isScrolling = false;
 
@@ -227,10 +261,11 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
   bool _hasRecordedEnvironment = false;
 
   bool get _canScheduleCache =>
+      widget.useAcrylic &&
       widget.isPlaying &&
-      isEligibleStaticSnapshotRoute(widget.path) &&
-      _activePointers == 0 &&
-      !_isScrolling;
+      isEligibleStaticFlyoutRoute(widget.path) &&
+      (!widget.invalidateOnChildInteraction ||
+          (_activePointers == 0 && !_isScrolling));
 
   @override
   void initState() {
@@ -262,18 +297,22 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
   }
 
   @override
-  void didUpdateWidget(covariant _StaticMenuFlyoutGate oldWidget) {
+  void didUpdateWidget(covariant _StaticFlyoutContentGate oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path ||
         oldWidget.isPlaying != widget.isPlaying ||
+        oldWidget.useAcrylic != widget.useAcrylic ||
         oldWidget.settleDelay != widget.settleDelay ||
         oldWidget.invalidationKey != widget.invalidationKey ||
+        oldWidget.invalidateOnChildInteraction !=
+            widget.invalidateOnChildInteraction ||
         oldWidget.color != widget.color ||
         oldWidget.shape != widget.shape ||
         oldWidget.barrierColor != widget.barrierColor ||
         oldWidget.constraints != widget.constraints ||
         oldWidget.padding != widget.padding ||
-        oldWidget.items.length != widget.items.length) {
+        oldWidget.mainContentBehindChromeOverride !=
+            widget.mainContentBehindChromeOverride) {
       if (oldWidget.path != widget.path) {
         _isScrolling = false;
       }
@@ -293,6 +332,8 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
 
   void _clearCache({bool notify = true}) {
     _captureGeneration++;
+    _captureRetryCount = 0;
+    _captureRetryScheduled = false;
     final hadCache = _cachedBackdrop != null;
     _cachedBackdrop?.dispose();
     _cachedBackdrop = null;
@@ -317,22 +358,32 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
 
   void _scheduleIfEligible() {
     if (!_canScheduleCache) return;
+    _settleTimer?.cancel();
     _settleTimer = Timer(widget.settleDelay, () {
       _settleTimer = null;
       if (!mounted || !_canScheduleCache) return;
-      _captureBackdrop();
+      _captureRetryCount = 0;
+      _schedulePostFrameCapture();
     });
   }
 
-  Future<ui.Image?> _captureBoundary(GlobalKey key, double dpr) async {
-    final renderObject = key.currentContext?.findRenderObject();
-    if (renderObject is! RenderRepaintBoundary || !renderObject.hasSize) {
-      return null;
-    }
-    if (renderObject.debugNeedsPaint) {
-      return null;
-    }
-    return renderObject.toImage(pixelRatio: dpr);
+  void _schedulePostFrameCapture() {
+    if (_captureRetryScheduled || !mounted || !_canScheduleCache) return;
+    _captureRetryScheduled = true;
+    final gen = _captureGeneration;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _captureRetryScheduled = false;
+      if (!mounted || gen != _captureGeneration || !_canScheduleCache) return;
+      _captureBackdrop();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _retryCaptureNextFrame(int gen) {
+    if (!mounted || gen != _captureGeneration || !_canScheduleCache) return;
+    if (_captureRetryCount >= _kMaxCaptureRetries) return;
+    _captureRetryCount++;
+    _schedulePostFrameCapture();
   }
 
   Rect? _globalRectOf(GlobalKey key) {
@@ -344,6 +395,23 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
     return topLeft & renderObject.size;
   }
 
+  Future<({ui.Image? image, bool needsRetry})> _captureBoundaryIfReady(
+    GlobalKey key,
+    String label,
+    double dpr,
+  ) async {
+    final renderObject = key.currentContext?.findRenderObject();
+    if (renderObject is! RenderRepaintBoundary || !renderObject.hasSize) {
+      return (image: null, needsRetry: false);
+    }
+    if (renderObject.debugNeedsPaint) {
+      return (image: null, needsRetry: true);
+    }
+    widget.onLayerCaptured?.call(label);
+    final image = await renderObject.toImage(pixelRatio: dpr);
+    return (image: image, needsRetry: false);
+  }
+
   Future<void> _captureBackdrop() async {
     final gen = ++_captureGeneration;
     if (!mounted) return;
@@ -352,6 +420,7 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final flyoutRect = _globalRectOf(_flyoutBoxKey);
     if (flyoutRect == null || flyoutRect.isEmpty) {
+      _retryCaptureNextFrame(gen);
       return;
     }
 
@@ -359,38 +428,115 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
     final physH = (flyoutRect.height * dpr).ceil();
     if (physW <= 0 || physH <= 0) return;
 
-    final playbackRect = _globalRectOf(widget.playbackControllerKey);
-    final mainRect = _globalRectOf(widget.mainContentKey);
+    // Pad by 3 * sigma so the Gaussian blur samples real surrounding pixels
+    // instead of transparent edges around the flyout rectangle.
+    const double blurMargin = kBlurAmount * 3.0;
+    final paddedGlobalRect = flyoutRect.inflate(blurMargin);
+    final padPhysW = (paddedGlobalRect.width * dpr).ceil();
+    final padPhysH = (paddedGlobalRect.height * dpr).ceil();
 
-    ui.Image? playbackImage;
-    ui.Image? mainImage;
+    final mainBehind =
+        widget.mainContentBehindChromeOverride ?? isMainContentBehindChrome;
+
+    // Exact bottom-to-top Z-order matching RuneRouterFrameImplementation.
+    final layerDefs = mainBehind
+        ? <({String label, GlobalKey key})>[
+            (label: 'mainContent', key: widget.mainContentKey),
+            (label: 'playbackController', key: widget.playbackControllerKey),
+            (label: 'navigationBar', key: widget.navigationBarKey),
+          ]
+        : <({String label, GlobalKey key})>[
+            (label: 'playbackController', key: widget.playbackControllerKey),
+            (label: 'navigationBar', key: widget.navigationBarKey),
+            (label: 'mainContent', key: widget.mainContentKey),
+          ];
+
+    // Only capture layers whose global bounds overlap the padded flyout rect.
+    // This avoids calling toImage() on 60 Hz repainting layers (such as the
+    // bottom playback bar) when the flyout does not overlap them.
+    final overlappingLayers =
+        <({String label, GlobalKey key, Rect rect, bool directOverlap})>[];
+    for (final layer in layerDefs) {
+      final rect = _globalRectOf(layer.key);
+      if (rect != null && !rect.isEmpty && rect.overlaps(paddedGlobalRect)) {
+        overlappingLayers.add((
+          label: layer.label,
+          key: layer.key,
+          rect: rect,
+          directOverlap: rect.overlaps(flyoutRect),
+        ));
+      }
+    }
+
+    if (overlappingLayers.isEmpty) {
+      _retryCaptureNextFrame(gen);
+      return;
+    }
+
+    // If a continuously repainting playbackController only intersects the
+    // 3-sigma blur margin (not the flyout itself) and has stayed dirty across
+    // initial retries, skip it on this attempt so static layers still cache
+    // instead of falling back to live 60 Hz BackdropFilter forever.
+    final layersToCapture = _captureRetryCount >= 2
+        ? overlappingLayers
+              .where(
+                (layer) =>
+                    layer.key != widget.playbackControllerKey ||
+                    layer.directOverlap ||
+                    (layer.key.currentContext?.findRenderObject()
+                            as RenderRepaintBoundary?)
+                        ?.debugNeedsPaint !=
+                        true,
+              )
+              .toList()
+        : overlappingLayers;
+
+    if (layersToCapture.isEmpty) {
+      _retryCaptureNextFrame(gen);
+      return;
+    }
+
+    final capturedImages = <({ui.Image image, Rect rect})>[];
     ui.Image? rawBackdrop;
     ui.Image? finalBackdrop;
 
     try {
-      final results = await Future.wait<ui.Image?>([
-        _captureBoundary(widget.playbackControllerKey, dpr),
-        _captureBoundary(widget.mainContentKey, dpr),
-      ]);
-      playbackImage = results[0];
-      mainImage = results[1];
+      final results = await Future.wait(
+        layersToCapture.map(
+          (layer) => _captureBoundaryIfReady(layer.key, layer.label, dpr),
+        ),
+      );
 
       if (!mounted || gen != _captureGeneration || !_canScheduleCache) {
-        return;
-      }
-      if (playbackImage == null && mainImage == null) {
+        for (final r in results) {
+          r.image?.dispose();
+        }
         return;
       }
 
-      // Pad by 3 * sigma so the Gaussian blur samples real surrounding pixels
-      // instead of transparent edges around the flyout rectangle.
-      const double blurMargin = kBlurAmount * 3.0;
-      final paddedGlobalRect = flyoutRect.inflate(blurMargin);
-      final padPhysW = (paddedGlobalRect.width * dpr).ceil();
-      final padPhysH = (paddedGlobalRect.height * dpr).ceil();
+      var anyNeedsRetry = false;
+      for (var i = 0; i < results.length; i++) {
+        final result = results[i];
+        if (result.needsRetry) {
+          anyNeedsRetry = true;
+        }
+        final img = result.image;
+        if (img != null) {
+          capturedImages.add((image: img, rect: layersToCapture[i].rect));
+        }
+      }
 
-      // Pass 1: Composite root background + playbackController + mainContent +
-      // FlyoutController's modal barrier (exact bottom-to-top Z-order).
+      if (anyNeedsRetry || capturedImages.isEmpty) {
+        for (final entry in capturedImages) {
+          entry.image.dispose();
+        }
+        capturedImages.clear();
+        _retryCaptureNextFrame(gen);
+        return;
+      }
+
+      // Pass 1: Composite root background + overlapping layers in Z-order +
+      // FlyoutController's modal barrier.
       final rawRecorder = ui.PictureRecorder();
       final rawCanvas = Canvas(
         rawRecorder,
@@ -404,30 +550,16 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
         Paint()..color = theme.micaBackgroundColor,
       );
 
-      if (playbackImage != null && playbackRect != null) {
+      for (final entry in capturedImages) {
         rawCanvas.drawImageRect(
-          playbackImage,
+          entry.image,
           Rect.fromLTWH(
             0,
             0,
-            playbackImage.width.toDouble(),
-            playbackImage.height.toDouble(),
+            entry.image.width.toDouble(),
+            entry.image.height.toDouble(),
           ),
-          playbackRect,
-          Paint()..filterQuality = FilterQuality.none,
-        );
-      }
-
-      if (mainImage != null && mainRect != null) {
-        rawCanvas.drawImageRect(
-          mainImage,
-          Rect.fromLTWH(
-            0,
-            0,
-            mainImage.width.toDouble(),
-            mainImage.height.toDouble(),
-          ),
-          mainRect,
+          entry.rect,
           Paint()..filterQuality = FilterQuality.none,
         );
       }
@@ -471,7 +603,12 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
         Paint(),
       );
       finalCanvas.saveLayer(
-        Rect.fromLTWH(-offsetX, -offsetY, padPhysW.toDouble(), padPhysH.toDouble()),
+        Rect.fromLTWH(
+          -offsetX,
+          -offsetY,
+          padPhysW.toDouble(),
+          padPhysH.toDouble(),
+        ),
         Paint()
           ..imageFilter = ui.ImageFilter.blur(
             sigmaX: kBlurAmount * dpr,
@@ -503,6 +640,7 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
         return;
       }
 
+      _captureRetryCount = 0;
       _cachedBackdrop?.dispose();
       _cachedBackdrop = finalBackdrop;
       finalBackdrop = null;
@@ -510,19 +648,23 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
       setState(() {});
     } catch (_) {
       finalBackdrop?.dispose();
+      _retryCaptureNextFrame(gen);
     } finally {
-      playbackImage?.dispose();
-      mainImage?.dispose();
+      for (final entry in capturedImages) {
+        entry.image.dispose();
+      }
       rawBackdrop?.dispose();
     }
   }
 
   void _handlePointerDown(PointerDownEvent _) {
+    if (!widget.invalidateOnChildInteraction) return;
     _activePointers++;
     _invalidateAndReschedule();
   }
 
   void _handlePointerUpOrCancel(PointerEvent _) {
+    if (!widget.invalidateOnChildInteraction) return;
     if (_activePointers > 0) {
       _activePointers--;
     }
@@ -530,10 +672,12 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
   }
 
   void _handlePointerActivity(PointerEvent _) {
+    if (!widget.invalidateOnChildInteraction) return;
     _invalidateAndReschedule();
   }
 
   bool _handleScrollNotification(ScrollNotification notification) {
+    if (!widget.invalidateOnChildInteraction) return false;
     if (notification is ScrollStartNotification) {
       _isScrolling = true;
       _invalidateWithoutReschedule();
@@ -551,6 +695,7 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
   }
 
   KeyEventResult _handleKeyEvent(FocusNode _, KeyEvent _) {
+    if (!widget.invalidateOnChildInteraction) return KeyEventResult.ignored;
     _invalidateAndReschedule();
     return KeyEventResult.ignored;
   }
@@ -559,7 +704,7 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
     final resolvedShape = widget.shape ?? _defaultFlyoutShape(theme);
-    final disabled = DisableAcrylic.of(context) != null;
+    final disabled = !widget.useAcrylic || DisableAcrylic.of(context) != null;
 
     final tint = AcrylicHelper.getEffectiveTintColor(
       theme.acrylicBackgroundColor,
@@ -605,9 +750,9 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
       );
     }
 
-    // Layer 2: Persistent menu content (identical to FlyoutContent + MenuFlyout)
-    // kept mounted across live <-> cached transitions so taps are never lost.
-    final menuContent = m.Material(
+    // Layer 2: Persistent content matching fluent_ui Acrylic -> Material ->
+    // FlyoutContent Container order exactly.
+    final contentLayer = m.Material(
       type: m.MaterialType.transparency,
       textStyle: _inheritFontFamilies(
         m.Theme.of(context).textTheme.bodyMedium!,
@@ -618,29 +763,62 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
         constraints: widget.constraints,
         decoration: ShapeDecoration(
           color:
-              widget.color ?? theme.menuColor.withValues(alpha: kMenuColorOpacity),
+              widget.color ??
+              theme.menuColor.withValues(alpha: kMenuColorOpacity),
           shape: resolvedShape,
         ),
-        padding: EdgeInsets.zero,
+        padding: widget.padding,
         child: DefaultTextStyle.merge(
           style: theme.typography.body,
-          child: ScrollConfiguration(
-            behavior: const _MenuScrollBehavior(),
-            child: SingleChildScrollView(
-              padding: widget.padding,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (final item in widget.items)
-                    KeyedSubtree(key: item.key, child: item.build(context)),
-                ],
-              ),
-            ),
+          child: widget.child,
+        ),
+      ),
+    );
+
+    // Single-layer shadow matching fluent_ui's FlyoutContent:
+    // PhysicalModel owns the elevation shadow; DecoratedBox holds only the
+    // shape with zero duplicate BoxShadow entries.
+    final Widget flyoutSurface = PhysicalModel(
+      elevation: widget.elevation,
+      color: Colors.transparent,
+      shadowColor: widget.shadowColor,
+      child: DecoratedBox(
+        key: _flyoutBoxKey,
+        decoration: ShapeDecoration(shape: resolvedShape),
+        child: ClipPath(
+          clipper: ShapeBorderClipper(shape: resolvedShape),
+          child: Stack(
+            fit: StackFit.passthrough,
+            children: [
+              backdropLayer,
+              if (!disabled)
+                const Positioned.fill(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      image: DecorationImage(
+                        image: AssetImage(
+                          'assets/AcrylicNoise.png',
+                          package: 'fluent_ui',
+                        ),
+                        alignment: AlignmentDirectional.topStart,
+                        repeat: ImageRepeat.repeat,
+                        opacity: 0.02,
+                      ),
+                      backgroundBlendMode: BlendMode.srcOver,
+                      color: Colors.transparent,
+                    ),
+                  ),
+                ),
+              contentLayer,
+            ],
           ),
         ),
       ),
     );
+
+    if (!widget.invalidateOnChildInteraction) {
+      return flyoutSurface;
+    }
 
     return Listener(
       behavior: HitTestBehavior.translucent,
@@ -655,61 +833,98 @@ class _StaticMenuFlyoutGateState extends State<_StaticMenuFlyoutGate> {
         onKeyEvent: _handleKeyEvent,
         child: NotificationListener<ScrollNotification>(
           onNotification: _handleScrollNotification,
-          child: PhysicalModel(
-            elevation: widget.elevation,
-            color: Colors.transparent,
-            shadowColor: widget.shadowColor,
-            child: DecoratedBox(
-              key: _flyoutBoxKey,
-              decoration: ShapeDecoration(
-                shape: resolvedShape,
-                shadows: [
-                  BoxShadow(
-                    color: widget.shadowColor.withValues(alpha: 0.13),
-                    blurRadius: 0.9 * widget.elevation,
-                    offset: Offset(0, 0.4 * widget.elevation),
-                  ),
-                  BoxShadow(
-                    color: widget.shadowColor.withValues(alpha: 0.11),
-                    blurRadius: 0.225 * widget.elevation,
-                    offset: Offset(0, 0.085 * widget.elevation),
-                  ),
-                ],
-              ),
-              child: ClipPath(
-                clipper: ShapeBorderClipper(shape: resolvedShape),
-                child: Stack(
-                  fit: StackFit.passthrough,
-                  children: [
-                    backdropLayer,
-                    if (!disabled)
-                      const Positioned.fill(
-                        child: Opacity(
-                          opacity: 0.02,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              image: DecorationImage(
-                                image: AssetImage(
-                                  'assets/AcrylicNoise.png',
-                                  package: 'fluent_ui',
-                                ),
-                                alignment: AlignmentDirectional.topStart,
-                                repeat: ImageRepeat.repeat,
-                              ),
-                              backgroundBlendMode: BlendMode.srcOver,
-                              color: Colors.transparent,
-                            ),
-                          ),
-                        ),
-                      ),
-                    menuContent,
-                  ],
-                ),
-              ),
-            ),
-          ),
+          child: flyoutSurface,
         ),
       ),
+    );
+  }
+}
+
+/// A pixel-exact drop-in replacement for [MenuFlyout] that delegates its surface
+/// and acrylic backdrop caching to [StaticFlyoutContent].
+///
+/// Because the menu content layer stays mounted across live <-> cached
+/// transitions, `pointerDown`/`pointerUp` events are never dropped on first tap.
+class StaticMenuFlyout extends StatelessWidget {
+  const StaticMenuFlyout({
+    super.key,
+    this.items = const [],
+    this.color,
+    this.shape,
+    this.shadowColor = Colors.black,
+    this.elevation = 8.0,
+    this.constraints,
+    this.padding = const EdgeInsetsDirectional.only(top: 8.0),
+    this.barrierColor,
+    this.settleDelay = kStaticContentSnapshotSettleDelay,
+    this.invalidationKey,
+    this.invalidateOnChildInteraction = true,
+    this.mainContentKey,
+    this.navigationBarKey,
+    this.playbackControllerKey,
+    this.mainContentBehindChromeOverride,
+    this.pathOverride,
+    this.onCacheStateChanged,
+    this.onLayerCaptured,
+  });
+
+  final List<MenuFlyoutItemBase> items;
+  final Color? color;
+  final ShapeBorder? shape;
+  final Color shadowColor;
+  final double elevation;
+  final BoxConstraints? constraints;
+  final EdgeInsetsGeometry? padding;
+  final Color? barrierColor;
+  final Duration settleDelay;
+  final Object? invalidationKey;
+  final bool invalidateOnChildInteraction;
+
+  /// Optional overrides for widget tests.
+  final GlobalKey? mainContentKey;
+  final GlobalKey? navigationBarKey;
+  final GlobalKey? playbackControllerKey;
+  final bool? mainContentBehindChromeOverride;
+  final String? pathOverride;
+  final ValueChanged<bool>? onCacheStateChanged;
+  final ValueChanged<String>? onLayerCaptured;
+
+  @override
+  Widget build(BuildContext context) {
+    final menuContent = ScrollConfiguration(
+      behavior: const _MenuScrollBehavior(),
+      child: SingleChildScrollView(
+        padding: padding,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final item in items)
+              KeyedSubtree(key: item.key, child: item.build(context)),
+          ],
+        ),
+      ),
+    );
+
+    return StaticFlyoutContent(
+      color: color,
+      shape: shape,
+      shadowColor: shadowColor,
+      elevation: elevation,
+      constraints: constraints,
+      padding: EdgeInsets.zero,
+      barrierColor: barrierColor,
+      settleDelay: settleDelay,
+      invalidationKey: invalidationKey,
+      invalidateOnChildInteraction: invalidateOnChildInteraction,
+      mainContentKey: mainContentKey,
+      navigationBarKey: navigationBarKey,
+      playbackControllerKey: playbackControllerKey,
+      mainContentBehindChromeOverride: mainContentBehindChromeOverride,
+      pathOverride: pathOverride,
+      onCacheStateChanged: onCacheStateChanged,
+      onLayerCaptured: onLayerCaptured,
+      child: menuContent,
     );
   }
 }

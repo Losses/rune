@@ -22,6 +22,7 @@ import '../../bindings/bindings.dart';
 import '../../providers/license.dart';
 
 import '../settings_home/settings_home.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 
 const size = 400.0;
 
@@ -161,7 +162,7 @@ class _LogoSectionState extends State<_LogoSection> {
               _contextController.showFlyout(
                 position: position,
                 builder: (context) {
-                  return MenuFlyout(
+                  return StaticMenuFlyout(
                     items: [
                       MenuFlyoutItem(
                         leading: const Icon(Symbols.controller_gen),

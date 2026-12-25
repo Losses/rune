@@ -6,6 +6,7 @@ import '../../utils/router/router_aware_flyout_controller.dart';
 import '../rune_clickable.dart';
 
 import 'queue.dart';
+import 'static_menu_flyout.dart';
 
 class QueueButton extends StatefulWidget {
   final List<Shadow>? shadows;
@@ -35,7 +36,8 @@ class _QueueButtonState extends State<QueueButton> {
       ),
       builder: (context) {
         return RepaintBoundary(
-          child: FlyoutContent(
+          child: StaticFlyoutContent(
+            invalidateOnChildInteraction: false,
             child: LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
                 double maxHeight = constraints.maxHeight - 100;

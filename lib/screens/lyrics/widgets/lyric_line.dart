@@ -18,6 +18,7 @@ import '../../../widgets/capability_gate.dart';
 
 import 'lyric_section.dart';
 import 'simple_lyric_section.dart';
+import '../../../widgets/playback_controller/static_menu_flyout.dart';
 
 class LyricLine extends StatefulWidget {
   final List<LyricContentLineSection> sections;
@@ -306,7 +307,7 @@ class _LyricLineState extends State<LyricLine> with TickerProviderStateMixin {
     _contextController.showFlyout(
       position: position,
       builder: (_) {
-        return MenuFlyout(
+        return StaticMenuFlyout(
           items: [
             MenuFlyoutItem(
               leading: const Icon(Symbols.content_copy),

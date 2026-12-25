@@ -14,6 +14,7 @@ import 'cosmos_controller.dart';
 import '../widgets/history_metro.dart';
 import 'cosmos_icon.dart';
 import 'cosmos_map.dart';
+import '../../../widgets/playback_controller/static_menu_flyout.dart';
 
 String _lensName(BuildContext context, CosmosLens lens) {
   final s = S.of(context);
@@ -525,7 +526,7 @@ class _MapFlyoutState extends State<_MapFlyout> {
                   SingleActivator(LogicalKeyboardKey.arrowUp):
                       PreviousFocusIntent(),
                 },
-                child: MenuFlyout(
+                child: StaticMenuFlyout(
                   constraints: BoxConstraints(
                     minWidth: lens ? width : 0,
                     maxWidth: width,

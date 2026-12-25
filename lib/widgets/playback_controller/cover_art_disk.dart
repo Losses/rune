@@ -20,6 +20,7 @@ import '../../providers/status.dart';
 import '../../providers/responsive_providers.dart';
 
 import './constants/playback_controller_height.dart';
+import './static_menu_flyout.dart';
 
 import 'cover_wall_button.dart';
 
@@ -435,7 +436,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
     _contextController.showFlyout(
       position: position,
       builder: (context) {
-        return FlyoutContent(
+        return StaticFlyoutContent(
           child: SmallScreenPlayingTrackCommandBarContainer(shadows: const []),
         );
       },

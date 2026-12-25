@@ -6,6 +6,7 @@ import '../../../l10n.dart';
 
 import '../file_dialog_controller.dart';
 import '../file_dialog_model.dart';
+import '../../../../widgets/playback_controller/static_menu_flyout.dart';
 
 const double _rowHeight = 32;
 const double _trackWidth = 28;
@@ -133,7 +134,7 @@ class _FileDialogViewMenuState extends State<FileDialogViewMenu> {
         return Focus(
           autofocus: true,
           onKeyEvent: _onKey,
-          child: FlyoutContent(
+          child: StaticFlyoutContent(
             padding: const EdgeInsets.symmetric(vertical: 4),
             child: IntrinsicWidth(
               child: Column(

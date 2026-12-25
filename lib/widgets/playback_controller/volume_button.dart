@@ -14,6 +14,7 @@ import '../capability_gate.dart';
 
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../rune_clickable.dart';
+import 'static_menu_flyout.dart';
 
 class VolumeButton extends StatefulWidget {
   const VolumeButton({super.key, required this.shadows});
@@ -69,8 +70,11 @@ class VolumeButtonState extends State<VolumeButton> {
                   // The size follows the mode while the flyout is open: the system's volume
                   // view only lies down, so its flyout does too.
                   return Consumer<VolumeProvider>(
-                    builder: (context, volumeProvider, _) => FlyoutContent(
-                      child: volumeProvider.showsSystemVolumeView
+                    builder: (context, volumeProvider, _) =>
+                        StaticFlyoutContent(
+                          barrierColor: Colors.transparent,
+                          invalidateOnChildInteraction: false,
+                          child: volumeProvider.showsSystemVolumeView
                           ? const VolumeController(
                               width: 180,
                               height: 44,

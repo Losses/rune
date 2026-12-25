@@ -20,6 +20,7 @@ import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../screens/settings_log/widgets/log_detail_dialog.dart';
 import '../../screens/settings_log/widgets/log_item.dart';
 import '../../bindings/bindings.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 
 class SettingsLogPage extends StatefulWidget {
   const SettingsLogPage({super.key});
@@ -204,7 +205,7 @@ class SettingsLogPageState extends State<SettingsLogPage> {
 
     _contextController.showFlyout(
       position: position,
-      builder: (context) => MenuFlyout(
+      builder: (context) => StaticMenuFlyout(
         items: [
           MenuFlyoutItem(
             leading: const Icon(Symbols.refresh),

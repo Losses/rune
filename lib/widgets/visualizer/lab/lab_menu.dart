@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../utils/router/router_aware_flyout_controller.dart';
+import '../../playback_controller/static_menu_flyout.dart';
 
 /// Shows a flyout of the lab the way the app's menus over the visualizer go
 /// (the cover wall's is one): on the app's own navigator, as the page's is
@@ -101,7 +102,7 @@ class _LabChoiceButtonState<T> extends State<LabChoiceButton<T>> {
       context,
       _controller,
       placementMode: FlyoutPlacementMode.bottomLeft,
-      builder: (context) => MenuFlyout(
+      builder: (context) => StaticMenuFlyout(
         constraints: BoxConstraints(minWidth: width),
         items: [
           for (final (value, label) in widget.items)

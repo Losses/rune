@@ -37,6 +37,7 @@ import 'utils/collection_file_ids.dart';
 import 'offers_mixes.dart';
 import 'offline_selection.dart';
 import '../dialogs/file_dialog/pick_files.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 
 Future<void> _handleCollectionRequest(
   BuildContext context,
@@ -153,7 +154,7 @@ List<MenuFlyoutItemBase> _largeScreenPlayItems(
 ];
 
 /// The same items as the buttons of the menu of a band or dock screen.
-FlyoutContent _bandScreenPlayMenu(
+StaticFlyoutContent _bandScreenPlayMenu(
   BuildContext context,
   bool isBand, {
   required Future<void> Function() play,
@@ -193,7 +194,7 @@ FlyoutContent _bandScreenPlayMenu(
       ),
   ];
 
-  return FlyoutContent(
+  return StaticFlyoutContent(
     child: Container(
       constraints: const BoxConstraints(maxHeight: 96, maxWidth: 96),
       child: CommandBar(
@@ -290,7 +291,7 @@ void openCollectionItemContextMenu(
 
 /// The collection menu of a large screen. [mixes] is `null` when the open
 /// library keeps no mixes, which leaves out Add to Mix.
-MenuFlyout buildLargeScreenCollectionItemContextMenu(
+StaticMenuFlyout buildLargeScreenCollectionItemContextMenu(
   BuildContext context,
   CollectionType type,
   int id,
@@ -572,10 +573,10 @@ MenuFlyout buildLargeScreenCollectionItemContextMenu(
     items.add(offlineSelectionMenu(context, type, id));
   }
 
-  return MenuFlyout(items: items);
+  return StaticMenuFlyout(items: items);
 }
 
-FlyoutContent buildBandScreenCollectionItemContextMenu(
+StaticFlyoutContent buildBandScreenCollectionItemContextMenu(
   BuildContext context,
   CollectionType type,
   int id,
@@ -649,10 +650,10 @@ void openQueryListContextMenu(
   );
 }
 
-MenuFlyout buildLargeScreenQueryListContextMenu(
+StaticMenuFlyout buildLargeScreenQueryListContextMenu(
   BuildContext context,
   QueryList queries,
-) => MenuFlyout(
+) => StaticMenuFlyout(
   items: _largeScreenPlayItems(
     context,
     play: () => startPlayingQueries(queries),
@@ -661,7 +662,7 @@ MenuFlyout buildLargeScreenQueryListContextMenu(
   ),
 );
 
-FlyoutContent buildBandScreenQueryListContextMenu(
+StaticFlyoutContent buildBandScreenQueryListContextMenu(
   BuildContext context,
   QueryList queries,
   bool isBand,

@@ -35,6 +35,7 @@ import 'providers/start_screen_layout_manager.dart';
 
 import 'start_group.dart';
 import '../../utils/dialogs/file_dialog/pick_files.dart';
+import '../playback_controller/static_menu_flyout.dart';
 
 class StartScreen extends StatelessWidget {
   const StartScreen({super.key});
@@ -161,7 +162,7 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
     _contextController.showFlyout(
       position: position,
       builder: (_) {
-        return MenuFlyout(
+        return StaticMenuFlyout(
           items: [
             MenuFlyoutItem(
               leading: const Icon(Symbols.refresh),

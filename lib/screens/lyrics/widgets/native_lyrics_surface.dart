@@ -28,6 +28,7 @@ import '../../../widgets/capability_gate.dart';
 import '../../../widgets/context_menu_wrapper.dart';
 import 'lyric_line.dart';
 import 'lyric_section.dart' as lyric_section;
+import '../../../widgets/playback_controller/static_menu_flyout.dart';
 
 /// Binary frame protocol constants matching `visualizer-gl/src/lyrics.rs`.
 const int kLyricGlFrameVersion = 1;
@@ -1341,7 +1342,7 @@ class _TransparentLyricOverlayItemState
     _contextController.showFlyout(
       position: position,
       builder: (_) {
-        return MenuFlyout(
+        return StaticMenuFlyout(
           items: [
             MenuFlyoutItem(
               leading: const Icon(Symbols.content_copy),
