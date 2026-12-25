@@ -381,6 +381,9 @@ async fn main() -> Result<()> {
                 builder.build()?,
             )
             .await?;
+            if let Err(error) = refresh_readings(&main_db).await {
+                error!("Could not work out how names are read: {error:#}");
+            }
             if !report.artwork_complete {
                 log::warn!("Artwork scan incomplete; some artwork was not checked");
             }
@@ -438,6 +441,9 @@ async fn main() -> Result<()> {
             )
             .await
             {
+                if let Err(refresh_error) = refresh_readings(&main_db).await {
+                    error!("Could not work out how names are read: {refresh_error:#}");
+                }
                 error!("Library scan failed: {error:#}");
                 std_process::exit(1);
             }

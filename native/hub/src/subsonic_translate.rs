@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use database::actions::collection::CollectionQueryType;
-use database::actions::readings::name_letter;
+use database::actions::readings::{name_letter, name_reading_key};
 use database::actions::utils::generate_group_name;
 use database::error::ExpectedError;
 use lyric::lrc::parse_lrc;
@@ -2034,21 +2034,21 @@ async fn collection_groups(
     collection_type: CollectionType,
     group_titles: &[String],
 ) -> Result<Vec<CollectionGroup>> {
-    let entries: Vec<(i32, String, String, Option<String>)> = match collection_type {
+    let entries: Vec<(i32, String, String, String, Option<String>)> = match collection_type {
         CollectionType::Artist => listed_artists(binding)
             .await?
             .into_iter()
             .map(|(id, artist)| {
-                let group = name_letter(&artist.name);
-                (id, artist.name, group, artist.cover_art)
+                let (group, sort_key) = name_reading_key(&artist.name);
+                (id, artist.name, group, sort_key, artist.cover_art)
             })
             .collect(),
         CollectionType::Album => listed_albums(binding)
             .await?
             .into_iter()
             .map(|(id, album)| {
-                let group = name_letter(&album.name);
-                (id, album.name, group, album.cover_art)
+                let (group, sort_key) = name_reading_key(&album.name);
+                (id, album.name, group, sort_key, album.cover_art)
             })
             .collect(),
         CollectionType::Playlist => interned_playlists(binding)
@@ -2056,7 +2056,8 @@ async fn collection_groups(
             .into_iter()
             .map(|(id, playlist)| {
                 let group = generate_group_name(&playlist.name);
-                (id, playlist.name, group, playlist.cover_art)
+                let sort_key = playlist.name.clone();
+                (id, playlist.name, group, sort_key, playlist.cover_art)
             })
             .collect(),
         _ => {
@@ -2069,10 +2070,14 @@ async fn collection_groups(
     };
     let mut groups = Vec::with_capacity(group_titles.len());
     for title in group_titles {
-        let mut collections: Vec<_> = entries
+        let mut members: Vec<_> = entries
             .iter()
-            .filter(|(_, _, group, _)| group == title)
-            .map(|(id, name, _, _)| Collection {
+            .filter(|(_, _, group, _, _)| group == title)
+            .collect();
+        members.sort_by(|left, right| left.3.cmp(&right.3).then_with(|| left.1.cmp(&right.1)));
+        let mut collections: Vec<_> = members
+            .into_iter()
+            .map(|(id, name, _, _, _)| Collection {
                 id: *id,
                 name: name.clone(),
                 queries: Vec::new(),
@@ -2082,12 +2087,11 @@ async fn collection_groups(
                 readonly: collection_type != CollectionType::Playlist,
             })
             .collect();
-        collections.sort_by(|left, right| left.name.cmp(&right.name));
         for collection in &mut collections {
             let cover = entries
                 .iter()
-                .find(|(id, _, _, _)| *id == collection.id)
-                .and_then(|(_, _, _, cover)| cover.clone());
+                .find(|(id, _, _, _, _)| *id == collection.id)
+                .and_then(|(_, _, _, _, cover)| cover.clone());
             collection.cover_art_map = subsonic_cover_map(
                 binding,
                 cover

@@ -514,7 +514,7 @@ mod tests {
         assert!(catalog_track(&db, 5).await?.is_none());
         assert_eq!(
             remote_content_ids(&db, &[1, 2, 3, 4, 5, 99]).await?,
-            [1, 2].into_iter().collect()
+            std::collections::HashSet::from([1, 2])
         );
         Ok(())
     }

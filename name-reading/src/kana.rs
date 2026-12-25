@@ -28,28 +28,44 @@ pub(crate) fn romanize(text: &str) -> String {
     let mut spelled = String::with_capacity(kana.len() * 2);
     // A small ッ doubles the consonant of the sound after it.
     let mut doubled = false;
+    let mut prev_kana: Option<char> = None;
     let mut i = 0;
     while i < kana.len() {
-        let c = kana[i];
+        let raw = kana[i];
         i += 1;
-        match c {
+        let c = match raw {
             'ッ' => {
                 doubled = true;
+                prev_kana = None;
                 continue;
             }
             'ー' => continue,
             '・' => {
                 spelled.push(' ');
                 doubled = false;
+                prev_kana = None;
                 continue;
             }
-            _ => {}
-        }
+            'ゝ' | 'ヽ' => match prev_kana {
+                Some(prev) => prev,
+                None => continue,
+            },
+            'ゞ' | 'ヾ' => match prev_kana.and_then(voice) {
+                Some(voiced) => voiced,
+                None => match prev_kana {
+                    Some(prev) => prev,
+                    None => continue,
+                },
+            },
+            other => other,
+        };
         let Some(sound) = sound(c) else {
             spelled.extend(c.to_lowercase());
             doubled = false;
+            prev_kana = None;
             continue;
         };
+        prev_kana = Some(c);
         let sound = match kana.get(i).and_then(|&small| combine(c, sound, small)) {
             Some(combined) => {
                 i += 1;
@@ -68,6 +84,33 @@ pub(crate) fn romanize(text: &str) -> String {
         spelled.push_str(&sound);
     }
     spelled
+}
+
+fn voice(c: char) -> Option<char> {
+    Some(match c {
+        'カ' => 'ガ',
+        'キ' => 'ギ',
+        'ク' => 'グ',
+        'ケ' => 'ゲ',
+        'コ' => 'ゴ',
+        'サ' => 'ザ',
+        'シ' => 'ジ',
+        'ス' => 'ズ',
+        'セ' => 'ゼ',
+        'ソ' => 'ゾ',
+        'タ' => 'ダ',
+        'チ' => 'ヂ',
+        'ツ' => 'ヅ',
+        'テ' => 'デ',
+        'ト' => 'ド',
+        'ハ' => 'バ',
+        'ヒ' => 'ビ',
+        'フ' => 'ブ',
+        'ヘ' => 'ベ',
+        'ホ' => 'ボ',
+        'ウ' => 'ヴ',
+        _ => return None,
+    })
 }
 
 fn to_katakana(c: char) -> char {
@@ -214,6 +257,11 @@ mod tests {
             ("きゃりーぱみゅぱみゅ", "kyaripamyupamyu"),
             ("ウェンディ", "wendi"),
             ("ﾌｼﾞﾌｧﾌﾞﾘｯｸ", "fujifaburikku"),
+            ("いすゞ", "isuzu"),
+            ("さゝき", "sasaki"),
+            ("イスゞ", "isuzu"),
+            ("コヾ", "kogo"),
+            ("バゞ", "baba"),
         ] {
             assert_eq!(romanize(kana), latin, "{kana}");
         }

@@ -17,7 +17,7 @@ use name_reading::{
 use rayon::prelude::*;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::{
         Alias, Expr, OnConflict, Query, SelectStatement, UnionType,
         extension::sqlite::SqliteBinOper,
@@ -56,13 +56,19 @@ const SCRIPT: &str = "script";
 /// removed.
 pub async fn refresh_readings(db: &DatabaseConnection) -> Result<u64> {
     ensure_tracks_current(db).await?;
-    let mut changed = 0;
     // An album follows its artists, so they go first.
     let mut artist_languages = HashMap::new();
+    let mut pending = Vec::with_capacity(2);
     for kind in [Kind::Artist, Kind::Album] {
         let readings = read_names(db, kind, &mut artist_languages).await?;
-        changed += save(db, kind, readings).await?;
+        pending.push((kind, readings));
     }
+    let txn = db.begin().await?;
+    let mut changed = 0;
+    for (kind, readings) in pending {
+        changed += save(&txn, kind, readings).await?;
+    }
+    txn.commit().await?;
     Ok(changed)
 }
 
@@ -95,28 +101,36 @@ pub async fn readings_outdated(db: &DatabaseConnection) -> Result<bool> {
     Ok(false)
 }
 
-/// The letter a name is listed under when there is nothing but the name to go by, as in the
+/// The letter and sort key of a name when there is nothing but the name to go by, as in the
 /// lists of a streaming service.
-pub fn name_letter(name: &str) -> String {
-    static LETTERS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+pub fn name_reading_key(name: &str) -> (String, String) {
+    static KEYS: LazyLock<Mutex<HashMap<String, (String, String)>>> =
+        LazyLock::new(Default::default);
     if name.is_ascii() {
-        return generate_group_name(name);
+        return (generate_group_name(name), name.to_ascii_lowercase());
     }
-    let known = LETTERS
+    let known = KEYS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(name)
         .cloned();
-    if let Some(letter) = known {
-        return letter;
+    if let Some(key) = known {
+        return key;
     }
-    let letter = read_name(name, &Evidence::default()).group;
-    let mut letters = LETTERS.lock().unwrap_or_else(PoisonError::into_inner);
-    if letters.len() >= REMEMBERED_LETTERS {
-        letters.clear();
+    let reading = read_name(name, &Evidence::default());
+    let key = (reading.group, reading.sort_key);
+    let mut keys = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+    if keys.len() >= REMEMBERED_LETTERS {
+        keys.clear();
     }
-    letters.insert(name.to_owned(), letter.clone());
-    letter
+    keys.insert(name.to_owned(), key.clone());
+    key
+}
+
+/// The letter a name is listed under when there is nothing but the name to go by, as in the
+/// lists of a streaming service.
+pub fn name_letter(name: &str) -> String {
+    name_reading_key(name).0
 }
 
 /// Whether the name has a character outside ASCII. Any other name is its own sort key, and its
@@ -385,7 +399,7 @@ fn shared_evidence(files: &[i32], tags: &HashMap<i32, FileTags>) -> Evidence {
 
 /// Make the rows of `kind` match `readings`, and return how many that changed.
 async fn save(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     kind: Kind,
     readings: HashMap<String, Reading>,
 ) -> Result<u64> {

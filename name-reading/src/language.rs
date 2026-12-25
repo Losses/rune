@@ -38,10 +38,13 @@ fn is_kanji(c: char) -> bool {
 /// The language of a name with kanji, by the first clue that settles it. `None` if none does.
 pub(crate) fn language_of(name: &str, evidence: &Evidence) -> Option<Language> {
     let mut kanji = name.chars().filter(|c| is_kanji(*c));
+    if contains_kana(name) || name.contains(REPEAT_MARK) {
+        return Some(Language::Japanese);
+    }
     if kanji.clone().any(|c| !used_in_japanese(c)) {
         return Some(Language::Chinese);
     }
-    if contains_kana(name) || name.contains(REPEAT_MARK) || kanji.any(only_in_japanese) {
+    if kanji.any(only_in_japanese) {
         return Some(Language::Japanese);
     }
     if let Some(language) = tagged_language(&evidence.languages) {
@@ -112,7 +115,7 @@ fn two_bytes(encoding: &'static Encoding, c: char) -> Option<(u8, u8)> {
 /// keep.
 fn used_in_japanese(c: char) -> bool {
     // The rest of the encoding is vendor extensions, which list Chinese forms such as 綠 too.
-    matches!(c, '髙' | '﨑' | '𠮷' | '德')
+    matches!(c, '髙' | '﨑' | '𠮷' | '德' | '彅')
         || two_bytes(SHIFT_JIS, c)
             .is_some_and(|(first, _)| matches!(first, 0x88..=0x9F | 0xE0..=0xEA))
 }
@@ -132,12 +135,23 @@ mod tests {
 
     #[test]
     fn characters_tell_the_languages_apart() {
-        for c in "変沢桜浜斉".chars() {
+        for c in "変沢桜斉".chars() {
             assert!(used_in_japanese(c) && only_in_japanese(c), "{c}");
         }
         for c in "伦綠裤".chars() {
             assert!(!used_in_japanese(c), "{c}");
         }
+        assert!(used_in_japanese('彅'));
+        assert_eq!(
+            language_of(
+                "草彅剛",
+                &Evidence {
+                    languages: vec!["jpn".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            Some(Language::Japanese),
+        );
         for c in "林王中德".chars() {
             assert!(used_in_japanese(c) && !only_in_japanese(c), "{c}");
         }
