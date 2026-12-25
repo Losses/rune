@@ -1157,7 +1157,7 @@ async fn a_search_answers_an_artist_apple_names_no_catalog_artist_for_as_the_lib
     let apple = open_apple_with(
         dir.path(),
         AppleOptions {
-            solo: true,
+            solo: Some("Solo Voice"),
             respond: Some((
                 "/v1/me/library/search",
                 200,

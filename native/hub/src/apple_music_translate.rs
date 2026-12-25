@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use apple_music::models::{Artwork, LibraryAlbum, LibrarySong};
 use database::actions::playlists::OCCURRENCE_PAGE_SIZES;
-use database::actions::utils::generate_group_name;
+use database::actions::readings::name_letter;
 use database::error::ExpectedError;
 use futures::{StreamExt, TryStreamExt, stream};
 use rand::SeedableRng;
@@ -151,7 +151,7 @@ async fn entries(
             id,
             name: name.to_owned(),
             cover,
-            group: generate_group_name(name),
+            group: name_letter(name),
             readonly: true,
         });
         Ok::<_, anyhow::Error>(())
@@ -473,7 +473,7 @@ pub(crate) async fn fetch_collection_by_ids_request(
         };
         let entry = Entry {
             id: *id,
-            group: generate_group_name(&info.name),
+            group: name_letter(&info.name),
             name: info.name,
             cover: info.cover,
             readonly: true,

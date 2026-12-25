@@ -82,8 +82,8 @@ struct AppleFake {
     credited: bool,
     /// Lists no song of the library or its playlists, though its albums and artists hold some.
     unlisted_songs: bool,
-    /// Lists a song credited "Solo Voice", which has no artist relationship.
-    solo: bool,
+    /// Lists a song credited to this artist, which has no artist relationship.
+    solo: Option<&'static str>,
     /// Lists the songs of `catalog_credited_songs` too.
     catalog_credits: bool,
     /// How many reads of catalog songs are being answered, and the most there were at once.
@@ -1058,14 +1058,9 @@ impl AppleFake {
                 if self.kinds {
                     songs.extend(self.kinds_albums().into_iter().flat_map(|(_, songs)| songs));
                 }
-                if self.solo {
-                    let mut solo = self.song(
-                        "i.solo",
-                        "Alone",
-                        ("l.alb1", "Dawn Album"),
-                        ("", "Solo Voice"),
-                        7,
-                    );
+                if let Some(artist) = self.solo {
+                    let mut solo =
+                        self.song("i.solo", "Alone", ("l.alb1", "Dawn Album"), ("", artist), 7);
                     solo["relationships"]
                         .as_object_mut()
                         .expect("relationships")
@@ -1526,8 +1521,8 @@ struct AppleOptions {
     credited: bool,
     /// Whether the song list is empty while the albums and artists still hold songs.
     unlisted_songs: bool,
-    /// Whether a song credited "Solo Voice" has no artist relationship.
-    solo: bool,
+    /// The artist, if any, that a song is credited to without an artist relationship.
+    solo: Option<&'static str>,
     /// Whether the songs of `catalog_credited_songs` are listed too.
     catalog_credits: bool,
     /// Whether the user has playlists of their own in Apple Music (see `AppleFake::playlists`).
@@ -6421,7 +6416,7 @@ async fn an_artist_only_a_song_credits_is_listed_linked_and_opens_from_the_song_
     let apple = open_apple_with(
         dir.path(),
         AppleOptions {
-            solo: true,
+            solo: Some("Solo Voice"),
             ..AppleOptions::default()
         },
     )
@@ -6448,6 +6443,34 @@ async fn an_artist_only_a_song_credits_is_listed_linked_and_opens_from_the_song_
     let reads = apple.fake.total();
     assert_eq!(artist_songs(&apple, solo).await?, ["Alone"]);
     assert_eq!(apple.fake.total(), reads);
+    apple.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_japanese_artist_is_listed_under_the_letter_of_its_reading() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let apple = open_apple_with(
+        dir.path(),
+        AppleOptions {
+            solo: Some("椎名林檎"),
+            ..AppleOptions::default()
+        },
+    )
+    .await?;
+    let summary = apple
+        .run(&FetchCollectionGroupSummaryRequest {
+            call_id: None,
+            collection_type: CollectionType::Artist,
+        })
+        .await?;
+    let groups: Vec<_> = summary
+        .groups
+        .iter()
+        .map(|group| (group.group_title.as_str(), group.count))
+        .collect();
+    assert_eq!(groups, [("A", 2), ("S", 1)]);
+    let listed = listed_artists(&apple, &["S"]).await?;
+    assert_eq!(names(&listed), ["椎名林檎"]);
     apple.finish().await
 }
 
