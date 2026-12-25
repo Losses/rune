@@ -12,6 +12,19 @@ import '../../widgets/tile/fancy_cover.dart';
 /// decodes the full file when no cache dimension is set.
 const int maxFallbackDecodeSize = 1024;
 
+/// Selects [FilterQuality.low] when the decoded cover image is not downscaled
+/// (`cachedSize <= physicalSize`, where mipmap LOD is 0.0 so bilinear sampling
+/// matches trilinear sampling without GPU mipmap generation or sampling).
+FilterQuality selectCoverArtFilterQuality({
+  required int cachedSize,
+  required int? physicalSize,
+}) {
+  if (physicalSize != null && cachedSize <= physicalSize) {
+    return FilterQuality.low;
+  }
+  return FilterQuality.medium;
+}
+
 class EmptyCoverArt extends StatelessWidget {
   final double? size;
   final int index;
@@ -118,18 +131,25 @@ class _CoverArtState extends State<CoverArt> {
     // exactly those dimensions. Without any bound (size == null), Image.file
     // decodes the full-resolution file, so fall back to a bounded size.
     final logicalSize = widget.size;
+    final int? physicalSize;
     final int cachedSize;
     if (logicalSize != null && logicalSize.isFinite) {
+      physicalSize = (logicalSize * pixelRatio).floor();
       cachedSize = min(
-        nearestPowerOfTwo((logicalSize * pixelRatio).floor()),
+        nearestPowerOfTwo(physicalSize),
         maxFallbackDecodeSize,
       );
     } else {
+      physicalSize = null;
       cachedSize = min(
         nearestPowerOfTwo((256 * pixelRatio).ceil()),
         maxFallbackDecodeSize,
       );
     }
+    final filterQuality = selectCoverArtFilterQuality(
+      cachedSize: cachedSize,
+      physicalSize: physicalSize,
+    );
 
     final path = widget.path;
     if (path == null || path.isEmpty) {
@@ -146,7 +166,7 @@ class _CoverArtState extends State<CoverArt> {
         height: widget.size ?? double.infinity,
         fit: BoxFit.cover,
         cacheHeight: cachedSize,
-        filterQuality: FilterQuality.medium,
+        filterQuality: filterQuality,
         errorBuilder: (_, _, _) => _buildFallback(),
       );
     }
@@ -174,7 +194,7 @@ class _CoverArtState extends State<CoverArt> {
           height: widget.size ?? double.infinity,
           fit: BoxFit.cover,
           cacheHeight: cachedSize,
-          filterQuality: FilterQuality.medium,
+          filterQuality: filterQuality,
           errorBuilder: (_, _, _) => _buildFallback(),
         );
       },

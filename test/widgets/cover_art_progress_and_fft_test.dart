@@ -13,6 +13,7 @@ import 'package:rune/providers/visualizer_lab.dart';
 import 'package:rune/screens/cover_wall/widgets/cover_art_page_progress_bar.dart';
 import 'package:rune/widgets/playback_controller/conrtoller_progress_bar.dart';
 import 'package:rune/widgets/playback_controller/fft_visualize.dart';
+import 'package:rune/widgets/tile/cover_art.dart';
 import 'package:rune/widgets/visualizer/engine/tier_frame_pace.dart';
 
 void main() {
@@ -223,6 +224,56 @@ void main() {
 
       expect(find.byType(ControllerProgressSlider), findsOneWidget);
       expect(find.byType(Slider), findsNothing);
+    });
+  });
+
+  group('CoverArt filterQuality selection', () {
+    test('selectCoverArtFilterQuality skips mipmaps when not downscaled', () {
+      // size = 64, dpr = 2.625 -> physicalSize = 168, cachedSize = 128 <= 168.
+      expect(
+        selectCoverArtFilterQuality(cachedSize: 128, physicalSize: 168),
+        FilterQuality.low,
+      );
+      // 1:1 exact match.
+      expect(
+        selectCoverArtFilterQuality(cachedSize: 128, physicalSize: 128),
+        FilterQuality.low,
+      );
+      // size = 64, dpr = 3.0 -> physicalSize = 192, cachedSize = 256 > 192.
+      expect(
+        selectCoverArtFilterQuality(cachedSize: 256, physicalSize: 192),
+        FilterQuality.medium,
+      );
+      // Unbounded fallback (size == null).
+      expect(
+        selectCoverArtFilterQuality(cachedSize: 1024, physicalSize: null),
+        FilterQuality.medium,
+      );
+    });
+
+    testWidgets('uses FilterQuality.low for magnification and medium for minification',
+        (tester) async {
+      await tester.pumpWidget(
+        const FluentApp(
+          home: MediaQuery(
+            data: MediaQueryData(devicePixelRatio: 2.625),
+            child: CoverArt(path: '/tmp/nonexistent_cover.png', size: 64),
+          ),
+        ),
+      );
+      final magnifiedImage = tester.widget<Image>(find.byType(Image));
+      expect(magnifiedImage.filterQuality, FilterQuality.low);
+
+      await tester.pumpWidget(
+        const FluentApp(
+          home: MediaQuery(
+            data: MediaQueryData(devicePixelRatio: 3.0),
+            child: CoverArt(path: '/tmp/nonexistent_cover.png', size: 64),
+          ),
+        ),
+      );
+      final minifiedImage = tester.widget<Image>(find.byType(Image));
+      expect(minifiedImage.filterQuality, FilterQuality.medium);
     });
   });
 }
