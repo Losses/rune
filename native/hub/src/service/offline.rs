@@ -524,7 +524,14 @@ pub(crate) struct ServiceOfflineCache {
     closed: CancellationToken,
     /// Active purge-scoped cancellation token; swapped on `purge()`.
     epoch_cancel: Mutex<CancellationToken>,
+    #[cfg(test)]
+    before_commit_writeback: Mutex<Option<TestHook>>,
+    #[cfg(test)]
+    after_reset_purge: Mutex<Option<TestHook>>,
 }
+
+#[cfg(test)]
+type TestHook = Box<dyn FnOnce() + Send>;
 
 impl ServiceOfflineCache {
     /// Opens (or initializes) the offline cache in `root` for `account_scope`, removing leftover
@@ -632,6 +639,10 @@ impl ServiceOfflineCache {
             failed_purges: OnceLock::new(),
             closed,
             epoch_cancel: Mutex::new(epoch_cancel),
+            #[cfg(test)]
+            before_commit_writeback: Mutex::new(None),
+            #[cfg(test)]
+            after_reset_purge: Mutex::new(None),
         })
     }
 
@@ -664,6 +675,10 @@ impl ServiceOfflineCache {
             failed_purges: OnceLock::new(),
             closed,
             epoch_cancel: Mutex::new(epoch_cancel),
+            #[cfg(test)]
+            before_commit_writeback: Mutex::new(None),
+            #[cfg(test)]
+            after_reset_purge: Mutex::new(None),
         })
     }
 
@@ -816,18 +831,31 @@ impl ServiceOfflineCache {
         F: FnOnce(&mut OfflineCatalogSnapshot),
     {
         let _io = lock(&self.io_lock);
-        if self.closed.is_cancelled() || self.is_revoked() {
-            return Ok(());
-        }
-        if let Some(expected) = expected_gen
-            && self.generation.load(Ordering::Acquire) != expected
-        {
-            bail!("offline cache generation changed during catalog update");
-        }
-        let mut candidate = lock(&self.state).clone();
+        let (start_gen, mut candidate) = {
+            let state = lock(&self.state);
+            if self.closed.is_cancelled() || self.is_revoked() {
+                return Ok(());
+            }
+            let current_gen = self.generation.load(Ordering::Acquire);
+            if let Some(expected) = expected_gen
+                && current_gen != expected
+            {
+                bail!("offline cache generation changed during catalog update");
+            }
+            (current_gen, state.clone())
+        };
         f(&mut candidate.catalog);
         save_state_atomically(&self.root, &candidate)?;
-        *lock(&self.state) = candidate;
+        {
+            let mut state = lock(&self.state);
+            if self.closed.is_cancelled()
+                || self.is_revoked()
+                || self.generation.load(Ordering::Acquire) != start_gen
+            {
+                bail!("offline cache generation changed during catalog update");
+            }
+            *state = candidate;
+        }
         Ok(())
     }
 
@@ -970,14 +998,19 @@ impl ServiceOfflineCache {
         protected_tracks: &HashSet<String>,
     ) -> Result<String> {
         let _io = lock(&self.io_lock);
-        if self.closed.is_cancelled() || self.is_revoked() {
-            bail!("offline cache is closed or revoked");
-        }
-        if let Some(expected) = expected_gen
-            && self.generation.load(Ordering::Acquire) != expected
-        {
-            bail!("offline cache generation changed during rule update");
-        }
+        let (start_gen, mut candidate) = {
+            let state = lock(&self.state);
+            if self.closed.is_cancelled() || self.is_revoked() {
+                bail!("offline cache is closed or revoked");
+            }
+            let current_gen = self.generation.load(Ordering::Acquire);
+            if let Some(expected) = expected_gen
+                && current_gen != expected
+            {
+                bail!("offline cache generation changed during rule update");
+            }
+            (current_gen, state.clone())
+        };
         let mut deduped = Vec::with_capacity(track_keys.len());
         let mut seen = HashSet::with_capacity(track_keys.len());
         for key in track_keys {
@@ -986,7 +1019,6 @@ impl ServiceOfflineCache {
             }
         }
         let now = now_unix_secs();
-        let mut candidate = lock(&self.state).clone();
         let rule_id = if let Some(existing) = candidate
             .rules
             .iter_mut()
@@ -1016,9 +1048,19 @@ impl ServiceOfflineCache {
             Vec::new()
         };
         save_state_atomically(&self.root, &candidate)?;
-        let removed_any = self.delete_unselected_files(&candidate, to_remove);
-        *lock(&self.state) = candidate;
-        self.revision.fetch_add(1, Ordering::Release);
+        let referenced_covers = referenced_cover_paths(&candidate);
+        {
+            let mut state = lock(&self.state);
+            if self.closed.is_cancelled()
+                || self.is_revoked()
+                || self.generation.load(Ordering::Acquire) != start_gen
+            {
+                bail!("offline cache generation changed during rule update");
+            }
+            *state = candidate;
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        let removed_any = self.delete_unselected_files_with_covers(&referenced_covers, to_remove);
         if removed_any {
             self.notify_changed();
         }
@@ -1062,10 +1104,13 @@ impl ServiceOfflineCache {
         protected_tracks: &HashSet<String>,
     ) -> Result<()> {
         let _io = lock(&self.io_lock);
-        if self.closed.is_cancelled() || self.is_revoked() {
-            bail!("offline cache is closed or revoked");
-        }
-        let mut candidate = lock(&self.state).clone();
+        let (start_gen, mut candidate) = {
+            let state = lock(&self.state);
+            if self.closed.is_cancelled() || self.is_revoked() {
+                bail!("offline cache is closed or revoked");
+            }
+            (self.generation.load(Ordering::Acquire), state.clone())
+        };
         candidate.rules.retain(|r| r.rule_id != rule_id);
         let to_remove = if delete_unselected_files {
             self.collect_unselected_removals(&mut candidate, protected_tracks)
@@ -1073,9 +1118,19 @@ impl ServiceOfflineCache {
             Vec::new()
         };
         save_state_atomically(&self.root, &candidate)?;
-        let removed_any = self.delete_unselected_files(&candidate, to_remove);
-        *lock(&self.state) = candidate;
-        self.revision.fetch_add(1, Ordering::Release);
+        let referenced_covers = referenced_cover_paths(&candidate);
+        {
+            let mut state = lock(&self.state);
+            if self.closed.is_cancelled()
+                || self.is_revoked()
+                || self.generation.load(Ordering::Acquire) != start_gen
+            {
+                bail!("offline cache generation changed during rule removal");
+            }
+            *state = candidate;
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        let removed_any = self.delete_unselected_files_with_covers(&referenced_covers, to_remove);
         if removed_any {
             self.notify_changed();
         }
@@ -1123,7 +1178,17 @@ impl ServiceOfflineCache {
         rel_paths
     }
 
+    #[cfg(test)]
     fn delete_unselected_files(&self, state: &OfflineStateFile, rel_paths: Vec<String>) -> bool {
+        let referenced_covers = referenced_cover_paths(state);
+        self.delete_unselected_files_with_covers(&referenced_covers, rel_paths)
+    }
+
+    fn delete_unselected_files_with_covers(
+        &self,
+        referenced_covers: &HashSet<String>,
+        rel_paths: Vec<String>,
+    ) -> bool {
         let mut removed_any = false;
         for rel in rel_paths {
             let path = self.root.join(rel);
@@ -1140,11 +1205,6 @@ impl ServiceOfflineCache {
                 }
             }
         }
-        let referenced_covers: HashSet<String> = state
-            .tracks
-            .values()
-            .filter_map(|entry| entry.cover_rel_path.clone())
-            .collect();
         let covers_dir = self.root.join("covers");
         match fs::read_dir(&covers_dir) {
             Ok(entries) => {
@@ -1239,6 +1299,7 @@ impl ServiceOfflineCache {
     /// Marks this cache revoked immediately (fail-closed) without touching disk.
     /// Returns `true` only on the first transition from active to revoked.
     pub(crate) fn mark_revoked_only(&self) -> bool {
+        let _state = lock(&self.state);
         !self.revoked.swap(true, Ordering::AcqRel)
     }
 
@@ -1250,29 +1311,46 @@ impl ServiceOfflineCache {
     pub(crate) fn revoke_and_purge(&self) -> Result<bool> {
         let (was_revoked, purge_result) = {
             let _io = lock(&self.io_lock);
-            let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
-            if was_revoked && self.purge_completed.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            self.generation.fetch_add(1, Ordering::AcqRel);
-            {
-                let mut token = lock(&self.epoch_cancel);
-                token.cancel();
-                *token = self.closed.child_token();
-            }
-            let account_scope = lock(&self.state).account_scope.clone();
-            *lock(&self.state) = OfflineStateFile {
-                account_scope,
-                ..OfflineStateFile::default()
+            let (was_revoked, closed, expected_gen) = {
+                let mut state = lock(&self.state);
+                let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
+                if was_revoked && self.purge_completed.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                self.purge_completed.store(false, Ordering::Release);
+                let expected_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                {
+                    let mut token = lock(&self.epoch_cancel);
+                    token.cancel();
+                    *token = self.closed.child_token();
+                }
+                let account_scope = state.account_scope.clone();
+                *state = OfflineStateFile {
+                    account_scope,
+                    ..OfflineStateFile::default()
+                };
+                self.revision.fetch_add(1, Ordering::Release);
+                let closed = self.closed.is_cancelled();
+                if !closed {
+                    self.record_purge_result(false);
+                }
+                (was_revoked, closed, expected_gen)
             };
-            self.revision.fetch_add(1, Ordering::Release);
-            if self.closed.is_cancelled() {
+            if closed {
                 return Ok(false);
             }
             let purge_result = Self::purge_dir(&self.root);
             let succeeded = purge_result.is_ok();
-            self.purge_completed.store(succeeded, Ordering::Release);
-            self.record_purge_result(succeeded);
+            {
+                let _state = lock(&self.state);
+                if self.generation.load(Ordering::Acquire) == expected_gen
+                    && self.is_revoked()
+                    && !self.closed.is_cancelled()
+                {
+                    self.purge_completed.store(succeeded, Ordering::Release);
+                    self.record_purge_result(succeeded);
+                }
+            }
             (was_revoked, purge_result)
         };
         if !was_revoked {
@@ -1287,6 +1365,7 @@ impl ServiceOfflineCache {
     /// broadcast `LibraryContentChanged` after releasing its own locks.
     pub(crate) fn revoke_in_memory_and_spawn_purge(self: &Arc<Self>) -> bool {
         let (was_revoked, closed, expected_gen) = {
+            let mut state = lock(&self.state);
             let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
             let closed = self.closed.is_cancelled();
             if was_revoked && self.purge_completed.load(Ordering::Acquire) {
@@ -1299,8 +1378,8 @@ impl ServiceOfflineCache {
                 token.cancel();
                 *token = self.closed.child_token();
             }
-            let account_scope = lock(&self.state).account_scope.clone();
-            *lock(&self.state) = OfflineStateFile {
+            let account_scope = state.account_scope.clone();
+            *state = OfflineStateFile {
                 account_scope,
                 ..OfflineStateFile::default()
             };
@@ -1324,11 +1403,14 @@ impl ServiceOfflineCache {
 
     fn purge_disk_for_gen(&self, expected_gen: u64) {
         let _io = lock(&self.io_lock);
-        if self.generation.load(Ordering::Acquire) != expected_gen
-            || !self.is_revoked()
-            || self.closed.is_cancelled()
         {
-            return;
+            let _state = lock(&self.state);
+            if self.generation.load(Ordering::Acquire) != expected_gen
+                || !self.is_revoked()
+                || self.closed.is_cancelled()
+            {
+                return;
+            }
         }
         let purge_result = Self::purge_dir(&self.root);
         let succeeded = purge_result.is_ok();
@@ -1338,8 +1420,14 @@ impl ServiceOfflineCache {
                 self.root.display()
             );
         }
-        self.purge_completed.store(succeeded, Ordering::Release);
-        self.record_purge_result(succeeded);
+        let _state = lock(&self.state);
+        if self.generation.load(Ordering::Acquire) == expected_gen
+            && self.is_revoked()
+            && !self.closed.is_cancelled()
+        {
+            self.purge_completed.store(succeeded, Ordering::Release);
+            self.record_purge_result(succeeded);
+        }
     }
 
     /// Marks the cache revoked and purges disk state on a blocking thread.
@@ -1354,6 +1442,7 @@ impl ServiceOfflineCache {
     /// touching disk. Call [`Self::finish_reset_account_scope_async`] outside caller locks to
     /// purge disk state and re-enable the cache for `expected_gen`.
     pub(crate) fn begin_reset_account_scope_in_memory(&self, new_scope: String) -> u64 {
+        let mut state = lock(&self.state);
         self.revoked.store(true, Ordering::Release);
         self.purge_completed.store(false, Ordering::Release);
         let expected_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1362,7 +1451,7 @@ impl ServiceOfflineCache {
             token.cancel();
             *token = self.closed.child_token();
         }
-        *lock(&self.state) = OfflineStateFile {
+        *state = OfflineStateFile {
             account_scope: new_scope,
             ..OfflineStateFile::default()
         };
@@ -1379,30 +1468,43 @@ impl ServiceOfflineCache {
     pub(crate) async fn finish_reset_account_scope_async(
         self: &Arc<Self>,
         expected_gen: u64,
+        new_scope: String,
     ) -> Result<()> {
         let cache = Arc::clone(self);
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
             let _io = lock(&cache.io_lock);
-            if cache.closed.is_cancelled()
-                || cache.generation.load(Ordering::Acquire) != expected_gen
             {
-                bail!("offline account scope reset superseded");
+                let _state = lock(&cache.state);
+                if cache.closed.is_cancelled()
+                    || cache.generation.load(Ordering::Acquire) != expected_gen
+                {
+                    bail!("offline account scope reset superseded");
+                }
             }
             let purge_result = Self::purge_dir(&cache.root);
-            if cache.closed.is_cancelled()
-                || cache.generation.load(Ordering::Acquire) != expected_gen
+            #[cfg(test)]
+            if let Some(hook) = lock(&cache.after_reset_purge).take() {
+                hook();
+            }
             {
-                if purge_result.is_err() {
-                    cache.record_purge_result(false);
+                let mut state = lock(&cache.state);
+                if cache.closed.is_cancelled()
+                    || cache.generation.load(Ordering::Acquire) != expected_gen
+                {
+                    bail!("offline account scope reset superseded");
                 }
-                bail!("offline account scope reset superseded");
+                let succeeded = purge_result.is_ok();
+                if succeeded {
+                    *state = OfflineStateFile {
+                        account_scope: new_scope,
+                        ..OfflineStateFile::default()
+                    };
+                    cache.purge_completed.store(false, Ordering::Release);
+                    cache.revoked.store(false, Ordering::Release);
+                    cache.revision.fetch_add(1, Ordering::Release);
+                }
+                cache.record_purge_result(succeeded);
             }
-            let succeeded = purge_result.is_ok();
-            if succeeded {
-                cache.purge_completed.store(false, Ordering::Release);
-                cache.revoked.store(false, Ordering::Release);
-            }
-            cache.record_purge_result(succeeded);
             purge_result
         })
         .await
@@ -1417,25 +1519,26 @@ impl ServiceOfflineCache {
     pub(crate) fn reset_account_scope(&self, new_scope: String) -> Result<()> {
         let purge_result = {
             let _io = lock(&self.io_lock);
-            self.revoked.store(true, Ordering::Release);
-            self.purge_completed.store(false, Ordering::Release);
-            self.generation.fetch_add(1, Ordering::AcqRel);
-            {
-                let mut token = lock(&self.epoch_cancel);
-                token.cancel();
-                *token = self.closed.child_token();
-            }
-            *lock(&self.state) = OfflineStateFile {
-                account_scope: new_scope,
-                ..OfflineStateFile::default()
-            };
-            self.revision.fetch_add(1, Ordering::Release);
+            let expected_gen = self.begin_reset_account_scope_in_memory(new_scope.clone());
             let purge_result = Self::purge_dir(&self.root);
-            if purge_result.is_ok() {
-                self.purge_completed.store(false, Ordering::Release);
-                self.revoked.store(false, Ordering::Release);
+            {
+                let mut state = lock(&self.state);
+                if !self.closed.is_cancelled()
+                    && self.generation.load(Ordering::Acquire) == expected_gen
+                {
+                    let succeeded = purge_result.is_ok();
+                    if succeeded {
+                        *state = OfflineStateFile {
+                            account_scope: new_scope,
+                            ..OfflineStateFile::default()
+                        };
+                        self.purge_completed.store(false, Ordering::Release);
+                        self.revoked.store(false, Ordering::Release);
+                        self.revision.fetch_add(1, Ordering::Release);
+                    }
+                    self.record_purge_result(succeeded);
+                }
             }
-            self.record_purge_result(purge_result.is_ok());
             purge_result
         };
         self.notify_changed();
@@ -1685,13 +1788,23 @@ impl ServiceOfflineCache {
             }
         };
         part_guard.disarm();
-        let overwrites_committed = lock(&self.state)
-            .tracks
-            .values()
-            .any(|entry| entry.rel_audio_path == rel_audio_path);
+        let (overwrites_committed, mut candidate) = {
+            let state = lock(&self.state);
+            if self.closed.is_cancelled()
+                || self.is_revoked()
+                || cancel.is_cancelled()
+                || self.generation.load(Ordering::Acquire) != generation
+            {
+                return Ok(false);
+            }
+            let overwrites = state
+                .tracks
+                .values()
+                .any(|entry| entry.rel_audio_path == rel_audio_path);
+            (overwrites, state.clone())
+        };
         let mut final_guard =
             (!overwrites_committed).then(|| PartFileGuard::new(final_path.clone()));
-        let mut candidate = lock(&self.state).clone();
         let prev_rel_audio_path = candidate
             .tracks
             .get(track_key)
@@ -1722,15 +1835,33 @@ impl ServiceOfflineCache {
             },
         );
         save_state_atomically(&self.root, &candidate)?;
-        if let Some(guard) = final_guard.as_mut() {
-            guard.disarm();
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.before_commit_writeback).take() {
+            hook();
+        }
+        let referenced_other_prev = prev_rel_audio_path.as_ref().is_some_and(|prev_rel| {
+            candidate
+                .tracks
+                .values()
+                .any(|entry| entry.rel_audio_path == *prev_rel)
+        });
+        {
+            let mut state = lock(&self.state);
+            if self.closed.is_cancelled()
+                || self.is_revoked()
+                || cancel.is_cancelled()
+                || self.generation.load(Ordering::Acquire) != generation
+            {
+                return Ok(false);
+            }
+            if let Some(guard) = final_guard.as_mut() {
+                guard.disarm();
+            }
+            *state = candidate;
         }
         if let Some(prev_rel) = prev_rel_audio_path
             && prev_rel != rel_audio_path
-            && !candidate
-                .tracks
-                .values()
-                .any(|entry| entry.rel_audio_path == prev_rel)
+            && !referenced_other_prev
         {
             let prev_path = self.root.join(&prev_rel);
             if let Err(error) = fs::remove_file(&prev_path)
@@ -1742,7 +1873,6 @@ impl ServiceOfflineCache {
                 );
             }
         }
-        *lock(&self.state) = candidate;
         Ok(true)
     }
 
@@ -2458,6 +2588,14 @@ impl Drop for ServiceReach {
     fn drop(&mut self) {
         self.closed.cancel();
     }
+}
+
+fn referenced_cover_paths(state: &OfflineStateFile) -> HashSet<String> {
+    state
+        .tracks
+        .values()
+        .filter_map(|entry| entry.cover_rel_path.clone())
+        .collect()
 }
 
 fn load_state(path: &Path) -> Option<OfflineStateFile> {
@@ -4156,5 +4294,104 @@ mod tests {
             "closed handle must not delete replacement cache files"
         );
         assert!(!replacement.is_revoked());
+    }
+
+    #[tokio::test]
+    async fn interleaved_account_reset_during_commit_does_not_resurrect_old_state() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let cache = ServiceOfflineCache::open_scoped(
+            root.clone(),
+            Uuid::new_v4(),
+            "alice".into(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        cache
+            .set_rule(
+                vec![("lib::track".into(), "svc:alice-1".into())],
+                None,
+                true,
+                vec!["svc:alice-1".into()],
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let alice_gen = cache.generation();
+        let hash = sha256_hex("svc:alice-1");
+        fs::create_dir_all(root.join("audio")).unwrap();
+        let part_path = root.join(format!("audio/{hash}.mp3.part"));
+        let final_path = root.join(format!("audio/{hash}.mp3"));
+        fs::write(&part_path, b"alice-audio").unwrap();
+
+        let reset_gen = Arc::new(Mutex::new(None::<u64>));
+        let reset_gen_hook = Arc::clone(&reset_gen);
+        let cache_hook = Arc::clone(&cache);
+        *lock(&cache.before_commit_writeback) = Some(Box::new(move || {
+            let bob_gen = cache_hook.begin_reset_account_scope_in_memory("bob".into());
+            *lock(&reset_gen_hook) = Some(bob_gen);
+        }));
+
+        let committed = cache
+            .commit_audio_unlocked(
+                "svc:alice-1",
+                part_path,
+                final_path,
+                format!("audio/{hash}.mp3"),
+                "mp3".into(),
+                hash,
+                11,
+                summary("Alice Track"),
+                None,
+                None,
+                None,
+                alice_gen,
+                &CancellationToken::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!committed, "stale commit must be abandoned after reset");
+        assert!(cache.is_revoked());
+        assert_eq!(cache.account_scope(), "bob");
+        assert!(cache.rules().is_empty());
+        assert!(cache.catalog_snapshot().tracks.is_empty());
+
+        let bob_gen = lock(&reset_gen).take().expect("reset hook must have run");
+        cache
+            .finish_reset_account_scope_async(bob_gen, "bob".into())
+            .await
+            .unwrap();
+        assert!(!cache.is_revoked());
+        assert_eq!(cache.account_scope(), "bob");
+        assert!(cache.rules().is_empty());
+        assert!(cache.catalog_snapshot().tracks.is_empty());
+        assert!(!cache.is_cached("svc:alice-1"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_auth_rejection_during_reset_purge_keeps_cache_revoked() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("offline");
+        let cache = ServiceOfflineCache::open_scoped(
+            root,
+            Uuid::new_v4(),
+            "alice".into(),
+            Arc::new(CountingBroadcaster::default()),
+        );
+        let reset_gen = cache.begin_reset_account_scope_in_memory("bob".into());
+        let cache_hook = Arc::clone(&cache);
+        *lock(&cache.after_reset_purge) = Some(Box::new(move || {
+            let _ = cache_hook.revoke_in_memory_and_spawn_purge();
+        }));
+        let res = cache
+            .finish_reset_account_scope_async(reset_gen, "bob".into())
+            .await;
+        assert!(
+            res.is_err(),
+            "superseded account reset must not succeed after concurrent revocation"
+        );
+        assert!(
+            cache.is_revoked(),
+            "concurrent 401 during reset purge must stay revoked"
+        );
     }
 }

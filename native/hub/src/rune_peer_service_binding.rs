@@ -1796,7 +1796,6 @@ impl RunePeerServiceBinding {
         let mut cursor = 0i32;
         let mut keys = Vec::new();
         let mut seen = HashSet::new();
-        let mut prev_page_tracks: Option<Vec<String>> = None;
         let mut hit_page_cap = false;
         for page_idx in 0..max_pages {
             let req = MixQueryRequest {
@@ -1816,9 +1815,7 @@ impl RunePeerServiceBinding {
             if count == 0 {
                 break;
             }
-            let mut page_tracks = Vec::with_capacity(count);
             for file in resp.files {
-                page_tracks.push(file.track.clone());
                 if !file.track.is_empty() && seen.insert(file.track.clone()) {
                     keys.push(file.track);
                 }
@@ -1826,14 +1823,6 @@ impl RunePeerServiceBinding {
             if count < page_size as usize {
                 break;
             }
-            if prev_page_tracks.as_deref() == Some(page_tracks.as_slice()) {
-                return Err(ExpectedRequestError::UnexpectedResponse {
-                    expected: "advancing peer collection page".into(),
-                    actual: "repeated collection page".into(),
-                }
-                .into());
-            }
-            prev_page_tracks = Some(page_tracks);
             let step = i32::try_from(count).map_err(|_| {
                 ExpectedRequestError::invalid_input("collection page size exceeds supported range")
             })?;
@@ -1972,7 +1961,6 @@ impl RunePeerServiceBinding {
         let mut seen = HashSet::new();
         let mut cursor = 0i32;
         let mut snapshot_tracks = Vec::new();
-        let mut prev_page_tracks: Option<Vec<String>> = None;
         let mut hit_page_cap = false;
         for page_idx in 0..max_pages {
             let req = MixQueryRequest {
@@ -1989,9 +1977,7 @@ impl RunePeerServiceBinding {
             if count == 0 {
                 break;
             }
-            let mut page_tracks = Vec::with_capacity(count);
             for file in resp.files {
-                page_tracks.push(file.track.clone());
                 if file.track.is_empty() || !seen.insert(file.track.clone()) {
                     continue;
                 }
@@ -2017,14 +2003,6 @@ impl RunePeerServiceBinding {
             if count < page_size as usize {
                 break;
             }
-            if prev_page_tracks.as_deref() == Some(page_tracks.as_slice()) {
-                return Err(ExpectedRequestError::UnexpectedResponse {
-                    expected: "advancing peer rule page".into(),
-                    actual: "repeated rule page".into(),
-                }
-                .into());
-            }
-            prev_page_tracks = Some(page_tracks);
             let step = i32::try_from(count).map_err(|_| {
                 ExpectedRequestError::invalid_input("download rule page size exceeds range")
             })?;
@@ -7816,12 +7794,11 @@ mod tests {
                 let reply: Option<(&str, Vec<u8>)> = match name.as_str() {
                     "MixQueryRequest" => {
                         let req: MixQueryRequest = rinf::deserialize(&payload).unwrap();
-                        let files = if req.queries.iter().any(|q| q.parameter == "repeat") {
+                        let files = if req.queries.iter().any(|q| q.parameter == "repeat-forever") {
                             vec![make_file(1, "same-1"), make_file(2, "same-2")]
-                        } else if req.queries.iter().any(|q| q.parameter == "overlap") {
+                        } else if req.queries.iter().any(|q| q.parameter == "repeat-twice") {
                             match req.cursor {
-                                0 => vec![make_file(1, "A"), make_file(2, "B")],
-                                2 => vec![make_file(2, "B"), make_file(1, "A")],
+                                0 | 2 => vec![make_file(1, "A"), make_file(2, "B")],
                                 _ => Vec::new(),
                             }
                         } else {
@@ -7993,22 +7970,22 @@ mod tests {
             "expected InvalidInput for col_overflow, got: {col_overflow:#}"
         );
 
-        let col_repeat = binding
-            .fetch_collection_track_keys_with_limits("lib::playlist", "repeat", 2, 3)
+        let col_repeat_forever = binding
+            .fetch_collection_track_keys_with_limits("lib::playlist", "repeat-forever", 2, 3)
             .await
             .unwrap_err();
         assert!(
             matches!(
-                col_repeat.downcast_ref::<ExpectedRequestError>(),
-                Some(ExpectedRequestError::UnexpectedResponse { .. })
+                col_repeat_forever.downcast_ref::<ExpectedRequestError>(),
+                Some(ExpectedRequestError::InvalidInput { .. })
             ),
-            "expected UnexpectedResponse for col_repeat, got: {col_repeat:#}"
+            "expected InvalidInput for col_repeat_forever, got: {col_repeat_forever:#}"
         );
 
-        let col_overlap = binding
-            .fetch_collection_track_keys_with_limits("lib::playlist", "overlap", 2, 4)
+        let col_repeat_twice = binding
+            .fetch_collection_track_keys_with_limits("lib::playlist", "repeat-twice", 2, 4)
             .await?;
-        assert_eq!(col_overlap, vec!["A", "B"]);
+        assert_eq!(col_repeat_twice, vec!["A", "B"]);
 
         let pl_overflow = binding
             .fetch_playlist_occurrence_keys_with_limits(10, 1, 2)

@@ -2141,7 +2141,7 @@ impl ServiceBinding for SubsonicBinding {
             // Lock order: always acquire `self.probe` before `self.auth_lock` so credential
             // rotation and any in-flight rejection from the previous epoch never interleave.
             // Disk purge runs outside both locks on Tokio's blocking pool.
-            let (expected_cred_epoch, reset_gen) = {
+            let (expected_cred_epoch, reset_plan) = {
                 let _probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
                 let _auth = self
                     .auth_lock
@@ -2157,7 +2157,9 @@ impl ServiceBinding for SubsonicBinding {
                 let expected_cred_epoch = self.client.credentials_epoch();
                 let new_scope = subsonic_account_scope(Some(&username));
                 if other_account {
-                    let reset_gen = self.offline.begin_reset_account_scope_in_memory(new_scope);
+                    let reset_gen = self
+                        .offline
+                        .begin_reset_account_scope_in_memory(new_scope.clone());
                     self.lists.kept.clear(Some(&username));
                     self.catalog
                         .lock()
@@ -2167,18 +2169,20 @@ impl ServiceBinding for SubsonicBinding {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clear();
-                    (expected_cred_epoch, Some(reset_gen))
+                    (expected_cred_epoch, Some((reset_gen, new_scope)))
                 } else if self.offline.is_revoked() {
-                    let reset_gen = self.offline.begin_reset_account_scope_in_memory(new_scope);
-                    (expected_cred_epoch, Some(reset_gen))
+                    let reset_gen = self
+                        .offline
+                        .begin_reset_account_scope_in_memory(new_scope.clone());
+                    (expected_cred_epoch, Some((reset_gen, new_scope)))
                 } else {
                     (expected_cred_epoch, None)
                 }
             };
-            if let Some(expected_gen) = reset_gen
+            if let Some((expected_gen, new_scope)) = reset_plan
                 && let Err(error) = self
                     .offline
-                    .finish_reset_account_scope_async(expected_gen)
+                    .finish_reset_account_scope_async(expected_gen, new_scope)
                     .await
             {
                 log::warn!("Could not reset offline cache after Subsonic sign-in: {error}");
