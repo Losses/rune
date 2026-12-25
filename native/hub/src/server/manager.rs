@@ -73,6 +73,7 @@ use crate::{
             register::register_handler,
             websocket::websocket_handler,
         },
+        sync::refresh_open_library_readings,
     },
 };
 use anyhow::Error;
@@ -685,6 +686,7 @@ impl ServerManager {
         let notify: Arc<dyn Fn(Uuid) + Send + Sync> = Arc::new(move |changed_library_id| {
             if let Some(node) = weak.upgrade() {
                 tokio::spawn(async move {
+                    refresh_open_library_readings(&node, changed_library_id).await;
                     if let Ok(params) = node.current_ui().await
                         && let Some(library) = &params.library
                         && library.library_id == changed_library_id

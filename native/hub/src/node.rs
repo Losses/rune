@@ -85,7 +85,10 @@ use crate::{
     },
     utils::{
         Broadcaster, GlobalParams, LibraryTaskOwner, LocalGuiBroadcaster, RemoteEventScope,
-        RinfRustSignal, nid::get_or_create_node_id, sync_settings::SyncSettings,
+        RinfRustSignal,
+        nid::get_or_create_node_id,
+        readings::{RefreshReason, request_reading_refresh},
+        sync_settings::SyncSettings,
     },
 };
 use ::visualizer::{Visualizer, VisualizerInputs};
@@ -851,6 +854,10 @@ impl NodeContext {
             pending_handoff_rollbacks: Mutex::new(HashMap::new()),
             offline_registry: Arc::new(StdMutex::new(OfflineRegistry::default())),
         });
+        let readings_broadcaster = node.broadcaster.clone();
+        node.library_pool.set_opened_hook(Arc::new(move |library| {
+            request_reading_refresh(library, readings_broadcaster.clone(), RefreshReason::Opened);
+        }));
         let policy = node.access_policy.clone();
         let revoked_tokens = node.sync_tokens.clone();
         // A binding that took over the records a removed library left has the list of records

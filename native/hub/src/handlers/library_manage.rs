@@ -38,6 +38,7 @@ use crate::{
     node::NodeContext,
     utils::{
         Broadcaster, GlobalParams, LibraryTaskOwner, ParamsExtractor, determine_batch_size,
+        readings::{RefreshReason, request_reading_refresh},
         require_library,
     },
 };
@@ -226,6 +227,11 @@ impl Signal for ScanAudioLibraryRequest {
                         sync_recommendation(&_library.main_db, &_library.recommend_db).await;
                     let file_processed = scan_result?;
                     blocking_catalog_committed.store(true, Ordering::Release);
+                    request_reading_refresh(
+                        _library.clone(),
+                        Arc::clone(&broadcaster_clone),
+                        RefreshReason::ContentChanged,
+                    );
                     sync_result?;
 
                     if new_token.is_cancelled() {
