@@ -11,7 +11,6 @@ use database::library_registry::{LibraryRecordId, LibraryRegistry, ServiceKind};
 
 use crate::access_policy::RuneAccessPolicy;
 use crate::apple_music_binding::{AppleMusicBinding, RecordsChanged, Tokens, verified_tokens};
-use crate::apple_music_desktop::developer_token::DeveloperTokenStore;
 use crate::messages::{RegisterLibraryFailureKind, ServiceSignIn};
 use crate::service::{ServiceBinding, lrclib::Lrclib, platform_host, reach::Reach};
 use crate::utils::Broadcaster;
@@ -168,8 +167,6 @@ pub(crate) struct ServiceRegistry {
     /// Tells the UI the list of records changed, which a binding asks for (see
     /// `AppleMusicBinding::tell_records_changed`); none until the node gives one.
     records_changed: std::sync::OnceLock<RecordsChanged>,
-    /// Optional desktop developer token store used on Linux when a sign-in omits a token.
-    developer_tokens: std::sync::OnceLock<Arc<DeveloperTokenStore>>,
 }
 
 impl ServiceRegistry {
@@ -190,7 +187,6 @@ impl ServiceRegistry {
             reach: Mutex::default(),
             sign_outs: Mutex::default(),
             records_changed: std::sync::OnceLock::new(),
-            developer_tokens: std::sync::OnceLock::new(),
         }
     }
 
@@ -239,13 +235,6 @@ impl ServiceRegistry {
     /// Gives what tells the UI the list of records changed, to every binding made from now on.
     pub(crate) fn set_records_changed(&self, records_changed: RecordsChanged) {
         let _ = self.records_changed.set(records_changed);
-    }
-
-    /// Attaches the desktop [`DeveloperTokenStore`] used as fallback during verification when a
-    /// platform sign-in omits the developer token.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn set_developer_tokens(&self, store: Arc<DeveloperTokenStore>) {
-        let _ = self.developer_tokens.set(store);
     }
 
     /// Updates the developer token on every active Apple Music binding in place without signing
@@ -307,24 +296,13 @@ impl ServiceRegistry {
             developer_token,
         } = sign_in;
         match service {
-            ServiceKind::AppleMusic => {
-                let fallback_token = developer_token
-                    .as_deref()
-                    .filter(|token| !token.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        let store = self.developer_tokens.get()?;
-                        let current = store.current();
-                        (!current.is_empty()).then_some(current)
-                    });
-                verified_tokens(
-                    |tokens| self.setup.apple_music_client(tokens),
-                    user_token,
-                    fallback_token.as_deref(),
-                )
-                .await
-                .map(VerifiedSignIn)
-            }
+            ServiceKind::AppleMusic => verified_tokens(
+                |tokens| self.setup.apple_music_client(tokens),
+                user_token,
+                developer_token.as_deref(),
+            )
+            .await
+            .map(VerifiedSignIn),
             // Subsonic signs in with the credential of its record; RunePeerService uses device pairing.
             ServiceKind::Subsonic | ServiceKind::RunePeerService => Err(SignInFailure::Protocol),
         }

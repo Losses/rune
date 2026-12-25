@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../../bindings/bindings.dart';
+import '../api/ensure_node_initialized.dart';
 import '../logger.dart';
 import 'hosted_player.dart';
 
@@ -67,10 +68,16 @@ class DesktopAppleMusicHost
     DesktopAppleMusicCredentialRejectedRequest request,
   ) => request.sendSignalToRust();
 
+  static Future<bool> _nodeReadyImmediately() => Future<bool>.value(true);
+
   /// Queries the resident desktop host and returns an adapter when it reports
   /// `available == true`, or `null` when unavailable or timed out.
+  ///
+  /// Waits for any in-flight node initialization before starting [timeout] so a
+  /// slow startup or recovery does not prematurely discard the Linux adapter.
   static Future<DesktopAppleMusicHost?> registerIfAvailable({
     Duration timeout = const Duration(seconds: 2),
+    Future<bool> Function()? waitForNode,
     void Function(DesktopAppleMusicStatusRequest)? sendStatus,
     Stream<DesktopAppleMusicStatusResponse>? statusResponses,
     void Function(DesktopAppleMusicAuthorizeRequest)? sendAuthorize,
@@ -81,6 +88,11 @@ class DesktopAppleMusicHost
     credentialRejectedResponses,
     Stream<DesktopAppleMusicHostChanged>? hostChanges,
   }) async {
+    final wait =
+        waitForNode ??
+        (sendStatus == null ? ensureNodeInitialized : _nodeReadyImmediately);
+    if (!await wait()) return null;
+
     final requestId = _allocateRequestId();
     final responses =
         statusResponses ??
@@ -129,6 +141,7 @@ class DesktopAppleMusicHost
         'auth_failed' ||
         'auth_timeout' => HostAuthorizationFailure.refused,
         'missing_developer_token' ||
+        'credential_store_failed' ||
         'loopback_failed' ||
         'browser_launch_failed' ||
         'spawner_unavailable' ||
@@ -213,7 +226,7 @@ class DesktopAppleMusicHost
       }
       return HostAuthorizationFailed(mapAuthorizationFailure(response.failure));
     } on TimeoutException {
-      return unavailable;
+      rethrow;
     } catch (error) {
       logger.w(
         'Desktop Apple Music authorization failed: ${error.runtimeType}',

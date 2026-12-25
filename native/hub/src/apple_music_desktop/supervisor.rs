@@ -942,12 +942,27 @@ struct ActorState {
     idle_stop_deadline: Option<Instant>,
     started_at: Instant,
     shutdown_token: CancellationToken,
+    probe_cancel: Arc<Mutex<CancellationToken>>,
+    last_pushed_developer_token: String,
+    rejected_user_token: Option<String>,
     available_browsers_override: Option<Vec<PathBuf>>,
     last_failed_browser_paths: Vec<PathBuf>,
     retried_preferred_port: bool,
 }
 
 impl ActorState {
+    fn current_probe_cancel(&self) -> CancellationToken {
+        self.probe_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn reset_probe_cancel(&self) {
+        let mut guard = self.probe_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = self.shutdown_token.child_token();
+    }
+
     fn current_browsers(&self) -> Vec<DiscoveredBrowser> {
         discover_browsers()
     }
@@ -1015,6 +1030,10 @@ impl ActorState {
     }
 
     async fn probe_browser(&mut self, browser: &DiscoveredBrowser) -> bool {
+        let probe_cancel = self.current_probe_cancel();
+        if probe_cancel.is_cancelled() || self.shutdown_token.is_cancelled() {
+            return false;
+        }
         let now_secs = now_epoch_secs();
         if let Some(cached) = self
             .token_store
@@ -1065,6 +1084,7 @@ impl ActorState {
         let outcome = loop {
             tokio::select! {
                 _ = self.shutdown_token.cancelled() => break ProbeOutcome::Inconclusive,
+                _ = probe_cancel.cancelled() => break ProbeOutcome::Inconclusive,
                 _ = tokio::time::sleep_until(deadline) => break ProbeOutcome::Inconclusive,
                 _ = heartbeat.tick() => {
                     let now = self.started_at.elapsed();
@@ -1137,6 +1157,9 @@ impl ActorState {
             })
             .collect();
         for candidate in candidates {
+            if self.current_probe_cancel().is_cancelled() || self.shutdown_token.is_cancelled() {
+                return None;
+            }
             if self.probe_browser(&candidate).await {
                 return Some(candidate);
             }
@@ -1271,6 +1294,11 @@ impl ActorState {
 
     async fn handle_attach_node(&mut self, node: Weak<NodeContext>) {
         self.sink = EventSink::Node(node);
+        if self.token_store.has_pending_cleanup()
+            && let Err(error) = self.token_store.retry_pending_cleanup().await
+        {
+            warn!("Could not finish pending desktop Apple Music cleanup on attach: {error:#}");
+        }
         let can_play_here = !self.current_browsers().is_empty();
         let online = probe_system_online();
         let saved = self.token_store.load_user_token().await.ok().flatten();
@@ -1357,7 +1385,11 @@ impl ActorState {
         }
     }
 
-    async fn push_developer_token_to_browser(&self, token: &str) {
+    async fn push_developer_token_to_browser(&mut self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        self.last_pushed_developer_token = token.to_owned();
         self.sink.update_apple_music_developer_token(token);
         if let Some(session) = self.active.as_ref() {
             session.send(json!({
@@ -1579,7 +1611,11 @@ impl ActorState {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 if authorized && let Some(token) = token {
-                    let _ = self.token_store.save_user_token(&token).await;
+                    if let Err(error) = self.token_store.save_user_token(&token).await {
+                        warn!("Could not persist updated musicUserToken from browser: {error:#}");
+                        return;
+                    }
+                    self.rejected_user_token = None;
                     let can_play = !self.current_browsers().is_empty();
                     let (changed, ready) = {
                         let mut sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner());
@@ -1627,6 +1663,19 @@ impl ActorState {
         interactive: bool,
         auth_cancel: CancellationToken,
     ) -> DesktopAuthOutcome {
+        if self.token_store.has_pending_cleanup()
+            && let Err(error) = self.token_store.retry_pending_cleanup().await
+        {
+            warn!("Could not finish pending desktop Apple Music cleanup before auth: {error:#}");
+            if self.token_store.has_pending_wipe() {
+                return DesktopAuthOutcome {
+                    authorized: false,
+                    user_token: None,
+                    developer_token: None,
+                    failure: Some("credential_store_failed".to_owned()),
+                };
+            }
+        }
         let _ = self.developer_tokens.refresh(false).await;
         let dev_token = self.developer_tokens.current();
         if dev_token.is_empty() {
@@ -1644,8 +1693,13 @@ impl ActorState {
             sup.set_developer_token(dev_token.clone());
             sup.set_capabilities(has_browser);
         }
+        if dev_token != self.last_pushed_developer_token {
+            self.push_developer_token_to_browser(&dev_token).await;
+        }
 
-        if let Ok(Some(saved)) = self.token_store.load_user_token().await {
+        if let Ok(Some(saved)) = self.token_store.load_user_token().await
+            && self.rejected_user_token.as_deref() != Some(saved.as_str())
+        {
             let (changed, ready) = {
                 let mut sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner());
                 let changed = sup.set_authorized(Some(saved.clone()), has_browser);
@@ -1767,8 +1821,17 @@ impl ActorState {
 
         match auth_result {
             (true, Some(user_token), _) if !user_token.is_empty() => {
+                if let Err(error) = self.token_store.save_user_token(&user_token).await {
+                    warn!("Could not persist musicUserToken after interactive auth: {error:#}");
+                    return DesktopAuthOutcome {
+                        authorized: false,
+                        user_token: None,
+                        developer_token: Some(dev_token),
+                        failure: Some("credential_store_failed".to_owned()),
+                    };
+                }
+                self.rejected_user_token = None;
                 self.retried_preferred_port = false;
-                let _ = self.token_store.save_user_token(&user_token).await;
                 let _ = self.token_store.set_preferred_port(Some(bound_port));
                 let ready = {
                     let mut sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner());
@@ -1805,11 +1868,12 @@ impl ActorState {
             DevTokenVerification::ConfirmedValid => (DevTokenProbe::Valid, None),
             DevTokenVerification::Unverified => (DevTokenProbe::Unverified, None),
         };
-        let (recovery, events) = self
-            .supervisor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_credential_rejected(probe, refreshed_token.as_deref());
+        let (rejected_token, recovery, events) = {
+            let mut sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner());
+            let prior = sup.music_user_token().map(str::to_owned);
+            let (recovery, events) = sup.on_credential_rejected(probe, refreshed_token.as_deref());
+            (prior, recovery, events)
+        };
 
         match recovery {
             CredentialRecovery::DeveloperTokenRefreshed => {
@@ -1822,9 +1886,17 @@ impl ActorState {
                 }
             }
             CredentialRecovery::UserTokenClearedRefused => {
-                if let Err(error) = self.token_store.clear_user_token().await {
-                    warn!("Could not clear rejected musicUserToken: {error:#}");
-                }
+                let cleared = match self.token_store.clear_user_token().await {
+                    Ok(()) => {
+                        self.rejected_user_token = None;
+                        true
+                    }
+                    Err(error) => {
+                        warn!("Could not clear rejected musicUserToken: {error:#}");
+                        self.rejected_user_token = rejected_token;
+                        false
+                    }
+                };
                 self.stop_active().await;
                 for event in events {
                     self.sink.emit_value(event).await;
@@ -1832,7 +1904,7 @@ impl ActorState {
                 self.broadcast_changed(true, false);
                 DesktopCredentialRejectionOutcome {
                     developer_token_refreshed: false,
-                    user_token_cleared: true,
+                    user_token_cleared: cleared,
                 }
             }
             CredentialRecovery::UnverifiedKept => DesktopCredentialRejectionOutcome {
@@ -1852,6 +1924,10 @@ impl ActorState {
             sup.host_ready_json()
         };
         let res = self.token_store.wipe_all().await;
+        if res.is_ok() {
+            self.rejected_user_token = None;
+        }
+        self.reset_probe_cancel();
         self.sink.emit_value(ready).await;
         // User-initiated sign-out is not an access-loss error.
         self.broadcast_changed(false, false);
@@ -1943,6 +2019,10 @@ async fn run_actor(mut state: ActorState, mut rx: mpsc::UnboundedReceiver<ActorM
 
     loop {
         tokio::select! {
+            _ = state.shutdown_token.cancelled() => {
+                state.stop_active().await;
+                break;
+            }
             Some(msg) = rx.recv() => {
                 match msg {
                     ActorMsg::AttachNode { node, reply } => {
@@ -1951,12 +2031,12 @@ async fn run_actor(mut state: ActorState, mut rx: mpsc::UnboundedReceiver<ActorM
                     }
                     ActorMsg::Command { command } => state.handle_command(command).await,
                     ActorMsg::UpdateDeveloperToken { token } => {
-                        let changed = state
+                        state
                             .supervisor
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .set_developer_token(token.clone());
-                        if !changed {
+                        if token == state.last_pushed_developer_token {
                             continue;
                         }
                         state.push_developer_token_to_browser(&token).await;
@@ -2056,12 +2136,26 @@ async fn run_actor(mut state: ActorState, mut rx: mpsc::UnboundedReceiver<ActorM
 
 /// Resident desktop Apple Music host owned by `NodeContext` on Linux.
 pub struct DesktopAppleMusicHost {
-    developer_tokens: Arc<DeveloperTokenStore>,
     supervisor: Arc<Mutex<DesktopAppleMusicSupervisor>>,
     tx: mpsc::UnboundedSender<ActorMsg>,
     shutdown_token: CancellationToken,
     auth_cancel: Mutex<Option<CancellationToken>>,
+    probe_cancel: Arc<Mutex<CancellationToken>>,
     actor_started: AtomicBool,
+}
+
+impl Drop for DesktopAppleMusicHost {
+    fn drop(&mut self) {
+        self.shutdown_token.cancel();
+        if let Ok(mut guard) = self.auth_cancel.lock()
+            && let Some(cancel) = guard.take()
+        {
+            cancel.cancel();
+        }
+        if let Ok(guard) = self.probe_cancel.lock() {
+            guard.cancel();
+        }
+    }
 }
 
 impl DesktopAppleMusicHost {
@@ -2080,13 +2174,14 @@ impl DesktopAppleMusicHost {
         let initial_dev_token = developer_tokens.current();
         let supervisor = Arc::new(Mutex::new(DesktopAppleMusicSupervisor::new(
             APPLE_MUSIC_HOST,
-            initial_dev_token,
+            initial_dev_token.clone(),
             None,
             probe_system_online(),
             can_play_here,
         )));
 
         let shutdown_token = CancellationToken::new();
+        let probe_cancel = Arc::new(Mutex::new(shutdown_token.child_token()));
         let (tx, rx) = mpsc::unbounded_channel();
         let state = ActorState {
             developer_tokens: Arc::clone(&developer_tokens),
@@ -2099,6 +2194,9 @@ impl DesktopAppleMusicHost {
             idle_stop_deadline: None,
             started_at: Instant::now(),
             shutdown_token: shutdown_token.clone(),
+            probe_cancel: Arc::clone(&probe_cancel),
+            last_pushed_developer_token: initial_dev_token,
+            rejected_user_token: None,
             available_browsers_override: None,
             last_failed_browser_paths: Vec::new(),
             retried_preferred_port: false,
@@ -2112,16 +2210,16 @@ impl DesktopAppleMusicHost {
         };
 
         let host = Arc::new(Self {
-            developer_tokens,
             supervisor,
             tx,
             shutdown_token,
             auth_cancel: Mutex::new(None),
+            probe_cancel,
             actor_started: AtomicBool::new(actor_started),
         });
 
         let tx_update = host.tx.clone();
-        host.developer_tokens.on_updated(Arc::new(move |token| {
+        developer_tokens.on_updated(Arc::new(move |token| {
             let _ = tx_update.send(ActorMsg::UpdateDeveloperToken {
                 token: token.to_owned(),
             });
@@ -2140,11 +2238,6 @@ impl DesktopAppleMusicHost {
         if self.tx.send(ActorMsg::AttachNode { node, reply }).is_ok() {
             let _ = rx.await;
         }
-    }
-
-    /// Returns a reference to the shared developer token store.
-    pub(crate) fn developer_tokens(&self) -> &Arc<DeveloperTokenStore> {
-        &self.developer_tokens
     }
 
     /// Returns a capability/auth snapshot for `DesktopAppleMusicStatusResponse`.
@@ -2247,6 +2340,9 @@ impl DesktopAppleMusicHost {
         {
             cancel.cancel();
         }
+        if let Ok(guard) = self.probe_cancel.lock() {
+            guard.cancel();
+        }
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(ActorMsg::SignOutAndWipe { reply })
@@ -2262,6 +2358,9 @@ impl DesktopAppleMusicHost {
             && let Some(cancel) = guard.take()
         {
             cancel.cancel();
+        }
+        if let Ok(guard) = self.probe_cancel.lock() {
+            guard.cancel();
         }
         let (reply, rx) = oneshot::channel();
         if self.tx.send(ActorMsg::Shutdown { reply }).is_ok() {
@@ -2943,7 +3042,7 @@ mod tests {
         let token_store = Arc::new(DesktopTokenStore::new(dir.path(), creds));
         let supervisor = Arc::new(Mutex::new(DesktopAppleMusicSupervisor::new(
             HOST,
-            old_jwt,
+            old_jwt.clone(),
             Some("mut-1".into()),
             true,
             true,
@@ -2971,7 +3070,10 @@ mod tests {
             }),
             idle_stop_deadline: None,
             started_at: Instant::now(),
-            shutdown_token,
+            shutdown_token: shutdown_token.clone(),
+            probe_cancel: Arc::new(Mutex::new(shutdown_token.child_token())),
+            last_pushed_developer_token: old_jwt,
+            rejected_user_token: None,
             available_browsers_override: Some(vec![PathBuf::from("/fake/browser-primary")]),
             last_failed_browser_paths: Vec::new(),
             retried_preferred_port: false,
@@ -3072,6 +3174,130 @@ mod tests {
         tx.send(ActorMsg::Shutdown { reply: shut_tx }).unwrap();
         let _ = shut_rx.await;
         let _ = actor_task.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn handle_authorize_refresh_pushes_developer_token_and_drop_stops_actor() {
+        use axum::{Router, routing::get};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use tokio::net::TcpListener;
+
+        fn make_jwt(exp: i64) -> String {
+            let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT"}"#);
+            let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"iss":"TEAM","exp":{exp}}}"#));
+            let sig = URL_SAFE_NO_PAD.encode("sig-bytes");
+            format!("{header}.{payload}.{sig}")
+        }
+
+        let now = 1_700_000_000_i64;
+        let old_jwt = make_jwt(now + 24 * 3600);
+        let fresh_jwt = make_jwt(now + 40 * 24 * 3600);
+        let served = fresh_jwt.clone();
+        let app = Router::new().route(
+            "/token.jwt",
+            get(move || {
+                let body = served.clone();
+                async move { body }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = TempDir::new().unwrap();
+        let developer_tokens = Arc::new(DeveloperTokenStore::with_config(
+            dir.path(),
+            old_jwt.clone(),
+            format!("http://{addr}/token.jwt"),
+            Arc::new(move || now),
+            Arc::new(|| Duration::ZERO),
+        ));
+        let creds = Arc::new(CredentialStore::open(dir.path()));
+        let token_store = Arc::new(DesktopTokenStore::new(dir.path(), creds));
+        token_store.save_user_token("mut-1").await.unwrap();
+        let supervisor = Arc::new(Mutex::new(DesktopAppleMusicSupervisor::new(
+            HOST,
+            old_jwt.clone(),
+            Some("mut-1".into()),
+            true,
+            true,
+        )));
+
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+        let (_inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (sink_tx, _sink_rx) = mpsc::unbounded_channel();
+        let shutdown_token = CancellationToken::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let tx_cb = tx.clone();
+        developer_tokens.on_updated(Arc::new(move |tok| {
+            let _ = tx_cb.send(ActorMsg::UpdateDeveloperToken {
+                token: tok.to_owned(),
+            });
+        }));
+        let state = ActorState {
+            developer_tokens,
+            token_store,
+            supervisor,
+            sink: EventSink::Test(sink_tx),
+            spawner: None,
+            profile: ProfileController::new(),
+            active: Some(ActiveSession {
+                loopback: None,
+                outbound_tx,
+                inbound_rx,
+                browser_path: Some(PathBuf::from("/fake/browser-primary")),
+                browser_ready: true,
+                ready_deadline: None,
+            }),
+            idle_stop_deadline: None,
+            started_at: Instant::now(),
+            shutdown_token: shutdown_token.clone(),
+            probe_cancel: Arc::new(Mutex::new(shutdown_token.child_token())),
+            last_pushed_developer_token: old_jwt,
+            rejected_user_token: None,
+            available_browsers_override: Some(vec![PathBuf::from("/fake/browser-primary")]),
+            last_failed_browser_paths: Vec::new(),
+            retried_preferred_port: false,
+        };
+        let actor_task = tokio::spawn(run_actor(state, rx));
+
+        // Silent authorize refreshes expiring old_jwt -> fresh_jwt; browser must receive it once.
+        let (reply, rx_auth) = oneshot::channel();
+        tx.send(ActorMsg::Authorize {
+            interactive: false,
+            cancel: shutdown_token.child_token(),
+            reply,
+        })
+        .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), rx_auth)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(outcome.authorized);
+        assert_eq!(outcome.developer_token.as_deref(), Some(fresh_jwt.as_str()));
+
+        let pushed = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pushed["type"], "updateDeveloperToken");
+        assert_eq!(pushed["developerToken"], fresh_jwt.as_str());
+        // Queued callback UpdateDeveloperToken must not push a duplicate update.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), outbound_rx.recv())
+                .await
+                .is_err()
+        );
+
+        // Cancelling shutdown_token (as Drop on DesktopAppleMusicHost does) exits the actor loop.
+        shutdown_token.cancel();
+        tokio::time::timeout(Duration::from_secs(2), actor_task)
+            .await
+            .unwrap()
+            .unwrap();
         server.abort();
     }
 }

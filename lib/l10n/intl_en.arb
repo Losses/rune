@@ -2841,7 +2841,7 @@
   "@appleMusicAccessDeniedAndroid": {
     "description": "Error on Android when Apple Music permission is denied. DNT: Apple Music, Rune."
   },
-  "appleMusicAccessDeniedLinux": "Apple Music sign-in wasn't completed. Sign in through the browser window, then try again.",
+  "appleMusicAccessDeniedLinux": "Apple Music sign-in wasn't completed. Try again, then finish signing in through the browser window that opens.",
   "@appleMusicAccessDeniedLinux": {
     "description": "Error on Linux when browser-based Apple Music sign-in is not completed. DNT: Apple Music."
   },
@@ -2873,9 +2873,9 @@
   "@appleMusicNeedsAppAndroid": {
     "description": "Error on Android when the Apple Music app is not installed. DNT: Apple Music, Google Play."
   },
-  "appleMusicNeedsBrowserLinux": "Apple Music on Linux needs Google Chrome, Microsoft Edge, or Mozilla Firefox installed on the system.",
+  "appleMusicNeedsBrowserLinux": "Apple Music on Linux needs Google Chrome, Microsoft Edge, or Mozilla Firefox installed without Snap or Flatpak.",
   "@appleMusicNeedsBrowserLinux": {
-    "description": "Error on Linux when no supported browser is installed. DNT: Apple Music, Linux, Google Chrome, Microsoft Edge, Mozilla Firefox."
+    "description": "Error on Linux when no supported browser is installed. DNT: Apple Music, Linux, Google Chrome, Microsoft Edge, Mozilla Firefox, Snap, Flatpak."
   },
   "appleMusicAccountUnavailable": "The Apple Account on this Mac can't use Apple Music. Check the account in the Music app, then try again.",
   "@appleMusicAccountUnavailable": {

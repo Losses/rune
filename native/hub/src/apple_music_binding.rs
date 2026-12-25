@@ -923,25 +923,22 @@ struct PinnedTokens {
 }
 
 impl PinnedTokens {
-    fn held(&self) -> apple_music::Result<&Tokens> {
-        if self.session.read(|tokens| *tokens == self.pinned) == Some(true) {
-            Ok(&self.pinned)
-        } else {
-            Err(AppleApiError::Token(
-                "the Apple Music sign-in changed".into(),
-            ))
-        }
+    fn held(&self) -> apple_music::Result<Tokens> {
+        self.session
+            .read(|tokens| (tokens.user == self.pinned.user).then(|| tokens.clone()))
+            .flatten()
+            .ok_or_else(|| AppleApiError::Token("the Apple Music sign-in changed".into()))
     }
 }
 
 #[async_trait]
 impl TokenSource for PinnedTokens {
     async fn developer_token(&self, _refresh: bool) -> apple_music::Result<String> {
-        Ok(self.held()?.developer.clone())
+        Ok(self.held()?.developer)
     }
 
     async fn user_token(&self, _refresh: bool) -> apple_music::Result<Option<String>> {
-        Ok(Some(self.held()?.user.clone()))
+        Ok(Some(self.held()?.user))
     }
 }
 
@@ -966,7 +963,12 @@ impl AppleWriter<'_> {
         &self,
         write: impl Future<Output = apple_music::Result<T>>,
     ) -> Result<T, WriteFailure> {
-        if self.binding.tokens.read(|held| *held == self.tokens) != Some(true) {
+        if self
+            .binding
+            .tokens
+            .read(|held| held.user == self.tokens.user)
+            != Some(true)
+        {
             return Err((AppleError::SignedOut, false));
         }
         match write.await {

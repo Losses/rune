@@ -635,6 +635,31 @@ async fn updating_developer_token_preserves_sign_in_and_cache() {
     );
     assert_eq!(last.user_token.as_deref(), Some(USER_TOKEN));
     assert_eq!(library_page_reads(&fixtures), 1);
+
+    // A pinned writer created before rotation continues using the rotated developer token
+    // for the same user session, and still refuses writes if another user signs in.
+    fixtures.on(
+        "PUT",
+        "/v1/me/ratings/library-songs/i.1",
+        Reply::status(204),
+    );
+    let before_rotation = binding.tokens_now().unwrap();
+    let writer = binding.writer(&before_rotation);
+    assert!(binding.update_developer_token("rotated-developer-token-2"));
+    writer.like(&TrackRef::library("i.1")).await.unwrap();
+    let put = fixtures
+        .seen_for("PUT", "/v1/me/ratings/library-songs/i.1")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        put.authorization.as_deref(),
+        Some("Bearer rotated-developer-token-2")
+    );
+    assert_eq!(put.user_token.as_deref(), Some(USER_TOKEN));
+
+    binding.sign_in(Tokens::new("rotated-developer-token-2", "another-user").unwrap());
+    let err = writer.like(&TrackRef::library("i.1")).await.unwrap_err();
+    assert_eq!(err, (AppleError::SignedOut, false));
 }
 
 // Songs ------------------------------------------------------------------

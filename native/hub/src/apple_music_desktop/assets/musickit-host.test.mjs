@@ -214,6 +214,10 @@ test('P0-1 & P1-1: only completed (10) emits trackEnded, Rust advances queue, an
 test('P0-3: Stop arriving during await setQueue prevents play(), and rapid Skips only play final target', async () => {
   const sent = [];
   let releaseSetQueue;
+  let markSetQueueEntered;
+  const setQueueEntered = new Promise((r) => {
+    markSetQueueEntered = r;
+  });
   const gate = new Promise((r) => {
     releaseSetQueue = r;
   });
@@ -221,6 +225,7 @@ test('P0-3: Stop arriving during await setQueue prevents play(), and rapid Skips
     async setQueue(opt) {
       calls.push(['setQueue', opt]);
       if (opt.song === 'A') {
+        markSetQueueEntered();
         await gate;
       }
     },
@@ -241,6 +246,7 @@ test('P0-3: Stop arriving during await setQueue prevents play(), and rapid Skips
     revision: 1,
     actions: [{ action: 'set', ids: ['catalog:A', 'catalog:B', 'catalog:C'] }, { action: 'start' }],
   });
+  await setQueueEntered;
   const pStop = ctrl.handleCommand({
     host: 'appleMusic',
     revision: 2,
@@ -248,6 +254,7 @@ test('P0-3: Stop arriving during await setQueue prevents play(), and rapid Skips
   });
   releaseSetQueue();
   await Promise.all([pStart, pStop]);
+  assert.equal(calls.some((c) => c[0] === 'setQueue' && c[1].song === 'A'), true);
   assert.equal(ctrl.getState().playing, false);
   assert.equal(calls.some((c) => c[0] === 'play'), false);
 
@@ -659,7 +666,11 @@ test('R2-3: mediaPlaybackError during load is preserved instead of masked by Abo
 test('P2-4: Stop while hasMusicSubscription is pending preserves seek offsetMs on resume', async () => {
   const sent = [];
   let releaseSub;
+  let markSubEntered;
   let subCalls = 0;
+  const subEntered = new Promise((r) => {
+    markSubEntered = r;
+  });
   const subGate = new Promise((r) => {
     releaseSub = r;
   });
@@ -667,6 +678,7 @@ test('P2-4: Stop while hasMusicSubscription is pending preserves seek offsetMs o
     async hasMusicSubscription() {
       subCalls += 1;
       if (subCalls === 1) {
+        markSubEntered();
         await subGate;
       }
       return true;
@@ -692,6 +704,7 @@ test('P2-4: Stop while hasMusicSubscription is pending preserves seek offsetMs o
       { action: 'start' },
     ],
   });
+  await subEntered;
   const pStop = ctrl.handleCommand({
     host: 'appleMusic',
     revision: 2,
@@ -699,6 +712,7 @@ test('P2-4: Stop while hasMusicSubscription is pending preserves seek offsetMs o
   });
   releaseSub();
   await Promise.all([pStart, pStop]);
+  assert.equal(subCalls, 1);
   assert.equal(ctrl.getState().playing, false);
   assert.equal(ctrl.getState().loadedLogicalIndex, null);
 

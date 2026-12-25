@@ -331,6 +331,10 @@ void main(List<String> arguments) async {
   await registerPlatformHosts();
   try {
     await libraryRegistry.ready;
+    if (defaultTargetPlatform == TargetPlatform.linux &&
+        !platformHosts.containsKey('appleMusic')) {
+      await registerPlatformHosts();
+    }
     if (isDesktop && initialPath == null) {
       await libraryRegistry.migrateLegacyLocalHistory();
     }

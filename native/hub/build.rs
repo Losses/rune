@@ -79,6 +79,9 @@ fn emit_apple_music_developer_token() -> Result<()> {
                 println!("cargo:rerun-if-changed={}", fallback.display());
                 Some(fallback)
             } else {
+                if let Some(ancestor) = fallback.ancestors().find(|path| path.exists()) {
+                    println!("cargo:rerun-if-changed={}", ancestor.display());
+                }
                 None
             }
         }

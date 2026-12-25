@@ -625,7 +625,16 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           );
           return;
         }
-        final silentResult = await host.authorize();
+        final HostAuthorizationResult silentResult;
+        try {
+          silentResult = await host.authorize();
+        } catch (silentError) {
+          if (!mounted) return;
+          await _appleMusicFailed(
+            appleMusicSignInFailureMessage(S.of(context), silentError),
+          );
+          return;
+        }
         if (!mounted) return;
         final HostAuthorization refreshedAuth;
         switch (silentResult) {

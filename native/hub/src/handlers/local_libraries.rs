@@ -251,6 +251,16 @@ impl Signal for RemoveLibraryRecordRequest {
                 .then(|| record.catalog_library_id())
                 .flatten()
         });
+        let is_apple_music = record.as_ref().and_then(|record| record.protocol.service())
+            == Some(ServiceKind::AppleMusic);
+        if is_apple_music && let Some(desktop) = &node.desktop_apple_music {
+            node.services.retire(LibraryRecordId(id)).await;
+            if let Err(error) = desktop.sign_out_and_wipe(&node).await {
+                node.item_capabilities_changed();
+                let _ = publish_library_records_changed(&node).await;
+                return Err(error);
+            }
+        }
         if !LibraryRegistry::remove_record(config, LibraryRecordId(id), &node.credentials).await? {
             return Err(removal_failure(
                 RemoveLibraryRecordFailureKind::RecordNotFound,
@@ -268,13 +278,6 @@ impl Signal for RemoveLibraryRecordRequest {
         // this device is deleted. What the user made in Rune stays, unless the request asks for
         // it to go too.
         node.services.retire(LibraryRecordId(id)).await;
-        if record.as_ref().and_then(|record| record.protocol.service())
-            == Some(ServiceKind::AppleMusic)
-            && let Some(desktop) = &node.desktop_apple_music
-            && let Err(error) = desktop.sign_out_and_wipe(&node).await
-        {
-            warn!("Could not wipe desktop Apple Music state on record removal: {error:#}");
-        }
         // The record is gone, so a folder left behind only takes room: the removal still answers,
         // and the UI hears of it.
         if let Some(library_id) = service_library_id {

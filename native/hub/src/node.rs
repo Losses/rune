@@ -758,13 +758,6 @@ impl NodeContext {
         let local_session_hidden = Arc::new(AtomicUsize::new(0));
         let sync_tokens = SyncTokenStore::default();
         let credentials = Arc::new(CredentialStore::open(Path::new(config_path)));
-        #[cfg(target_os = "linux")]
-        let desktop_apple_music = Some(DesktopAppleMusicHost::new(
-            Path::new(config_path),
-            credentials.clone(),
-        ));
-        #[cfg(not(target_os = "linux"))]
-        let desktop_apple_music = None;
         let permission_manager = PermissionManager::new(config_path)?;
         let access_policy = Arc::new(RuneAccessPolicy::load(
             Path::new(config_path),
@@ -782,16 +775,23 @@ impl NodeContext {
             Arc::clone(&services.clock),
         ));
         let (handoff_playback_events, _) = broadcast::channel(128);
+        let library_pool = LibraryPool::new_with_credentials(
+            Path::new(config_path),
+            Path::new(db_path),
+            &node_id,
+            credentials.clone(),
+        )?;
+        let cert_validator = Arc::new(RwLock::new(CertValidator::new(config_path).await?));
+        #[cfg(target_os = "linux")]
+        let desktop_apple_music = (os_media_controls && run_mode == RunMode::App)
+            .then(|| DesktopAppleMusicHost::new(Path::new(config_path), credentials.clone()));
+        #[cfg(not(target_os = "linux"))]
+        let desktop_apple_music = None;
         let node = Arc::new(Self {
             protocol_version: StdMutex::new(PROTOCOL_VERSION),
             config_path: Arc::new(config_path.to_owned()),
             run_mode,
-            library_pool: LibraryPool::new_with_credentials(
-                Path::new(config_path),
-                Path::new(db_path),
-                &node_id,
-                credentials.clone(),
-            )?,
+            library_pool,
             credentials,
             services: ServiceRegistry::new(
                 Arc::clone(&access_policy),
@@ -804,7 +804,7 @@ impl NodeContext {
             node_id,
             permission_manager: Arc::new(RwLock::new(permission_manager)),
             access_policy,
-            cert_validator: Arc::new(RwLock::new(CertValidator::new(config_path).await?)),
+            cert_validator,
             device_scanner: Arc::new(DiscoveryService::without_store()),
             sync_settings: Arc::new(RwLock::new(SyncSettings::load(Path::new(config_path)))),
             sync_settings_update: Mutex::new(()),
@@ -892,8 +892,6 @@ impl NodeContext {
         #[cfg(target_os = "linux")]
         if let Some(desktop) = &node.desktop_apple_music {
             desktop.attach_node(Arc::downgrade(&node)).await;
-            node.services
-                .set_developer_tokens(Arc::clone(desktop.developer_tokens()));
         }
         node.permission_manager
             .write()

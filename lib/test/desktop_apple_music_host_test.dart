@@ -86,6 +86,55 @@ void main() {
       expect(host, isNull);
     });
 
+    test('waits for in-flight node initialization before starting status timeout', () async {
+      final statusResponses =
+          StreamController<DesktopAppleMusicStatusResponse>.broadcast();
+      final changes = StreamController<DesktopAppleMusicHostChanged>.broadcast();
+      addTearDown(statusResponses.close);
+      addTearDown(changes.close);
+
+      final nodeInit = Completer<bool>();
+      var sentStatusCount = 0;
+      final future = DesktopAppleMusicHost.registerIfAvailable(
+        timeout: const Duration(milliseconds: 25),
+        waitForNode: () => nodeInit.future,
+        sendStatus: (request) {
+          sentStatusCount += 1;
+          statusResponses.add(
+            DesktopAppleMusicStatusResponse(
+              requestId: request.requestId,
+              available: true,
+              canAuthorize: true,
+              canPlay: true,
+              authorized: false,
+              online: true,
+            ),
+          );
+        },
+        statusResponses: statusResponses.stream,
+        hostChanges: changes.stream,
+      );
+
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(sentStatusCount, 0);
+      nodeInit.complete(true);
+
+      final host = await future;
+      expect(host, isNotNull);
+      addTearDown(host!.dispose);
+      expect(sentStatusCount, 1);
+    });
+
+    test('returns null when node initialization fails', () async {
+      var sentStatus = false;
+      final host = await DesktopAppleMusicHost.registerIfAvailable(
+        waitForNode: () async => false,
+        sendStatus: (_) => sentStatus = true,
+      );
+      expect(host, isNull);
+      expect(sentStatus, isFalse);
+    });
+
     test('returns null on timeout', () async {
       final statusResponses =
           StreamController<DesktopAppleMusicStatusResponse>.broadcast();
@@ -206,6 +255,7 @@ void main() {
       'auth_failed': HostAuthorizationFailure.refused,
       'auth_timeout': HostAuthorizationFailure.refused,
       'missing_developer_token': HostAuthorizationFailure.unavailable,
+      'credential_store_failed': HostAuthorizationFailure.unavailable,
       'loopback_failed': HostAuthorizationFailure.unavailable,
       'browser_launch_failed': HostAuthorizationFailure.unavailable,
       'spawner_unavailable': HostAuthorizationFailure.unavailable,
@@ -256,7 +306,7 @@ void main() {
       );
     });
 
-    test('silent authorize times out after 10 seconds as unavailable', () {
+    test('silent authorize times out after 10 seconds with TimeoutException', () {
       fakeAsync((async) {
         final localResponses =
             StreamController<DesktopAppleMusicAuthorizeResponse>.broadcast();
@@ -271,21 +321,19 @@ void main() {
           authorizeResponses: localResponses.stream,
           hostChanges: localChanges.stream,
         );
-        HostAuthorizationResult? result;
-        unawaited(localHost.authorize().then((value) => result = value));
-        async.elapse(const Duration(seconds: 9));
-        async.flushMicrotasks();
-        expect(result, isNull);
-        async.elapse(const Duration(seconds: 2));
-        async.flushMicrotasks();
-        expect(
-          result,
-          isA<HostAuthorizationFailed>().having(
-            (value) => value.failure,
-            'failure',
-            HostAuthorizationFailure.unavailable,
+        Object? caught;
+        unawaited(
+          localHost.authorize().then<void>(
+            (_) {},
+            onError: (Object error) => caught = error,
           ),
         );
+        async.elapse(const Duration(seconds: 9));
+        async.flushMicrotasks();
+        expect(caught, isNull);
+        async.elapse(const Duration(seconds: 2));
+        async.flushMicrotasks();
+        expect(caught, isA<TimeoutException>());
         localHost.dispose();
         unawaited(localResponses.close());
         unawaited(localChanges.close());

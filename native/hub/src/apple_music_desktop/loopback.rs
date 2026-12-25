@@ -316,7 +316,10 @@ async fn ws_upgrade(
     {
         return (StatusCode::FORBIDDEN, "session already claimed").into_response();
     }
-    ws.on_upgrade(move |socket| handle_ws_session(socket, state))
+    let in_flight = InFlightGuard {
+        state: Arc::clone(&state),
+    };
+    ws.on_upgrade(move |socket| handle_ws_session(socket, state, in_flight))
 }
 
 struct InFlightGuard {
@@ -329,10 +332,11 @@ impl Drop for InFlightGuard {
     }
 }
 
-async fn handle_ws_session(socket: WebSocket, state: Arc<LoopbackState>) {
-    let _in_flight = InFlightGuard {
-        state: Arc::clone(&state),
-    };
+async fn handle_ws_session(
+    socket: WebSocket,
+    state: Arc<LoopbackState>,
+    _in_flight: InFlightGuard,
+) {
     let (mut sender, mut receiver) = socket.split();
 
     // Step 1: Server proves knowledge of K bound to (port, server_nonce) FIRST.

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -88,6 +89,12 @@ impl BrowserCacheEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct DesktopHostState {
     pub(crate) credential_ref: Option<CredentialRef>,
+    /// Credential references whose removal failed and must be retried on later cleanup.
+    #[serde(default)]
+    pub(crate) pending_credential_removals: Vec<CredentialRef>,
+    /// Set when a sign-out or removal wipe partially failed and must be retried before reuse.
+    #[serde(default)]
+    pub(crate) pending_wipe: bool,
     /// Random preferred loopback port for Option (b) fallback when `musicUserToken` setter fails.
     pub(crate) preferred_port: Option<u16>,
     /// Whether Option (b) fallback is active (prefer `preferred_port` on headless launches).
@@ -137,8 +144,13 @@ impl DesktopTokenStore {
     }
 
     /// Saves `music_user_token` encrypted in [`CredentialStore`] and records its reference.
+    /// Refuses to persist a new credential while a previous sign-out wipe is still pending so
+    /// a later cleanup retry cannot overwrite or wipe the new session.
     pub(crate) async fn save_user_token(&self, music_user_token: &str) -> Result<CredentialRef> {
         let mut state = self.load_state();
+        if state.pending_wipe {
+            anyhow::bail!("previous desktop Apple Music cleanup is still pending");
+        }
         let cred = Credential {
             username: CREDENTIAL_USERNAME.to_owned(),
             secret: Secret::new(music_user_token.as_bytes().to_vec()),
@@ -159,9 +171,12 @@ impl DesktopTokenStore {
         Ok(reference)
     }
 
-    /// Reads the decrypted `musicUserToken`, if present.
+    /// Reads the decrypted `musicUserToken`, if present and not awaiting cleanup.
     pub(crate) async fn load_user_token(&self) -> Result<Option<String>> {
         let state = self.load_state();
+        if state.pending_wipe {
+            return Ok(None);
+        }
         let Some(reference) = state.credential_ref else {
             return Ok(None);
         };
@@ -174,6 +189,58 @@ impl DesktopTokenStore {
             Err(CredentialStoreError::CredentialMissing(_)) => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Whether durable cleanup metadata from a prior failed clear or wipe still needs retry.
+    pub(crate) fn has_pending_cleanup(&self) -> bool {
+        let state = self.load_state();
+        state.pending_wipe || !state.pending_credential_removals.is_empty()
+    }
+
+    /// Whether a prior full sign-out/removal wipe still has not completed cleanly.
+    pub(crate) fn has_pending_wipe(&self) -> bool {
+        self.load_state().pending_wipe
+    }
+
+    /// Retries any previously failed credential deletions without disturbing an active sign-in.
+    pub(crate) async fn retry_pending_cleanup(&self) -> Result<()> {
+        let mut state = self.load_state();
+        if state.pending_wipe {
+            return self.wipe_all().await;
+        }
+        if state.pending_credential_removals.is_empty() {
+            return Ok(());
+        }
+        let first_err = self.drain_pending_credential_removals(&mut state).await;
+        let save_res = self.save_state(&state);
+        match (first_err, save_res) {
+            (Some(err), _) => Err(err),
+            (None, Err(err)) => Err(err),
+            (None, Ok(())) => Ok(()),
+        }
+    }
+
+    async fn drain_pending_credential_removals(
+        &self,
+        state: &mut DesktopHostState,
+    ) -> Option<anyhow::Error> {
+        let mut first_error: Option<anyhow::Error> = None;
+        let mut remaining = Vec::new();
+        for reference in mem::take(&mut state.pending_credential_removals) {
+            match self.credentials.remove(reference).await {
+                Ok(()) | Err(CredentialStoreError::CredentialMissing(_)) => {}
+                Err(error) => {
+                    if !remaining.contains(&reference) {
+                        remaining.push(reference);
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(error.into());
+                    }
+                }
+            }
+        }
+        state.pending_credential_removals = remaining;
+        first_error
     }
 
     /// Stores the Option (b) fallback preferred loopback port.
@@ -225,55 +292,71 @@ impl DesktopTokenStore {
         self.save_state(&state)
     }
 
-    /// Clears only the encrypted `musicUserToken` and `credential_ref` while leaving caches.
+    /// Clears the encrypted `musicUserToken` and detaches `credential_ref` while leaving caches.
+    ///
+    /// If credential deletion fails, `credential_ref` is still detached and persisted as `None`
+    /// while the failed reference is retained in `pending_credential_removals` so the rejected
+    /// token can never be reused and later cleanup can retry deletion.
     pub(crate) async fn clear_user_token(&self) -> Result<()> {
         let mut state = self.load_state();
-        if let Some(reference) = state.credential_ref.take() {
-            match self.credentials.remove(reference).await {
-                Ok(()) | Err(CredentialStoreError::CredentialMissing(_)) => {}
-                Err(error) => return Err(error.into()),
-            }
+        if let Some(reference) = state.credential_ref.take()
+            && !state.pending_credential_removals.contains(&reference)
+        {
+            state.pending_credential_removals.push(reference);
         }
-        self.save_state(&state)
+        let remove_err = self.drain_pending_credential_removals(&mut state).await;
+        let save_res = self.save_state(&state);
+        match (remove_err, save_res) {
+            (Some(err), _) => Err(err),
+            (None, Err(err)) => Err(err),
+            (None, Ok(())) => Ok(()),
+        }
     }
 
     /// Full wipe on sign-out, library removal, or account switch:
     /// Always runs all 4 cleanup steps (credential store, state JSON, profile dir, runtime dir)
-    /// so a failure in one step never leaves browser cookies or tokens behind.
+    /// so a failure in one step never leaves browser cookies or tokens untracked. Failed
+    /// credential removals stay in `pending_credential_removals` and `pending_wipe` stays true
+    /// until a subsequent wipe completes cleanly.
     pub(crate) async fn wipe_all(&self) -> Result<()> {
         let mut first_error: Option<anyhow::Error> = None;
-        let mut record_err = |err: anyhow::Error| {
-            if first_error.is_none() {
-                first_error = Some(err);
-            }
-        };
 
         let mut state = self.load_state();
-        if let Some(reference) = state.credential_ref.take() {
-            match self.credentials.remove(reference).await {
-                Ok(()) | Err(CredentialStoreError::CredentialMissing(_)) => {}
-                Err(error) => record_err(error.into()),
-            }
+        if let Some(reference) = state.credential_ref.take()
+            && !state.pending_credential_removals.contains(&reference)
+        {
+            state.pending_credential_removals.push(reference);
+        }
+        if let Some(err) = self.drain_pending_credential_removals(&mut state).await
+            && first_error.is_none()
+        {
+            first_error = Some(err);
         }
         state.preferred_port = None;
         state.use_preferred_port = false;
-        if let Err(error) = self.save_state(&state) {
-            record_err(error);
-        }
 
         let profile = self.profile_dir();
         if profile.exists()
             && let Err(error) = fs::remove_dir_all(&profile)
                 .with_context(|| format!("remove browser profile {}", profile.display()))
+            && first_error.is_none()
         {
-            record_err(error);
+            first_error = Some(error);
         }
         let runtime = self.runtime_dir();
         if runtime.exists()
             && let Err(error) = fs::remove_dir_all(&runtime)
                 .with_context(|| format!("remove runtime dir {}", runtime.display()))
+            && first_error.is_none()
         {
-            record_err(error);
+            first_error = Some(error);
+        }
+
+        state.pending_wipe = first_error.is_some();
+        if let Err(error) = self.save_state(&state)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
         }
 
         match first_error {
@@ -387,5 +470,34 @@ mod tests {
             ..fp
         };
         assert!(store.cached_browser(&changed_fp, 2_000).is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_wipe_blocks_token_load_and_retries_cleanup_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let creds = Arc::new(CredentialStore::open(dir.path()));
+        let store = DesktopTokenStore::new(dir.path(), creds);
+
+        let reference = store.save_user_token("secret-token-pending").await.unwrap();
+        let mut state = store.load_state();
+        state.pending_wipe = true;
+        state.pending_credential_removals.push(reference);
+        store.save_state(&state).unwrap();
+
+        assert!(store.has_pending_cleanup());
+        assert!(store.has_pending_wipe());
+        assert_eq!(store.load_user_token().await.unwrap(), None);
+        assert!(
+            store
+                .save_user_token("new-token-while-pending")
+                .await
+                .is_err()
+        );
+
+        store.retry_pending_cleanup().await.unwrap();
+        assert!(!store.has_pending_cleanup());
+        assert!(!store.has_pending_wipe());
+        assert_eq!(store.load_user_token().await.unwrap(), None);
+        assert!(store.load_state().pending_credential_removals.is_empty());
     }
 }
