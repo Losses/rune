@@ -61,12 +61,15 @@ fallback = { value = 2.0 }
 # every song has quiet and high parts and a loud one more high ones; `above` 0.71 so that the first
 # chorus of a pop song loud throughout, 0.73, is high). Below `below` is quiet, above `above` is
 # high. `seconds` is the time between two cuts, [quiet, normal, high], beat or not (a scene's `pace`
-# scales it: calm times 1.5, busy divided by 1.5). `gap` is the shortest time between any two cuts
-# that are not inside one burst (a scene's `hold` only ever raises it): a cadence cut that comes
-# sooner waits, and a section start that comes sooner does not cut. `lead`: with the next section
-# start known, a cadence cut due less than this many seconds before it (or than `gap`, if longer, so
-# that the section start is not held back) waits and the section start cuts instead; a cadence cut
-# also waits when the burst before a lifting section would start within `gap` of it.
+# scales it: calm times 1.5, busy divided by 1.5; with a chart that has `feel`, `seconds` is also
+# divided by the section's relative `feel` factor from 1/1.2 to 1.2, scaled by section audibility,
+# still at least `gap` or `hold`, without changing tier, `director.sizes`, or looks). `gap` is the
+# shortest time between any two cuts that are not inside one burst (a scene's `hold` only ever
+# raises it): a cadence cut that comes sooner waits, and a section start that comes sooner does not
+# cut. `lead`: with the next section start known, a cadence cut due less than this many seconds
+# before it (or than `gap`, if longer, so that the section start is not held back) waits and the
+# section start cuts instead; a cadence cut also waits when the burst before a lifting section would
+# start within `gap` of it.
 [[bind]]
 target = "director.cadence"
 source = "section_level"

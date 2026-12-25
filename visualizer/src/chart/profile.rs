@@ -92,8 +92,10 @@ pub struct SectionFacts {
     /// edge, in a fade, does not decide it); `None` for a free section.
     pub bpm_start: Option<f32>,
     pub bpm_end: Option<f32>,
-    /// The section's `feel` in Hz: the median of its frames that are heard and above 0 (see
-    /// `Chart::finish`); `None` where it has none.
+    /// The section's `feel` in Hz: the loudness-weighted median of its interior heard frames
+    /// (trimmed inward from `chart_analyzer::Params::default().feel_win`, falling back to equal
+    /// weight and the full section if needed; see `Chart::section_feel_of` and `Chart::finish`);
+    /// `None` where it has none.
     pub feel_hz: Option<f32>,
     /// How many beats the scenes count as one in this section: 1, 2 or 3 (see
     /// `Chart::pace_over`). The song's own is [`SongProfile::visual_pace_divisor`].
@@ -422,29 +424,61 @@ impl Chart {
         median_of_refs(&inside)
     }
 
-    /// The median `feel` of the frames of section `i` that are heard (not in a silent span) and
-    /// above 0; `None` where it has none or the curve has no valid hop. Every frame weighs 1, and
-    /// the median is a value the curve has, so a constant curve gives that constant exactly.
+    /// The `feel` (Hz) of section `i`: the loudness-weighted median of its interior heard frames
+    /// (trimmed inward from `chart_analyzer::Params::default().feel_win` so a centered Hann window
+    /// leaks less across section boundaries). Loudness weights are clamped to `[0, 1]` when the
+    /// loudness curve aligns with `feel`; if no frame has positive loudness, every kept frame
+    /// weighs 1. Falls back to the full section `[s.start, s.end]` when the trimmed span has no
+    /// valid frame.
     pub(super) fn section_feel_of(&self, i: usize) -> Option<f64> {
+        let feel_win = self.feel_win();
         let s = self.sections.get(i)?;
         let last = i + 1 == self.sections.len();
         let c = &self.curves;
-        if !(c.hop > 0.0 && c.hop.is_finite()) {
+        if !(c.hop > 0.0 && c.hop.is_finite())
+            || c.feel.is_empty()
+            || !s.start.is_finite()
+            || !s.end.is_finite()
+        {
             return None;
         }
-        let frames = frames_between(c.feel.len(), c.hop, s.start, s.end);
-        let first = frames.start;
-        let mut pairs: Vec<(f64, f64)> = c.feel[frames]
-            .iter()
-            .enumerate()
-            .filter_map(|(k, &v)| {
+        let dur = (s.end - s.start).max(0.0);
+        let margin = (0.5 * feel_win).min(((dur - feel_win) * 0.5).max(0.0));
+        let (ta, tb) = if s.end - margin > s.start + margin {
+            (s.start + margin, s.end - margin)
+        } else {
+            (s.start, s.end)
+        };
+        let has_loudness = c.loudness.len() == c.feel.len();
+        let sample = |x0: f64, x1: f64| {
+            let frames = frames_between(c.feel.len(), c.hop, x0, x1);
+            let first = frames.start;
+            let mut weighted = Vec::new();
+            let mut unweighted = Vec::new();
+            for (k, &v) in c.feel[frames].iter().enumerate() {
                 let t = (first + k) as f64 * c.hop;
-                let inside = t >= s.start && (t < s.end || (last && t <= s.end));
-                (inside && v.is_finite() && v > 0.0 && !silent(&self.silent_spans, t))
-                    .then_some((v, 1.0))
-            })
-            .collect();
-        weighted_median(&mut pairs)
+                let inside = t >= x0 && (t < x1 || (last && x1 == s.end && t <= x1));
+                if inside && v.is_finite() && v > 0.0 && !silent(&self.silent_spans, t) {
+                    unweighted.push((v, 1.0));
+                    if has_loudness {
+                        let l = c.loudness[first + k];
+                        if l.is_finite() && l > 0.0 {
+                            weighted.push((v, l.clamp(0.0, 1.0)));
+                        }
+                    }
+                }
+            }
+            if !weighted.is_empty() {
+                weighted_median(&mut weighted)
+            } else {
+                weighted_median(&mut unweighted)
+            }
+        };
+        sample(ta, tb).or_else(|| {
+            ((ta, tb) != (s.start, s.end))
+                .then(|| sample(s.start, s.end))
+                .flatten()
+        })
     }
 
     /// How many beats the scenes count as one over the beats between `start` and `end` (`end` is
@@ -921,25 +955,61 @@ mod tests {
             )
         };
         // A slow third of the song: the song is shown whole, the intro in halves.
-        let sections = [(0.0, 20.0, 0.5), (20.0, 60.0, 0.9)];
-        let chart = geared(&sections, &[2.6, 5.5], 170.0, 4.8, 1.0, 4);
+        let sections = [(0.0, 26.0, 0.5), (26.0, 78.0, 0.9)];
+        let chart = geared(&sections, &[1.5, 5.5], 170.0, 4.8, 1.0, 4);
         assert_eq!(divisors(&chart), (1, vec![2, 1]));
         // Two thirds slow: the song is halved.
         let sections = [(0.0, 40.0, 0.5), (40.0, 60.0, 0.9)];
-        let chart = geared(&sections, &[2.6, 5.5], 170.0, 4.8, 1.0, 4);
+        let chart = geared(&sections, &[1.5, 5.5], 170.0, 4.8, 1.0, 4);
         assert_eq!(divisors(&chart), (2, vec![2, 1]));
         // Three beats to the bar are one beat a bar.
         let chart = geared(&sections, &[2.6, 2.6], 170.0, 2.6, 1.0, 3);
         assert_eq!(divisors(&chart), (3, vec![3, 3]));
         // A section with no beat has its feel and its divisor all the same.
-        let mut chart = geared(&sections, &[2.6, 5.5], 170.0, 4.8, 1.0, 4);
+        let mut chart = geared(&sections, &[1.5, 5.5], 170.0, 4.8, 1.0, 4);
         chart.beats.retain(|b| b.t < 30.0);
         let chart = chart.finish();
         let p = chart.profile();
         assert_eq!(p.sections[1].bpm, None);
         assert_eq!(p.sections[1].feel_hz, Some(5.5));
         assert_eq!(p.sections[1].visual_pace_divisor, 1);
-        assert_eq!(p.sections[0].feel_hz, Some(2.6));
+        assert_eq!(p.sections[0].feel_hz, Some(1.5));
+    }
+
+    #[test]
+    fn section_feel_trims_interior_weights_by_loudness_and_falls_back() {
+        // Section [0, 20): 4 s edges carry bleed (9.0 Hz) from a loud neighbour; interior [4, 16)
+        // is 3.0 Hz, so trimming rejects the edges. Give the edges higher loudness than the
+        // interior so removing interior trimming would pick 9.0 Hz instead of 3.0 Hz.
+        let mut chart = fixtures::chart(&[(0.0, 20.0, 0.5)]);
+        chart.curves.hop = 0.5;
+        chart.curves.feel = (0..=40)
+            .map(|k| {
+                let t = k as f64 * 0.5;
+                if !(4.0..16.0).contains(&t) { 9.0 } else { 3.0 }
+            })
+            .collect();
+        chart.curves.loudness = (0..=40)
+            .map(|k| {
+                let t = k as f64 * 0.5;
+                if !(4.0..16.0).contains(&t) { 1.0 } else { 0.2 }
+            })
+            .collect();
+        assert_eq!(chart.finish().section_feel_of(0), Some(3.0));
+
+        // Loudness weighting picks the loud core (2.0 Hz) over a longer quiet tail (8.0 Hz).
+        let mut chart = fixtures::chart(&[(0.0, 20.0, 0.5)]);
+        chart.curves.hop = 0.5;
+        chart.curves.feel = (0..=40).map(|k| if k < 16 { 2.0 } else { 8.0 }).collect();
+        chart.curves.loudness = (0..=40).map(|k| if k < 16 { 1e9 } else { 0.01 }).collect();
+        assert_eq!(chart.finish().section_feel_of(0), Some(2.0));
+
+        // Single-frame feel curve falls back to the full section.
+        let mut chart = fixtures::chart(&[(0.0, 20.0, 0.5)]);
+        chart.curves.hop = 0.5;
+        chart.curves.feel = vec![4.2];
+        chart.curves.loudness = vec![0.5];
+        assert_eq!(chart.finish().section_feel_of(0), Some(4.2));
     }
 
     #[test]
