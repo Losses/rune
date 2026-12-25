@@ -23,6 +23,7 @@ import '../../../bindings/bindings.dart';
 import '../../../providers/status.dart';
 import '../../../utils/api/seek_absolute.dart';
 import '../../../utils/l10n.dart';
+import '../../../utils/platform.dart';
 import '../../../utils/router/router_aware_flyout_controller.dart';
 import '../../../widgets/capability_gate.dart';
 import '../../../widgets/context_menu_wrapper.dart';
@@ -1366,6 +1367,14 @@ class _TransparentLyricOverlayItemState
     );
   }
 
+  void _handleSemanticLongPress() {
+    if (!context.mounted) return;
+    final targetContext = _contextAttachKey.currentContext;
+    if (targetContext == null) return;
+    final box = targetContext.findRenderObject() as RenderBox;
+    _openContextMenu(Offset(box.size.width / 2, box.size.height / 2));
+  }
+
   void _handleHoverEnter(PointerEnterEvent _) => widget.onHoverChanged(true);
 
   void _handleHoverExit(PointerExitEvent _) => widget.onHoverChanged(false);
@@ -1379,6 +1388,9 @@ class _TransparentLyricOverlayItemState
     final disabledCapability =
         widget.seekCapability is RequestCapabilityDisabled
         ? widget.seekCapability as RequestCapabilityDisabled
+        : null;
+    final disabledTooltip = disabledCapability != null
+        ? capabilityReasonText(context, disabledCapability.reason)
         : null;
 
     final interactiveChild = MouseRegion(
@@ -1401,16 +1413,18 @@ class _TransparentLyricOverlayItemState
     );
 
     return Semantics(
+      container: true,
+      excludeSemantics: true,
       label: fullText,
+      tooltip: disabledTooltip,
       selected: widget.isActive,
       button: canSeek,
       onTap: canSeek ? _handleSeek : null,
-      child: disabledCapability != null
+      onLongPress: isDesktop ? null : _handleSemanticLongPress,
+      child: disabledTooltip != null
           ? Tooltip(
-              message: capabilityReasonText(
-                context,
-                disabledCapability.reason,
-              ),
+              message: disabledTooltip,
+              excludeFromSemantics: true,
               child: interactiveChild,
             )
           : interactiveChild,
