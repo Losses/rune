@@ -29,6 +29,7 @@ use crate::{
     library_pool::{LibraryHandle, LibraryPool},
     messages::LibraryContentChanged,
     node::NodeContext,
+    utils::readings::{RefreshReason, request_reading_refresh},
 };
 use http::{BlobContext, SharedLibrary, blob_router};
 use std::sync::{Arc, Weak};
@@ -65,6 +66,19 @@ pub(super) fn pool_router(global: Arc<NodeContext>, node_id: Uuid) -> axum::Rout
         })
 }
 
+/// Work out the letters again after a sync changed `library_id`, if it is still open. The
+/// callers must not keep a handle for this: they live as long as the sync, and the library would
+/// never close.
+pub(super) async fn refresh_open_library_readings(node: &NodeContext, library_id: Uuid) {
+    if let Some(library) = node.library_pool.acquire_open_background(library_id).await {
+        request_reading_refresh(
+            library,
+            node.broadcaster.clone(),
+            RefreshReason::ContentChanged,
+        );
+    }
+}
+
 pub(super) fn library_notification(
     global: &Arc<NodeContext>,
     library: &LibraryHandle,
@@ -77,6 +91,7 @@ pub(super) fn library_notification(
         broadcaster.broadcast(&LibraryContentChanged { path: path.clone() });
         if let Some(node) = weak.upgrade() {
             tokio::spawn(async move {
+                refresh_open_library_readings(&node, library_id).await;
                 if let Ok(params) = node.current_ui().await
                     && let Some(open) = &params.library
                     && open.library_id == library_id

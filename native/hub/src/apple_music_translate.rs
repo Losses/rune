@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use apple_music::models::{Artwork, LibraryAlbum, LibrarySong};
 use database::actions::playlists::OCCURRENCE_PAGE_SIZES;
-use database::actions::utils::generate_group_name;
+use database::actions::readings::name_reading_key;
 use database::error::ExpectedError;
 use futures::{StreamExt, TryStreamExt, stream};
 use rand::SeedableRng;
@@ -126,6 +126,8 @@ struct Entry {
     /// The group it is listed in: an album's or an artist's first letter, or a playlist's own
     /// group.
     group: String,
+    /// Order key within the group.
+    sort_key: String,
     /// Whether it cannot be changed here, as only Rune's own playlists can.
     readonly: bool,
 }
@@ -147,11 +149,13 @@ async fn entries(
             .collection_info(kind, id)
             .and_then(|info| info.cover)
             .or_else(|| cover_url(artwork));
+        let (group, sort_key) = name_reading_key(name);
         found.push(Entry {
             id,
             name: name.to_owned(),
             cover,
-            group: generate_group_name(name),
+            group,
+            sort_key,
             readonly: true,
         });
         Ok::<_, anyhow::Error>(())
@@ -216,6 +220,7 @@ fn rune_entry(binding: &AppleMusicBinding, playlist: &StoredPlaylist) -> Result<
         name: playlist.name.clone(),
         cover,
         group: playlist.group.clone(),
+        sort_key: playlist.name.clone(),
         readonly: false,
     })
 }
@@ -307,7 +312,11 @@ pub(crate) async fn fetch_collection_groups_request(
             .iter()
             .filter(|entry| &entry.group == title)
             .collect();
-        members.sort_by(|left, right| left.name.cmp(&right.name));
+        members.sort_by(|left, right| {
+            left.sort_key
+                .cmp(&right.sort_key)
+                .then_with(|| left.name.cmp(&right.name))
+        });
         let mut collections = Vec::with_capacity(members.len());
         for entry in members {
             collections.push(
@@ -471,9 +480,11 @@ pub(crate) async fn fetch_collection_by_ids_request(
                 }
             }
         };
+        let (group, sort_key) = name_reading_key(&info.name);
         let entry = Entry {
             id: *id,
-            group: generate_group_name(&info.name),
+            group,
+            sort_key,
             name: info.name,
             cover: info.cover,
             readonly: true,
@@ -516,11 +527,13 @@ async fn playlists_by_ids(
                 let catalog_id = catalog_playlist_id(binding, id)?;
                 let collection = CatalogCollection::Playlist(id);
                 let info = catalog_collection_info(binding, collection, &catalog_id).await?;
+                let sort_key = info.name.clone();
                 Entry {
                     id,
                     name: info.name,
                     cover: info.cover,
                     group: APPLE_MUSIC_PLAYLIST_GROUP.to_owned(),
+                    sort_key,
                     readonly: true,
                 }
             }

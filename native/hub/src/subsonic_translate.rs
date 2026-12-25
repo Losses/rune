@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow};
 use database::actions::collection::CollectionQueryType;
+use database::actions::readings::{name_letter, name_reading_key};
 use database::actions::utils::generate_group_name;
 use database::error::ExpectedError;
 use lyric::lrc::parse_lrc;
@@ -2033,21 +2034,21 @@ async fn collection_groups(
     collection_type: CollectionType,
     group_titles: &[String],
 ) -> Result<Vec<CollectionGroup>> {
-    let entries: Vec<(i32, String, String, Option<String>)> = match collection_type {
+    let entries: Vec<(i32, String, String, String, Option<String>)> = match collection_type {
         CollectionType::Artist => listed_artists(binding)
             .await?
             .into_iter()
             .map(|(id, artist)| {
-                let group = generate_group_name(&artist.name);
-                (id, artist.name, group, artist.cover_art)
+                let (group, sort_key) = name_reading_key(&artist.name);
+                (id, artist.name, group, sort_key, artist.cover_art)
             })
             .collect(),
         CollectionType::Album => listed_albums(binding)
             .await?
             .into_iter()
             .map(|(id, album)| {
-                let group = generate_group_name(&album.name);
-                (id, album.name, group, album.cover_art)
+                let (group, sort_key) = name_reading_key(&album.name);
+                (id, album.name, group, sort_key, album.cover_art)
             })
             .collect(),
         CollectionType::Playlist => interned_playlists(binding)
@@ -2055,7 +2056,8 @@ async fn collection_groups(
             .into_iter()
             .map(|(id, playlist)| {
                 let group = generate_group_name(&playlist.name);
-                (id, playlist.name, group, playlist.cover_art)
+                let sort_key = playlist.name.clone();
+                (id, playlist.name, group, sort_key, playlist.cover_art)
             })
             .collect(),
         _ => {
@@ -2068,10 +2070,14 @@ async fn collection_groups(
     };
     let mut groups = Vec::with_capacity(group_titles.len());
     for title in group_titles {
-        let mut collections: Vec<_> = entries
+        let mut members: Vec<_> = entries
             .iter()
-            .filter(|(_, _, group, _)| group == title)
-            .map(|(id, name, _, _)| Collection {
+            .filter(|(_, _, group, _, _)| group == title)
+            .collect();
+        members.sort_by(|left, right| left.3.cmp(&right.3).then_with(|| left.1.cmp(&right.1)));
+        let mut collections: Vec<_> = members
+            .into_iter()
+            .map(|(id, name, _, _, _)| Collection {
                 id: *id,
                 name: name.clone(),
                 queries: Vec::new(),
@@ -2081,12 +2087,11 @@ async fn collection_groups(
                 readonly: collection_type != CollectionType::Playlist,
             })
             .collect();
-        collections.sort_by(|left, right| left.name.cmp(&right.name));
         for collection in &mut collections {
             let cover = entries
                 .iter()
-                .find(|(id, _, _, _)| *id == collection.id)
-                .and_then(|(_, _, _, cover)| cover.clone());
+                .find(|(id, _, _, _, _)| *id == collection.id)
+                .and_then(|(_, _, _, _, cover)| cover.clone());
             collection.cover_art_map = subsonic_cover_map(
                 binding,
                 cover
@@ -2107,21 +2112,22 @@ pub(crate) async fn fetch_collection_group_summary_request(
     binding: &SubsonicBinding,
     request: &FetchCollectionGroupSummaryRequest,
 ) -> Result<Option<CollectionGroupSummaryResponse>> {
-    let names: Vec<String> = match request.collection_type {
+    // The same letters as in `collection_groups`, or a heading would open empty.
+    let letters: Vec<String> = match request.collection_type {
         CollectionType::Artist => listed_artists(binding)
             .await?
             .into_iter()
-            .map(|(_, artist)| artist.name)
+            .map(|(_, artist)| name_letter(&artist.name))
             .collect(),
         CollectionType::Album => listed_albums(binding)
             .await?
             .into_iter()
-            .map(|(_, album)| album.name)
+            .map(|(_, album)| name_letter(&album.name))
             .collect(),
         CollectionType::Playlist => interned_playlists(binding)
             .await?
             .into_iter()
-            .map(|(_, playlist)| playlist.name)
+            .map(|(_, playlist)| generate_group_name(&playlist.name))
             .collect(),
         _ => {
             return Err(ExpectedRequestError::Unsupported {
@@ -2132,8 +2138,8 @@ pub(crate) async fn fetch_collection_group_summary_request(
         }
     };
     let mut groups = BTreeMap::<String, i32>::new();
-    for name in &names {
-        *groups.entry(generate_group_name(name)).or_default() += 1;
+    for letter in letters {
+        *groups.entry(letter).or_default() += 1;
     }
     Ok(Some(CollectionGroupSummaryResponse {
         call_id: None,
@@ -3342,6 +3348,8 @@ mod tests {
         /// Gives the same full page of albums by name for every offset when this is not zero, as a
         /// server that ignores the offset does.
         repeated_albums: Arc<AtomicUsize>,
+        /// The names of the artists the server lists after the two it always lists.
+        more_artists: Arc<Mutex<Vec<String>>>,
     }
 
     type MockPlaylistCalls = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
@@ -3420,6 +3428,7 @@ mod tests {
             newer_albums: Arc::new(AtomicUsize::new(0)),
             listed_songs: Arc::new(AtomicUsize::new(4)),
             repeated_albums: Arc::new(AtomicUsize::new(0)),
+            more_artists: Arc::default(),
         };
         let app = Router::new()
             .route("/rest/{*endpoint}", get(mock_endpoint))
@@ -3845,12 +3854,21 @@ mod tests {
                 let page = albums.iter().skip(offset).take(1).collect::<Vec<_>>();
                 serde_json::json!({"albumList2":{"album":page}})
             }
-            "getArtists" => serde_json::json!({"artists":{"index":{
-                "name":"A","artist":[
-                    {"id":"artist-1","name":"Artist One","coverArt":"cover-1"},
-                    {"id":"artist-2","name":"Artist Two","coverArt":"cover-2"}
-                ]
-            }}}),
+            "getArtists" => {
+                let mut artists = vec![
+                    serde_json::json!({"id":"artist-1","name":"Artist One","coverArt":"cover-1"}),
+                    serde_json::json!({"id":"artist-2","name":"Artist Two","coverArt":"cover-2"}),
+                ];
+                artists.extend(
+                    state
+                        .more_artists
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|name| serde_json::json!({"id":format!("artist-{name}"),"name":name})),
+                );
+                serde_json::json!({"artists":{"index":{"name":"A","artist":artists}}})
+            }
             _ => serde_json::json!({}),
         };
         mock_response(inner)
@@ -4586,6 +4604,79 @@ mod tests {
             name: name.into(),
             songs: Vec::new(),
         });
+    }
+
+    /// The letters of the page of `collection_type`, and the names under each.
+    async fn listed_by_letter(
+        binding: &SubsonicBinding,
+        collection_type: CollectionType,
+    ) -> Vec<(String, Vec<String>)> {
+        let summary = fetch_collection_group_summary_request(
+            binding,
+            &FetchCollectionGroupSummaryRequest {
+                call_id: None,
+                collection_type,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let groups = fetch_collection_groups_request(
+            binding,
+            &FetchCollectionGroupsRequest {
+                call_id: None,
+                collection_type,
+                bake_cover_arts: false,
+                group_titles: summary
+                    .groups
+                    .into_iter()
+                    .map(|group| group.group_title)
+                    .collect(),
+                queue: CallerQueue::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        groups
+            .groups
+            .into_iter()
+            .map(|group| {
+                let names = group.collections.into_iter().map(|c| c.name).collect();
+                (group.group_title, names)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn japanese_artists_are_listed_by_their_reading_and_playlists_as_before() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        server
+            .state
+            .more_artists
+            .lock()
+            .unwrap()
+            .push("椎名林檎".into());
+        add_mock_playlist(&server, "playlist-2", "椎名林檎");
+
+        assert_eq!(
+            listed_by_letter(&binding, CollectionType::Artist).await,
+            [
+                (
+                    "A".to_owned(),
+                    vec!["Artist One".to_owned(), "Artist Two".to_owned()]
+                ),
+                ("S".to_owned(), vec!["椎名林檎".to_owned()]),
+            ]
+        );
+        assert_eq!(
+            listed_by_letter(&binding, CollectionType::Playlist).await,
+            [
+                ("R".to_owned(), vec!["Road".to_owned()]),
+                ("Z".to_owned(), vec!["椎名林檎".to_owned()]),
+            ]
+        );
     }
 
     async fn playlist_ids(binding: &SubsonicBinding) -> HashMap<String, i32> {

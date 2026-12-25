@@ -6,6 +6,7 @@ use database::{
             MissingHostFilePolicy, ScanOptions, empty_progress_callback,
             get_metadata_summary_by_file_ids, scan_audio_library,
         },
+        readings::refresh_readings,
         search::search_for,
         semantic_tone::{
             analyze_library_semantic_tone, query_semantic_tone_dsl, recommend_semantic_tone_knn,
@@ -380,6 +381,9 @@ async fn main() -> Result<()> {
                 builder.build()?,
             )
             .await?;
+            if let Err(error) = refresh_readings(&main_db).await {
+                error!("Could not work out how names are read: {error:#}");
+            }
             if !report.artwork_complete {
                 log::warn!("Artwork scan incomplete; some artwork was not checked");
             }
@@ -437,8 +441,14 @@ async fn main() -> Result<()> {
             )
             .await
             {
+                if let Err(refresh_error) = refresh_readings(&main_db).await {
+                    error!("Could not work out how names are read: {refresh_error:#}");
+                }
                 error!("Library scan failed: {error:#}");
                 std_process::exit(1);
+            }
+            if let Err(error) = refresh_readings(&main_db).await {
+                error!("Could not work out how names are read: {error:#}");
             }
             if let Err(error) = scan_cover_arts(
                 fsio,

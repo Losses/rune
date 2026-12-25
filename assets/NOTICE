@@ -81,3 +81,11 @@ Corporation, and are licensed under the MIT License:
 Source: https://github.com/microsoft/fluentui-emoji (commit 1ffb34c).
 The full licence text is in `assets/visualizer/emoji_tunnel/LICENSE-FluentEmoji.txt`.
 The files are made by `scripts/visualizer_emoji_atlas.py`.
+
+
+6. Third-Party Dictionary Data
+------------------------------------------------------------
+Rune is built with data of the IPADIC dictionary (mecab-ipadic), which gives
+Japanese names their readings. It is NOT covered by the Rune Asset License,
+Version 1.0. Copyright (c) Nara Institute of Science and Technology.
+The full notice is in `assets/licenses/ipadic-NOTICE.txt`.
