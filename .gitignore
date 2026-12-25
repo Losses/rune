@@ -29,6 +29,7 @@ rune-linux
 !pubspec.lock
 !Cargo.lock
 !nix/platforms/windows/rinf-Cargo.lock
+docs/
 
 # IntelliJ related
 *.iml
