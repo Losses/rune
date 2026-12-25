@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart' show SizedBox;
 import 'package:flutter_test/flutter_test.dart';
@@ -59,6 +60,116 @@ void main() {
       final multiTgt = Float32List.fromList([1.0]);
       smoothSpectrumBars(multiCur, multiTgt, 2.5);
       expect(multiCur[0], closeTo(spectrumStep(kSpectrumLerp, 2.5), 1e-6));
+    });
+
+    test('computeFFTVisibleBounds clips vertical half and centered horizontal overflow', () {
+      // Normal mode (non-lab, topCenter) on a wide viewport: top half only.
+      final desktopTop = computeFFTVisibleBounds(
+        parentWidth: 1400,
+        parentHeight: 80,
+        viewportWidth: 1440,
+        alignment: Alignment.topCenter,
+      );
+      expect(desktopTop, const Rect.fromLTRB(0, 0, 1400, 80));
+
+      // Lab mode (bottomCenter) on a wide viewport: bottom half only.
+      final desktopBottom = computeFFTVisibleBounds(
+        parentWidth: 1400,
+        parentHeight: 80,
+        viewportWidth: 1440,
+        alignment: Alignment.bottomCenter,
+      );
+      expect(desktopBottom, const Rect.fromLTRB(0, 80, 1400, 160));
+
+      // Mid-transition lerp (center): middle band.
+      final mid = computeFFTVisibleBounds(
+        parentWidth: 1200,
+        parentHeight: 80,
+        viewportWidth: 1200,
+        alignment: Alignment.center,
+      );
+      expect(mid, const Rect.fromLTRB(0, 40, 1200, 120));
+
+      // Narrow portrait viewport with centered 1200px spectrum container.
+      final phoneTop = computeFFTVisibleBounds(
+        parentWidth: 1200,
+        parentHeight: 80,
+        viewportWidth: 400,
+        alignment: Alignment.topCenter,
+      );
+      expect(phoneTop, const Rect.fromLTRB(400, 0, 800, 80));
+    });
+
+    test('SpectrumGlow clips to visibleBounds, uses 3*sigma reach, and skips offscreen uniforms', () async {
+      final program = await ui.FragmentProgram.fromAsset(
+        'lib/shaders/spectrum_glow.frag',
+      );
+      final uploadedIndices = <int>{};
+      final glow = SpectrumGlow(
+        program.fragmentShader(),
+        debugOnSetFloat: (index, _) => uploadedIndices.add(index),
+      );
+      addTearDown(glow.dispose);
+      uploadedIndices.clear();
+
+      // 512 bars across 1200px -> barWidth = 2.34375px.
+      // Single bar at center (index 256) checks exact 3*sigma = 36px reach.
+      final values = Float32List(512);
+      values[0] = 0.8; // Far left offscreen
+      values[256] = 0.5; // Center visible
+      values[511] = 0.8; // Far right offscreen
+
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      const size = Size(1200, 160);
+      final visible = computeFFTVisibleBounds(
+        parentWidth: 1200,
+        parentHeight: 80,
+        viewportWidth: 400,
+        alignment: Alignment.topCenter,
+      );
+      glow.paint(
+        canvas,
+        size,
+        values,
+        const Color(0xFFFFFFFF),
+        visibleBounds: visible,
+      );
+      recorder.endRecording().dispose();
+
+      final rect = glow.lastActiveRect;
+      expect(rect, isNotNull);
+      const barWidth = 1200.0 / 512.0;
+      const reach = 3 * SpectrumGlow.blurSigma; // 36.0
+      expect(rect!.left, closeTo((256 - 0.5) * barWidth - reach, 1e-4));
+      expect(rect.right, closeTo((256 + 0.5) * barWidth + reach, 1e-4));
+      // Clipped vertically to non-lab upper half [0, 80].
+      expect(rect.top, closeTo(80.0 - (0.5 * 80.0 + reach), 1e-4));
+      expect(rect.bottom, closeTo(80.0, 1e-4));
+
+      // Offscreen edge bars must NOT trigger uniform uploads.
+      expect(uploadedIndices.contains(0), isFalse);
+      expect(uploadedIndices.contains(511), isFalse);
+      expect(uploadedIndices.contains(256), isTrue);
+
+      // Verify left/right 36px glow safety margin bars DO upload uniforms.
+      // visible.left = 400, so bar near (400 - 36) / barWidth ~ 155 is in margin.
+      uploadedIndices.clear();
+      final marginValues = Float32List(512);
+      const marginBar = 156;
+      marginValues[marginBar] = 0.5;
+      final rec2 = ui.PictureRecorder();
+      glow.paint(
+        Canvas(rec2),
+        size,
+        marginValues,
+        const Color(0xFFFFFFFF),
+        visibleBounds: visible,
+      );
+      rec2.endRecording().dispose();
+      expect(uploadedIndices.contains(marginBar), isTrue);
+      expect(glow.lastActiveRect, isNotNull);
+      expect(glow.lastActiveRect!.left, closeTo(400.0, 1e-4));
     });
   });
 

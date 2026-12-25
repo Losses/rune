@@ -473,11 +473,19 @@ class FFTVisualizeState extends State<FFTVisualize>
   @override
   Widget build(BuildContext context) {
     final color = FluentTheme.of(context).accentColor;
+    final viewportWidth = MediaQuery.sizeOf(context).width;
 
     return ExcludeSemantics(
       child: LayoutBuilder(
         builder: (context, constraints) {
-          double parentHeight = constraints.maxHeight;
+          final parentHeight = constraints.maxHeight;
+          final parentWidth = constraints.maxWidth;
+          final visibleBounds = computeFFTVisibleBounds(
+            parentWidth: parentWidth,
+            parentHeight: parentHeight,
+            viewportWidth: viewportWidth,
+            alignment: widget.alignment,
+          );
 
           return OverflowBox(
             maxHeight: parentHeight * 2,
@@ -485,7 +493,14 @@ class FFTVisualizeState extends State<FFTVisualize>
             child: SizedBox(
               height: parentHeight * 2,
               child: RepaintBoundary(
-                child: CustomPaint(painter: FFTPainter(_bars, color, _glow)),
+                child: CustomPaint(
+                  painter: FFTPainter(
+                    _bars,
+                    color,
+                    _glow,
+                    visibleBounds: visibleBounds,
+                  ),
+                ),
               ),
             ),
           );
@@ -527,6 +542,36 @@ class _WindowVisibilityObserver extends WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _registry.setWindowVisibility(state == AppLifecycleState.resumed);
   }
+}
+
+/// Computes the local visible rectangle inside the double-height [FFTVisualize]
+/// canvas, clipping out both the offscreen vertical half (above or below the
+/// parent bar depending on [alignment]) and any horizontal overflow beyond
+/// [viewportWidth] when centered.
+Rect computeFFTVisibleBounds({
+  required double parentWidth,
+  required double parentHeight,
+  required double viewportWidth,
+  required Alignment alignment,
+}) {
+  final hasFiniteWidth = parentWidth.isFinite && parentWidth > 0;
+  final overflowX =
+      hasFiniteWidth && viewportWidth.isFinite && parentWidth > viewportWidth
+      ? (parentWidth - viewportWidth) / 2
+      : 0.0;
+  final visibleLeft = overflowX;
+  final visibleRight = hasFiniteWidth
+      ? parentWidth - overflowX
+      : double.infinity;
+
+  final visibleTop = parentHeight.isFinite && parentHeight > 0
+      ? parentHeight * (alignment.y + 1.0) * 0.5
+      : 0.0;
+  final visibleBottom = parentHeight.isFinite && parentHeight > 0
+      ? visibleTop + parentHeight
+      : double.infinity;
+
+  return Rect.fromLTRB(visibleLeft, visibleTop, visibleRight, visibleBottom);
 }
 
 /// The spectrum's glow: the bars, Gaussian blurred by [blurSigma] and faded
@@ -588,7 +633,13 @@ class SpectrumGlow {
   Rect? get lastActiveRect => _lastActiveRect;
 
   /// Draws the glow of [values] over [size] in a single analytical shader pass.
-  void paint(Canvas canvas, Size size, List<double> values, Color color) {
+  void paint(
+    Canvas canvas,
+    Size size,
+    List<double> values,
+    Color color, {
+    Rect? visibleBounds,
+  }) {
     _lastActiveRect = null;
     if (values.isEmpty || size.isEmpty) return;
     assert(
@@ -610,6 +661,10 @@ class SpectrumGlow {
     if (hasClip) {
       if (clip.left > left) left = clip.left;
       if (clip.right < right) right = clip.right;
+    }
+    if (visibleBounds != null) {
+      if (visibleBounds.left > left) left = visibleBounds.left;
+      if (visibleBounds.right < right) right = visibleBounds.right;
     }
     if (left >= right) return;
 
@@ -642,11 +697,10 @@ class SpectrumGlow {
     }
     if (tallest == 0) return;
 
-    // Tighten horizontally to the active bars plus 4 * blurSigma (Gaussian tail
-    // < 0.00004, mathematically 0/255 pixel difference).
-    const activeReach = 4 * blurSigma;
-    final activeLeft = (minActive - 0.5) * barWidth - activeReach;
-    final activeRight = (maxActive + 0.5) * barWidth + activeReach;
+    // Tighten horizontally to the active bars plus reach (3 * blurSigma = 36 px,
+    // matching spectrum_glow.frag where fragments beyond reach have alpha 0).
+    final activeLeft = (minActive - 0.5) * barWidth - reach;
+    final activeRight = (maxActive + 0.5) * barWidth + reach;
     if (activeLeft > left) left = activeLeft;
     if (activeRight < right) right = activeRight;
     if (left >= right) return;
@@ -656,6 +710,10 @@ class SpectrumGlow {
     if (hasClip) {
       if (clip.top > top) top = clip.top;
       if (clip.bottom < bottom) bottom = clip.bottom;
+    }
+    if (visibleBounds != null) {
+      if (visibleBounds.top > top) top = visibleBounds.top;
+      if (visibleBounds.bottom < bottom) bottom = visibleBounds.bottom;
     }
     if (top >= bottom) return;
 
@@ -708,7 +766,8 @@ class SpectrumGlow {
 }
 
 class FFTPainter extends CustomPainter {
-  FFTPainter(this.bars, this.color, this.glow) : super(repaint: bars);
+  FFTPainter(this.bars, this.color, this.glow, {this.visibleBounds})
+    : super(repaint: bars);
 
   final FFTBars bars;
   final Color color;
@@ -716,15 +775,19 @@ class FFTPainter extends CustomPainter {
   /// The glow, or null while its shaders load.
   final SpectrumGlow? glow;
 
+  /// Local visible rectangle clipped to the viewport and active vertical half.
+  final Rect? visibleBounds;
+
   @override
   void paint(Canvas canvas, Size size) =>
-      glow?.paint(canvas, size, bars.values, color);
+      glow?.paint(canvas, size, bars.values, color, visibleBounds: visibleBounds);
 
   @override
   bool shouldRepaint(FFTPainter oldDelegate) =>
       oldDelegate.bars != bars ||
       oldDelegate.color != color ||
-      oldDelegate.glow != glow;
+      oldDelegate.glow != glow ||
+      oldDelegate.visibleBounds != visibleBounds;
 
   @override
   bool shouldRebuildSemantics(covariant FFTPainter oldDelegate) => false;
