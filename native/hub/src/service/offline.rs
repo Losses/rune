@@ -1788,23 +1788,23 @@ impl ServiceOfflineCache {
             }
         };
         part_guard.disarm();
-        let (overwrites_committed, mut candidate) = {
+        let (overwrites_committed, candidate) = {
             let state = lock(&self.state);
-            if self.closed.is_cancelled()
-                || self.is_revoked()
-                || cancel.is_cancelled()
-                || self.generation.load(Ordering::Acquire) != generation
-            {
-                return Ok(false);
-            }
             let overwrites = state
                 .tracks
                 .values()
                 .any(|entry| entry.rel_audio_path == rel_audio_path);
-            (overwrites, state.clone())
+            let valid = !self.closed.is_cancelled()
+                && !self.is_revoked()
+                && !cancel.is_cancelled()
+                && self.generation.load(Ordering::Acquire) == generation;
+            (overwrites, valid.then(|| state.clone()))
         };
         let mut final_guard =
             (!overwrites_committed).then(|| PartFileGuard::new(final_path.clone()));
+        let Some(mut candidate) = candidate else {
+            return Ok(false);
+        };
         let prev_rel_audio_path = candidate
             .tracks
             .get(track_key)
