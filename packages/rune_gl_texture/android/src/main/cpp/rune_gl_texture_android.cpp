@@ -910,6 +910,7 @@ class RuneGlTextureAndroid {
     }
 
     auto next_cover_wall_tick = std::chrono::steady_clock::now();
+    std::vector<uint8_t> lyrics_frame_bytes;
 
     for (;;) {
       SurfaceOp surface_op = SurfaceOp::kNone;
@@ -925,7 +926,7 @@ class RuneGlTextureAndroid {
       uint32_t target_h = 2;
       std::deque<LyricsCmd> lyrics_cmds;
       bool apply_lyrics_frame = false;
-      std::vector<uint8_t> lyrics_frame_bytes;
+      lyrics_frame_bytes.clear();
       bool apply_lyrics_overlay_enabled = false;
       bool lyrics_overlay_enabled = false;
       bool apply_cover_wall_params = false;

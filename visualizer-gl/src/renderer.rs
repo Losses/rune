@@ -22,7 +22,6 @@ use visualizer::{DeviceTier, FrameSnapshot, TransitionUniforms};
 use crate::cache::{ProgramBinaryState, ProgramCache};
 use crate::cover_wall::CoverWallGlRenderer;
 use crate::covers::CoverAtlasGpu;
-use crate::lyrics::LyricsGlRenderer;
 use crate::fbo::{
     FboPool, TextureFormat, TextureSampling, invalidate_color_attachments,
     invalidate_depth_attachment, supports_invalidate_framebuffer,
@@ -32,6 +31,7 @@ use crate::glsl::{
     fullscreen_vertex_shader, preprocess_fragment_shader_with_deps,
     preprocess_vertex_shader_with_deps,
 };
+use crate::lyrics::LyricsGlRenderer;
 use crate::scenes;
 pub use crate::scenes::ActiveScene;
 use crate::state::{
@@ -110,6 +110,34 @@ struct GlStateGuard<'a> {
 }
 
 impl<'a> GlStateGuard<'a> {
+    /// Reset mutable GL state used by `visualizer-gl` passes to a clean
+    /// baseline without issuing any `glGet*` or `glIsEnabled` queries.
+    unsafe fn apply_clean_baseline(gl: &glow::Context, is_core_gl: bool) {
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::UNIFORM_BUFFER, None);
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
+            gl.color_mask(true, true, true, true);
+            gl.depth_mask(true);
+            gl.depth_func(glow::LESS);
+            gl.cull_face(glow::BACK);
+            gl.front_face(glow::CCW);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::STENCIL_TEST);
+            if is_core_gl {
+                gl.disable(glow::FRAMEBUFFER_SRGB);
+            }
+        }
+    }
+
     unsafe fn capture(gl: &'a glow::Context, is_core_gl: bool) -> Self {
         let draw_fbo_id = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) } as u32;
         let draw_fbo = NonZeroU32::new(draw_fbo_id).map(NativeFramebuffer);
@@ -185,29 +213,7 @@ impl<'a> GlStateGuard<'a> {
         let stencil_test = unsafe { gl.is_enabled(glow::STENCIL_TEST) };
         let framebuffer_srgb = is_core_gl.then(|| unsafe { gl.is_enabled(glow::FRAMEBUFFER_SRGB) });
 
-        // Ensure clean fullscreen pass & pixel upload state.
-        unsafe {
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.bind_buffer(glow::UNIFORM_BUFFER, None);
-            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
-            gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
-            gl.color_mask(true, true, true, true);
-            gl.depth_mask(true);
-            gl.depth_func(glow::LESS);
-            gl.cull_face(glow::BACK);
-            gl.front_face(glow::CCW);
-            gl.disable(glow::BLEND);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.disable(glow::DEPTH_TEST);
-            gl.disable(glow::CULL_FACE);
-            gl.disable(glow::STENCIL_TEST);
-            if is_core_gl {
-                gl.disable(glow::FRAMEBUFFER_SRGB);
-            }
-        }
+        unsafe { Self::apply_clean_baseline(gl, is_core_gl) };
 
         Self {
             gl,
@@ -2319,6 +2325,11 @@ impl GlVisualizerRenderer {
         !version.starts_with("OpenGL ES")
     }
 
+    #[inline]
+    pub(crate) fn should_capture_gl_state_guard(destination: RenderDestination) -> bool {
+        !matches!(destination, RenderDestination::BoundSurface { .. })
+    }
+
     unsafe fn render_with_destination_outcome(
         &mut self,
         gl: &glow::Context,
@@ -2330,7 +2341,13 @@ impl GlVisualizerRenderer {
         let height = height.max(2);
 
         let is_core_gl = unsafe { self.is_core_gl(gl) };
-        let _guard = unsafe { GlStateGuard::capture(gl, is_core_gl) };
+        let isolated_context = !Self::should_capture_gl_state_guard(destination);
+        let _guard = if isolated_context {
+            unsafe { GlStateGuard::apply_clean_baseline(gl, is_core_gl) };
+            None
+        } else {
+            Some(unsafe { GlStateGuard::capture(gl, is_core_gl) })
+        };
         unsafe { self.ensure_gl_initialized(gl) }?;
 
         if self.hot_reload_enabled && self.last_hot_reload_check.elapsed() >= HOT_RELOAD_INTERVAL {
@@ -2418,8 +2435,19 @@ impl GlVisualizerRenderer {
                     (res.dialect, res.empty_vao)
                 };
                 unsafe {
-                    self.lyrics
-                        .render(gl, dialect, empty_vao, width, height, destination)
+                    if isolated_context {
+                        self.lyrics.render_isolated(
+                            gl,
+                            dialect,
+                            empty_vao,
+                            width,
+                            height,
+                            destination,
+                        )
+                    } else {
+                        self.lyrics
+                            .render(gl, dialect, empty_vao, width, height, destination)
+                    }
                 }
             }
             ActiveScene::CoverWall => {
@@ -2525,8 +2553,13 @@ impl GlVisualizerRenderer {
             };
             if let Some(dest) = overlay_dest {
                 unsafe {
-                    self.lyrics
-                        .render_overlay(gl, dialect, empty_vao, width, height, dest)?;
+                    if isolated_context {
+                        self.lyrics
+                            .render_overlay_isolated(gl, dialect, empty_vao, width, height, dest)?;
+                    } else {
+                        self.lyrics
+                            .render_overlay(gl, dialect, empty_vao, width, height, dest)?;
+                    }
                 }
             }
         }
@@ -3996,13 +4029,8 @@ fn reconcile_warmup_manifest_on_init(
     dialect: GlslDialect,
     fallback_tier: DeviceTier,
 ) -> WarmupManifestCheck {
-    let check = WarmupManifest::verify_against(
-        cache_dir,
-        gl_vendor,
-        gl_renderer,
-        gl_version,
-        dialect,
-    );
+    let check =
+        WarmupManifest::verify_against(cache_dir, gl_vendor, gl_renderer, gl_version, dialect);
     match &check {
         WarmupManifestCheck::Matched(manifest) => {
             debug!(
@@ -4030,8 +4058,7 @@ fn reconcile_warmup_manifest_on_init(
                 cache_dir.display()
             );
             let tier = parse_manifest_tier(&manifest.tier).unwrap_or(fallback_tier);
-            let refreshed =
-                WarmupManifest::new(gl_vendor, gl_renderer, gl_version, dialect, tier);
+            let refreshed = WarmupManifest::new(gl_vendor, gl_renderer, gl_version, dialect, tier);
             if let Err(err) = refreshed.write_atomic(cache_dir) {
                 warn!(
                     "Failed to rewrite drifted warmup manifest in {}: {err:#}",
@@ -5299,5 +5326,30 @@ mod tests {
         assert!(matches!(second_check, WarmupManifestCheck::Matched(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gl_state_guard_dispatch_respects_context_isolation() {
+        assert!(GlVisualizerRenderer::should_capture_gl_state_guard(
+            RenderDestination::InternalTexture
+        ));
+        assert!(GlVisualizerRenderer::should_capture_gl_state_guard(
+            RenderDestination::ExternalFbo {
+                fbo: None,
+                flip_y: false,
+            }
+        ));
+        assert!(GlVisualizerRenderer::should_capture_gl_state_guard(
+            RenderDestination::ExternalFbo {
+                fbo: NonZeroU32::new(7).map(NativeFramebuffer),
+                flip_y: true,
+            }
+        ));
+        assert!(!GlVisualizerRenderer::should_capture_gl_state_guard(
+            RenderDestination::BoundSurface { flip_y: false }
+        ));
+        assert!(!GlVisualizerRenderer::should_capture_gl_state_guard(
+            RenderDestination::BoundSurface { flip_y: true }
+        ));
     }
 }

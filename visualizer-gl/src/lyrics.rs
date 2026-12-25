@@ -15,7 +15,9 @@ use anyhow::{Result, bail};
 use glow::{Framebuffer, HasContext, PixelUnpackData, Program, Texture, VertexArray};
 use log::warn;
 
-use crate::fbo::{invalidate_color_attachments, supports_invalidate_framebuffer, RenderTarget, TextureSampling};
+use crate::fbo::{
+    RenderTarget, TextureSampling, invalidate_color_attachments, supports_invalidate_framebuffer,
+};
 use crate::glsl::{GlslDialect, preprocess_raw_glsl_es300};
 use crate::renderer::RenderDestination;
 
@@ -126,7 +128,10 @@ impl std::fmt::Display for FrameDecodeError {
             Self::InvalidHeaderValue => write!(f, "invalid non-finite or negative header value"),
             Self::SizeOverflow => write!(f, "lyrics frame size overflow"),
             Self::LengthMismatch { expected, actual } => {
-                write!(f, "lyrics frame length mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "lyrics frame length mismatch: expected {expected}, got {actual}"
+                )
             }
             Self::WordRangeOutOfBounds { line_id } => {
                 write!(f, "word slice out of bounds for line_id={line_id}")
@@ -496,7 +501,11 @@ fn select_lru_evictions(entries: &[(u32, u64)], max_capacity: usize) -> Vec<u32>
     let mut sorted = entries.to_vec();
     sorted.sort_by_key(|&(id, last_used)| (last_used, id));
     let evict_count = sorted.len() - max_capacity;
-    sorted.into_iter().take(evict_count).map(|(id, _)| id).collect()
+    sorted
+        .into_iter()
+        .take(evict_count)
+        .map(|(id, _)| id)
+        .collect()
 }
 
 const LYRICS_QUAD_VERT_SRC: &str = r#"#version 300 es
@@ -1006,7 +1015,10 @@ impl LyricsGlRenderer {
                 let texture = match unsafe { gl.create_texture() } {
                     Ok(tex) => tex,
                     Err(err) => {
-                        warn!("glCreateTexture (lyrics line {}) failed: {err}", upload.line_id);
+                        warn!(
+                            "glCreateTexture (lyrics line {}) failed: {err}",
+                            upload.line_id
+                        );
                         continue;
                     }
                 };
@@ -1092,7 +1104,46 @@ impl LyricsGlRenderer {
         height: u32,
         destination: RenderDestination,
     ) -> Result<u32> {
-        unsafe { self.render_inner(gl, dialect, empty_vao, width, height, destination, true) }
+        unsafe {
+            self.render_inner(
+                gl,
+                dialect,
+                empty_vao,
+                width,
+                height,
+                destination,
+                true,
+                true,
+            )
+        }
+    }
+
+    /// Render the current lyrics frame on a dedicated/isolated GL context without
+    /// querying or restoring external caller blend/clear-color state.
+    ///
+    /// # Safety
+    /// Caller must own an isolated GL/GLES context and guarantee `empty_vao` is valid.
+    pub(crate) unsafe fn render_isolated(
+        &mut self,
+        gl: &glow::Context,
+        dialect: GlslDialect,
+        empty_vao: VertexArray,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> Result<u32> {
+        unsafe {
+            self.render_inner(
+                gl,
+                dialect,
+                empty_vao,
+                width,
+                height,
+                destination,
+                true,
+                false,
+            )
+        }
     }
 
     /// Composite the current lyrics frame directly on top of the active scene
@@ -1115,7 +1166,48 @@ impl LyricsGlRenderer {
             return Ok(());
         }
         let _ = unsafe {
-            self.render_inner(gl, dialect, empty_vao, width, height, destination, false)
+            self.render_inner(
+                gl,
+                dialect,
+                empty_vao,
+                width,
+                height,
+                destination,
+                false,
+                true,
+            )
+        }?;
+        Ok(())
+    }
+
+    /// Composite the current lyrics frame on a dedicated/isolated GL context
+    /// without querying or restoring external caller blend state.
+    ///
+    /// # Safety
+    /// Caller must own an isolated GL/GLES context and guarantee `empty_vao` is valid.
+    pub(crate) unsafe fn render_overlay_isolated(
+        &mut self,
+        gl: &glow::Context,
+        dialect: GlslDialect,
+        empty_vao: VertexArray,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> Result<()> {
+        if self.current_frame.is_none() {
+            return Ok(());
+        }
+        let _ = unsafe {
+            self.render_inner(
+                gl,
+                dialect,
+                empty_vao,
+                width,
+                height,
+                destination,
+                false,
+                false,
+            )
         }?;
         Ok(())
     }
@@ -1130,6 +1222,7 @@ impl LyricsGlRenderer {
         height: u32,
         destination: RenderDestination,
         clear_target: bool,
+        save_caller_state: bool,
     ) -> Result<u32> {
         let width = width.max(2);
         let height = height.max(2);
@@ -1158,7 +1251,11 @@ impl LyricsGlRenderer {
                     gpu.out_target = Some(created);
                 }
                 match gpu.out_target.as_ref() {
-                    Some(t) => (Some(t.fbo), glow::NativeTexture::from(t.texture).0.get(), false),
+                    Some(t) => (
+                        Some(t.fbo),
+                        glow::NativeTexture::from(t.texture).0.get(),
+                        false,
+                    ),
                     None => bail!("lyrics output target allocation failed"),
                 }
             }
@@ -1166,16 +1263,27 @@ impl LyricsGlRenderer {
             RenderDestination::ExternalFbo { fbo, flip_y } => (fbo, 0, flip_y),
         };
 
-        // Save blend state (and clear color only when clearing) so we don't
-        // disturb caller state while avoiding redundant GL queries in overlay mode.
-        let mut prev_clear = [0.0_f32; 4];
-        let prev_blend_src_rgb = unsafe { gl.get_parameter_i32(glow::BLEND_SRC_RGB) } as u32;
-        let prev_blend_dst_rgb = unsafe { gl.get_parameter_i32(glow::BLEND_DST_RGB) } as u32;
-        let prev_blend_src_a = unsafe { gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) } as u32;
-        let prev_blend_dst_a = unsafe { gl.get_parameter_i32(glow::BLEND_DST_ALPHA) } as u32;
-        if clear_target {
-            unsafe { gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut prev_clear) };
-        }
+        // Save blend state (and clear color only when clearing) on shared GL
+        // contexts; skip all queries on isolated contexts.
+        let saved_state = if save_caller_state {
+            let mut prev_clear = [0.0_f32; 4];
+            let prev_blend_src_rgb = unsafe { gl.get_parameter_i32(glow::BLEND_SRC_RGB) } as u32;
+            let prev_blend_dst_rgb = unsafe { gl.get_parameter_i32(glow::BLEND_DST_RGB) } as u32;
+            let prev_blend_src_a = unsafe { gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) } as u32;
+            let prev_blend_dst_a = unsafe { gl.get_parameter_i32(glow::BLEND_DST_ALPHA) } as u32;
+            if clear_target {
+                unsafe { gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut prev_clear) };
+            }
+            Some((
+                prev_clear,
+                prev_blend_src_rgb,
+                prev_blend_dst_rgb,
+                prev_blend_src_a,
+                prev_blend_dst_a,
+            ))
+        } else {
+            None
+        };
 
         let mut vao_bound = false;
 
@@ -1538,7 +1646,13 @@ impl LyricsGlRenderer {
                             }
                             gl.bind_texture(glow::TEXTURE_2D, Some(line_tex));
                             if let Some(loc) = u.quad_rect.as_ref() {
-                                gl.uniform_4_f32(Some(loc), line.x, line.y, line.width, line.height);
+                                gl.uniform_4_f32(
+                                    Some(loc),
+                                    line.x,
+                                    line.y,
+                                    line.width,
+                                    line.height,
+                                );
                             }
                             if let Some(loc) = u.line_size.as_ref() {
                                 gl.uniform_2_f32(Some(loc), line.width, line.height);
@@ -1665,17 +1779,29 @@ impl LyricsGlRenderer {
             }
         }
 
-        // Restore caller blend equations (and clear color only when cleared).
+        // Restore caller blend equations (and clear color only when cleared)
+        // on shared contexts; on isolated contexts just disable BLEND cleanly.
         unsafe {
-            if clear_target {
-                gl.clear_color(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
-            }
-            gl.blend_func_separate(
+            if let Some((
+                prev_clear,
                 prev_blend_src_rgb,
                 prev_blend_dst_rgb,
                 prev_blend_src_a,
                 prev_blend_dst_a,
-            );
+            )) = saved_state
+            {
+                if clear_target {
+                    gl.clear_color(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+                }
+                gl.blend_func_separate(
+                    prev_blend_src_rgb,
+                    prev_blend_dst_rgb,
+                    prev_blend_src_a,
+                    prev_blend_dst_a,
+                );
+            } else {
+                gl.disable(glow::BLEND);
+            }
         }
 
         Ok(out_tex_id)
@@ -1781,9 +1907,8 @@ mod tests {
         lines: &[LyricRenderLine],
         words: &[LyricWordRect],
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(
-            HEADER_BYTES + lines.len() * LINE_BYTES + words.len() * WORD_BYTES,
-        );
+        let mut buf =
+            Vec::with_capacity(HEADER_BYTES + lines.len() * LINE_BYTES + words.len() * WORD_BYTES);
         buf.extend_from_slice(&version.to_le_bytes());
         buf.extend_from_slice(&dpr.to_le_bytes());
         buf.extend_from_slice(&fade_fraction.to_le_bytes());
@@ -1980,7 +2105,10 @@ mod tests {
         assert_eq!(eval_viewport_fade_mask(0.5, 0.30), 1.0);
         assert_eq!(eval_viewport_fade_mask(0.30, 0.30), 1.0);
         assert_eq!(eval_viewport_fade_mask(0.70, 0.30), 1.0);
-        assert!((eval_viewport_fade_mask(0.15, 0.30) - eval_viewport_fade_mask(0.85, 0.30)).abs() < 1e-6);
+        assert!(
+            (eval_viewport_fade_mask(0.15, 0.30) - eval_viewport_fade_mask(0.85, 0.30)).abs()
+                < 1e-6
+        );
     }
 
     #[test]
@@ -2090,7 +2218,9 @@ mod tests {
         assert_eq!(renderer.last_frame_bytes, frame);
 
         // Identical bytes succeed via fast-path without clearing cached state.
-        renderer.set_frame_bytes(&frame).expect("duplicate frame ok");
+        renderer
+            .set_frame_bytes(&frame)
+            .expect("duplicate frame ok");
         assert!(renderer.current_frame.is_some());
 
         // Clear drops both current_frame and cached bytes so subsequent frame installs cleanly.
@@ -2098,17 +2228,16 @@ mod tests {
         assert!(renderer.current_frame.is_none());
         assert!(renderer.last_frame_bytes.is_empty());
 
-        renderer.set_frame_bytes(&frame).expect("post-clear frame ok");
+        renderer
+            .set_frame_bytes(&frame)
+            .expect("post-clear frame ok");
         assert!(renderer.current_frame.is_some());
     }
 
     #[test]
     fn extract_alpha_from_rgba_matches_channel_3_exactly() {
         let rgba = [
-            255, 10, 20, 0,
-            255, 255, 255, 128,
-            0, 0, 0, 255,
-            12, 34, 56, 77,
+            255, 10, 20, 0, 255, 255, 255, 128, 0, 0, 0, 255, 12, 34, 56, 77,
         ];
         assert_eq!(extract_alpha_from_rgba(&rgba), vec![0, 128, 255, 77]);
     }
