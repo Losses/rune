@@ -829,6 +829,14 @@ impl Tokens {
         })
     }
 
+    /// Returns a copy with `developer` replaced, keeping the same user token, or None if empty.
+    pub(crate) fn with_developer(&self, developer: &str) -> Option<Self> {
+        (!developer.is_empty()).then(|| Self {
+            developer: developer.to_owned(),
+            user: self.user.clone(),
+        })
+    }
+
     /// The SHA-256 of the Music User Token, in hex: the same for one sign-in, and kept on disk
     /// to tell a library is still of the account it was signed in to, in place of the token
     /// itself, which is never kept. Like the token, it is never logged.
@@ -923,22 +931,25 @@ struct PinnedTokens {
 }
 
 impl PinnedTokens {
-    fn held(&self) -> apple_music::Result<Tokens> {
-        self.session
-            .read(|tokens| (tokens.user == self.pinned.user).then(|| tokens.clone()))
-            .flatten()
-            .ok_or_else(|| AppleApiError::Token("the Apple Music sign-in changed".into()))
+    fn held(&self) -> apple_music::Result<&Tokens> {
+        if self.session.read(|tokens| *tokens == self.pinned) == Some(true) {
+            Ok(&self.pinned)
+        } else {
+            Err(AppleApiError::Token(
+                "the Apple Music sign-in changed".into(),
+            ))
+        }
     }
 }
 
 #[async_trait]
 impl TokenSource for PinnedTokens {
     async fn developer_token(&self, _refresh: bool) -> apple_music::Result<String> {
-        Ok(self.held()?.developer)
+        Ok(self.held()?.developer.clone())
     }
 
     async fn user_token(&self, _refresh: bool) -> apple_music::Result<Option<String>> {
-        Ok(Some(self.held()?.user))
+        Ok(Some(self.held()?.user.clone()))
     }
 }
 
@@ -963,12 +974,7 @@ impl AppleWriter<'_> {
         &self,
         write: impl Future<Output = apple_music::Result<T>>,
     ) -> Result<T, WriteFailure> {
-        if self
-            .binding
-            .tokens
-            .read(|held| held.user == self.tokens.user)
-            != Some(true)
-        {
+        if self.binding.tokens.read(|held| *held == self.tokens) != Some(true) {
             return Err((AppleError::SignedOut, false));
         }
         match write.await {
@@ -1526,10 +1532,17 @@ impl AppleMusicBinding {
     }
 
     /// Updates the developer token of a signed-in binding in place without signing out or
-    /// discarding cached lists. Returns `true` when the active token changed.
+    /// discarding cached lists. Increments `token_changes` when the active token changes so any
+    /// overlapping pinned sync stops as `Interrupted` rather than `SignInRequired`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn update_developer_token(&self, new_developer_token: &str) -> bool {
-        self.tokens.update_developer(new_developer_token)
+        let gate = hold_gate(&self.sign_in_gate);
+        let changed = self.tokens.update_developer(new_developer_token);
+        if changed {
+            self.token_changes.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(gate);
+        changed
     }
 
     /// Starts importing Apple's playlists and likes into Rune's, as each sign-in does, which does

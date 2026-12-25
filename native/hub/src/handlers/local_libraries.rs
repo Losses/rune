@@ -254,6 +254,7 @@ impl Signal for RemoveLibraryRecordRequest {
         let is_apple_music = record.as_ref().and_then(|record| record.protocol.service())
             == Some(ServiceKind::AppleMusic);
         if is_apple_music && let Some(desktop) = &node.desktop_apple_music {
+            node.services.sign_out(LibraryRecordId(id));
             node.services.retire(LibraryRecordId(id)).await;
             if let Err(error) = desktop.sign_out_and_wipe(&node).await {
                 node.item_capabilities_changed();

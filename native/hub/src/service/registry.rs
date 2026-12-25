@@ -117,7 +117,7 @@ impl SignInFailure {
 }
 
 /// A platform sign-in the service accepted, for the library of that service to take.
-pub(crate) struct VerifiedSignIn(Tokens);
+pub(crate) struct VerifiedSignIn(Tokens, u64);
 
 /// Keeps every library registered in `config_dir` whose service stays on this device from other
 /// devices, signed in or not, so nothing served by its id reaches them after a restart either.
@@ -167,6 +167,9 @@ pub(crate) struct ServiceRegistry {
     /// Tells the UI the list of records changed, which a binding asks for (see
     /// `AppleMusicBinding::tell_records_changed`); none until the node gives one.
     records_changed: std::sync::OnceLock<RecordsChanged>,
+    /// Epoch and latest Apple Music developer token delivered via live rotation so an in-flight
+    /// sign-in commits the rotated developer token instead of an older snapshot.
+    rotated_apple_music_dev_token: Mutex<(u64, Option<String>)>,
 }
 
 impl ServiceRegistry {
@@ -187,6 +190,7 @@ impl ServiceRegistry {
             reach: Mutex::default(),
             sign_outs: Mutex::default(),
             records_changed: std::sync::OnceLock::new(),
+            rotated_apple_music_dev_token: Mutex::new((0, None)),
         }
     }
 
@@ -244,6 +248,14 @@ impl ServiceRegistry {
         if token.is_empty() {
             return;
         }
+        {
+            let mut latest = self
+                .rotated_apple_music_dev_token
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            latest.0 += 1;
+            latest.1 = Some(token.to_owned());
+        }
         let bindings: Vec<_> = self.apple_music().values().cloned().collect();
         for binding in bindings {
             binding.update_developer_token(token);
@@ -296,13 +308,20 @@ impl ServiceRegistry {
             developer_token,
         } = sign_in;
         match service {
-            ServiceKind::AppleMusic => verified_tokens(
-                |tokens| self.setup.apple_music_client(tokens),
-                user_token,
-                developer_token.as_deref(),
-            )
-            .await
-            .map(VerifiedSignIn),
+            ServiceKind::AppleMusic => {
+                let dev_token_epoch = self
+                    .rotated_apple_music_dev_token
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                verified_tokens(
+                    |tokens| self.setup.apple_music_client(tokens),
+                    user_token,
+                    developer_token.as_deref(),
+                )
+                .await
+                .map(|tokens| VerifiedSignIn(tokens, dev_token_epoch))
+            }
             // Subsonic signs in with the credential of its record; RunePeerService uses device pairing.
             ServiceKind::Subsonic | ServiceKind::RunePeerService => Err(SignInFailure::Protocol),
         }
@@ -318,7 +337,20 @@ impl ServiceRegistry {
         sign_in: VerifiedSignIn,
     ) -> Arc<dyn ServiceBinding> {
         let binding = self.hold_apple_music(record_id);
-        binding.sign_in(sign_in.0);
+        let latest = self
+            .rotated_apple_music_dev_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tokens = if latest.0 > sign_in.1
+            && let Some(rotated) = latest.1.as_deref()
+            && let Some(updated) = sign_in.0.with_developer(rotated)
+        {
+            updated
+        } else {
+            sign_in.0
+        };
+        binding.sign_in(tokens);
+        drop(latest);
         binding.import_in_background();
         binding
     }

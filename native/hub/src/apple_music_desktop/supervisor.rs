@@ -945,6 +945,7 @@ struct ActorState {
     probe_cancel: Arc<Mutex<CancellationToken>>,
     last_pushed_developer_token: String,
     rejected_user_token: Option<String>,
+    wipe_blocked: bool,
     available_browsers_override: Option<Vec<PathBuf>>,
     last_failed_browser_paths: Vec<PathBuf>,
     retried_preferred_port: bool,
@@ -1663,6 +1664,25 @@ impl ActorState {
         interactive: bool,
         auth_cancel: CancellationToken,
     ) -> DesktopAuthOutcome {
+        if self.wipe_blocked {
+            match self.token_store.wipe_all().await {
+                Ok(()) => {
+                    self.wipe_blocked = false;
+                    self.rejected_user_token = None;
+                }
+                Err(error) => {
+                    warn!(
+                        "Could not finish blocked desktop Apple Music wipe before auth: {error:#}"
+                    );
+                    return DesktopAuthOutcome {
+                        authorized: false,
+                        user_token: None,
+                        developer_token: None,
+                        failure: Some("credential_store_failed".to_owned()),
+                    };
+                }
+            }
+        }
         if self.token_store.has_pending_cleanup()
             && let Err(error) = self.token_store.retry_pending_cleanup().await
         {
@@ -1893,7 +1913,9 @@ impl ActorState {
                     }
                     Err(error) => {
                         warn!("Could not clear rejected musicUserToken: {error:#}");
-                        self.rejected_user_token = rejected_token;
+                        if let Some(tok) = rejected_token {
+                            self.rejected_user_token = Some(tok);
+                        }
                         false
                     }
                 };
@@ -1924,6 +1946,7 @@ impl ActorState {
             sup.host_ready_json()
         };
         let res = self.token_store.wipe_all().await;
+        self.wipe_blocked = res.is_err();
         if res.is_ok() {
             self.rejected_user_token = None;
         }
@@ -2197,6 +2220,7 @@ impl DesktopAppleMusicHost {
             probe_cancel: Arc::clone(&probe_cancel),
             last_pushed_developer_token: initial_dev_token,
             rejected_user_token: None,
+            wipe_blocked: false,
             available_browsers_override: None,
             last_failed_browser_paths: Vec::new(),
             retried_preferred_port: false,
@@ -3074,6 +3098,7 @@ mod tests {
             probe_cancel: Arc::new(Mutex::new(shutdown_token.child_token())),
             last_pushed_developer_token: old_jwt,
             rejected_user_token: None,
+            wipe_blocked: false,
             available_browsers_override: Some(vec![PathBuf::from("/fake/browser-primary")]),
             last_failed_browser_paths: Vec::new(),
             retried_preferred_port: false,
@@ -3258,6 +3283,7 @@ mod tests {
             probe_cancel: Arc::new(Mutex::new(shutdown_token.child_token())),
             last_pushed_developer_token: old_jwt,
             rejected_user_token: None,
+            wipe_blocked: false,
             available_browsers_override: Some(vec![PathBuf::from("/fake/browser-primary")]),
             last_failed_browser_paths: Vec::new(),
             retried_preferred_port: false,
