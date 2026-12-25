@@ -25,34 +25,22 @@ uniform vec4 u_params;
 // Inclusive uploaded bar index range: x = firstBar, y = lastBar.
 uniform vec2 u_bar_window;
 
-// erf(x), Abramowitz and Stegun 7.1.26, error below 1.5e-7.
+// erf(x), Abramowitz and Stegun 7.1.27, error below 5e-4, exp()-free.
 float erf_approx(float x) {
-  float s = sign(x);
   float a = abs(x);
-  float t = 1.0 / (1.0 + 0.3275911 * a);
-  float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
-      - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
-  return s * y;
+  float p = 1.0 + a * (0.278393 + a * (0.230389 + a * (0.000972 + a * 0.078108)));
+  float p2 = p * p;
+  float y = 1.0 - 1.0 / (p2 * p2);
+  return sign(x) * y;
 }
 
-// The share of a standard normal distribution that lies below z.
-float phi(float z) {
-  return 0.5 + 0.5 * erf_approx(z * 0.70710678118);
-}
-
-// Vectorized erf(x), Abramowitz and Stegun 7.1.26, evaluated across 4 lanes.
+// Vectorized erf(x), Abramowitz and Stegun 7.1.27, evaluated across 4 lanes.
 vec4 erf_approx4(vec4 x) {
-  vec4 s = sign(x);
   vec4 a = abs(x);
-  vec4 t = 1.0 / (1.0 + 0.3275911 * a);
-  vec4 y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
-      - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
-  return s * y;
-}
-
-// Vectorized standard normal CDF across 4 lanes.
-vec4 phi4(vec4 z) {
-  return 0.5 + 0.5 * erf_approx4(z * 0.70710678118);
+  vec4 p = 1.0 + a * (0.278393 + a * (0.230389 + a * (0.000972 + a * 0.078108)));
+  vec4 p2 = p * p;
+  vec4 y = 1.0 - 1.0 / (p2 * p2);
+  return sign(x) * y;
 }
 
 void main() {
@@ -66,6 +54,7 @@ void main() {
   float middle = u_params.z;
   float invSigma = u_params.w;
   float reach = 3.0 / invSigma;
+  float invSigmaSqrt2 = invSigma * 0.70710678118;
 
   float dy = abs(p.y - middle);
   float invBarWidth = 1.0 / barWidth;
@@ -75,7 +64,7 @@ void main() {
   lastBarF = min(lastBarF, count - 1.0);
 
   float total = 0.0;
-  float prevPhiX = 0.0;
+  float prevErfX = 0.0;
   float prevEdgeIdx = -1.0;
 
   if (firstBarF <= lastBarF) {
@@ -83,8 +72,8 @@ void main() {
     int lastChunk = int(floor(lastBarF * 0.25));
     int firstRun = firstChunk / 8;
     int lastRun = lastChunk / 8;
-    float barWidthInvSigma = barWidth * invSigma;
-    vec4 stepInvSigma = vec4(1.0, 2.0, 3.0, 4.0) * barWidthInvSigma;
+    float barWidthInvSigmaSqrt2 = barWidth * invSigmaSqrt2;
+    vec4 stepInvSigmaSqrt2 = vec4(1.0, 2.0, 3.0, 4.0) * barWidthInvSigmaSqrt2;
     float minBarHeight = max(0.0, dy - reach);
 
     // Group chunks into 16 runs of 8 vec4 entries (32 bars) so SkSL keeps
@@ -121,20 +110,20 @@ void main() {
           continue;
         }
 
-        float e0 = ((first - 0.5) * barWidth - p.x) * invSigma;
-        float leftPhi0 = (prevEdgeIdx == first) ? prevPhiX : phi(e0);
-        vec4 rightPhi = phi4(e0 + stepInvSigma);
-        vec4 leftPhi = vec4(leftPhi0, rightPhi.xyz);
-        prevPhiX = rightPhi.w;
+        float e0 = ((first - 0.5) * barWidth - p.x) * invSigmaSqrt2;
+        float leftErf0 = (prevEdgeIdx == first) ? prevErfX : erf_approx(e0);
+        vec4 rightErf = erf_approx4(e0 + stepInvSigmaSqrt2);
+        vec4 leftErf = vec4(leftErf0, rightErf.xyz);
+        prevErfX = rightErf.w;
         prevEdgeIdx = first + 4.0;
 
-        vec4 across = rightPhi - leftPhi;
-        vec4 along = phi4((h - dy) * invSigma) - phi4((-h - dy) * invSigma);
+        vec4 across = rightErf - leftErf;
+        vec4 along = erf_approx4((h - dy) * invSigmaSqrt2) - erf_approx4((-h - dy) * invSigmaSqrt2);
         total += dot(across * mask, along);
       }
     }
   }
 
-  float alpha = clamp(total * u_color.a, 0.0, 1.0);
+  float alpha = clamp(total * (0.25 * u_color.a), 0.0, 1.0);
   fragColor = vec4(u_color.rgb * alpha, alpha);
 }
