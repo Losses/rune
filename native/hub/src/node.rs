@@ -61,6 +61,7 @@ use crate::service::{
     ServiceBinding,
     covers::ServiceCoverCache,
     lrclib::OnlineLyrics,
+    offline::{ServiceOfflineCache, ServiceOfflineWorker, offline_cache_root},
     registry::{ServiceRegistry, ServiceSetup, keep_service_records_on_this_device},
     station_covers::StationCoverCache,
 };
@@ -360,11 +361,48 @@ pub struct NodeContext {
     /// Blocks whose take-back answer never arrived: the target may still hold them, and only a
     /// confirmed answer may retire them. Reconciled when a connection to that renderer opens.
     pending_handoff_rollbacks: Mutex<HashMap<String, Vec<PlayerHandoffBlockId>>>,
-    /// Weak references to service cover caches for cleanup when removing libraries.
-    cover_caches: Arc<StdMutex<HashMap<Uuid, Vec<Weak<ServiceCoverCache>>>>>,
-    /// Libraries currently being removed. A binding created during removal must not
-    /// register a cover cache that can write after the library is deleted.
-    removing_libraries: Arc<StdMutex<HashSet<Uuid>>>,
+    /// Shared registry for service offline caches, offline workers, cover caches, and libraries
+    /// currently being removed, guarded by one mutex so open/register/remove never race.
+    offline_registry: Arc<StdMutex<OfflineRegistry>>,
+}
+
+#[derive(Default)]
+struct OfflineRegistry {
+    cover_caches: HashMap<Uuid, Vec<Weak<ServiceCoverCache>>>,
+    offline_caches: HashMap<Uuid, Weak<ServiceOfflineCache>>,
+    offline_workers: HashMap<Uuid, Vec<Weak<ServiceOfflineWorker>>>,
+    removing_libraries: HashSet<Uuid>,
+    revoking_libraries: HashSet<Uuid>,
+    failed_purge_libraries: Arc<StdMutex<HashSet<Uuid>>>,
+    /// Per-library async locks serializing open, revoke/purge, and removal without holding
+    /// `offline_registry` across disk I/O or `.await`.
+    library_ops: HashMap<Uuid, Weak<Mutex<()>>>,
+}
+
+/// Keeps `library_id` marked as revoking until cache and directory purge finish.
+struct LibraryRevokingGuard {
+    registry: Arc<StdMutex<OfflineRegistry>>,
+    library_id: Uuid,
+}
+
+impl Drop for LibraryRevokingGuard {
+    fn drop(&mut self) {
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.revoking_libraries.remove(&self.library_id);
+    }
+}
+
+/// Keeps `library_id` marked as being removed until folder deletion completes.
+pub(crate) struct LibraryRemovalGuard {
+    registry: Arc<StdMutex<OfflineRegistry>>,
+    library_id: Uuid,
+}
+
+impl Drop for LibraryRemovalGuard {
+    fn drop(&mut self) {
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.removing_libraries.remove(&self.library_id);
+    }
 }
 
 /// Until the automatic sync switches became global, every library had a background sync
@@ -811,8 +849,7 @@ impl NodeContext {
             handoff_gate: Mutex::new(()),
             handoff_blocks: Mutex::new(HashMap::new()),
             pending_handoff_rollbacks: Mutex::new(HashMap::new()),
-            cover_caches: Arc::new(StdMutex::new(HashMap::new())),
-            removing_libraries: Arc::new(StdMutex::new(HashSet::new())),
+            offline_registry: Arc::new(StdMutex::new(OfflineRegistry::default())),
         });
         let policy = node.access_policy.clone();
         let revoked_tokens = node.sync_tokens.clone();
@@ -1230,6 +1267,14 @@ impl NodeContext {
     /// player.
     pub async fn own_player_queue_for_library(&self, library_id: Uuid) -> Result<Vec<i32>> {
         self.session()?.queue_for_library(library_id).await
+    }
+
+    /// Track keys of streaming service library `library_id` in this device's own player queue.
+    pub async fn own_player_service_queue_for_library(
+        &self,
+        library_id: Uuid,
+    ) -> Result<HashSet<String>> {
+        self.session()?.service_queue_for_library(library_id).await
     }
 
     pub(crate) async fn require_attached_renderer(
@@ -2120,6 +2165,21 @@ impl NodeContext {
         Ok((generation, Arc::clone(&params.main_token)))
     }
 
+    /// The binding of the service library currently open in the UI, if any.
+    pub(crate) fn current_service_binding(&self) -> Result<Option<Arc<dyn ServiceBinding>>> {
+        let ui = self
+            .ui_library
+            .lock()
+            .map_err(|_| anyhow::anyhow!("UI library lock poisoned"))?;
+        Ok(match &*ui {
+            UiLibrary::Open(OpenLibraryState {
+                catalog: LibraryBinding::Service(binding),
+                ..
+            }) => Some(Arc::clone(binding)),
+            _ => None,
+        })
+    }
+
     /// The binding of the service library `library_id` when it is the UI's open library.
     pub(crate) fn service_binding(
         &self,
@@ -2500,39 +2560,65 @@ impl NodeContext {
         params.main_token.cancel();
     }
 
+    pub(crate) async fn close_open_service_catalog_if(&self, library_id: Uuid) {
+        self.leave_remote_ui_if(Some(library_id)).await;
+    }
+
     async fn leave_remote_ui(&self) {
+        self.leave_remote_ui_if(None).await;
+    }
+
+    async fn leave_remote_ui_if(&self, expected_service: Option<Uuid>) {
         let previous_player = self.current_player_snapshot().ok();
-        let (remote, service) = self.ui_library.lock().map_or((false, None), |mut ui| {
-            let remote = matches!(
-                &*ui,
-                UiLibrary::Open(OpenLibraryState {
-                    catalog: LibraryBinding::RemotePeer { .. },
-                    ..
-                })
-            );
-            let service = match &*ui {
-                UiLibrary::Open(OpenLibraryState {
-                    catalog: LibraryBinding::Service(binding),
-                    ..
-                }) => Some(Arc::clone(binding)),
-                _ => None,
-            };
-            if matches!(
-                &*ui,
-                UiLibrary::Open(OpenLibraryState {
-                    catalog: LibraryBinding::RemotePeer {
-                        reconnect: Some(_),
-                        ..
-                    },
-                    ..
-                })
-            ) {
-                self.gui_broadcaster
-                    .broadcast(&RendererAttachmentChanged { renderer: None });
-            }
-            *ui = UiLibrary::Closed;
-            (remote, service)
-        });
+        let (closed, remote, service) =
+            self.ui_library
+                .lock()
+                .map_or((false, false, None), |mut ui| {
+                    if let Some(expected_id) = expected_service {
+                        let matched = matches!(
+                            &*ui,
+                            UiLibrary::Open(OpenLibraryState {
+                                catalog: LibraryBinding::Service(binding),
+                                ..
+                            }) if binding.library_id() == expected_id
+                        );
+                        if !matched {
+                            return (false, false, None);
+                        }
+                    }
+                    let remote = matches!(
+                        &*ui,
+                        UiLibrary::Open(OpenLibraryState {
+                            catalog: LibraryBinding::RemotePeer { .. },
+                            ..
+                        })
+                    );
+                    let service = match &*ui {
+                        UiLibrary::Open(OpenLibraryState {
+                            catalog: LibraryBinding::Service(binding),
+                            ..
+                        }) => Some(Arc::clone(binding)),
+                        _ => None,
+                    };
+                    if matches!(
+                        &*ui,
+                        UiLibrary::Open(OpenLibraryState {
+                            catalog: LibraryBinding::RemotePeer {
+                                reconnect: Some(_),
+                                ..
+                            },
+                            ..
+                        })
+                    ) {
+                        self.gui_broadcaster
+                            .broadcast(&RendererAttachmentChanged { renderer: None });
+                    }
+                    *ui = UiLibrary::Closed;
+                    (true, remote, service)
+                });
+        if !closed {
+            return;
+        }
         if let Some(binding) = service {
             binding.close();
         }
@@ -2621,61 +2707,407 @@ impl NodeContext {
     /// Register a service cover cache for tracking. The cache will be automatically
     /// cleaned up when the last reference to it is dropped (using Weak).
     pub(crate) fn register_cover_cache(&self, library_id: Uuid, cache: &Arc<ServiceCoverCache>) {
-        // Check if library is being removed - if so, don't register
-        {
-            let removing = self
-                .removing_libraries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if removing.contains(&library_id) {
-                // Library is being removed, skip registration to prevent
-                // writes after removal completes
-                return;
-            }
+        let mut registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry.removing_libraries.contains(&library_id) {
+            return;
         }
-        let mut caches = self.cover_caches.lock().unwrap_or_else(|e| e.into_inner());
-        caches
+        registry
+            .cover_caches
             .entry(library_id)
             .or_default()
             .push(Arc::downgrade(cache));
     }
 
-    /// Cancel cover downloads for a library and wait for them to complete.
-    pub(crate) async fn cancel_cover_downloads_for_library(&self, library_id: Uuid) {
-        // Mark library as being removed so new bindings don't register caches
+    fn library_op_lock(&self, library_id: Uuid) -> Arc<Mutex<()>> {
+        let mut registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry.library_ops.len() > 64 {
+            registry
+                .library_ops
+                .retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Some(existing) = registry
+            .library_ops
+            .get(&library_id)
+            .and_then(Weak::upgrade)
         {
-            let mut removing = self
-                .removing_libraries
+            return existing;
+        }
+        let op = Arc::new(Mutex::new(()));
+        registry.library_ops.insert(library_id, Arc::downgrade(&op));
+        op
+    }
+
+    /// Opens or reuses the shared `ServiceOfflineCache` for `library_id` and `account_scope`.
+    /// While `library_id` is being removed or revoked, returns a permanently closed empty cache
+    /// without touching disk. When a live cache exists for a different scope, revokes and purges
+    /// it before creating the new cache. All disk I/O runs on Tokio's blocking pool outside
+    /// `offline_registry`.
+    pub(crate) async fn open_or_reuse_offline_cache(
+        &self,
+        config_dir: &Path,
+        library_id: Uuid,
+        account_scope: String,
+        broadcaster: Arc<dyn Broadcaster>,
+    ) -> Arc<ServiceOfflineCache> {
+        let root = offline_cache_root(config_dir, library_id);
+        let op_lock = self.library_op_lock(library_id);
+        let _op = op_lock.lock().await;
+
+        let (needs_retry_purge, existing, failed_purges) = {
+            let registry = self
+                .offline_registry
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            removing.insert(library_id);
+            if registry.removing_libraries.contains(&library_id)
+                || registry.revoking_libraries.contains(&library_id)
+            {
+                return ServiceOfflineCache::closed_empty(
+                    root,
+                    library_id,
+                    account_scope,
+                    broadcaster,
+                );
+            }
+            let needs_retry_purge = registry
+                .failed_purge_libraries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&library_id);
+            let existing = registry
+                .offline_caches
+                .get(&library_id)
+                .and_then(Weak::upgrade);
+            (
+                needs_retry_purge,
+                existing,
+                Arc::clone(&registry.failed_purge_libraries),
+            )
+        };
+        let stale_cache = if let Some(existing) = existing {
+            if !needs_retry_purge
+                && !existing.is_closed()
+                && !existing.is_revoked()
+                && existing.account_scope() == account_scope
+            {
+                return existing;
+            }
+            Some(existing)
+        } else {
+            None
+        };
+
+        if needs_retry_purge {
+            let root_for_purge = root.clone();
+            let purge_result = tokio::task::spawn_blocking(move || {
+                ServiceOfflineCache::purge_dir(&root_for_purge)
+            })
+            .await
+            .unwrap_or_else(|error| Err(anyhow::anyhow!("offline purge task failed: {error}")));
+            if let Err(error) = purge_result {
+                log::warn!(
+                    "Could not retry offline cache purge for library {library_id}; staying closed: {error}"
+                );
+                return ServiceOfflineCache::closed_empty(
+                    root,
+                    library_id,
+                    account_scope,
+                    broadcaster,
+                );
+            }
+            failed_purges
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&library_id);
         }
 
-        // Get all caches for this library and filter out expired ones
-        let caches_to_cancel = {
-            let caches = self.cover_caches.lock().unwrap_or_else(|e| e.into_inner());
-            caches
-                .get(&library_id)
+        if let Some(old) = stale_cache {
+            if old.is_revoked() || old.account_scope() != account_scope {
+                let purge_result = old.revoke_and_purge_async().await;
+                if let Err(error) = purge_result {
+                    log::warn!(
+                        "Could not purge stale offline cache of library {library_id}: {error}"
+                    );
+                    failed_purges
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(library_id);
+                    old.cancel();
+                    return ServiceOfflineCache::closed_empty(
+                        root,
+                        library_id,
+                        account_scope,
+                        broadcaster,
+                    );
+                }
+            }
+            old.cancel();
+        }
+
+        let root_for_open = root.clone();
+        let scope_for_open = account_scope.clone();
+        let broadcaster_for_open = Arc::clone(&broadcaster);
+        let cache = tokio::task::spawn_blocking(move || {
+            ServiceOfflineCache::open_scoped(
+                root_for_open,
+                library_id,
+                scope_for_open,
+                broadcaster_for_open,
+            )
+        })
+        .await
+        .unwrap_or_else(|error| {
+            log::warn!("Offline cache open task failed for library {library_id}: {error}");
+            ServiceOfflineCache::closed_empty(
+                root.clone(),
+                library_id,
+                account_scope.clone(),
+                Arc::clone(&broadcaster),
+            )
+        });
+        cache.set_failed_purges(Arc::clone(&failed_purges));
+
+        let mut registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry.removing_libraries.contains(&library_id)
+            || registry.revoking_libraries.contains(&library_id)
+        {
+            if cache.is_revoked() {
+                failed_purges
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(library_id);
+            }
+            cache.cancel();
+            return ServiceOfflineCache::closed_empty(root, library_id, account_scope, broadcaster);
+        }
+        if cache.is_revoked() {
+            failed_purges
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(library_id);
+        }
+        registry
+            .offline_caches
+            .insert(library_id, Arc::downgrade(&cache));
+        cache
+    }
+
+    /// Returns whether `library_id` is currently being removed.
+    pub(crate) fn is_removing_service_library(&self, library_id: Uuid) -> bool {
+        let registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.removing_libraries.contains(&library_id)
+    }
+
+    /// Revokes and purges any live offline cache and on-disk offline directory for `library_id`
+    /// inside a detached task so dropping the caller future (such as a playback timeout) cannot
+    /// release `revoking_libraries` or the per-library lock while disk deletion is running.
+    pub(crate) async fn revoke_and_purge_offline_cache(&self, config_dir: &Path, library_id: Uuid) {
+        let registry = Arc::clone(&self.offline_registry);
+        let root = offline_cache_root(config_dir, library_id);
+        let task = tokio::spawn(async move {
+            let op_lock = {
+                let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                if reg.library_ops.len() > 64 {
+                    reg.library_ops.retain(|_, weak| weak.strong_count() > 0);
+                }
+                if let Some(existing) = reg.library_ops.get(&library_id).and_then(Weak::upgrade) {
+                    existing
+                } else {
+                    let op = Arc::new(Mutex::new(()));
+                    reg.library_ops.insert(library_id, Arc::downgrade(&op));
+                    op
+                }
+            };
+            let _op = op_lock.lock().await;
+            let (is_removing, cache, newly_revoked, workers, failed_purges) = {
+                let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                let is_removing = reg.removing_libraries.contains(&library_id);
+                if !is_removing {
+                    reg.revoking_libraries.insert(library_id);
+                }
+                let cache = reg
+                    .offline_caches
+                    .remove(&library_id)
+                    .and_then(|w| w.upgrade());
+                let newly_revoked = cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.mark_revoked_only());
+                let workers: Vec<Arc<ServiceOfflineWorker>> = reg
+                    .offline_workers
+                    .remove(&library_id)
+                    .map(|vec| vec.into_iter().filter_map(|w| w.upgrade()).collect())
+                    .unwrap_or_default();
+                (
+                    is_removing,
+                    cache,
+                    newly_revoked,
+                    workers,
+                    Arc::clone(&reg.failed_purge_libraries),
+                )
+            };
+            if is_removing {
+                // Full directory deletion is owned by library removal; do not write a tombstone
+                // or mark `failed_purge_libraries` here.
+                for worker in workers {
+                    worker.cancel();
+                }
+                if let Some(cache) = cache {
+                    if newly_revoked {
+                        cache.notify_changed();
+                    }
+                    cache.cancel();
+                }
+                return;
+            }
+            let _guard = LibraryRevokingGuard {
+                registry: Arc::clone(&registry),
+                library_id,
+            };
+            for worker in workers {
+                worker.cancel();
+            }
+            if let Some(cache) = cache {
+                // `revoke_and_purge_async` updates `failed_purges` inside `cache.io_lock`;
+                // never remove `library_id` outside that lock.
+                if let Err(error) = cache.revoke_and_purge_async().await {
+                    log::warn!("Could not purge offline cache of library {library_id}: {error}");
+                    if error.downcast_ref::<tokio::task::JoinError>().is_some() {
+                        failed_purges
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(library_id);
+                    }
+                }
+                if newly_revoked {
+                    cache.notify_changed();
+                }
+                cache.cancel();
+            } else {
+                let purge_result =
+                    tokio::task::spawn_blocking(move || ServiceOfflineCache::purge_dir(&root))
+                        .await
+                        .unwrap_or_else(|error| {
+                            Err(anyhow::anyhow!("offline purge task failed: {error}"))
+                        });
+                let mut failed = failed_purges.lock().unwrap_or_else(|e| e.into_inner());
+                match purge_result {
+                    Ok(()) => {
+                        failed.remove(&library_id);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Could not purge offline cache of library {library_id}: {error}"
+                        );
+                        failed.insert(library_id);
+                    }
+                }
+            }
+        });
+        if let Err(error) = task.await {
+            log::warn!("Offline revoke task failed for library {library_id}: {error}");
+        }
+    }
+
+    /// Clears a previous failed-purge marker after a library folder was deleted cleanly.
+    pub(crate) fn clear_failed_purge_library(&self, library_id: Uuid) {
+        let registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry
+            .failed_purge_libraries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&library_id);
+    }
+
+    /// Register a service offline worker for tracking and cancellation on library removal or
+    /// active revocation.
+    pub(crate) fn register_offline_worker(
+        &self,
+        library_id: Uuid,
+        worker: &Arc<ServiceOfflineWorker>,
+    ) {
+        let mut registry = self
+            .offline_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry.removing_libraries.contains(&library_id)
+            || registry.revoking_libraries.contains(&library_id)
+        {
+            drop(registry);
+            worker.cancel();
+            return;
+        }
+        registry
+            .offline_workers
+            .entry(library_id)
+            .or_default()
+            .push(Arc::downgrade(worker));
+    }
+
+    /// Marks `library_id` as being removed, waits for any in-flight open or revoke operation,
+    /// cancels and waits for all offline workers, cover caches, and offline caches, and keeps
+    /// the removal flag set until the returned guard drops.
+    pub(crate) async fn begin_removing_service_library(
+        &self,
+        library_id: Uuid,
+    ) -> LibraryRemovalGuard {
+        let op_lock = self.library_op_lock(library_id);
+        let _op = op_lock.lock().await;
+        let (caches_to_cancel, workers_to_cancel, offline_cache) = {
+            let mut registry = self
+                .offline_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            registry.removing_libraries.insert(library_id);
+            let caches = registry
+                .cover_caches
+                .remove(&library_id)
                 .map(|vec| {
-                    vec.iter()
+                    vec.into_iter()
                         .filter_map(|weak| weak.upgrade())
                         .collect::<Vec<_>>()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let workers = registry
+                .offline_workers
+                .remove(&library_id)
+                .map(|vec| {
+                    vec.into_iter()
+                        .filter_map(|weak| weak.upgrade())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let offline_cache = registry
+                .offline_caches
+                .remove(&library_id)
+                .and_then(|weak| weak.upgrade());
+            (caches, workers, offline_cache)
         };
-
-        // Cancel and wait for downloads for each live cache
+        if let Some(cache) = offline_cache {
+            cache.cancel();
+        }
+        for worker in workers_to_cancel {
+            worker.close_and_wait().await;
+        }
         for cache in caches_to_cancel {
             cache.close_and_wait_downloads().await;
         }
-
-        // Remove from tracking
-        {
-            let mut removing = self
-                .removing_libraries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            removing.remove(&library_id);
+        LibraryRemovalGuard {
+            registry: Arc::clone(&self.offline_registry),
+            library_id,
         }
     }
 }
@@ -3331,6 +3763,460 @@ mod tests {
 
         slot.shutdown_for_generation(gen2).await?;
         assert!(second.token.is_cancelled());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_offline_purge_keeps_reopen_closed_until_disk_purge_succeeds()
+    -> anyhow::Result<()> {
+        use crate::service::offline::{ServiceOfflineCache, offline_cache_root};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = NodeContext::new(
+            &path,
+            &path,
+            Arc::new(Quiet(None)),
+            false,
+            RunMode::App,
+            Arc::new(visualizer::Visualizer::new()),
+        )
+        .await?;
+        let library_id = uuid::Uuid::new_v4();
+        let root = offline_cache_root(dir.path(), library_id);
+        let cache = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        assert!(!cache.is_closed());
+        assert!(!cache.is_revoked());
+        // Seed a file inside the cache directory so purge must delete it.
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("state.json"), b"{}")?;
+
+        // Force purge failure by removing write permission on the parent directory (skip on root).
+        let parent = root.parent().expect("offline root has parent");
+        let orig_mode = std::fs::metadata(parent)?.permissions().mode();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))?;
+        let can_fail = ServiceOfflineCache::purge_dir(&root).is_err();
+        if !can_fail {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(orig_mode))?;
+            node.shutdown().await?;
+            return Ok(());
+        }
+
+        let failed_purge_contains = |node: &NodeContext| {
+            node.offline_registry
+                .lock()
+                .unwrap()
+                .failed_purge_libraries
+                .lock()
+                .unwrap()
+                .contains(&library_id)
+        };
+
+        node.revoke_and_purge_offline_cache(dir.path(), library_id)
+            .await;
+        assert!(failed_purge_contains(&node));
+
+        let blocked = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        assert!(blocked.is_closed());
+        assert!(blocked.is_revoked());
+
+        // Restore write permission; reopening retries purge, clears the flag, and succeeds.
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(orig_mode))?;
+        let reopened = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        assert!(!reopened.is_closed());
+        assert!(!reopened.is_revoked());
+        assert!(!failed_purge_contains(&node));
+
+        // A binding-side revoke_and_purge failure must also keep reopening closed even after
+        // the cache handle is dropped.
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("state.json"), b"{}")?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))?;
+        assert!(reopened.revoke_and_purge().is_err());
+        drop(reopened);
+        assert!(failed_purge_contains(&node));
+
+        let blocked_after_drop = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        assert!(blocked_after_drop.is_closed());
+        assert!(blocked_after_drop.is_revoked());
+
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(orig_mode))?;
+        let recovered = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        assert!(!recovered.is_closed());
+        assert!(!recovered.is_revoked());
+        assert!(!failed_purge_contains(&node));
+
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_open_service_catalog_if_does_not_close_replacement_library() -> anyhow::Result<()>
+    {
+        use crate::macros::{RequestSlots, RequestTranslator};
+        use crate::service::{ServiceBinding, ServiceFuture};
+        use database::library_registry::{LibraryRecordId, ServiceKind};
+        use database::playing_item::PlayingItemMetadataSummary;
+        use playback::player::ServiceTarget;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use uuid::Uuid;
+
+        struct StubService {
+            library_id: Uuid,
+            closed: Arc<AtomicBool>,
+        }
+
+        impl RequestTranslator for StubService {}
+
+        impl ServiceBinding for StubService {
+            fn library_id(&self) -> Uuid {
+                self.library_id
+            }
+
+            fn slots(&self) -> RequestSlots {
+                RequestSlots::unimplemented()
+            }
+
+            fn service(&self) -> ServiceKind {
+                ServiceKind::Subsonic
+            }
+
+            fn item_metadata<'a>(
+                &'a self,
+                _track: &'a str,
+                _with_cover: bool,
+            ) -> ServiceFuture<'a, (PlayingItemMetadataSummary, Option<String>)> {
+                Box::pin(async { anyhow::bail!("stub") })
+            }
+
+            fn visualizer_covers<'a>(
+                &'a self,
+                _track: &'a str,
+            ) -> ServiceFuture<'a, (Option<String>, Vec<String>)> {
+                Box::pin(async { anyhow::bail!("stub") })
+            }
+
+            fn playback_source<'a>(&'a self, _track: &'a str) -> ServiceFuture<'a, ServiceTarget> {
+                Box::pin(async { anyhow::bail!("stub") })
+            }
+
+            fn close(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = NodeContext::new(
+            &path,
+            &path,
+            Arc::new(Quiet(None)),
+            false,
+            RunMode::App,
+            Arc::new(visualizer::Visualizer::new()),
+        )
+        .await?;
+
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+        let closed_b = Arc::new(AtomicBool::new(false));
+        let binding_a = Arc::new(StubService {
+            library_id: id_a,
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let binding_b = Arc::new(StubService {
+            library_id: id_b,
+            closed: Arc::clone(&closed_b),
+        });
+
+        node.set_open_service_catalog(Some(LibraryRecordId(id_a)), binding_a)
+            .await?;
+        node.set_open_service_catalog(Some(LibraryRecordId(id_b)), binding_b)
+            .await?;
+
+        // Closing stale library A must leave replacement library B open and unclosed.
+        node.close_open_service_catalog_if(id_a).await;
+        assert!(node.service_binding(id_b)?.is_some());
+        assert!(!closed_b.load(Ordering::Acquire));
+
+        // Closing library B itself closes it.
+        node.close_open_service_catalog_if(id_b).await;
+        assert!(node.service_binding(id_b)?.is_none());
+        assert!(closed_b.load(Ordering::Acquire));
+
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn register_offline_worker_cancels_when_revoking_library() -> anyhow::Result<()> {
+        use crate::service::offline::{ServiceOfflineCache, ServiceOfflineWorker};
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = NodeContext::new(
+            &path,
+            &path,
+            Arc::new(Quiet(None)),
+            false,
+            RunMode::App,
+            Arc::new(visualizer::Visualizer::new()),
+        )
+        .await?;
+
+        let library_id = uuid::Uuid::new_v4();
+        let cache = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        let worker = ServiceOfflineWorker::new(Arc::clone(&cache));
+        {
+            let mut registry = node.offline_registry.lock().unwrap();
+            registry.revoking_libraries.insert(library_id);
+        }
+        node.register_offline_worker(library_id, &worker);
+        assert!(
+            node.offline_registry
+                .lock()
+                .unwrap()
+                .offline_workers
+                .get(&library_id)
+                .is_none_or(Vec::is_empty),
+            "worker must not be registered while revoking"
+        );
+        // Clean up test flag and confirm `worker.cancel()` ran by attaching a dummy source.
+        node.offline_registry
+            .lock()
+            .unwrap()
+            .revoking_libraries
+            .remove(&library_id);
+        struct DummySource;
+        impl crate::service::offline::OfflineDownloadSource for DummySource {
+            fn prepare_track<'a>(
+                &'a self,
+                _track_key: &'a str,
+            ) -> futures::future::BoxFuture<
+                'a,
+                anyhow::Result<crate::service::offline::OfflineTrackMeta>,
+            > {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn open_stream<'a>(
+                &'a self,
+                _track_key: &'a str,
+            ) -> futures::future::BoxFuture<'a, anyhow::Result<reqwest::Response>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+        }
+        worker.start(Arc::new(DummySource));
+        // If worker was cancelled, closing waits immediately and no task was spawned.
+        let _ = ServiceOfflineCache::purge_dir(&crate::service::offline::offline_cache_root(
+            dir.path(),
+            library_id,
+        ));
+        worker.close_and_wait().await;
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn begin_removing_service_library_waits_for_in_flight_revoke() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = Arc::new(
+            NodeContext::new(
+                &path,
+                &path,
+                Arc::new(Quiet(None)),
+                false,
+                RunMode::App,
+                Arc::new(visualizer::Visualizer::new()),
+            )
+            .await?,
+        );
+
+        let library_id = uuid::Uuid::new_v4();
+        let op_lock = node.library_op_lock(library_id);
+        let held = op_lock.lock_owned().await;
+        let node_clone = Arc::clone(&node);
+        let mut remove_task = tokio::spawn(async move {
+            let guard = node_clone.begin_removing_service_library(library_id).await;
+            drop(guard);
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut remove_task)
+                .await
+                .is_err(),
+            "begin_removing_service_library must wait while another op holds library_op_lock"
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(2), remove_task).await??;
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_revoke_future_still_completes_and_serializes_concurrent_open()
+    -> anyhow::Result<()> {
+        use crate::service::offline::offline_cache_root;
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = Arc::new(
+            NodeContext::new(
+                &path,
+                &path,
+                Arc::new(Quiet(None)),
+                false,
+                RunMode::App,
+                Arc::new(visualizer::Visualizer::new()),
+            )
+            .await?,
+        );
+        let library_id = uuid::Uuid::new_v4();
+        let root = offline_cache_root(dir.path(), library_id);
+        let cache = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("stale"), b"old-data")?;
+
+        // Hold `library_op_lock` briefly so dropping the caller future happens while the detached
+        // revoke task is waiting on the lock, proving it survives cancellation and completes.
+        let op_lock = node.library_op_lock(library_id);
+        let held = op_lock.lock_owned().await;
+        let revoke_fut = node.revoke_and_purge_offline_cache(dir.path(), library_id);
+        tokio::pin!(revoke_fut);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(30), &mut revoke_fut).await;
+        drop(held);
+        // Drop the caller future immediately without polling it to completion.
+        let _ = revoke_fut;
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while root.exists() || !cache.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await?;
+        assert!(cache.is_revoked());
+        let reopened = node
+            .open_or_reuse_offline_cache(
+                dir.path(),
+                library_id,
+                "scope-a".into(),
+                Arc::new(Quiet(None)),
+            )
+            .await;
+        assert!(!reopened.is_revoked());
+        node.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoke_while_removing_skips_tombstone_and_failed_purges() -> anyhow::Result<()> {
+        use crate::service::offline::{PURGE_TOMBSTONE_FILE, offline_cache_root};
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let node = NodeContext::new(
+            &path,
+            &path,
+            Arc::new(Quiet(None)),
+            false,
+            RunMode::App,
+            Arc::new(visualizer::Visualizer::new()),
+        )
+        .await?;
+        let library_id = uuid::Uuid::new_v4();
+        let root = offline_cache_root(dir.path(), library_id);
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("state.json"), b"{}")?;
+        let parent = root.parent().unwrap();
+        let orig_mode = std::fs::metadata(parent)?.permissions().mode();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))?;
+        node.offline_registry
+            .lock()
+            .unwrap()
+            .removing_libraries
+            .insert(library_id);
+
+        node.revoke_and_purge_offline_cache(dir.path(), library_id)
+            .await;
+        assert!(!root.join(PURGE_TOMBSTONE_FILE).exists());
+        assert!(
+            !node
+                .offline_registry
+                .lock()
+                .unwrap()
+                .failed_purge_libraries
+                .lock()
+                .unwrap()
+                .contains(&library_id)
+        );
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(orig_mode))?;
+        node.offline_registry
+            .lock()
+            .unwrap()
+            .removing_libraries
+            .remove(&library_id);
+        node.shutdown().await?;
         Ok(())
     }
 }

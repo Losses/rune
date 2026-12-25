@@ -22,6 +22,7 @@ pub mod player;
 pub mod sync_settings;
 
 static SHARED_SUBSONIC_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+static SHARED_SUBSONIC_STREAM_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
 pub(crate) fn shared_subsonic_http_client() -> Result<Client> {
     if let Some(client) = SHARED_SUBSONIC_HTTP_CLIENT.get() {
@@ -32,6 +33,21 @@ pub(crate) fn shared_subsonic_http_client() -> Result<Client> {
         .timeout(Duration::from_secs(10))
         .build()?;
     Ok(SHARED_SUBSONIC_HTTP_CLIENT.get_or_init(|| client).clone())
+}
+
+/// HTTP client for Subsonic audio streams and offline downloads: uses connect/read timeouts
+/// without a total request timeout so large lossless files never fail mid-download.
+pub(crate) fn shared_subsonic_stream_http_client() -> Result<Client> {
+    if let Some(client) = SHARED_SUBSONIC_STREAM_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()?;
+    Ok(SHARED_SUBSONIC_STREAM_HTTP_CLIENT
+        .get_or_init(|| client)
+        .clone())
 }
 
 use database::actions::file::{
@@ -106,6 +122,7 @@ use crate::request_error::ExpectedRequestError;
 use crate::request_owner::Implementation;
 use crate::server::ServerManager;
 use crate::service::ServiceBinding;
+use crate::service::folder::delete_service_library_folder;
 use crate::service::lists::delete_kept_lists;
 use crate::service::registry::VerifiedSignIn;
 use crate::subsonic_binding::SubsonicBinding;
@@ -1923,11 +1940,13 @@ pub(crate) async fn replace_subsonic_credential_on_node(
         let config_dir = Path::new(&*node.config_path);
         let library_id = record.catalog_library_id().unwrap_or(record_id.0);
         match node.service_binding(record_id.0)? {
-            Some(binding) => binding.renew_sign_in(&verified),
+            Some(binding) => binding.renew_sign_in(&verified).await,
             // Another username is another account, whose lists the closed library's kept ones
             // are not. They are never given to it, so a deletion that fails leaves only files
             // nothing reads.
             None if previous.is_some_and(|previous| previous != verified.username) => {
+                node.revoke_and_purge_offline_cache(config_dir, library_id)
+                    .await;
                 if let Err(error) = delete_kept_lists(config_dir, library_id).await {
                     log::warn!("Could not delete the lists of another account: {error}");
                 }
@@ -2515,6 +2534,12 @@ async fn open_subsonic_record(
             anyhow::anyhow!("Could not create Subsonic client"),
         )
     })?;
+    let stream_http = shared_subsonic_stream_http_client().map_err(|_| {
+        (
+            OpenLibraryFailureKind::Storage,
+            anyhow::anyhow!("Could not create Subsonic stream client"),
+        )
+    })?;
     let config_dir = Path::new(&*node.config_path);
     let mut credential = read_credential().await?;
     let (client, kept_probe, result, commit) = loop {
@@ -2527,7 +2552,8 @@ async fn open_subsonic_record(
                 password: password.to_owned(),
             },
             http.clone(),
-        );
+        )
+        .with_stream_http(stream_http.clone());
         // What the last check of the server found for this account, when the library was opened
         // before with it. It opens from that and from its kept lists without waiting for the
         // server, which it checks in the background. Opened for the first time, it keeps nothing
@@ -2558,15 +2584,15 @@ async fn open_subsonic_record(
         }
         Ok(Ok(probe)) => probe,
         Ok(Err(error)) => {
+            if crate::subsonic_binding::is_subsonic_auth_rejection(&error) {
+                node.revoke_and_purge_offline_cache(config_dir, library_id)
+                    .await;
+            }
             let kind = match error {
                 SubsonicError::Transport(_) => OpenLibraryFailureKind::RemoteUnreachable,
-                SubsonicError::Server {
-                    kind:
-                        SubsonicServerError::WrongCredentials
-                        | SubsonicServerError::NotAuthorized
-                        | SubsonicServerError::InvalidApiKey,
-                    ..
-                } => OpenLibraryFailureKind::RemoteNotAuthorized,
+                error if crate::subsonic_binding::is_subsonic_auth_rejection(&error) => {
+                    OpenLibraryFailureKind::RemoteNotAuthorized
+                }
                 _ => OpenLibraryFailureKind::RemoteProtocol,
             };
             let detail = match kind {
@@ -2579,22 +2605,36 @@ async fn open_subsonic_record(
             return Err((kind, anyhow::anyhow!(detail)));
         }
     };
+    let scope = crate::subsonic_binding::subsonic_account_scope(client.user().as_deref());
+    let offline = node
+        .open_or_reuse_offline_cache(
+            config_dir,
+            library_id,
+            scope,
+            Arc::clone(&node.gui_broadcaster),
+        )
+        .await;
     let binding = Arc::<SubsonicBinding>::new_cyclic(|binding| {
-        SubsonicBinding::new(
+        let broadcaster = node.service_player_broadcaster(binding.clone());
+        SubsonicBinding::new_with_cache(
             client,
             probe,
             config_dir.to_path_buf(),
             library_id,
             play_on_this_device,
-            node.service_player_broadcaster(binding.clone()),
+            broadcaster,
             Arc::clone(node.visualizer()),
+            offline,
+            true,
+            true,
         )
     });
     if kept_probe.is_none() {
         binding.keep_probe();
     }
-    // Register the cover cache so it can be cancelled when the library is removed
+    // Register the cover cache and offline worker so both are cancelled when the library is removed.
     node.register_cover_cache(library_id, &binding.covers);
+    node.register_offline_worker(library_id, &binding.offline_worker);
     // Like the local and remote paths, the opened library gets its own UI and GUI
     // listeners; attaching it releases the previous library's.
     let mut params = node
@@ -2611,6 +2651,19 @@ async fn open_subsonic_record(
         .await
         .map_err(|error| (OpenLibraryFailureKind::Storage, error))?;
     drop(commit);
+    if !service_record_still_active(node, config_dir, library_id) {
+        binding.close();
+        node.revoke_and_purge_offline_cache(config_dir, library_id)
+            .await;
+        node.close_open_service_catalog_if(library_id).await;
+        node.close_ui(&params.main_token).await;
+        let _ = delete_service_library_folder(config_dir, library_id, true).await;
+        return Err((
+            OpenLibraryFailureKind::RecordNotFound,
+            Error::new(RemoteAudioError::LibraryUnavailable)
+                .context("Library record was removed while opening"),
+        ));
+    }
     listen_local_gui(&params, &params.main_token);
     if kept_probe.is_some() {
         check_subsonic_server(node, &binding);
@@ -2641,6 +2694,7 @@ fn check_subsonic_server(node: &Arc<NodeContext>, binding: &Arc<SubsonicBinding>
         };
         let Ok(probed) = probed else {
             log::info!("The Subsonic server did not answer its check in time");
+            binding.reach.mark_offline();
             return;
         };
         if binding.take_check(probed)
@@ -2755,7 +2809,20 @@ async fn build_peer_service_binding(
     library_id: Uuid,
     owner_fingerprint: &str,
     remote_library_id: Uuid,
+    start_worker: bool,
 ) -> Result<Arc<crate::rune_peer_service_binding::RunePeerServiceBinding>> {
+    // Strictly fail closed if the peer fingerprint is no longer trusted.
+    let hosts = node
+        .cert_validator
+        .read()
+        .await
+        .get_hosts_for_fingerprint(owner_fingerprint)
+        .await;
+    if hosts.is_empty() {
+        node.revoke_and_purge_offline_cache(Path::new(&*node.config_path), library_id)
+            .await;
+        return Err(Error::new(RemoteConnectError::UntrustedEndpoint));
+    }
     let config_dir = Path::new(&*node.config_path);
     let alias = crate::server::get_or_generate_alias(config_dir).await?;
     let (own_fingerprint, _, private_key) =
@@ -2769,17 +2836,82 @@ async fn build_peer_service_binding(
         Arc::clone(&node.cert_validator),
         node.sync_tokens.clone(),
     ));
-    let info = transport.service_info().await?;
-    let binding = crate::rune_peer_service_binding::RunePeerServiceBinding::new(
+    let (info, initial_online) = match transport.service_info().await {
+        Ok(info) => (info, true),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<RemoteConnectError>(),
+                Some(RemoteConnectError::Unreachable)
+            ) =>
+        {
+            match crate::rune_peer_service_binding::kept_peer_service_info(
+                config_dir,
+                library_id,
+                owner_fingerprint,
+                remote_library_id,
+            ) {
+                Some(kept) => (kept, false),
+                None => return Err(error),
+            }
+        }
+        Err(error) => {
+            if matches!(
+                error.downcast_ref::<RemoteConnectError>(),
+                Some(RemoteConnectError::NotAuthorized | RemoteConnectError::UntrustedEndpoint)
+            ) {
+                node.revoke_and_purge_offline_cache(config_dir, library_id)
+                    .await;
+            }
+            return Err(error);
+        }
+    };
+    if !service_record_still_active(node, config_dir, library_id) {
+        return Err(Error::new(RemoteAudioError::LibraryUnavailable)
+            .context("Library record was removed while connecting"));
+    }
+    if initial_online {
+        crate::rune_peer_service_binding::keep_peer_service_info(
+            config_dir,
+            library_id,
+            owner_fingerprint,
+            remote_library_id,
+            info.clone(),
+        );
+    }
+    let scope =
+        crate::rune_peer_service_binding::peer_account_scope(owner_fingerprint, remote_library_id);
+    let offline = node
+        .open_or_reuse_offline_cache(
+            config_dir,
+            library_id,
+            scope,
+            Arc::clone(&node.gui_broadcaster),
+        )
+        .await;
+    let binding = crate::rune_peer_service_binding::RunePeerServiceBinding::new_with_cache(
         library_id,
         remote_library_id,
         transport,
         &info,
         config_dir,
         Arc::clone(&node.gui_broadcaster),
+        offline,
+        initial_online,
+        start_worker,
     );
-    // Register the cover cache so it can be cancelled when the library is removed.
+    // Register cover cache and offline worker so removal cancels both before deleting files.
     node.register_cover_cache(library_id, &binding.covers);
+    if start_worker {
+        node.register_offline_worker(library_id, &binding.offline_worker);
+    }
+    if !service_record_still_active(node, config_dir, library_id) {
+        binding.close();
+        node.revoke_and_purge_offline_cache(config_dir, library_id)
+            .await;
+        let _ = delete_service_library_folder(config_dir, library_id, true).await;
+        return Err(Error::new(RemoteAudioError::LibraryUnavailable)
+            .context("Library record was removed while opening"));
+    }
     Ok(binding)
 }
 
@@ -2808,6 +2940,7 @@ async fn peer_service_binding_from_record(
         library_id,
         owner_fingerprint,
         remote_library_id,
+        false,
     ))
     .await
     .map_err(peer_service_audio_error)
@@ -2826,6 +2959,8 @@ async fn open_peer_service_record(
         .get_hosts_for_fingerprint(owner_fingerprint)
         .await;
     if hosts.is_empty() {
+        node.revoke_and_purge_offline_cache(Path::new(&*node.config_path), record_id.0)
+            .await;
         return Err((
             OpenLibraryFailureKind::RemoteUntrusted,
             anyhow::anyhow!("Fingerprint is no longer trusted"),
@@ -2837,6 +2972,7 @@ async fn open_peer_service_record(
         library_id,
         owner_fingerprint,
         remote_library_id,
+        true,
     ))
     .await
     .map_err(|error| (remote_open_failure(&error), error))?;
@@ -2859,6 +2995,20 @@ async fn open_peer_service_record(
             return Err((OpenLibraryFailureKind::Storage, error));
         }
     };
+    let config_dir = Path::new(&*node.config_path);
+    if !service_record_still_active(node, config_dir, library_id) {
+        binding.close();
+        node.revoke_and_purge_offline_cache(config_dir, library_id)
+            .await;
+        node.close_open_service_catalog_if(library_id).await;
+        node.close_ui(&params.main_token).await;
+        let _ = delete_service_library_folder(config_dir, library_id, true).await;
+        return Err((
+            OpenLibraryFailureKind::RecordNotFound,
+            Error::new(RemoteAudioError::LibraryUnavailable)
+                .context("Library record was removed while opening"),
+        ));
+    }
     listen_local_gui(&params, &params.main_token);
     Ok((generation, Arc::clone(&params.main_token)))
 }
@@ -2880,64 +3030,141 @@ pub(crate) fn held_service_binding(
         .or_else(|| node.services.held(LibraryRecordId(library_id))))
 }
 
+fn service_record_still_active(node: &NodeContext, config_dir: &Path, library_id: Uuid) -> bool {
+    if node.is_removing_service_library(library_id) {
+        return false;
+    }
+    match LibraryRegistry::load(config_dir) {
+        Ok(registry) => registry.record(LibraryRecordId(library_id)).is_ok(),
+        // An unreadable registry does not prove that the record was removed.
+        Err(_) => true,
+    }
+}
+
 /// A new binding for the Subsonic library `library_id`, made from its record's fields.
 async fn subsonic_binding_from_record(
     node: &NodeContext,
     library_id: Uuid,
     endpoint: &str,
-    credential: CredentialRef,
+    credential_ref: CredentialRef,
     mode: SubsonicOpenMode,
 ) -> Result<Arc<SubsonicBinding>> {
-    let credential = node.credentials.get(credential).await.map_err(|error| {
-        Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
-    })?;
-    let password = String::from_utf8(credential.secret.as_bytes().to_vec()).map_err(|error| {
-        Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
-    })?;
     let endpoint = Url::parse(endpoint).map_err(|error| {
         Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
     })?;
-    let client = SubsonicClient::new(
-        endpoint,
-        SubsonicCredentials::Password {
-            user: credential.username,
-            password,
+    let http = shared_subsonic_http_client().map_err(|error| {
+        Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+    })?;
+    let stream_http = shared_subsonic_stream_http_client().map_err(|error| {
+        Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+    })?;
+    let config_dir = Path::new(&*node.config_path);
+    let read_credential = || async {
+        node.credentials.get(credential_ref).await.map_err(|error| {
+            Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
+        })
+    };
+    let mut credential = read_credential().await?;
+    let (client, kept_probe, result, _commit) = loop {
+        let password =
+            String::from_utf8(credential.secret.as_bytes().to_vec()).map_err(|error| {
+                Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
+            })?;
+        let client = SubsonicClient::new(
+            endpoint.clone(),
+            SubsonicCredentials::Password {
+                user: credential.username.clone(),
+                password,
+            },
+            http.clone(),
+        )
+        .with_stream_http(stream_http.clone());
+        let kept_probe = SubsonicBinding::kept_probe(config_dir, library_id, &credential.username);
+        let result = tokio_time::timeout(Duration::from_secs(10), client.probe()).await;
+        let commit = node.subsonic_credential_commit.lock().await;
+        let current = read_credential().await?;
+        if credential.username == current.username
+            && credential.secret.as_bytes() == current.secret.as_bytes()
+        {
+            break (client, kept_probe, result, commit);
+        }
+        // Re-login or account switch happened while probing; discard stale result and retry.
+        credential = current;
+    };
+    let (probe, initial_online) = match result {
+        Ok(Ok(probe)) => (probe, true),
+        Ok(Err(error)) if crate::subsonic_binding::is_subsonic_auth_rejection(&error) => {
+            node.revoke_and_purge_offline_cache(config_dir, library_id)
+                .await;
+            return Err(
+                Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
+            );
+        }
+        Ok(Err(error @ SubsonicError::Transport(_))) => match kept_probe {
+            Some(probe) => (probe, false),
+            None => {
+                return Err(Error::new(RemoteAudioError::unreachable(format!(
+                    "Subsonic server unreachable: {error:#}"
+                ))));
+            }
         },
-        shared_subsonic_http_client().map_err(|error| {
-            Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
-        })?,
-    );
-    let probe = tokio_time::timeout(Duration::from_secs(10), client.probe())
-        .await
-        .map_err(|error| {
-            Error::new(RemoteAudioError::unreachable(format!(
-                "Subsonic server timeout: {error:#}"
-            )))
-        })?
-        .map_err(|error| match error {
-            SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => Error::new(
-                RemoteAudioError::unreachable(format!("Subsonic server unreachable: {error:#}")),
-            ),
-            SubsonicError::Server {
-                kind:
-                    SubsonicServerError::WrongCredentials
-                    | SubsonicServerError::NotAuthorized
-                    | SubsonicServerError::InvalidApiKey,
-                ..
-            } => Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}")),
-            _ => Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}")),
-        })?;
-    let binding = Arc::new(SubsonicBinding::new(
+        Err(error) => match kept_probe {
+            Some(probe) => (probe, false),
+            None => {
+                return Err(Error::new(RemoteAudioError::unreachable(format!(
+                    "Subsonic server timeout: {error:#}"
+                ))));
+            }
+        },
+        Ok(Err(error @ SubsonicError::HttpStatus(_))) => {
+            return Err(Error::new(RemoteAudioError::unreachable(format!(
+                "Subsonic server unreachable: {error:#}"
+            ))));
+        }
+        Ok(Err(error)) => {
+            return Err(
+                Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+            );
+        }
+    };
+    if !service_record_still_active(node, config_dir, library_id) {
+        return Err(Error::new(RemoteAudioError::LibraryUnavailable)
+            .context("Library record was removed while connecting"));
+    }
+    let scope = crate::subsonic_binding::subsonic_account_scope(client.user().as_deref());
+    let offline = node
+        .open_or_reuse_offline_cache(
+            config_dir,
+            library_id,
+            scope,
+            Arc::clone(&node.gui_broadcaster),
+        )
+        .await;
+    let binding = Arc::new(SubsonicBinding::new_with_cache(
         client,
         probe,
-        Path::new(&*node.config_path).to_path_buf(),
+        config_dir.to_path_buf(),
         library_id,
         mode == SubsonicOpenMode::PlayOnThisDevice,
         Arc::clone(&node.gui_broadcaster),
         Arc::clone(node.visualizer()),
+        offline,
+        initial_online,
+        false,
     ));
-    // Register the cover cache so it can be cancelled when the library is removed
+    if initial_online {
+        binding.keep_probe();
+    }
+    // Register the cover cache so removal cancels it before deleting files.
     node.register_cover_cache(library_id, &binding.covers);
+    if !service_record_still_active(node, config_dir, library_id) {
+        binding.close();
+        node.revoke_and_purge_offline_cache(config_dir, library_id)
+            .await;
+        let _ = delete_service_library_folder(config_dir, library_id, true).await;
+        return Err(Error::new(RemoteAudioError::LibraryUnavailable)
+            .context("Library record was removed while opening"));
+    }
     Ok(binding)
 }
 

@@ -398,6 +398,7 @@ async fn hosted_by(
             remote.cancellation.cancel();
             None
         }
+        Ok(Ok(Some(ServiceTarget::LocalFile(_)))) => None,
         Ok(Ok(_)) => None,
         Ok(Err(error)) => {
             debug!("Could not tell whether host {host} plays {item}: {error:?}");
@@ -2200,7 +2201,68 @@ impl PlayerInternal {
                                     _ => bail!("Service track key unavailable"),
                                 },
                             };
-                            match resolver.resolve_service(item).await? {
+                            match resolver.resolve_service(item.clone()).await? {
+                                ServiceTarget::LocalFile(path) => {
+                                    match open_local_source(Arc::clone(&fsio), path.clone()).await {
+                                        Ok(source) => {
+                                            Ok((source.into(), path, resolved_item.clone()))
+                                        }
+                                        Err(local_error) => {
+                                            warn!(
+                                                "Failed to open cached offline service file {path:?}: {local_error:#}; falling back to remote stream"
+                                            );
+                                            match resolver.resolve_service_remote(item).await {
+                                                Ok(ServiceTarget::Stream(remote)) => {
+                                                    let (source, remote_path) =
+                                                        open_service_stream(remote)
+                                                            .await
+                                                            .with_context(|| {
+                                                                format!(
+                                                                    "Failed to open cached service file {path:?} ({local_error:#}) and remote playback fallback failed"
+                                                                )
+                                                            })?;
+                                                    Ok((
+                                                        source.into(),
+                                                        remote_path,
+                                                        resolved_item.clone(),
+                                                    ))
+                                                }
+                                                Ok(ServiceTarget::Hosted(track)) => {
+                                                    let host_path = track.path();
+                                                    Ok((
+                                                        LoadedSource::Hosted(track),
+                                                        host_path,
+                                                        resolved_item.clone(),
+                                                    ))
+                                                }
+                                                Ok(ServiceTarget::LocalFile(fallback_path)) => {
+                                                    let source = open_local_source(
+                                                        fsio,
+                                                        fallback_path.clone(),
+                                                    )
+                                                    .await
+                                                    .with_context(|| {
+                                                        format!(
+                                                            "Failed to open cached service file {path:?} ({local_error:#}) and remote playback fallback failed ({fallback_path:?})"
+                                                        )
+                                                    })?;
+                                                    Ok((
+                                                        source.into(),
+                                                        fallback_path,
+                                                        resolved_item.clone(),
+                                                    ))
+                                                }
+                                                Err(remote_error) => {
+                                                    Err(remote_error).with_context(|| {
+                                                        format!(
+                                                            "Failed to open cached service file {path:?} ({local_error:#}) and remote playback fallback failed"
+                                                        )
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 ServiceTarget::Stream(remote) => {
                                     let (source, path) = open_service_stream(remote).await?;
                                     Ok((source.into(), path, resolved_item.clone()))

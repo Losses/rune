@@ -3621,6 +3621,29 @@ impl PlaybackSourceResolver for PairedAudioResolver {
             binding.playback_source(&item.track).await
         })
     }
+
+    fn resolve_service_remote(
+        &self,
+        item: ServiceItem,
+    ) -> BoxFuture<'static, Result<ServiceTarget>> {
+        let node = self.0.clone();
+        Box::pin(async move {
+            let owner = node.upgrade().context("Node stopped")?;
+            if let Some(binding) = held_service_binding(&owner, item.library_id)? {
+                return binding.playback_source_remote(&item.track).await;
+            }
+            let unbound = load_registry(&owner)?
+                .record(LibraryRecordId(item.library_id))
+                .ok()
+                .and_then(|record| record.protocol.service())
+                .and_then(|service| playback_source_without_binding(service, &item.track));
+            if let Some(source) = unbound {
+                return source;
+            }
+            let binding = service_binding_for_library(&owner, item.library_id).await?;
+            binding.playback_source_remote(&item.track).await
+        })
+    }
 }
 
 async fn resolve_materialized_path(

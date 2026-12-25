@@ -8,6 +8,7 @@ pub(crate) mod ids;
 pub(crate) mod lists;
 pub(crate) mod lrclib;
 pub(crate) mod mixes;
+pub(crate) mod offline;
 pub(crate) mod online_lyrics;
 pub(crate) mod positional_occurrences;
 pub(crate) mod reach;
@@ -18,6 +19,7 @@ pub(crate) mod rune_playlists;
 pub(crate) mod station_covers;
 pub(crate) mod store;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -36,6 +38,11 @@ use crate::messages::GetLyricByTrackIdRequest;
 use crate::rpc::{Slot, TargetRequest};
 
 pub(crate) type ServiceFuture<'a, T> = BoxFuture<'a, Result<T>>;
+
+/// Lazily fetches the track keys currently protected from cleanup (such as the active playback
+/// queue) once the download-rule lock is held.
+pub(crate) type ProtectedTracksProvider =
+    Box<dyn FnOnce() -> BoxFuture<'static, Result<HashSet<String>>> + Send>;
 
 /// When device-wide online lyrics are enabled (`online_lyrics_enabled`), promote an unsupported
 /// `GetLyricByTrackIdRequest` slot to `Slot::Native` so the hub looks lyrics up online.
@@ -157,6 +164,12 @@ pub(crate) trait ServiceBinding: RequestTranslator + Send + Sync {
     /// the service declares for it.
     fn playback_source<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, ServiceTarget>;
 
+    /// How this device plays a track directly from the remote service, bypassing any locally
+    /// cached offline file. Used as a fallback if opening a cached file fails.
+    fn playback_source_remote<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, ServiceTarget> {
+        self.playback_source(track)
+    }
+
     /// This device started playing a track at `start_time`, in milliseconds since the epoch.
     fn track_started<'a>(&'a self, _track: &'a str, _start_time: u64) -> BoxFuture<'a, ()> {
         Box::pin(async {})
@@ -187,7 +200,33 @@ pub(crate) trait ServiceBinding: RequestTranslator + Send + Sync {
     /// now on, without the library being opened again. A credential of another account clears the
     /// lists the binding keeps, on disk too; one of the same account keeps them. A service that
     /// does not sign in with a kept credential has nothing to renew.
-    fn renew_sign_in(&self, _credential: &Credential) {}
+    fn renew_sign_in<'a>(&'a self, _credential: &'a Credential) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Adds or updates a device-local offline download rule for this service library.
+    /// Returns `None` when the service does not support offline download rules.
+    fn set_download_rule<'a>(
+        &'a self,
+        _queries: Vec<(String, String)>,
+        _mix_id: Option<i32>,
+        _enabled: bool,
+        _delete_unselected_files: bool,
+        _protected_tracks: ProtectedTracksProvider,
+    ) -> Option<ServiceFuture<'a, String>> {
+        None
+    }
+
+    /// Removes a device-local offline download rule for this service library.
+    /// Returns `None` when the service does not support offline download rules.
+    fn remove_download_rule<'a>(
+        &'a self,
+        _rule_id: &'a str,
+        _delete_unselected_files: bool,
+        _protected_tracks: ProtectedTracksProvider,
+    ) -> Option<ServiceFuture<'a, ()>> {
+        None
+    }
 
     /// Stops the background work done for this library while it was open in the UI. The hub
     /// calls it only when it closes the UI's library: the UI closes, another UI attaches, or

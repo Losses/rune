@@ -4,14 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use super::playback::PlayingItemRef;
 
-#[derive(Clone, Serialize, Deserialize, SignalPiece)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
 pub struct LyricContentLine {
     pub start_time: i32,
     pub end_time: i32,
     pub sections: Vec<LyricContentLineSection>,
 }
 
-#[derive(Clone, Serialize, Deserialize, SignalPiece)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
 pub struct LyricContentLineSection {
     pub start_time: i32,
     pub end_time: i32,

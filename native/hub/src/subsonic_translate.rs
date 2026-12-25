@@ -16,8 +16,8 @@ use subsonic::{
 use crate::TypedRequest;
 use crate::macros::{RequestSlots, RequestTranslator};
 use crate::messages::{
-    AddItemToPlaylistRequest, AddItemToPlaylistResponse, Album, Artist, AudioAvailability,
-    AudioOrigin, CastPreflightRequest, Collection, CollectionGroup, CollectionGroupSummary,
+    AddItemToPlaylistRequest, AddItemToPlaylistResponse, Album, Artist, AudioOrigin,
+    CastPreflightRequest, Collection, CollectionGroup, CollectionGroupSummary,
     CollectionGroupSummaryResponse, CollectionType, ComplexQueryRequest, ComplexQueryResponse,
     CreatePlaylistRequest, CreatePlaylistResponse, FetchAllPlaylistsRequest,
     FetchAllPlaylistsResponse, FetchCollectionByIdsRequest, FetchCollectionByIdsResponse,
@@ -33,15 +33,16 @@ use crate::messages::{
     MediaFileSummary, MixQueryRequest, MixQueryResponse, MovePlaylistItemRequest, NextRequest,
     PauseRequest, PlayRequest, PlaybackMode, PlayingItemRef, Playlist, PlaylistOperateMode,
     PlaylistRevisionRequest, PlaylistRevisionResponse, PreviousRequest, RefreshSessionRequest,
-    RemoveItemFromPlaylistRequest, RemoveItemFromPlaylistResponse, RemovePlaylistRequest,
-    RemovePlaylistResponse, RemoveRequest, ReorderPlaylistItemPositionRequest,
-    ReorderPlaylistItemPositionResponse, ResolveMixQueryRequest, ResolveMixQueryResponse,
-    SearchCollectionSummaryRequest, SearchCollectionSummaryResponse, SearchForRequest,
-    SearchForResponse, SearchMediaFileSummaryRequest, SearchMediaFileSummaryResponse, SeekRequest,
+    RemoveDownloadRuleRequest, RemoveItemFromPlaylistRequest, RemoveItemFromPlaylistResponse,
+    RemovePlaylistRequest, RemovePlaylistResponse, RemoveRequest,
+    ReorderPlaylistItemPositionRequest, ReorderPlaylistItemPositionResponse,
+    ResolveMixQueryRequest, ResolveMixQueryResponse, SearchCollectionSummaryRequest,
+    SearchCollectionSummaryResponse, SearchForRequest, SearchForResponse,
+    SearchMediaFileSummaryRequest, SearchMediaFileSummaryResponse, SeekRequest,
     SessionSnapshotRequest, SessionSnapshotResponse, SetAdaptiveSwitchingEnabledRequest,
-    SetLikedRequest, SetLikedResponse, SetPlaybackModeRequest, SetRealtimeFFTEnabledRequest,
-    SwitchRequest, TakeBackHandoffBlockRequest, UpdatePlaylistRequest, UpdatePlaylistResponse,
-    VolumeRequest, VolumeResponse,
+    SetDownloadRuleRequest, SetLikedRequest, SetLikedResponse, SetPlaybackModeRequest,
+    SetRealtimeFFTEnabledRequest, SwitchRequest, TakeBackHandoffBlockRequest,
+    UpdatePlaylistRequest, UpdatePlaylistResponse, VolumeRequest, VolumeResponse,
 };
 use crate::request_error::ExpectedRequestError;
 use crate::rpc::{RequestTranslationFuture, Slot, UnsupportedReason};
@@ -50,6 +51,7 @@ use crate::service::{
     home::{self, HomeItem, HomeSource, HomeTrack},
     ids::RemoteIdMap,
     mixes::{self, MixItem, MixSource, MixTarget, Plan},
+    offline::{OfflineCatalogSnapshot, OfflineCatalogTrack},
     positional_occurrences::{
         listed_after, occurrence_id, occurrence_page, occurrence_position, occurrences_response,
         parse_occurrence_id, playlist_fingerprint,
@@ -116,35 +118,8 @@ pub(crate) async fn get_liked_request(
     }))
 }
 
-pub(crate) async fn get_lyric_request(
-    binding: &SubsonicBinding,
-    request: &GetLyricByTrackIdRequest,
-) -> Result<Option<GetLyricByTrackIdResponse>> {
-    let track = subsonic_track_id(binding, request.item.as_ref())?;
-    let song = binding
-        .client
-        .song(&track)
-        .await
-        .map_err(|error| subsonic_request_error(binding, error))?;
-    binding.remember_song(&track, song.clone());
-    let needs_extension = binding
-        .probe()
-        .extensions
-        .iter()
-        .any(|(name, _)| name == "songLyrics");
-    let lyrics = if needs_extension {
-        binding
-            .client
-            .lyrics_by_song_id(&track)
-            .await
-            .map_err(|error| subsonic_request_error(binding, error))?
-    } else {
-        binding
-            .client
-            .lyrics(song.artist.as_deref().unwrap_or_default(), &song.title)
-            .await
-            .map_err(|error| subsonic_request_error(binding, error))?
-    };
+/// Converts a Subsonic lyrics response into Rune's `LyricContentLine` list.
+pub(crate) fn subsonic_lyrics_to_lines(lyrics: subsonic::SubsonicLyrics) -> Vec<LyricContentLine> {
     let mut lines = Vec::new();
     if let Some(lyric) = lyrics
         .synced_lyrics
@@ -204,6 +179,76 @@ pub(crate) async fn get_lyric_request(
                 .collect();
         }
     }
+    lines
+}
+
+pub(crate) async fn get_lyric_request(
+    binding: &SubsonicBinding,
+    request: &GetLyricByTrackIdRequest,
+) -> Result<Option<GetLyricByTrackIdResponse>> {
+    let track = subsonic_track_id(binding, request.item.as_ref())?;
+    if !binding.reach.is_online()
+        && let Some(lines) = binding.offline.lyrics_for_track(&track)
+    {
+        return Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
+            item,
+            lines,
+            call_id: request.call_id,
+        }));
+    }
+    let song = match binding.client.song(&track).await {
+        Ok(song) => {
+            binding.reach.mark_online();
+            song
+        }
+        Err(error) => {
+            if matches!(error, SubsonicError::Transport(_))
+                && let Some(lines) = binding.offline.lyrics_for_track(&track)
+            {
+                binding.reach.mark_offline();
+                return Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
+                    item,
+                    lines,
+                    call_id: request.call_id,
+                }));
+            }
+            return Err(subsonic_request_error(binding, error));
+        }
+    };
+    binding.remember_song(&track, song.clone());
+    let needs_extension = binding
+        .probe()
+        .extensions
+        .iter()
+        .any(|(name, _)| name == "songLyrics");
+    let lyrics_res = if needs_extension {
+        binding.client.lyrics_by_song_id(&track).await
+    } else {
+        binding
+            .client
+            .lyrics(song.artist.as_deref().unwrap_or_default(), &song.title)
+            .await
+    };
+    let lyrics = match lyrics_res {
+        Ok(lyrics) => {
+            binding.reach.mark_online();
+            lyrics
+        }
+        Err(error) => {
+            if matches!(error, SubsonicError::Transport(_))
+                && let Some(lines) = binding.offline.lyrics_for_track(&track)
+            {
+                binding.reach.mark_offline();
+                return Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
+                    item,
+                    lines,
+                    call_id: request.call_id,
+                }));
+            }
+            return Err(subsonic_request_error(binding, error));
+        }
+    };
+    let lines = subsonic_lyrics_to_lines(lyrics);
     Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
         item,
         lines,
@@ -247,24 +292,134 @@ async fn fetch_remote_playlist(
     ))
 }
 
+/// Converts an offline snapshot track into a `SubsonicSong` for offline browse fallbacks.
+fn offline_snapshot_song(track: &OfflineCatalogTrack) -> SubsonicSong {
+    SubsonicSong {
+        id: track.track_key.clone(),
+        title: track.summary.title.clone(),
+        album: (!track.summary.album.is_empty()).then(|| track.summary.album.clone()),
+        artist: (!track.summary.artist.is_empty()).then(|| track.summary.artist.clone()),
+        album_id: None,
+        artist_id: None,
+        track: (track.summary.track_number > 0).then_some(track.summary.track_number as u32),
+        disc: None,
+        year: None,
+        genre: None,
+        duration: (track.summary.duration > 0.0).then_some(track.summary.duration.round() as u32),
+        size: None,
+        suffix: None,
+        content_type: None,
+        cover_art: track.cover_key.clone(),
+        bit_rate: None,
+        starred: None,
+    }
+}
+
+fn offline_songs_from_keys(
+    snapshot: &OfflineCatalogSnapshot,
+    keys: &[String],
+) -> Vec<SubsonicSong> {
+    keys.iter()
+        .filter_map(|key| snapshot.tracks.get(key).map(offline_snapshot_song))
+        .collect()
+}
+
+fn offline_playlist_songs(binding: &SubsonicBinding, remote_id: &str) -> Option<Vec<SubsonicSong>> {
+    if !binding.play_on_this_device {
+        return None;
+    }
+    let snapshot = binding.offline.catalog_snapshot();
+    let pl = snapshot
+        .playlists
+        .iter()
+        .find(|p| p.remote_id.as_deref() == Some(remote_id))?;
+    let songs = offline_songs_from_keys(&snapshot, &pl.track_keys);
+    (pl.track_keys.is_empty() || !songs.is_empty()).then_some(songs)
+}
+
 /// A playlist's songs in the server's order, repeats included.
 async fn playlist_songs(binding: &SubsonicBinding, id: i32) -> Result<Vec<SubsonicSong>> {
     let remote_id = resolve_playlist_id(binding, id)?;
-    Ok(binding
-        .client
-        .playlist(&remote_id)
-        .await
-        .map_err(|error| subsonic_request_error(binding, error))?
-        .songs)
+    if !binding.reach.is_online()
+        && let Some(songs) = offline_playlist_songs(binding, &remote_id)
+    {
+        intern_songs(binding, &songs)?;
+        return Ok(songs);
+    }
+    match binding.client.playlist(&remote_id).await {
+        Ok(detail) => {
+            binding.reach.mark_online();
+            Ok(detail.songs)
+        }
+        Err(error) => {
+            if matches!(error, SubsonicError::Transport(_))
+                && let Some(songs) = offline_playlist_songs(binding, &remote_id)
+            {
+                binding.reach.mark_offline();
+                intern_songs(binding, &songs)?;
+                return Ok(songs);
+            }
+            Err(subsonic_request_error(binding, error))
+        }
+    }
 }
 
 /// The server's playlists, under the IDs this library gives them.
 async fn interned_playlists(binding: &SubsonicBinding) -> Result<Vec<(i32, SubsonicPlaylist)>> {
-    let remote = binding
-        .client
-        .playlists()
-        .await
-        .map_err(|error| subsonic_request_error(binding, error))?;
+    let offline_playlists =
+        |binding: &SubsonicBinding| -> Result<Option<Vec<(i32, SubsonicPlaylist)>>> {
+            if !binding.play_on_this_device {
+                return Ok(None);
+            }
+            let snapshot = binding.offline.catalog_snapshot();
+            if snapshot.playlists.is_empty() {
+                return Ok(None);
+            }
+            let mut catalog = binding
+                .catalog
+                .lock()
+                .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+            let mut out = Vec::with_capacity(snapshot.playlists.len());
+            for pl in snapshot.playlists {
+                let remote_id = pl.remote_id.unwrap_or_else(|| pl.id.to_string());
+                let id = catalog.ids.intern(SubsonicIdKind::Playlist, &remote_id)?;
+                out.push((
+                    id,
+                    SubsonicPlaylist {
+                        id: remote_id,
+                        name: pl.name,
+                        song_count: Some(pl.track_keys.len() as u32),
+                        duration: None,
+                        owner: None,
+                        public: None,
+                        cover_art: None,
+                    },
+                ));
+            }
+            Ok(Some(out))
+        };
+
+    if binding.play_on_this_device
+        && !binding.reach.is_online()
+        && let Some(cached) = offline_playlists(binding)?
+    {
+        return Ok(cached);
+    }
+    let remote = match binding.client.playlists().await {
+        Ok(remote) => {
+            binding.reach.mark_online();
+            remote
+        }
+        Err(error) => {
+            if matches!(error, SubsonicError::Transport(_))
+                && let Some(cached) = offline_playlists(binding)?
+            {
+                binding.reach.mark_offline();
+                return Ok(cached);
+            }
+            return Err(subsonic_request_error(binding, error));
+        }
+    };
     let mut catalog = binding
         .catalog
         .lock()
@@ -304,11 +459,48 @@ pub(crate) async fn get_playlist_by_id_request(
     request: &GetPlaylistByIdRequest,
 ) -> Result<Option<GetPlaylistByIdResponse>> {
     let remote_id = resolve_playlist_id(binding, request.playlist_id)?;
-    let remote = binding
-        .client
-        .playlist(&remote_id)
-        .await
-        .map_err(|error| subsonic_request_error(binding, error))?;
+    let offline_playlist = |binding: &SubsonicBinding| -> Result<Option<GetPlaylistByIdResponse>> {
+        if !binding.play_on_this_device {
+            return Ok(None);
+        }
+        let snapshot = binding.offline.catalog_snapshot();
+        let Some(pl) = snapshot
+            .playlists
+            .iter()
+            .find(|p| p.remote_id.as_deref() == Some(remote_id.as_str()))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(GetPlaylistByIdResponse {
+            playlist: Playlist {
+                id: playlist_id(binding, &remote_id)?,
+                name: pl.name.clone(),
+                group: String::new(),
+            },
+            call_id: None,
+        }))
+    };
+    if binding.play_on_this_device
+        && !binding.reach.is_online()
+        && let Some(cached) = offline_playlist(binding)?
+    {
+        return Ok(Some(cached));
+    }
+    let remote = match binding.client.playlist(&remote_id).await {
+        Ok(remote) => {
+            binding.reach.mark_online();
+            remote
+        }
+        Err(error) => {
+            if matches!(error, SubsonicError::Transport(_))
+                && let Some(cached) = offline_playlist(binding)?
+            {
+                binding.reach.mark_offline();
+                return Ok(Some(cached));
+            }
+            return Err(subsonic_request_error(binding, error));
+        }
+    };
     Ok(Some(GetPlaylistByIdResponse {
         playlist: Playlist {
             id: playlist_id(binding, &remote.id)?,
@@ -518,6 +710,10 @@ async fn cached_cover_map(
     let mut map = HashMap::new();
     let mut missing = Vec::new();
     for (object_id, cover_id) in covers {
+        if let Some(path) = binding.offline.cover_path_for_key(&cover_id) {
+            map.insert(object_id, path);
+            continue;
+        }
         match binding.covers.cached_path(&cover_id).await? {
             Some(path) => {
                 map.insert(object_id, path);
@@ -753,9 +949,6 @@ fn media_file_from_song(
     Ok(subsonic_media_file(binding, id, cover_art_id, song))
 }
 
-/// Subsonic tracks stream from the server: playable here, not stored here.
-const SUBSONIC_AUDIO_AVAILABILITY: AudioAvailability = AudioAvailability::RemoteOnly;
-
 /// The `MediaFile` for a Subsonic song whose ids are already interned.
 fn subsonic_media_file(
     binding: &SubsonicBinding,
@@ -774,7 +967,7 @@ fn subsonic_media_file(
         duration: f64::from(song.duration.unwrap_or_default()),
         cover_art_id,
         track_number: song.track.and_then(|number| i32::try_from(number).ok()),
-        audio_availability: SUBSONIC_AUDIO_AVAILABILITY,
+        audio_availability: binding.availability_for_track(&song.id),
         audio_origin: AudioOrigin::Remote,
     }
 }
@@ -788,19 +981,62 @@ pub(crate) async fn fetch_media_files_request(
     let count = u32::try_from(request.page_size).map_err(|error| {
         ExpectedRequestError::invalid_input(format!("Invalid page size: {error}"))
     })?;
-    let songs = binding
-        .client
-        .search_with_song_offset(
-            "",
-            SearchLimits {
-                songs: count,
-                ..Default::default()
-            },
-            offset,
+    let offline_songs = |binding: &SubsonicBinding| -> Option<Vec<SubsonicSong>> {
+        if !binding.play_on_this_device {
+            return None;
+        }
+        let snapshot = binding.offline.catalog_snapshot();
+        if snapshot.tracks.is_empty() {
+            return None;
+        }
+        Some(
+            snapshot
+                .tracks
+                .values()
+                .skip(offset as usize)
+                .take(count as usize)
+                .map(offline_snapshot_song)
+                .collect(),
         )
-        .await
-        .map_err(|error| empty_search_error(binding, error, FetchMediaFilesRequest::wire_name()))?
-        .songs;
+    };
+    let songs = if binding.play_on_this_device
+        && !binding.reach.is_online()
+        && let Some(cached) = offline_songs(binding)
+    {
+        cached
+    } else {
+        match binding
+            .client
+            .search_with_song_offset(
+                "",
+                SearchLimits {
+                    songs: count,
+                    ..Default::default()
+                },
+                offset,
+            )
+            .await
+        {
+            Ok(result) => {
+                binding.reach.mark_online();
+                result.songs
+            }
+            Err(error) => {
+                if matches!(error, SubsonicError::Transport(_))
+                    && let Some(cached) = offline_songs(binding)
+                {
+                    binding.reach.mark_offline();
+                    cached
+                } else {
+                    return Err(empty_search_error(
+                        binding,
+                        error,
+                        FetchMediaFilesRequest::wire_name(),
+                    ));
+                }
+            }
+        }
+    };
     let mut media_files = Vec::with_capacity(songs.len());
     let mut covers = Vec::new();
     for song in songs {
@@ -834,11 +1070,34 @@ pub(crate) async fn get_media_files_count_request(
     binding: &SubsonicBinding,
     request: &GetMediaFilesCountRequest,
 ) -> Result<Option<GetMediaFilesCountResponse>> {
-    let scan_status = binding
-        .client
-        .scan_status()
-        .await
-        .map_err(|error| subsonic_request_error(binding, error))?;
+    if binding.play_on_this_device && !binding.reach.is_online() {
+        let count = binding.offline.catalog_snapshot().tracks.len();
+        if count > 0 {
+            return Ok(Some(GetMediaFilesCountResponse {
+                count: i32::try_from(count).unwrap_or(i32::MAX),
+                call_id: request.call_id,
+            }));
+        }
+    }
+    let scan_status = match binding.client.scan_status().await {
+        Ok(status) => {
+            binding.reach.mark_online();
+            status
+        }
+        Err(error) => {
+            if binding.play_on_this_device && matches!(error, SubsonicError::Transport(_)) {
+                let count = binding.offline.catalog_snapshot().tracks.len();
+                if count > 0 {
+                    binding.reach.mark_offline();
+                    return Ok(Some(GetMediaFilesCountResponse {
+                        count: i32::try_from(count).unwrap_or(i32::MAX),
+                        call_id: request.call_id,
+                    }));
+                }
+            }
+            return Err(subsonic_request_error(binding, error));
+        }
+    };
     let count = scan_status
         .count
         .ok_or_else(|| ExpectedRequestError::UnexpectedResponse {
@@ -952,7 +1211,7 @@ pub(crate) async fn search_media_file_summary_request(
                 id,
                 name: song.title,
                 cover_art_id,
-                audio_availability: SUBSONIC_AUDIO_AVAILABILITY,
+                audio_availability: binding.availability_for_track(&song.id),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1921,6 +2180,48 @@ fn intern_songs(binding: &SubsonicBinding, songs: &[SubsonicSong]) -> Result<()>
 }
 
 async fn detail_songs(binding: &SubsonicBinding, query: DetailQuery) -> Result<Vec<SubsonicSong>> {
+    let offline_detail =
+        |binding: &SubsonicBinding, query: DetailQuery| -> Result<Option<Vec<SubsonicSong>>> {
+            if !binding.play_on_this_device {
+                return Ok(None);
+            }
+            let snapshot = binding.offline.catalog_snapshot();
+            let (kind, id, records) = match query {
+                DetailQuery::Album(id) => (SubsonicIdKind::Album, id, &snapshot.albums),
+                DetailQuery::Artist(id) => (SubsonicIdKind::Artist, id, &snapshot.artists),
+                DetailQuery::RandomCovers(_) => return Ok(None),
+            };
+            let remote_id = binding
+                .catalog
+                .lock()
+                .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?
+                .ids
+                .resolve(kind, id)
+                .ok()
+                .map(str::to_owned);
+            let Some(rec) = (match remote_id.as_deref() {
+                Some(remote_id) => records
+                    .iter()
+                    .find(|r| r.remote_id.as_deref() == Some(remote_id)),
+                None => records.iter().find(|r| r.remote_id.is_none() && r.id == id),
+            }) else {
+                return Ok(None);
+            };
+            let songs = offline_songs_from_keys(&snapshot, &rec.track_keys);
+            if songs.is_empty() {
+                return Ok(None);
+            }
+            intern_songs(binding, &songs)?;
+            Ok(Some(songs))
+        };
+
+    if binding.play_on_this_device
+        && !binding.reach.is_online()
+        && let Some(songs) = offline_detail(binding, query)?
+    {
+        return Ok(songs);
+    }
+
     let albums = match query {
         DetailQuery::RandomCovers(count) => {
             let mut songs = binding
@@ -1941,11 +2242,21 @@ async fn detail_songs(binding: &SubsonicBinding, query: DetailQuery) -> Result<V
                     .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
                 catalog.ids.resolve(SubsonicIdKind::Artist, id)?.to_owned()
             };
-            let artist = binding
-                .client
-                .artist(&remote_id)
-                .await
-                .map_err(|error| subsonic_request_error(binding, error))?;
+            let artist = match binding.client.artist(&remote_id).await {
+                Ok(artist) => {
+                    binding.reach.mark_online();
+                    artist
+                }
+                Err(error) => {
+                    if matches!(error, SubsonicError::Transport(_))
+                        && let Some(songs) = offline_detail(binding, query)?
+                    {
+                        binding.reach.mark_offline();
+                        return Ok(songs);
+                    }
+                    return Err(subsonic_request_error(binding, error));
+                }
+            };
             let mut catalog = binding
                 .catalog
                 .lock()
@@ -1971,11 +2282,21 @@ async fn detail_songs(binding: &SubsonicBinding, query: DetailQuery) -> Result<V
                 .resolve(SubsonicIdKind::Album, album_id)?
                 .to_owned()
         };
-        let mut album = binding
-            .client
-            .album(&remote_id)
-            .await
-            .map_err(|error| subsonic_request_error(binding, error))?;
+        let mut album = match binding.client.album(&remote_id).await {
+            Ok(album) => {
+                binding.reach.mark_online();
+                album
+            }
+            Err(error) => {
+                if matches!(error, SubsonicError::Transport(_))
+                    && let Some(songs) = offline_detail(binding, query)?
+                {
+                    binding.reach.mark_offline();
+                    return Ok(songs);
+                }
+                return Err(subsonic_request_error(binding, error));
+            }
+        };
         album.songs.sort_by_key(|song| {
             (
                 song.disc.unwrap_or_default(),
@@ -2003,7 +2324,7 @@ async fn cache_covers(binding: &SubsonicBinding, songs: &[SubsonicSong]) -> Hash
 }
 
 /// A page of the whole song list, in the order the server's empty search gives them.
-async fn read_song_page(
+pub(crate) async fn read_song_page(
     client: &SubsonicClient,
     offset: u32,
     count: u32,
@@ -2158,7 +2479,7 @@ pub(crate) async fn mix_query_request(
 }
 
 /// Songs asked for per search page while resolving the tracks page.
-const RESOLVE_PAGE_SIZE: u32 = 500;
+pub(crate) const RESOLVE_PAGE_SIZE: u32 = 500;
 
 /// The server's first `limit` songs in the order the tracks page lists them, read for
 /// `request`.
@@ -2178,9 +2499,46 @@ async fn songs_from(
     limit: usize,
     request: &'static str,
 ) -> Result<Vec<SubsonicSong>> {
-    read_songs_from(&binding.client, offset, limit)
-        .await
-        .map_err(|error| empty_search_error(binding, error, request))
+    let offline_songs = |binding: &SubsonicBinding| -> Option<Vec<SubsonicSong>> {
+        if !binding.play_on_this_device {
+            return None;
+        }
+        let snapshot = binding.offline.catalog_snapshot();
+        if snapshot.tracks.is_empty() {
+            return None;
+        }
+        Some(
+            snapshot
+                .tracks
+                .values()
+                .skip(offset)
+                .take(limit)
+                .map(offline_snapshot_song)
+                .collect(),
+        )
+    };
+    if !binding.reach.is_online()
+        && let Some(cached) = offline_songs(binding)
+    {
+        intern_songs(binding, &cached)?;
+        return Ok(cached);
+    }
+    match read_songs_from(&binding.client, offset, limit).await {
+        Ok(songs) => {
+            binding.reach.mark_online();
+            Ok(songs)
+        }
+        Err(error) => {
+            if matches!(error, SubsonicError::Transport(_))
+                && let Some(cached) = offline_songs(binding)
+            {
+                binding.reach.mark_offline();
+                intern_songs(binding, &cached)?;
+                return Ok(cached);
+            }
+            Err(empty_search_error(binding, error, request))
+        }
+    }
 }
 
 /// The server's songs in the order the tracks page lists them from `offset` on, at most `limit`
@@ -2319,18 +2677,45 @@ impl MixSource for SubsonicBinding {
 
     fn all_tracks(&self, limit: usize) -> ServiceFuture<'_, Vec<String>> {
         Box::pin(async move {
+            let offline_keys = || -> Option<Vec<String>> {
+                if !self.play_on_this_device {
+                    return None;
+                }
+                let snapshot = self.offline.catalog_snapshot();
+                if snapshot.tracks.is_empty() {
+                    return None;
+                }
+                Some(snapshot.tracks.keys().take(limit).cloned().collect())
+            };
+            if self.play_on_this_device
+                && !self.reach.is_online()
+                && let Some(keys) = offline_keys()
+            {
+                return Ok(keys);
+            }
             // What a resolve plays or queues must be what the server has now, so it never takes
             // the kept list: it waits for the list as the server lists it now, joining a read in
             // flight, and the cover filter and the home keep what it read. The kept list holds
             // more songs than a resolve takes.
-            let songs = self
-                .lists
-                .songs
-                .current(Instant::now())
-                .await
-                .map_err(|error| {
-                    empty_search_error(self, error, ResolveMixQueryRequest::wire_name())
-                })?;
+            let songs = match self.lists.songs.current(Instant::now()).await {
+                Ok(songs) => {
+                    self.reach.mark_online();
+                    songs
+                }
+                Err(error) => {
+                    if matches!(error, SubsonicError::Transport(_))
+                        && let Some(keys) = offline_keys()
+                    {
+                        self.reach.mark_offline();
+                        return Ok(keys);
+                    }
+                    return Err(empty_search_error(
+                        self,
+                        error,
+                        ResolveMixQueryRequest::wire_name(),
+                    ));
+                }
+            };
             Ok(songs
                 .iter()
                 .take(limit)
@@ -2632,8 +3017,14 @@ fn sign_in_required(binding: &SubsonicBinding) -> anyhow::Error {
 }
 
 fn subsonic_request_error(binding: &SubsonicBinding, error: SubsonicError) -> anyhow::Error {
+    if crate::subsonic_binding::is_subsonic_auth_rejection(&error) {
+        return sign_in_required(binding);
+    }
     match error {
         SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => {
+            if matches!(error, SubsonicError::Transport(_)) {
+                binding.reach.mark_offline();
+            }
             ExpectedRequestError::Unavailable {
                 what: "Subsonic server",
             }
@@ -2723,7 +3114,10 @@ macro_rules! subsonic_requests {
         }
 
         impl RequestSlots {
-            pub(crate) fn subsonic(probe: &subsonic::SubsonicProbe) -> Self {
+            pub(crate) fn subsonic(
+                probe: &subsonic::SubsonicProbe,
+                play_on_this_device: bool,
+            ) -> Self {
                 let mut slots = Self::unimplemented();
                 let player_reason = if probe.roles_known && probe.roles.jukebox_role {
                     UnsupportedReason::NotImplemented
@@ -2733,6 +3127,10 @@ macro_rules! subsonic_requests {
                 $(slots.set::<$player_request>(Slot::Unsupported { reason: player_reason });)*
                 if probe.roles_known && probe.roles.jukebox_role {
                     $(slots.set::<$jukebox_request>(Slot::Translate);)*
+                }
+                if play_on_this_device {
+                    slots.set::<SetDownloadRuleRequest>(Slot::Native);
+                    slots.set::<RemoveDownloadRuleRequest>(Slot::Native);
                 }
                 $(slots.set::<$request>(Slot::Translate);)*
                 $(slots.set::<$native_request>(Slot::Native);)*
@@ -4149,15 +4547,18 @@ mod tests {
 
     #[test]
     fn subsonic_playlist_capabilities_support_only_expressible_playlist_requests() {
-        let slots = RequestSlots::subsonic(&SubsonicProbe {
-            api_version: "1.16.1".into(),
-            open_subsonic: false,
-            server_type: None,
-            server_version: None,
-            extensions: Vec::new(),
-            roles: SubsonicRoles::default(),
-            roles_known: true,
-        });
+        let slots = RequestSlots::subsonic(
+            &SubsonicProbe {
+                api_version: "1.16.1".into(),
+                open_subsonic: false,
+                server_type: None,
+                server_version: None,
+                extensions: Vec::new(),
+                roles: SubsonicRoles::default(),
+                roles_known: true,
+            },
+            true,
+        );
         for slot in [
             FetchAllPlaylistsRequest::slot(&slots),
             GetPlaylistByIdRequest::slot(&slots),
@@ -4365,7 +4766,7 @@ mod tests {
     #[tokio::test]
     async fn subsonic_likes_and_lyrics_translate_and_reject_cross_library_items() {
         let root = TempDir::new().unwrap();
-        let (mut binding, server) = mock_subsonic(&root, false).await;
+        let (binding, server) = mock_subsonic(&root, false).await;
         let item = PlayingItemRef::LibraryTrack {
             library_id: binding.library_id.to_string(),
             track: "song-1".into(),
@@ -4459,7 +4860,7 @@ mod tests {
 
         binding
             .probe
-            .get_mut()
+            .lock()
             .unwrap()
             .extensions
             .push(("songLyrics".into(), vec![1]));
@@ -4491,7 +4892,7 @@ mod tests {
         .unwrap();
         assert_eq!(lyrics.lines[0].start_time, 0);
         assert_eq!(lyrics.lines[0].sections[0].content, "extension plain text");
-        binding.probe.get_mut().unwrap().extensions.clear();
+        binding.probe.lock().unwrap().extensions.clear();
         let lyrics = get_lyric_request(
             &binding,
             &GetLyricByTrackIdRequest {
@@ -4522,15 +4923,18 @@ mod tests {
 
     #[test]
     fn subsonic_likes_and_lyrics_capabilities_are_supported_without_extensions() {
-        let slots = RequestSlots::subsonic(&SubsonicProbe {
-            api_version: "1.16.1".into(),
-            open_subsonic: false,
-            server_type: None,
-            server_version: None,
-            extensions: Vec::new(),
-            roles: SubsonicRoles::default(),
-            roles_known: true,
-        });
+        let slots = RequestSlots::subsonic(
+            &SubsonicProbe {
+                api_version: "1.16.1".into(),
+                open_subsonic: false,
+                server_type: None,
+                server_version: None,
+                extensions: Vec::new(),
+                roles: SubsonicRoles::default(),
+                roles_known: true,
+            },
+            true,
+        );
         assert_eq!(SetLikedRequest::slot(&slots), Slot::Native);
         assert_eq!(GetLikedRequest::slot(&slots), Slot::Native);
         // Lyrics are routed by item, as likes are: the open library leaves an item of another
@@ -4544,15 +4948,18 @@ mod tests {
 
     #[test]
     fn subsonic_track_and_summary_capabilities_exclude_directory_tree() {
-        let slots = RequestSlots::subsonic(&SubsonicProbe {
-            api_version: "1.16.1".into(),
-            open_subsonic: false,
-            server_type: None,
-            server_version: None,
-            extensions: Vec::new(),
-            roles: SubsonicRoles::default(),
-            roles_known: true,
-        });
+        let slots = RequestSlots::subsonic(
+            &SubsonicProbe {
+                api_version: "1.16.1".into(),
+                open_subsonic: false,
+                server_type: None,
+                server_version: None,
+                extensions: Vec::new(),
+                roles: SubsonicRoles::default(),
+                roles_known: true,
+            },
+            true,
+        );
         for slot in [
             FetchMediaFilesRequest::slot(&slots),
             GetMediaFilesCountRequest::slot(&slots),
@@ -4872,7 +5279,7 @@ mod tests {
             mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
         let library = binding.library_id;
         assert_eq!(
-            ResolveMixQueryRequest::slot(&RequestSlots::subsonic(&binding.probe())),
+            ResolveMixQueryRequest::slot(&RequestSlots::subsonic(&binding.probe(), true)),
             Slot::Translate
         );
 
@@ -5110,7 +5517,7 @@ mod tests {
             mock_subsonic_mode(&root, true, SubsonicOpenMode::RemoteControl).await;
         let library = binding.library_id;
         set_mock_jukebox(&server, &["track-a"], Some(0), false, 0);
-        let slots = RequestSlots::subsonic(&binding.probe());
+        let slots = RequestSlots::subsonic(&binding.probe(), false);
         assert_eq!(ResolveMixQueryRequest::slot(&slots), Slot::Translate);
         assert_eq!(PlaylistRevisionRequest::slot(&slots), Slot::Translate);
         assert_eq!(LoadResolvedItemsRequest::slot(&slots), Slot::Translate);
@@ -5496,7 +5903,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         let (binding, server) = mock_subsonic(&root, false).await;
         assert_eq!(
-            ComplexQueryRequest::slot(&RequestSlots::subsonic(&binding.probe())),
+            ComplexQueryRequest::slot(&RequestSlots::subsonic(&binding.probe(), true)),
             Slot::Translate
         );
         server
@@ -6146,7 +6553,7 @@ mod tests {
             },
             roles_known: true,
         };
-        let slots = RequestSlots::subsonic(&probe);
+        let slots = RequestSlots::subsonic(&probe, false);
         assert_eq!(PlayRequest::slot(&slots), Slot::Translate);
         assert_eq!(PauseRequest::slot(&slots), Slot::Translate);
         assert_eq!(NextRequest::slot(&slots), Slot::Translate);
@@ -6290,6 +6697,8 @@ mod tests {
             .report_track_started_at("song-42", 1_700_000_123_456)
             .await;
 
+        assert!(binding.offline.is_revoked());
+        // Same-account auth rejection keeps `lists.kept` intact; only the relogin failure is sent immediately.
         assert_eq!(server.broadcasts.load(Ordering::SeqCst), 1);
     }
 
@@ -6747,7 +7156,7 @@ mod tests {
     async fn no_role_keeps_player_calls_unsupported_and_makes_no_jukebox_request() {
         let root = TempDir::new().unwrap();
         let (binding, server) = mock_subsonic(&root, false).await;
-        let slots = RequestSlots::subsonic(&binding.probe());
+        let slots = RequestSlots::subsonic(&binding.probe(), true);
         for slot in [
             PlayRequest::slot(&slots),
             PauseRequest::slot(&slots),
@@ -7090,7 +7499,9 @@ mod tests {
         };
 
         // A new password for the same account keeps its lists.
-        binding.renew_sign_in(&sign_in("alice", "new-password"));
+        binding
+            .renew_sign_in(&sign_in("alice", "new-password"))
+            .await;
         fetch_collection_group_summary_request(&binding, &summary)
             .await
             .unwrap();
@@ -7099,7 +7510,7 @@ mod tests {
 
         // The lists of another account are not this one's: they go, on disk too, and are read
         // again.
-        binding.renew_sign_in(&sign_in("bob", "password"));
+        binding.renew_sign_in(&sign_in("bob", "password")).await;
         assert!(!kept.exists());
         fetch_collection_group_summary_request(&binding, &summary)
             .await
@@ -7175,11 +7586,178 @@ mod tests {
 
         // What the server told the first account is not the next one's to see: the id the UI
         // holds still names the artist, and the server is asked about it.
-        binding.renew_sign_in(&Credential {
-            username: "bob".into(),
-            secret: Secret::new(b"password".to_vec()),
-        });
+        binding
+            .renew_sign_in(&Credential {
+                username: "bob".into(),
+                secret: Secret::new(b"password".to_vec()),
+            })
+            .await;
         let _ = fetch_collection_by_ids_request(&binding, &fetch).await;
         assert_eq!(endpoint_count(&server, "getArtist"), 1);
+    }
+
+    #[tokio::test]
+    async fn offline_empty_playlist_and_get_playlist_by_id_fallback_succeed() {
+        use crate::service::ServiceBinding;
+        use crate::service::offline::OfflineCollectionRecord;
+        use crate::subsonic_translate::playlist_songs;
+        let root = TempDir::new().unwrap();
+        let (binding, server) =
+            mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
+        let pl_int = binding
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(SubsonicIdKind::Playlist, "pl-empty")
+            .unwrap();
+        binding
+            .offline
+            .update_catalog(|cat| {
+                cat.upsert_playlist(OfflineCollectionRecord {
+                    id: pl_int,
+                    remote_id: Some("pl-empty".into()),
+                    name: "Empty Cached".into(),
+                    track_keys: Vec::new(),
+                });
+            })
+            .unwrap();
+
+        server._task.abort();
+        binding.reach.mark_offline();
+
+        let songs = playlist_songs(&binding, pl_int).await.unwrap();
+        assert!(songs.is_empty());
+
+        let resp = get_playlist_by_id_request(
+            &binding,
+            &GetPlaylistByIdRequest {
+                playlist_id: pl_int,
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resp.playlist.id, pl_int);
+        assert_eq!(resp.playlist.name, "Empty Cached");
+        binding.close();
+    }
+
+    #[tokio::test]
+    async fn songs_from_plan_all_falls_back_offline_and_on_transport_error_but_not_auth() {
+        use crate::service::ServiceBinding;
+        use crate::service::offline::{OfflineCatalogTrack, OfflineTrackSummary};
+        use crate::subsonic_translate::songs_from;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let root = TempDir::new().unwrap();
+        let (binding, server) =
+            mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
+        binding
+            .offline
+            .update_catalog(|cat| {
+                for (key, title) in [("off-1", "One"), ("off-2", "Two"), ("off-3", "Three")] {
+                    cat.upsert_track(OfflineCatalogTrack {
+                        track_key: key.into(),
+                        peer_id: None,
+                        summary: OfflineTrackSummary {
+                            title: title.into(),
+                            artist: "Art".into(),
+                            album: "Alb".into(),
+                            duration: 60.0,
+                            track_number: 1,
+                        },
+                        cover_key: None,
+                    });
+                }
+            })
+            .unwrap();
+
+        // Offline fallback slices (offset=1, limit=2).
+        binding.reach.mark_offline();
+        let cached = songs_from(&binding, 1, 2, MixQueryRequest::wire_name())
+            .await
+            .unwrap();
+        assert_eq!(
+            cached.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["off-2", "off-3"]
+        );
+
+        // Transport failure falls back to offline cache and flips reach offline.
+        server._task.abort();
+        binding.reach.mark_online();
+        let fallback = songs_from(&binding, 0, 2, MixQueryRequest::wire_name())
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["off-1", "off-2"]
+        );
+        assert!(!binding.reach.is_online());
+        binding.close();
+
+        // Auth failure (HTTP 401) must NOT fall back to offline cache.
+        let auth_app = Router::new().route(
+            "/rest/search3.view",
+            get(|| async { (StatusCode::UNAUTHORIZED, "denied") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let auth_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, auth_app).await;
+        });
+        let auth_root = TempDir::new().unwrap();
+        let auth_binding = SubsonicBinding::new(
+            SubsonicClient::new(
+                url::Url::parse(&format!("http://{addr}")).unwrap(),
+                SubsonicCredentials::Password {
+                    user: "alice".into(),
+                    password: "pw".into(),
+                },
+                reqwest::Client::new(),
+            ),
+            subsonic::SubsonicProbe {
+                api_version: "1.16.1".into(),
+                server_type: None,
+                server_version: None,
+                open_subsonic: false,
+                roles: subsonic::SubsonicRoles::default(),
+                roles_known: true,
+                extensions: Vec::new(),
+            },
+            auth_root.path().to_path_buf(),
+            Uuid::new_v4(),
+            true,
+            Arc::new(CountingBroadcaster(Arc::new(AtomicUsize::new(0)))),
+            Arc::new(Visualizer::new()),
+        );
+        auth_binding
+            .offline
+            .update_catalog(|cat| {
+                cat.upsert_track(OfflineCatalogTrack {
+                    track_key: "off-1".into(),
+                    peer_id: None,
+                    summary: OfflineTrackSummary {
+                        title: "One".into(),
+                        artist: "Art".into(),
+                        album: "Alb".into(),
+                        duration: 60.0,
+                        track_number: 1,
+                    },
+                    cover_key: None,
+                });
+            })
+            .unwrap();
+        let err = songs_from(&auth_binding, 0, 10, MixQueryRequest::wire_name())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ExpectedRequestError>(),
+            Some(ExpectedRequestError::ServiceSignInRequired { .. })
+        ));
+        auth_binding.close();
+        auth_server.abort();
     }
 }

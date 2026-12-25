@@ -211,15 +211,18 @@ mod tests {
 
     #[test]
     fn subsonic_slots_whitelist_search_and_result_fetches() {
-        let slots = RequestSlots::subsonic(&SubsonicProbe {
-            api_version: "1.16.1".into(),
-            open_subsonic: false,
-            server_type: None,
-            server_version: None,
-            extensions: Vec::new(),
-            roles: SubsonicRoles::default(),
-            roles_known: true,
-        });
+        let slots = RequestSlots::subsonic(
+            &SubsonicProbe {
+                api_version: "1.16.1".into(),
+                open_subsonic: false,
+                server_type: None,
+                server_version: None,
+                extensions: Vec::new(),
+                roles: SubsonicRoles::default(),
+                roles_known: true,
+            },
+            true,
+        );
         assert_eq!(SearchForRequest::slot(&slots), Slot::Translate);
         assert_eq!(FetchMediaFileByIdsRequest::slot(&slots), Slot::Translate);
         assert_eq!(FetchCollectionByIdsRequest::slot(&slots), Slot::Translate);
@@ -233,18 +236,21 @@ mod tests {
         );
         assert_eq!(FetchAllPlaylistsRequest::slot(&slots), Slot::Translate);
 
-        let jukebox = RequestSlots::subsonic(&SubsonicProbe {
-            api_version: "1.16.1".into(),
-            open_subsonic: false,
-            server_type: None,
-            server_version: None,
-            extensions: Vec::new(),
-            roles: SubsonicRoles {
-                jukebox_role: true,
-                ..Default::default()
+        let jukebox = RequestSlots::subsonic(
+            &SubsonicProbe {
+                api_version: "1.16.1".into(),
+                open_subsonic: false,
+                server_type: None,
+                server_version: None,
+                extensions: Vec::new(),
+                roles: SubsonicRoles {
+                    jukebox_role: true,
+                    ..Default::default()
+                },
+                roles_known: true,
             },
-            roles_known: true,
-        });
+            false,
+        );
         assert_eq!(PlayRequest::slot(&jukebox), Slot::Translate);
         assert_eq!(SetPlaybackModeRequest::slot(&jukebox), Slot::Translate);
     }
@@ -260,15 +266,18 @@ mod tests {
             FetchArtistPageRequest::slot(&RequestSlots::local()),
             Slot::Native
         );
-        let subsonic = RequestSlots::subsonic(&SubsonicProbe {
-            api_version: "1.16.1".into(),
-            open_subsonic: false,
-            server_type: None,
-            server_version: None,
-            extensions: Vec::new(),
-            roles: SubsonicRoles::default(),
-            roles_known: true,
-        });
+        let subsonic = RequestSlots::subsonic(
+            &SubsonicProbe {
+                api_version: "1.16.1".into(),
+                open_subsonic: false,
+                server_type: None,
+                server_version: None,
+                extensions: Vec::new(),
+                roles: SubsonicRoles::default(),
+                roles_known: true,
+            },
+            true,
+        );
         assert_eq!(FetchArtistPageRequest::slot(&subsonic), unsupported);
         assert_eq!(
             FetchArtistPageRequest::slot(&RequestSlots::rune()),
