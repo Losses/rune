@@ -864,6 +864,24 @@ impl SessionTokens {
         changed
     }
 
+    /// Replaces the developer token in place while preserving the user token. Returns `true` when
+    /// signed in and the developer token actually changed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn update_developer(&self, new_developer_token: &str) -> bool {
+        if new_developer_token.is_empty() {
+            return false;
+        }
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tokens) = held.as_mut() else {
+            return false;
+        };
+        if tokens.developer == new_developer_token {
+            return false;
+        }
+        tokens.developer = new_developer_token.to_owned();
+        true
+    }
+
     fn signed_in(&self) -> bool {
         self.read(|_| ()).is_some()
     }
@@ -1503,6 +1521,13 @@ impl AppleMusicBinding {
             self.client.forget_storefront();
             self.read_again(owed, epoch);
         }
+    }
+
+    /// Updates the developer token of a signed-in binding in place without signing out or
+    /// discarding cached lists. Returns `true` when the active token changed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn update_developer_token(&self, new_developer_token: &str) -> bool {
+        self.tokens.update_developer(new_developer_token)
     }
 
     /// Starts importing Apple's playlists and likes into Rune's, as each sign-in does, which does

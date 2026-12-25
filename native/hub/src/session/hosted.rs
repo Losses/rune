@@ -1,13 +1,18 @@
 //! Carries messages between the player and the platform host on this device, which lives in the
 //! app (Dart). Nothing here leaves the device.
 
+use std::sync::Arc;
+
 use log::{debug, warn};
 use playback::hosted::{HostBridge, HostCommand, HostEvent};
 use rinf::{DartSignal, RustSignal};
 
+use crate::apple_music_binding::APPLE_MUSIC_HOST;
+use crate::apple_music_desktop::DesktopAppleMusicHost;
 use crate::messages::{HostedPlayerCommand, HostedPlayerEvent};
-use crate::node::NodeSlot;
+use crate::node::{NodeContext, NodeSlot};
 use crate::service::reach::Reach;
+use crate::session::PlayerSession;
 
 /// Serialises batches of commands and hands them to `sink`, which must not block.
 pub(crate) struct JsonHostBridge {
@@ -33,6 +38,42 @@ impl HostBridge for JsonHostBridge {
             Ok(payload) => (self.sink)(payload),
             Err(error) => warn!("Could not encode a host command: {error}"),
         }
+    }
+}
+
+/// Routes `appleMusic` commands directly in-process to the resident [`DesktopAppleMusicHost`]
+/// when present, and forwards all other hosts through `fallback`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct RoutingHostBridge {
+    node: std::sync::Weak<NodeContext>,
+    desktop: Arc<DesktopAppleMusicHost>,
+    fallback: JsonHostBridge,
+}
+
+impl RoutingHostBridge {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn new(
+        node: std::sync::Weak<NodeContext>,
+        desktop: Arc<DesktopAppleMusicHost>,
+        fallback: JsonHostBridge,
+    ) -> Self {
+        Self {
+            node,
+            desktop,
+            fallback,
+        }
+    }
+}
+
+impl HostBridge for RoutingHostBridge {
+    fn send(&self, command: HostCommand) {
+        if command.host == APPLE_MUSIC_HOST
+            && let Some(node) = self.node.upgrade()
+        {
+            self.desktop.send_command(node, command);
+            return;
+        }
+        self.fallback.send(command);
     }
 }
 
@@ -97,6 +138,76 @@ fn host_volume(payload: &str) -> Option<(String, bool)> {
     Some((host, own_volume))
 }
 
+/// Single source of truth for dispatching inbound host event JSON values (both from Dart on
+/// macOS/iOS/Android and from the in-process desktop supervisor on Linux).
+pub(crate) async fn dispatch_host_event_value(node: &Arc<NodeContext>, value: serde_json::Value) {
+    dispatch_host_event_with_optional_session(node, None, value).await;
+}
+
+/// Dispatches an inbound host event value directly to `session` (used during session creation
+/// before `node.local_session` is stored).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) async fn dispatch_host_event_for_session(
+    node: &Arc<NodeContext>,
+    session: &Arc<PlayerSession>,
+    value: serde_json::Value,
+) {
+    dispatch_host_event_with_optional_session(node, Some(session), value).await;
+}
+
+async fn dispatch_host_event_with_optional_session(
+    node: &Arc<NodeContext>,
+    explicit_session: Option<&Arc<PlayerSession>>,
+    value: serde_json::Value,
+) {
+    match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("networkState") => {
+            if let Ok(ReachabilityEvent::NetworkState {
+                host,
+                online,
+                downloaded,
+            }) = serde_json::from_value::<ReachabilityEvent>(value)
+            {
+                let reach = match downloaded {
+                    _ if online => Reach::default(),
+                    Some(downloaded) => Reach::offline(downloaded.into_iter().collect()),
+                    None => Reach::offline_unread(),
+                };
+                let _ = node.services.reach_changed(&host, reach);
+            }
+            return;
+        }
+        Some("hostReady") => {
+            if let Some(host) = value.get("host").and_then(serde_json::Value::as_str) {
+                let own_volume = value
+                    .get("ownVolume")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if let Err(error) = node.note_host_volume(host, own_volume) {
+                    warn!("Could not note the volume of host {host}: {error:#}");
+                }
+            }
+        }
+        _ => {}
+    }
+    let session = match explicit_session {
+        Some(session) => Arc::clone(session),
+        None => match node.session() {
+            Ok(session) => session,
+            Err(error) => {
+                debug!("Dropping a host event before the session is ready: {error:#}");
+                return;
+            }
+        },
+    };
+    match serde_json::from_value::<HostEvent>(value) {
+        Ok(event) => session.player.lock().await.deliver_host_event(event),
+        Err(error) => {
+            debug!("Ignoring unrecognized host event: {error}");
+        }
+    }
+}
+
 /// Passes the app's host events to the local session's player, what a host reports of the
 /// network to the libraries of the service on it, and whether a host has a volume of its own to
 /// the node, for the UI.
@@ -117,49 +228,7 @@ pub async fn receive_hosted_player_events(node: &'static NodeSlot) {
                 continue;
             }
         };
-        match value.get("type").and_then(serde_json::Value::as_str) {
-            Some("networkState") => {
-                if let Ok(ReachabilityEvent::NetworkState {
-                    host,
-                    online,
-                    downloaded,
-                }) = serde_json::from_value::<ReachabilityEvent>(value)
-                {
-                    let reach = match downloaded {
-                        _ if online => Reach::default(),
-                        Some(downloaded) => Reach::offline(downloaded.into_iter().collect()),
-                        None => Reach::offline_unread(),
-                    };
-                    let _ = current_node.services.reach_changed(&host, reach);
-                }
-                continue;
-            }
-            Some("hostReady") => {
-                if let Some(host) = value.get("host").and_then(serde_json::Value::as_str) {
-                    let own_volume = value
-                        .get("ownVolume")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    if let Err(error) = current_node.note_host_volume(host, own_volume) {
-                        warn!("Could not note the volume of host {host}: {error:#}");
-                    }
-                }
-            }
-            _ => {}
-        }
-        let session = match current_node.session() {
-            Ok(session) => session,
-            Err(error) => {
-                debug!("Dropping a host event before the session is ready: {error:#}");
-                continue;
-            }
-        };
-        match serde_json::from_value::<HostEvent>(value) {
-            Ok(event) => session.player.lock().await.deliver_host_event(event),
-            Err(error) => {
-                debug!("Ignoring unrecognized host event: {error}");
-            }
-        }
+        dispatch_host_event_value(&current_node, value).await;
     }
 }
 

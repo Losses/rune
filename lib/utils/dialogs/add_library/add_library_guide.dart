@@ -603,7 +603,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           );
           return;
       }
-      final RegisterLibraryResponse response;
+      RegisterLibraryResponse response;
       try {
         response = await registry.registerServiceLibrary(
           StreamingService.appleMusic,
@@ -611,11 +611,45 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           platformSignIn(authorization),
         );
       } catch (error) {
+        final refreshed =
+            host is ManagedSignInHost &&
+            error is RequestFailure &&
+            error.cause is RequestFailureCauseLibraryRegistrationFailed &&
+            (error.cause as RequestFailureCauseLibraryRegistrationFailed).kind ==
+                RegisterLibraryFailureKind.remoteNotAuthorized &&
+            await host.credentialRejected('');
         if (!mounted) return;
-        await _appleMusicFailed(
-          appleMusicSignInFailureMessage(S.of(context), error),
-        );
-        return;
+        if (!refreshed) {
+          await _appleMusicFailed(
+            appleMusicSignInFailureMessage(S.of(context), error),
+          );
+          return;
+        }
+        final silentResult = await host.authorize();
+        if (!mounted) return;
+        final HostAuthorization refreshedAuth;
+        switch (silentResult) {
+          case HostAuthorization():
+            refreshedAuth = silentResult;
+          case HostAuthorizationFailed(:final failure):
+            await _appleMusicFailed(
+              appleMusicAuthorizationMessage(S.of(context), failure),
+            );
+            return;
+        }
+        try {
+          response = await registry.registerServiceLibrary(
+            StreamingService.appleMusic,
+            alias,
+            platformSignIn(refreshedAuth),
+          );
+        } catch (retryError) {
+          if (!mounted) return;
+          await _appleMusicFailed(
+            appleMusicSignInFailureMessage(S.of(context), retryError),
+          );
+          return;
+        }
       }
       final record = response.record;
       if (!mounted) return;

@@ -45,6 +45,7 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::access_policy::{Action, Denial, RuneAccessPolicy};
+use crate::apple_music_desktop::DesktopAppleMusicHost;
 use crate::backends::remote::{RemoteConnectError, RendererLink, RendererLinkUse};
 use crate::macros::{
     RequestAccess, RequestScope, RequestSlots, StandaloneRequestReceiver, answer_node_request,
@@ -272,6 +273,9 @@ pub struct NodeContext {
     /// The streaming service libraries this device holds a binding for, kept until the app
     /// quits.
     pub(crate) services: ServiceRegistry,
+    /// Resident desktop Apple Music browser host (initialized on Linux only).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) desktop_apple_music: Option<Arc<DesktopAppleMusicHost>>,
     /// Orders the final credential check and binding installation with re-login's
     /// store and client update. Subsonic HTTP probes run outside this lock.
     pub(crate) subsonic_credential_commit: Mutex<()>,
@@ -754,6 +758,13 @@ impl NodeContext {
         let local_session_hidden = Arc::new(AtomicUsize::new(0));
         let sync_tokens = SyncTokenStore::default();
         let credentials = Arc::new(CredentialStore::open(Path::new(config_path)));
+        #[cfg(target_os = "linux")]
+        let desktop_apple_music = Some(DesktopAppleMusicHost::new(
+            Path::new(config_path),
+            credentials.clone(),
+        ));
+        #[cfg(not(target_os = "linux"))]
+        let desktop_apple_music = None;
         let permission_manager = PermissionManager::new(config_path)?;
         let access_policy = Arc::new(RuneAccessPolicy::load(
             Path::new(config_path),
@@ -788,6 +799,7 @@ impl NodeContext {
                 broadcaster.clone(),
                 services,
             ),
+            desktop_apple_music,
             subsonic_credential_commit: Mutex::new(()),
             node_id,
             permission_manager: Arc::new(RwLock::new(permission_manager)),
@@ -877,6 +889,12 @@ impl NodeContext {
             });
         }));
         let weak_node = Arc::downgrade(&node);
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = &node.desktop_apple_music {
+            desktop.attach_node(Arc::downgrade(&node)).await;
+            node.services
+                .set_developer_tokens(Arc::clone(desktop.developer_tokens()));
+        }
         node.permission_manager
             .write()
             .await
@@ -2706,6 +2724,9 @@ impl NodeContext {
         }
         for handle in self.event_handles.lock().await.drain(..) {
             result = result.and(handle.await.context("Node event listener failed"));
+        }
+        if let Some(desktop) = &self.desktop_apple_music {
+            desktop.shutdown().await;
         }
         result = result.and(self.library_pool.close_all().await);
         result

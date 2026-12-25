@@ -231,6 +231,15 @@ class DeviceSignIns {
   /// Whether the library of [recordId] has a sign-in to make on this device.
   bool canSignIn(String recordId) => hostOf(recordId) != null;
 
+  /// Whether background flows such as startup sign-in or automatic recovery may
+  /// prompt the user interactively through the host of [recordId].
+  bool allowsBackgroundPrompt(String recordId) {
+    final host = hostOf(recordId);
+    return host is ManagedSignInHost
+        ? host.allowInteractiveStartupPrompt
+        : true;
+  }
+
   /// The sign-in flow of [recordId] under way, or the one [start] begins,
   /// shared by everyone who asks for it meanwhile.
   Future<bool> shared(String recordId, Future<bool> Function() start) =>
@@ -288,9 +297,43 @@ class DeviceSignIns {
       }
       switch (result) {
         case HostAuthorization():
-          await registry
-              .signInServiceLibrary(recordId, platformSignIn(result))
-              .timeout(silentSignInTimeout);
+          try {
+            await registry
+                .signInServiceLibrary(recordId, platformSignIn(result))
+                .timeout(silentSignInTimeout);
+          } on RequestFailure catch (failure) {
+            if (host is! ManagedSignInHost ||
+                !_isRemoteNotAuthorized(failure)) {
+              rethrow;
+            }
+            final devRefreshed = await host.credentialRejected(recordId);
+            if (!devRefreshed) rethrow;
+            final refreshed = await host.authorize().timeout(
+              silentAuthorizationTimeout,
+              onTimeout: () {
+                timedOut = true;
+                return const HostAuthorizationFailed(
+                  HostAuthorizationFailure.unavailable,
+                );
+              },
+            );
+            switch (refreshed) {
+              case HostAuthorization():
+                await registry
+                    .signInServiceLibrary(recordId, platformSignIn(refreshed))
+                    .timeout(silentSignInTimeout);
+              case HostAuthorizationFailed(:final failure):
+                logger.w(
+                  'The host did not authorize a sign-in: ${failure.name}',
+                );
+                failed = DeviceSignInFailure.authorization(failure);
+                return policy.failed(
+                  recordId,
+                  failed,
+                  networkDown: timedOut || _offline(host),
+                );
+            }
+          }
           policy.signedIn(recordId);
           return null;
         case HostAuthorizationFailed(:final failure):
@@ -315,6 +358,15 @@ class DeviceSignIns {
     );
   }
 
+  static bool _isRemoteNotAuthorized(RequestFailure failure) =>
+      switch (failure.cause) {
+        RequestFailureCauseLibraryRegistrationFailed(
+          kind: RegisterLibraryFailureKind.remoteNotAuthorized,
+        ) =>
+          true,
+        _ => false,
+      };
+
   static bool _offline(HostedPlayerHost host) =>
       host is NetworkReportingHost && host.online == false;
 
@@ -337,7 +389,9 @@ class DeviceSignIns {
         if (canSignIn(record.recordId))
           signIn(
             record.recordId,
-            prompt: record.recordId == registry.lastOpenRecordId,
+            prompt:
+                allowsBackgroundPrompt(record.recordId) &&
+                record.recordId == registry.lastOpenRecordId,
           ),
     ]);
   }

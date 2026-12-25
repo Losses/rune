@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../logger.dart';
+import 'desktop_apple_music_host.dart';
 import 'hosted_player.dart';
 
 /// Plays Apple Music through the macOS, iOS or Android runner's MusicKit host.
@@ -63,16 +64,27 @@ class AppleMusicHost
   @override
   Stream<void> get networkBack => _networkBack.stream;
 
-  /// Registers the host where the runner provides the channel: on macOS and
-  /// iOS, and on Android in a build that includes Apple Music, whose runner
-  /// says so by answering `available`.
-  static Future<void> registerOnPlatform() async {
-    final provided = switch (defaultTargetPlatform) {
-      TargetPlatform.macOS || TargetPlatform.iOS => true,
-      TargetPlatform.android => await _androidRunnerHasHost(),
-      _ => false,
-    };
-    if (provided) platformHosts[family] = AppleMusicHost();
+  /// Registers the host where the platform provides it: on macOS and iOS, on
+  /// Android in a build that includes Apple Music (whose runner answers
+  /// `available`), and on Linux when the resident Rust desktop host answers
+  /// `available`.
+  static Future<void> registerOnPlatform({
+    Future<DesktopAppleMusicHost?> Function()? desktopHost,
+  }) async {
+    switch (defaultTargetPlatform) {
+      case TargetPlatform.macOS || TargetPlatform.iOS:
+        platformHosts[family] = AppleMusicHost();
+      case TargetPlatform.android:
+        if (await _androidRunnerHasHost()) {
+          platformHosts[family] = AppleMusicHost();
+        }
+      case TargetPlatform.linux:
+        final host =
+            await (desktopHost ?? DesktopAppleMusicHost.registerIfAvailable)();
+        if (host != null) platformHosts[family] = host;
+      default:
+        break;
+    }
   }
 
   /// Whether the Android runner answers on the channel. A build without Apple

@@ -2825,6 +2825,10 @@
   "@appleMusicSubtitleAndroid": {
     "description": "Subtitle for the Apple Music source on Android. DNT: Apple Music."
   },
+  "appleMusicSubtitleLinux": "Play your Apple Music library on this computer.",
+  "@appleMusicSubtitleLinux": {
+    "description": "Subtitle for the Apple Music source on Linux. DNT: Apple Music."
+  },
   "appleMusicAccessDenied": "Apple Music access wasn't granted. Allow it for Rune in System Settings, then try again.",
   "@appleMusicAccessDenied": {
     "description": "Error on macOS when Apple Music permission is denied. DNT: Apple Music, Rune."
@@ -2836,6 +2840,10 @@
   "appleMusicAccessDeniedAndroid": "Apple Music access wasn't granted. Sign in to the Apple Music app and allow Rune, then try again.",
   "@appleMusicAccessDeniedAndroid": {
     "description": "Error on Android when Apple Music permission is denied. DNT: Apple Music, Rune."
+  },
+  "appleMusicAccessDeniedLinux": "Apple Music sign-in wasn't completed. Sign in through the browser window, then try again.",
+  "@appleMusicAccessDeniedLinux": {
+    "description": "Error on Linux when browser-based Apple Music sign-in is not completed. DNT: Apple Music."
   },
   "appleMusicNoToken": "Apple Music didn't give Rune the access it needs. Try again.",
   "@appleMusicNoToken": {
@@ -2865,6 +2873,10 @@
   "@appleMusicNeedsAppAndroid": {
     "description": "Error on Android when the Apple Music app is not installed. DNT: Apple Music, Google Play."
   },
+  "appleMusicNeedsBrowserLinux": "Apple Music on Linux needs Google Chrome, Microsoft Edge, or Mozilla Firefox installed on the system.",
+  "@appleMusicNeedsBrowserLinux": {
+    "description": "Error on Linux when no supported browser is installed. DNT: Apple Music, Linux, Google Chrome, Microsoft Edge, Mozilla Firefox."
+  },
   "appleMusicAccountUnavailable": "The Apple Account on this Mac can't use Apple Music. Check the account in the Music app, then try again.",
   "@appleMusicAccountUnavailable": {
     "description": "Error on macOS when the signed-in Apple Account cannot use Apple Music. DNT: Apple Music, Mac."
@@ -2876,6 +2888,10 @@
   "appleMusicAccountUnavailableAndroid": "The Apple Account in the Apple Music app can't use Apple Music. Check the account in the Apple Music app, then try again.",
   "@appleMusicAccountUnavailableAndroid": {
     "description": "Error on Android when the Apple Account in Apple Music is unavailable. DNT: Apple Music."
+  },
+  "appleMusicAccountUnavailableLinux": "This Apple Account can't use Apple Music. Check your Apple Music subscription, then try again.",
+  "@appleMusicAccountUnavailableLinux": {
+    "description": "Error on Linux when the signed-in Apple Account cannot use Apple Music. DNT: Apple Music."
   },
   "appleMusicPrivacyNotice": "Open the Music app once and agree to its privacy notice, then try again.",
   "@appleMusicPrivacyNotice": {
