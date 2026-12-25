@@ -125,12 +125,15 @@ void main() {
   final iOS = TargetPlatformVariant.only(TargetPlatform.iOS);
 
   group('the media controller settings', () {
-    EdgeInsetsGeometry? listPadding(WidgetTester tester) => tester
-        .widget<SingleChildScrollView>(
+    // The list has no entries here. Without a bottom padding its sliver is then
+    // 0 high, which the finder counts as offstage.
+    EdgeInsetsGeometry listPadding(WidgetTester tester) => tester
+        .widget<SliverPadding>(
           find
               .descendant(
                 of: find.byType(SettingsMediaControllerPage),
-                matching: find.byType(SingleChildScrollView),
+                matching: find.byType(SliverPadding, skipOffstage: false),
+                skipOffstage: false,
               )
               .first,
         )
@@ -139,13 +142,13 @@ void main() {
     testWidgets('keep the list clear of the cover art disk', (tester) async {
       await _open(tester, _zune, const SettingsMediaControllerPage());
 
-      expect(listPadding(tester), const EdgeInsets.only(bottom: 340 / 3));
+      expect(listPadding(tester), const EdgeInsets.fromLTRB(2, 0, 2, 340 / 3));
     }, variant: iOS);
 
     testWidgets('end above the controller', (tester) async {
       await _open(tester, _phone, const SettingsMediaControllerPage());
 
-      expect(listPadding(tester), EdgeInsets.zero);
+      expect(listPadding(tester), const EdgeInsets.symmetric(horizontal: 2));
       expect(_framePadding(tester).bottom, playbackControllerHeight);
     }, variant: iOS);
   });

@@ -138,20 +138,29 @@ Future<T?> $showModal<T extends Object?>(
   bool dismissWithEsc = false,
   RouteTransitionsBuilder? transitionBuilder,
   bool staysUsableWhenShrunk = true,
+  bool contentScrolls = false,
   bool useRootNavigator = true,
 }) async {
   _closeContextMenus();
 
   // A dialog already open when the window shrinks stays mounted and scrolls,
   // so what the user typed survives. Dialogs with their own answer to a small
-  // layout ([UnavailableDialogOnBand], [RemoveDialogOnBand]) opt out.
+  // layout ([UnavailableDialogOnBand], [RemoveDialogOnBand]) opt out. With
+  // [contentScrolls] the dialog is kept to the space there is, so its title and
+  // buttons stay in view while its content scrolls; content without a scroll
+  // view of its own would overflow.
   Widget wrapped(BuildContext context) => ModalRouteWrapper(
     name: name ?? 'modal',
     arguments: arguments,
     canPop: canPop,
     builder: staysUsableWhenShrunk
         ? (context, close) =>
-              ScrollableDialogFrame(child: builder(context, close))
+              ScrollableDialogFrame(
+                height: contentScrolls
+                    ? DialogFrameHeight.visible
+                    : DialogFrameHeight.content,
+                child: builder(context, close),
+              )
         : builder,
   );
   if (name != null) {

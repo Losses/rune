@@ -237,7 +237,9 @@ void main() {
       ('a short window', const Size(1000, 480)),
       // The frame a dialog that is already open keeps when the window
       // shrinks further.
-      ('the smallest dialog frame', const Size(320, 480)),
+      ('the old dialog frame floor', const Size(320, 480)),
+      ('a folded iPhone Duo', const Size(279, 678)),
+      ('the smallest dialog frame', const Size(240, 480)),
     ]) {
       testWidgets('on $name', (tester) async {
         final harness = _Harness();
@@ -263,7 +265,13 @@ void main() {
           of: find.byType(FileDialogWindow),
           matching: find.byType(TextBox),
         );
-        expect(tester.getSize(boxes.last).width, greaterThan(150));
+        // Below 320 pt the box only has to stay usable, not roomy.
+        final boxWidth = tester.getSize(boxes.last).width;
+        if (size.width >= 320) {
+          expect(boxWidth, greaterThan(150));
+        } else {
+          expect(boxWidth, greaterThanOrEqualTo(90));
+        }
       });
     }
   });

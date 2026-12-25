@@ -68,6 +68,7 @@ Future<void> showErrorDialog({
               ),
       ],
     ),
+    contentScrolls: true,
     barrierDismissible: barrierDismissible,
     dismissWithEsc: true,
     useRootNavigator: useRootNavigator,

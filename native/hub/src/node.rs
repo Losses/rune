@@ -250,6 +250,13 @@ pub(crate) struct CachedLocalIdentity {
     pub(crate) parsed_key: Arc<rsa::RsaPrivateKey>,
 }
 
+#[derive(Default)]
+struct RendererSlot {
+    link: Option<Arc<RendererLink>>,
+    // Even a detach with no installed link supersedes an attach that is still connecting.
+    detach_generation: u64,
+}
+
 /// Process services shared by every local library and remote controller.
 pub struct NodeContext {
     protocol_version: StdMutex<ProtocolVersion>,
@@ -287,10 +294,10 @@ pub struct NodeContext {
     pub websocket_service: Arc<WebSocketService>,
     pub gui_broadcaster: Arc<dyn Broadcaster>,
     handoff_playback_events: broadcast::Sender<HandoffPlaybackEvent>,
-    pub renderer_link: Arc<StdMutex<Option<Arc<RendererLink>>>>,
-    /// A duplicate attach waits for the transition already running. Detach stays outside this
-    /// lock so it can still supersede that transition.
-    renderer_attachment: Mutex<()>,
+    renderer: StdMutex<RendererSlot>,
+    /// Attach and handoff wait for an in-progress attachment to finish or roll back.
+    /// Detach stays outside this lock so it can still supersede that transition.
+    pub(crate) renderer_attachment: Arc<Mutex<()>>,
     ui_library: Arc<StdMutex<UiLibrary>>,
     current_player: Arc<StdMutex<CurrentPlayer>>,
     suppress_local_session_events: Arc<AtomicBool>,
@@ -697,7 +704,6 @@ impl NodeContext {
         fs::create_dir_all(config_path).context("Create node configuration directory")?;
         let node_id = Arc::new(get_or_create_node_id(config_path).await?.to_string());
         let websocket_service = Arc::new(WebSocketService::new());
-        let renderer_link = Arc::new(StdMutex::new(None));
         let ui_library = Arc::new(StdMutex::new(UiLibrary::Closed));
         let current_player = Arc::new(StdMutex::new(CurrentPlayer::Local));
         let suppress_local_session_events = Arc::new(AtomicBool::new(false));
@@ -767,8 +773,8 @@ impl NodeContext {
             gui_broadcaster: broadcaster,
             handoff_playback_events,
             websocket_service,
-            renderer_link,
-            renderer_attachment: Mutex::new(()),
+            renderer: StdMutex::default(),
+            renderer_attachment: Arc::default(),
             ui_library,
             current_player,
             suppress_local_session_events,
@@ -1226,7 +1232,10 @@ impl NodeContext {
         self.session()?.queue_for_library(library_id).await
     }
 
-    async fn require_attached_renderer(self: &Arc<Self>, id: Uuid) -> Result<Arc<RendererLink>> {
+    pub(crate) async fn require_attached_renderer(
+        self: &Arc<Self>,
+        id: Uuid,
+    ) -> Result<Arc<RendererLink>> {
         match self.renderer_link()? {
             Some(link) if link.id() == id && !link.is_closed() => Ok(link),
             Some(link) if link.id() == id => {
@@ -1239,8 +1248,12 @@ impl NodeContext {
     }
 
     pub async fn attach_renderer(self: &Arc<Self>, fingerprint: &str) -> Result<()> {
-        let _attachment = self.renderer_attachment.lock().await;
-        if let Some(link) = self.renderer_link()?
+        let attachment = Arc::clone(&self.renderer_attachment).lock_owned().await;
+        let (current, generation) = {
+            let slot = self.renderer_slot()?;
+            (slot.link.clone(), slot.detach_generation)
+        };
+        if let Some(link) = current
             && link.fingerprint() == fingerprint
             && !link.is_closed()
         {
@@ -1264,13 +1277,47 @@ impl NodeContext {
             link.close();
             return Err(error).context("Pause previously attached renderer");
         }
+        // The local pause outlives a cancelled UI request. Keep its rollback and the lock
+        // that excludes a duplicate attach alive with it, starting at installation.
+        let node = Arc::clone(self);
+        tokio::spawn(async move {
+            let _attachment = attachment;
+            node.finish_renderer_attachment(link, alias, generation)
+                .await
+        })
+        .await
+        .context("Renderer attachment stopped")?
+    }
+
+    async fn finish_renderer_attachment(
+        self: &Arc<Self>,
+        link: RendererLink,
+        alias: String,
+        generation: u64,
+    ) -> Result<()> {
         let id = link.id();
         // Detach can take this link while the local player is pausing or while the
         // renderer refreshes. Only acknowledge the attachment this request installed.
-        let previous_player = self.current_player_snapshot()?;
-        self.install_renderer_link(link, alias)?;
-        self.transition_current_player(previous_player, self.current_player()?)
-            .await?;
+        let previous_player = match self.current_player_snapshot() {
+            Ok(player) => player,
+            Err(error) => {
+                link.close();
+                return Err(error);
+            }
+        };
+        self.install_renderer_link(Arc::new(link), alias, Some(generation))?;
+        let transition = async {
+            let next_player = self.current_player()?;
+            self.transition_current_player(previous_player, next_player)
+                .await
+        }
+        .await;
+        if let Err(error) = transition {
+            if let Err(rollback) = self.detach_renderer_matching(Some(id)).await {
+                log::warn!("Could not undo failed renderer attachment: {rollback:#}");
+            }
+            return Err(error);
+        }
         let link = self.require_attached_renderer(id).await?;
         self.publish_capabilities()?;
         let refreshed = link.call(&RefreshSessionRequest { call_id: None }).await;
@@ -1284,21 +1331,29 @@ impl NodeContext {
     /// Make `link` the attached renderer, closing the previous one, and tell the UI.
     /// Reconnect calls this under the UI library lock, so it must not publish
     /// capabilities; callers that change the target do that themselves.
-    pub(crate) fn install_renderer_link(&self, link: RendererLink, alias: String) -> Result<()> {
+    pub(crate) fn install_renderer_link(
+        &self,
+        link: Arc<RendererLink>,
+        alias: String,
+        expected_generation: Option<u64>,
+    ) -> Result<()> {
         let fingerprint = link.fingerprint().to_owned();
         let old = {
-            let mut slot = self
-                .renderer_link
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Renderer link lock poisoned"))?;
-            slot.replace(Arc::new(link))
+            let mut slot = self.renderer_slot()?;
+            if expected_generation.is_some_and(|generation| generation != slot.detach_generation) {
+                link.close();
+                return Err(ExpectedRequestError::PlayerChanged.into());
+            }
+            let old = slot.link.replace(link);
+            // Broadcast under the slot lock so a stale detach cannot arrive after a newer install.
+            self.gui_broadcaster.broadcast(&RendererAttachmentChanged {
+                renderer: Some(AttachedRenderer { fingerprint, alias }),
+            });
+            old
         };
         if let Some(old) = old {
             old.close();
         }
-        self.gui_broadcaster.broadcast(&RendererAttachmentChanged {
-            renderer: Some(AttachedRenderer { fingerprint, alias }),
-        });
         Ok(())
     }
 
@@ -1327,29 +1382,41 @@ impl NodeContext {
     }
 
     pub async fn detach_renderer(&self) -> Result<()> {
-        let previous_player = self.current_player_snapshot()?;
-        let detached = {
-            let mut slot = self
-                .renderer_link
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Renderer link lock poisoned"))?;
-            if let Some(link) = slot.take() {
-                link.close();
-                true
-            } else {
-                false
-            }
-        };
-        if detached {
-            self.gui_broadcaster
-                .broadcast(&RendererAttachmentChanged { renderer: None });
-            self.publish_capabilities()?;
-        }
-        self.transition_current_player(previous_player, self.current_player()?)
-            .await?;
-        Ok(())
+        self.detach_renderer_matching(None).await
     }
 
+    async fn detach_renderer_matching(&self, expected: Option<Uuid>) -> Result<()> {
+        let previous_player = self.current_player_snapshot()?;
+        let detached = {
+            let mut slot = self.renderer_slot()?;
+            // Only undo the failed attachment, never a replacement link.
+            if let Some(id) = expected
+                && slot.link.as_ref().is_none_or(|link| link.id() != id)
+            {
+                return Ok(());
+            }
+            slot.detach_generation += 1;
+            let link = slot.link.take();
+            if link.is_some() {
+                // Broadcast under the slot lock so a stale detach cannot arrive after a newer install.
+                self.gui_broadcaster
+                    .broadcast(&RendererAttachmentChanged { renderer: None });
+            }
+            link
+        };
+        let capabilities = if let Some(link) = detached {
+            link.close();
+            self.publish_capabilities()
+        } else {
+            Ok(())
+        };
+        self.transition_current_player(previous_player, self.current_player()?)
+            .await?;
+        capabilities
+    }
+
+    // Intentionally does not bump `detach_generation`: an unexpected link loss
+    // should not supersede an explicit new attach.
     pub(crate) async fn renderer_link_lost(self: &Arc<Self>, id: Uuid) {
         self.renderer_connection_lost(
             id,
@@ -1372,8 +1439,10 @@ impl NodeContext {
                 return;
             }
         };
-        let removed = match self.renderer_link.lock() {
-            Ok(mut slot) if slot.as_ref().is_some_and(|link| link.id() == id) => slot.take(),
+        let removed = match self.renderer.lock() {
+            Ok(mut slot) if slot.link.as_ref().is_some_and(|link| link.id() == id) => {
+                slot.link.take()
+            }
             _ => None,
         };
         let Some(link) = removed else {
@@ -2162,12 +2231,18 @@ impl NodeContext {
         })
     }
 
-    pub fn renderer_link(&self) -> Result<Option<Arc<RendererLink>>> {
-        let slot = self
-            .renderer_link
+    fn renderer_slot(&self) -> Result<StdMutexGuard<'_, RendererSlot>> {
+        self.renderer
             .lock()
-            .map_err(|_| anyhow::anyhow!("Renderer link lock poisoned"))?;
-        Ok(slot.clone())
+            .map_err(|_| anyhow::anyhow!("Renderer link lock poisoned"))
+    }
+
+    pub(crate) fn renderer_detach_generation(&self) -> Result<u64> {
+        Ok(self.renderer_slot()?.detach_generation)
+    }
+
+    pub fn renderer_link(&self) -> Result<Option<Arc<RendererLink>>> {
+        Ok(self.renderer_slot()?.link.clone())
     }
 
     pub fn manager(&self) -> Result<Arc<ServerManager>> {

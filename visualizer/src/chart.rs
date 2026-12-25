@@ -8,6 +8,7 @@
 //! has no file here: its player's download of it is analysed once all of it is there
 //! ([`WholeAudio`]).
 
+use std::f64::consts::LN_2;
 use std::fmt;
 use std::path::PathBuf;
 use std::{
@@ -117,6 +118,15 @@ pub fn last_chance(
         })
 }
 
+/// A non-empty section with a positive `feel` (filled from its nearest positive neighbour), kept in
+/// log-Hz for `C^1`-continuous boundary smoothing.
+#[derive(Debug, Clone, Copy)]
+struct SmoothSection {
+    start: f64,
+    end: f64,
+    ln_feel: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "ChartWire")]
 pub struct Chart {
@@ -186,11 +196,23 @@ pub struct Chart {
     /// `quarters / divisor` quarters of the beat's meter).
     #[serde(skip)]
     visual_quarter_pos: Vec<f64>,
-    /// For each section, the median `feel` (Hz) of its frames that are heard and above 0; 0 where
-    /// it has none (see [`Chart::finish`]). What a section's pace is read from, and what the motion
-    /// speed sways around (`ChartState::section_feel`).
+    /// For each section, the loudness-weighted median `feel` (Hz) of its interior heard frames; 0
+    /// where it has none (see [`Chart::section_feel_of`] and [`Chart::finish`]). What a section's
+    /// pace is read from, and what the motion speed sways around (`ChartState::section_feel`).
     #[serde(skip)]
     section_feel: Vec<f64>,
+    /// Non-empty sections with positive `feel` filled from the nearest positive neighbour, for
+    /// [`Chart::section_feel_smooth_at`]. Made by [`Chart::finish`].
+    #[serde(skip)]
+    smooth_sections: Vec<SmoothSection>,
+    /// Zero-phase box-smoothed audibility curve (half-width `feel_win / 4`). Made by
+    /// [`Chart::finish`].
+    #[serde(skip)]
+    audible_smooth: Vec<f64>,
+    /// Cached `chart_analyzer::Params::default().feel_win` so [`Chart::section_feel_smooth_at`]
+    /// never allocates per frame. Made by [`Chart::finish`].
+    #[serde(skip)]
+    feel_win: f64,
     /// For each beat, whether its bar is shown slow (see [`feels_slow`]); empty where no beat is.
     /// Made by [`Chart::finish`].
     #[serde(skip)]
@@ -254,6 +276,9 @@ impl TryFrom<ChartWire> for Chart {
             visual_beat_pos: vec![],
             visual_quarter_pos: vec![],
             section_feel: vec![],
+            smooth_sections: vec![],
+            audible_smooth: vec![],
+            feel_win: 0.0,
             beat_slow: vec![],
         };
         chart.check_meter()?;
@@ -320,6 +345,9 @@ impl TryFrom<ChartV5> for Chart {
             visual_beat_pos: vec![],
             visual_quarter_pos: vec![],
             section_feel: vec![],
+            smooth_sections: vec![],
+            audible_smooth: vec![],
+            feel_win: 0.0,
             beat_slow: vec![],
         };
         chart.check_meter()?;
@@ -383,6 +411,9 @@ impl TryFrom<ChartV4> for Chart {
             visual_beat_pos: vec![],
             visual_quarter_pos: vec![],
             section_feel: vec![],
+            smooth_sections: vec![],
+            audible_smooth: vec![],
+            feel_win: 0.0,
             beat_slow: vec![],
         };
         chart.check_meter()?;
@@ -444,6 +475,9 @@ impl TryFrom<ChartV3> for Chart {
             visual_beat_pos: vec![],
             visual_quarter_pos: vec![],
             section_feel: vec![],
+            smooth_sections: vec![],
+            audible_smooth: vec![],
+            feel_win: 0.0,
             beat_slow: vec![],
         };
         chart.check_meter()?;
@@ -564,23 +598,32 @@ pub const VISUAL_HALF_BPM: f64 = 140.0;
 /// A song under this `feel` (Hz) at [`VISUAL_HALF_BPM`] or above is slow to the ear whatever the
 /// grid says: a symphony at 178 bpm feels 2.9 Hz, a rock song at the same tempo 4 Hz or more.
 pub const VISUAL_HALF_FEEL: f64 = 3.5;
-/// A stretch with no drums to carry its grid (drum weight under [`DRUMLESS_BELOW`]) is a candidate
-/// for half its beat from this tempo (quarter notes a minute) instead of [`VISUAL_HALF_BPM`]: about
-/// 2 Hz, the tempo listeners tap most readily, over which a grid with no kick is heard as a
-/// subdivision.
+/// A stretch with no drums to carry its grid (drum weight 0) is a candidate for half its beat from
+/// this tempo (quarter notes a minute) instead of [`VISUAL_HALF_BPM`]: about 2 Hz, the tempo
+/// listeners tap most readily, over which a grid with no kick is heard as a subdivision.
 pub const VISUAL_HALF_BPM_DRUMLESS: f64 = 120.0;
+/// How many `feel_win` windows of one-octave evidence a stretch needs to depart from the song's
+/// visual pace (3 × 8 s = 24 s, matching `director.cadence.slow`).
+const VISUAL_PACE_SWITCH_WINDOWS: f64 = 3.0;
+
+/// The tempo gate (quarter notes a minute) at which a stretch with drum weight `drums` becomes a
+/// candidate for half its beat: continuous from [`VISUAL_HALF_BPM_DRUMLESS`] at 0 to
+/// [`VISUAL_HALF_BPM`] at 1.
+fn visual_half_bpm(drums: f64) -> f64 {
+    let d = drums.clamp(0.0, 1.0);
+    VISUAL_HALF_BPM_DRUMLESS + (VISUAL_HALF_BPM - VISUAL_HALF_BPM_DRUMLESS) * d
+}
 
 /// Whether a stretch at `bpm` quarter notes a minute that feels `feel` Hz, with a drum weight of
-/// `drums`, is heard at a slower beat than its grid: its tempo is at least [`VISUAL_HALF_BPM`]
-/// ([`VISUAL_HALF_BPM_DRUMLESS`] with no drums) and its `feel` is above 0 and under
-/// [`VISUAL_HALF_FEEL`]. A value that is not a number makes it false.
+/// `drums`, is heard at a slower beat than its grid: its tempo is at least [`visual_half_bpm`]
+/// ([`VISUAL_HALF_BPM_DRUMLESS`] at 0 drums, [`VISUAL_HALF_BPM`] at full drums) and its `feel` is
+/// above 0 and under [`VISUAL_HALF_FEEL`]. A value that is not a number makes it false.
 pub fn feels_slow(bpm: f64, feel: f64, drums: f64) -> bool {
-    let gate = if drums >= DRUMLESS_BELOW {
-        VISUAL_HALF_BPM
-    } else {
-        VISUAL_HALF_BPM_DRUMLESS
-    };
-    !drums.is_nan() && bpm.is_finite() && bpm >= gate && feel > 0.0 && feel < VISUAL_HALF_FEEL
+    !drums.is_nan()
+        && bpm.is_finite()
+        && bpm >= visual_half_bpm(drums)
+        && feel > 0.0
+        && feel < VISUAL_HALF_FEEL
 }
 
 /// How many beats of a meter of `beats_per_bar` the scenes count as one in a song shown slow
@@ -693,6 +736,9 @@ impl Chart {
             visual_beat_pos: vec![],
             visual_quarter_pos: vec![],
             section_feel: vec![],
+            smooth_sections: vec![],
+            audible_smooth: vec![],
+            feel_win: 0.0,
             beat_slow: vec![],
         }
         .with_frozen_loudness()
@@ -736,6 +782,9 @@ impl Chart {
             visual_beat_pos: vec![],
             visual_quarter_pos: vec![],
             section_feel: vec![],
+            smooth_sections: vec![],
+            audible_smooth: vec![],
+            feel_win: 0.0,
             beat_slow: vec![],
         }
         .with_frozen_loudness()
@@ -859,10 +908,21 @@ pub struct ChartState {
     /// The song feels slow at a fast grid (see [`Chart::visual_pace_divisor`]): every beat of it,
     /// of a meter with divisor 1 too, is counted in `visual_grid_beat` and `visual_beat`.
     pub visual_pace_slow: bool,
-    /// The `feel` (Hz) of the section around now, the median of its heard frames (see
-    /// [`Chart::finish`]); 0 where it is not known (no sections, no feel curve, or a section with
-    /// no heard frame). What `tempo` sways around (see `scene::signals`).
+    /// The `feel` (Hz) of the section around now, the loudness-weighted median of its interior
+    /// heard frames (see [`Chart::section_feel_of`]); 0 where it is not known (no sections, no feel
+    /// curve, or a section with no heard frame).
     pub section_feel: f64,
+    /// [`ChartState::section_feel`] smoothed with a `C^1` cubic smoothstep across contiguous
+    /// section boundaries and gaps (see [`Chart::section_feel_smooth_at`]); 0 where not known.
+    /// What `tempo` sways around (see `scene::signals`).
+    pub section_feel_smooth: f64,
+    /// Zero-phase box-smoothed audibility around now (half-width `feel_win / 4`), 0 to 1; `None`
+    /// when the chart has no valid loudness curve (or in a state not made by [`Chart::at`]).
+    pub audible_smooth: Option<f64>,
+    /// How much of the section around now is heard, 0 to 1 (`audible_of(section_energy,
+    /// loudness_p10)`); `None` when the chart has no sections (or in a state not made by
+    /// [`Chart::at`]).
+    pub section_audible: Option<f64>,
     /// The grid beat as the scenes count it where [`ChartState::visual_pace_slow`] is set: a
     /// whole number at each beat at position 0 of its bar, `1 / divisor` more at each beat. Else
     /// it is `grid_beat`.
@@ -1108,6 +1168,9 @@ impl Chart {
             visual_beat_pos: vec![],
             visual_quarter_pos: vec![],
             section_feel: vec![],
+            smooth_sections: vec![],
+            audible_smooth: vec![],
+            feel_win: 0.0,
             beat_slow: vec![],
         };
         // The silent spans are what the song's tempo (so its visual pace) is measured over.
@@ -1222,9 +1285,99 @@ impl Chart {
             self.quarter_pos.push(quarters);
             quarters += self.meter_at(beat.t).quarters();
         }
+        self.feel_win = chart_analyzer::Params::default().feel_win;
         self.section_feel = (0..self.sections.len())
             .map(|i| self.section_feel_of(i).unwrap_or(0.0))
             .collect();
+        self.smooth_sections.clear();
+        let valid: Vec<(f64, f64, f64)> = self
+            .sections
+            .iter()
+            .zip(&self.section_feel)
+            .filter(|(s, _)| s.end > s.start && s.start.is_finite() && s.end.is_finite())
+            .map(|(s, &f)| {
+                (
+                    s.start,
+                    s.end,
+                    if f.is_finite() && f > 0.0 { f } else { 0.0 },
+                )
+            })
+            .collect();
+        let m = valid.len();
+        let mut prev_pos: Vec<Option<usize>> = vec![None; m];
+        let mut last = None;
+        for (i, &(_, _, f)) in valid.iter().enumerate() {
+            if f > 0.0 {
+                last = Some(i);
+            }
+            prev_pos[i] = last;
+        }
+        let mut next_pos: Vec<Option<usize>> = vec![None; m];
+        let mut next = None;
+        for (i, &(_, _, f)) in valid.iter().enumerate().rev() {
+            if f > 0.0 {
+                next = Some(i);
+            }
+            next_pos[i] = next;
+        }
+        if last.is_some() {
+            self.smooth_sections = valid
+                .iter()
+                .enumerate()
+                .map(|(i, &(start, end, f))| {
+                    let feel = if f > 0.0 {
+                        f
+                    } else {
+                        match (prev_pos[i], next_pos[i]) {
+                            (Some(p), Some(q)) => {
+                                let mid = 0.5 * (start + end);
+                                let d_prev = (mid - valid[p].1).max(0.0);
+                                let d_next = (valid[q].0 - mid).max(0.0);
+                                if d_next < d_prev {
+                                    valid[q].2
+                                } else {
+                                    valid[p].2
+                                }
+                            }
+                            (Some(p), None) => valid[p].2,
+                            (None, Some(q)) => valid[q].2,
+                            (None, None) => f,
+                        }
+                    };
+                    SmoothSection {
+                        start,
+                        end,
+                        ln_feel: feel.ln(),
+                    }
+                })
+                .collect();
+        }
+        self.audible_smooth.clear();
+        if !self.curves.loudness.is_empty() && self.curves.hop > 0.0 && self.curves.hop.is_finite()
+        {
+            let n = self.curves.loudness.len();
+            let r = (((self.feel_win / 4.0) / self.curves.hop).round() as usize).min(n);
+            let mut prefix = Vec::with_capacity(n + 1);
+            prefix.push(0.0);
+            let mut acc = 0.0;
+            for &v in &self.curves.loudness {
+                let a = audible_of(v, self.loudness_p10);
+                let a = if a.is_finite() {
+                    a.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                acc += a;
+                prefix.push(acc);
+            }
+            self.audible_smooth = (0..n)
+                .map(|k| {
+                    let lo = k.saturating_sub(r);
+                    let hi = k.saturating_add(r).min(n - 1);
+                    ((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1) as f64).clamp(0.0, 1.0)
+                })
+                .collect();
+        }
         let intervals = self.beat_intervals();
         let song_bpm = profile::median_of(&intervals);
         let song_slow = song_bpm
@@ -1299,34 +1452,174 @@ impl Chart {
         self
     }
 
-    /// Whether each section is shown slow (see [`feels_slow`]), in order. A song that is slow as a
-    /// whole (`song_slow`) is slow in every section: the feel of a section swings too much (a
-    /// symphony's from 0.9 to 4.7 Hz) to take its pace from it. Otherwise a section of a feel
-    /// window or more is judged on its own tempo, feel and drum weight, and a shorter one (its
-    /// feel is mostly its neighbours') or one with no tempo keeps the gear of the one before.
+    /// Whether each section is shown slow (see [`feels_slow`]), in order, decided by a 2-state
+    /// Viterbi decode anchored at `song_slow` before the first section and after the last. A
+    /// departure from `song_slow` pays [`VISUAL_PACE_SWITCH_WINDOWS`] feel windows of one-octave
+    /// evidence. Below [`visual_half_bpm`], a continuous log-tempo penalty keeps genuinely slow
+    /// movements at full beat even in a `song_slow` track.
     fn section_gears(&self, intervals: &[profile::Interval], song_slow: bool) -> Vec<bool> {
-        let window = chart_analyzer::Params::default().feel_win;
-        let mut gear = song_slow;
-        (0..self.sections.len())
+        let n = self.sections.len();
+        if n == 0 {
+            return vec![];
+        }
+        if self
+            .section_feel
+            .iter()
+            .all(|&f| !(f.is_finite() && f > 0.0))
+        {
+            return vec![song_slow; n];
+        }
+        let feel_win = self.feel_win();
+        let ln2 = LN_2;
+        let switch_cost = VISUAL_PACE_SWITCH_WINDOWS * ln2;
+        let song_ev = if song_slow && self.song_feel.is_finite() && self.song_feel > 0.0 {
+            VISUAL_HALF_FEEL.ln() - self.song_feel.ln()
+        } else {
+            f64::NEG_INFINITY
+        };
+        let emissions: Vec<f64> = (0..n)
             .map(|i| {
                 let s = &self.sections[i];
+                let dur = (s.end - s.start).max(0.0);
+                if !dur.is_finite() {
+                    return 0.0;
+                }
+                let w = dur / feel_win;
+                let f = self.section_feel[i];
+                if !(f.is_finite() && f > 0.0) {
+                    return 0.0;
+                }
+                let Some(bpm) = self.section_bpm(i, intervals) else {
+                    return 0.0;
+                };
+                if !(bpm.is_finite() && bpm > 0.0) {
+                    return 0.0;
+                }
+                let last = i + 1 == n;
+                let drums = f64::from(self.section_drums(s.start, s.end, last));
+                if !drums.is_finite() {
+                    return 0.0;
+                }
+                let gate = visual_half_bpm(drums);
+                let aud = audible_of(s.energy, self.loudness_p10);
+                let mut raw = VISUAL_HALF_FEEL.ln() - f.ln();
                 if song_slow {
-                    return true;
+                    raw = raw.max(song_ev);
                 }
-                if s.end - s.start >= window
-                    && self.section_feel[i] > 0.0
-                    && let Some(bpm) = self.section_bpm(i, intervals)
-                {
-                    let last = i + 1 == self.sections.len();
-                    gear = feels_slow(
-                        bpm,
-                        self.section_feel[i],
-                        f64::from(self.section_drums(s.start, s.end, last)),
-                    );
+                let ev = raw.clamp(-ln2, ln2);
+                if bpm < gate {
+                    let tempo_ev = bpm.ln() - gate.ln();
+                    w * (aud * ev).min(tempo_ev)
+                } else {
+                    w * aud * ev
                 }
-                gear
             })
-            .collect()
+            .collect();
+        let home = usize::from(song_slow);
+        let emit = |i: usize, st: usize| if st == 1 { emissions[i] } else { -emissions[i] };
+        let mut dp = vec![[0.0f64; 2]; n];
+        let mut prev = vec![[0usize; 2]; n];
+        dp[0][0] = emit(0, 0) - if home == 0 { 0.0 } else { switch_cost };
+        dp[0][1] = emit(0, 1) - if home == 1 { 0.0 } else { switch_cost };
+        for i in 1..n {
+            for st in 0..2 {
+                let e = emit(i, st);
+                let c_stay = dp[i - 1][st];
+                let c_flip = dp[i - 1][1 - st] - switch_cost;
+                if c_stay > c_flip + 1e-12 {
+                    dp[i][st] = c_stay + e;
+                    prev[i][st] = st;
+                } else {
+                    dp[i][st] = c_flip + e;
+                    prev[i][st] = 1 - st;
+                }
+            }
+        }
+        let end_home = dp[n - 1][home];
+        let end_other = dp[n - 1][1 - home] - switch_cost;
+        let trailing_unmeasured_tie = emissions[n - 1] == 0.0
+            && n >= 2
+            && prev[n - 1][home] == 1 - home
+            && (end_home - end_other).abs() <= 1e-12;
+        let mut path = vec![0usize; n];
+        path[n - 1] = if end_other > end_home + 1e-12 || trailing_unmeasured_tie {
+            1 - home
+        } else {
+            home
+        };
+        for i in (1..n).rev() {
+            path[i - 1] = prev[i][path[i]];
+        }
+        path.into_iter().map(|st| st == 1).collect()
+    }
+
+    /// Cached `chart_analyzer::Params::default().feel_win`, falling back if `finish` has not run.
+    pub(super) fn feel_win(&self) -> f64 {
+        if self.feel_win.is_finite() && self.feel_win > 0.0 {
+            self.feel_win
+        } else {
+            chart_analyzer::Params::default().feel_win
+        }
+    }
+
+    /// The `section_feel` (Hz) at `t`, smoothed with a `C^1` cubic smoothstep across contiguous
+    /// section boundaries (half-width at most `feel_win / 4`) and across gaps between sections.
+    fn section_feel_smooth_at(&self, t: f64) -> f64 {
+        if self.smooth_sections.is_empty() || !t.is_finite() {
+            return 0.0;
+        }
+        let smoothstep = |u: f64| {
+            let u = u.clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let feel_win = self.feel_win();
+        let max_hw = feel_win / 4.0;
+        let contiguous = |a: &SmoothSection, b: &SmoothSection| (b.start - a.end).abs() <= 1e-9;
+        let hw = |a: &SmoothSection, b: &SmoothSection| {
+            max_hw.min(0.5 * (a.end - a.start).min(b.end - b.start))
+        };
+        let len = self.smooth_sections.len();
+        let j = self
+            .smooth_sections
+            .partition_point(|s| s.start <= t)
+            .saturating_sub(1);
+        let cur = &self.smooth_sections[j];
+        let ln_val = if t > cur.end && j + 1 < len {
+            let next = &self.smooth_sections[j + 1];
+            let gap = next.start - cur.end;
+            if gap > 1e-9 {
+                let u = (t - cur.end) / gap;
+                cur.ln_feel + (next.ln_feel - cur.ln_feel) * smoothstep(u)
+            } else {
+                0.5 * (cur.ln_feel + next.ln_feel)
+            }
+        } else {
+            let left = (j > 0 && contiguous(&self.smooth_sections[j - 1], cur))
+                .then(|| {
+                    let prev = &self.smooth_sections[j - 1];
+                    let h = hw(prev, cur);
+                    (h > 0.0 && t >= cur.start && (t - cur.start) < h).then(|| {
+                        let u = 0.5 + 0.5 * (t - cur.start) / h;
+                        prev.ln_feel + (cur.ln_feel - prev.ln_feel) * smoothstep(u)
+                    })
+                })
+                .flatten();
+            match left {
+                Some(v) => v,
+                None if j + 1 < len && contiguous(cur, &self.smooth_sections[j + 1]) => {
+                    let next = &self.smooth_sections[j + 1];
+                    let h = hw(cur, next);
+                    if h > 0.0 && t <= cur.end && (cur.end - t) < h {
+                        let u = 0.5 - 0.5 * (cur.end - t) / h;
+                        cur.ln_feel + (next.ln_feel - cur.ln_feel) * smoothstep(u)
+                    } else {
+                        cur.ln_feel
+                    }
+                }
+                None => cur.ln_feel,
+            }
+        };
+        ln_val.exp()
     }
 
     /// For each beat, the gear its bar asks for: that of the section the bar's middle (between its
@@ -1764,6 +2057,9 @@ impl Chart {
         let c = &self.curves;
         state.loudness = curve(&c.loudness, c.hop, t);
         state.audible = audible_of(state.loudness, self.loudness_p10);
+        state.audible_smooth = (!self.audible_smooth.is_empty())
+            .then(|| curve(&self.audible_smooth, c.hop, t).clamp(0.0, 1.0));
+        state.section_feel_smooth = self.section_feel_smooth_at(t);
         state.silent = silent(&self.silent_spans, t);
         state.brightness = curve(&c.brightness, c.hop, t);
         state.percussive = curve(&c.percussive, c.hop, t);
@@ -1906,6 +2202,7 @@ impl Chart {
         state.section_label = s.label;
         state.section_repeat = s.repeat;
         state.section_energy = s.energy;
+        state.section_audible = Some(audible_of(s.energy, self.loudness_p10));
         state.section_feel = self.section_feel.get(j).copied().unwrap_or(0.0);
         state.section_rank = s.rank;
         let next = sections.get(j + 1).unwrap_or(s);
@@ -2038,12 +2335,12 @@ fn curve(values: &[f64], hop: f64, t: f64) -> f64 {
 /// there is no such percentile (`p10` is 0: the whole song is one loudness, or nothing is above
 /// the gate) the music is heard in full wherever it is over the gate, and not at all under it.
 pub fn audible_of(loudness: f64, p10: f64) -> f64 {
-    if p10 > 0.0 {
-        (loudness / p10).clamp(0.0, 1.0)
-    } else if loudness > 0.0 {
-        1.0
-    } else {
+    if !loudness.is_finite() || loudness <= 0.0 || !p10.is_finite() {
         0.0
+    } else if p10 > 0.0 {
+        (loudness / p10).clamp(0.0, 1.0)
+    } else {
+        1.0
     }
 }
 
@@ -4459,11 +4756,15 @@ mod tests {
             (139.9, 3.0, 1.0, false),
             (140.0, 3.0, 1.0, true),
             (130.0, 3.0, 0.2, true),
-            (120.0, 3.0, 0.49, true),
+            (120.0, 3.0, 0.0, true),
+            (119.9, 3.0, 0.0, false),
+            (129.8, 3.0, 0.49, true),
+            (129.7, 3.0, 0.49, false),
+            (130.0, 3.0, 0.5, true),
+            (129.9, 3.0, 0.5, false),
             (119.9, 3.0, 0.2, false),
             (130.0, 3.5, 0.2, false),
             (130.0, 3.49, 0.2, true),
-            (130.0, 3.0, 0.5, false),
             (f64::NAN, 3.0, 1.0, false),
             (170.0, f64::NAN, 1.0, false),
             (f64::INFINITY, 3.0, 1.0, false),
@@ -4497,15 +4798,15 @@ mod tests {
 
     #[test]
     fn a_fast_song_halves_a_slow_intro_and_switches_on_a_downbeat() {
-        let sections = [(0.0, 20.0, 0.5), (20.0, 60.0, 0.9)];
-        let chart = geared(&sections, &[2.6, 5.5], 170.0, 4.8, 1.0, 4);
+        let sections = [(0.0, 25.5, 0.5), (25.5, 76.5, 0.9)];
+        let chart = geared(&sections, &[1.5, 5.5], 170.0, 4.8, 1.0, 4);
         let slow = &chart.beat_slow;
         assert!(chart.visual_pace_slow);
         let first = first_fast(&chart, 0).unwrap();
         assert_eq!(chart.beats[first].pos, 0, "the gear changes on a downbeat");
         assert!(slow[..first].iter().all(|&g| g), "the intro is slow");
         assert!(slow[first..].iter().all(|&g| !g), "the chorus is not");
-        assert!(chart.beats[first - 1].t > 19.0 && chart.beats[first].t < 21.5);
+        assert!(chart.beats[first - 1].t > 25.0 && chart.beats[first].t < 27.5);
         let pos = &chart.visual_beat_pos;
         assert!(pos.windows(2).all(|w| w[1] > w[0]));
         assert!(chart.visual_quarter_pos.windows(2).all(|w| w[1] > w[0]));
@@ -4517,52 +4818,53 @@ mod tests {
                 assert_eq!((q / (4.0 / d)).fract(), 0.0, "bar {i} at {q}");
             }
         }
-        // The intro is 14 of the 42 s, a third: the song as a whole is not shown slow.
+        // The intro is a third of the song: the song as a whole is not shown slow.
         assert_eq!(chart.visual_pace_divisor(), 1);
         assert_eq!(chart.at(10.0).visual_pace_divisor, 2);
-        assert_eq!(chart.at(40.0).visual_pace_divisor, 1);
-        assert_eq!(chart.at(10.0).section_feel, 2.6);
-        assert_eq!(chart.at(40.0).section_feel, 5.5);
+        assert_eq!(chart.at(50.0).visual_pace_divisor, 1);
+        assert_eq!(chart.at(10.0).section_feel, 1.5);
+        assert_eq!(chart.at(50.0).section_feel, 5.5);
     }
 
     #[test]
     fn a_switch_back_to_the_full_beat_waits_for_a_whole_bar_of_the_new_meter() {
-        // 4/4: a bar is 4 quarter notes, and 2 in halves. 11 slow bars is 22 quarter notes, not
+        // 4/4: a bar is 4 quarter notes, and 2 in halves. 19 slow bars is 38 quarter notes, not
         // a whole number of the full bars: the change waits one bar (at most 4 / 2 - 1).
-        let sections = [(0.0, 15.0, 0.5), (15.0, 60.0, 0.9)];
-        let chart = geared(&sections, &[2.6, 5.5], 170.0, 4.8, 1.0, 4);
+        let sections = [(0.0, 26.82, 0.5), (26.82, 70.0, 0.9)];
+        let chart = geared(&sections, &[1.5, 5.5], 170.0, 4.8, 1.0, 4);
         let first = first_fast(&chart, 0).unwrap();
-        assert_eq!(first, 12 * 4, "bar 12, one bar after the one that asks");
-        assert_eq!(chart.visual_quarter_pos[first], 24.0);
+        assert_eq!(first, 20 * 4, "bar 20, one bar after the one that asks");
+        assert_eq!(chart.visual_quarter_pos[first], 40.0);
         // 3/4 in thirds into full beats: a bar of the new gear is 3 quarter notes, and the slow
-        // bars are 1 each. 7 slow bars wait two bars (3 / 1 - 1).
-        let sections = [(0.0, 8.4, 0.5), (8.4, 40.0, 0.9)];
-        let chart = geared(&sections, &[2.6, 5.5], 150.0, 4.8, 1.0, 3);
+        // bars are 1 each. 22 slow bars wait two bars (3 / 1 - 1).
+        let sections = [(0.0, 26.4, 0.5), (26.4, 60.0, 0.9)];
+        let chart = geared(&sections, &[1.5, 5.5], 150.0, 4.8, 1.0, 3);
         let first = first_fast(&chart, 0).unwrap();
-        assert_eq!(first, 9 * 3, "bar 9, two bars after the one that asks");
-        assert_eq!(chart.visual_quarter_pos[first], 9.0);
+        assert_eq!(first, 24 * 3, "bar 24, two bars after the one that asks");
+        assert_eq!(chart.visual_quarter_pos[first], 24.0);
         assert_eq!(chart.beats[first].pos, 0);
-        assert_eq!(chart.visual_beat_pos[first], 9.0);
+        assert_eq!(chart.visual_beat_pos[first], 24.0);
         assert!(chart.beat_slow[..first].iter().all(|&g| g));
         // The count never goes back, and the thirds are whole at each downbeat.
         assert!(chart.visual_beat_pos.windows(2).all(|w| w[1] > w[0]));
     }
 
-    /// [`geared`] with 27 beats of 3/4 (nine bars) at 150 bpm, then 4/4 to the end, the section
+    /// [`geared`] with 81 beats of 3/4 (27 bars) at 150 bpm, then 4/4 to the end, the section
     /// changing where the meter does.
     fn geared_waltz_into_four(feels: &[f64]) -> (Chart, usize) {
         let step = 60.0 / 150.0;
-        let change = 27.0 * step;
-        let sections = [(0.0, change, 0.5), (change, 60.0, 0.9)];
+        let change_beats = 81;
+        let change = change_beats as f64 * step;
+        let end = 70.0;
+        let sections = [(0.0, change, 0.5), (change, end, 0.9)];
         let mut chart = geared(&sections, feels, 150.0, 4.8, 1.0, 3);
-        let end = 60.0;
         let count = (end / step) as i64;
         chart.beats = (0..count)
             .map(|i| {
-                let (bar, pos) = if i < 27 {
+                let (bar, pos) = if i < change_beats {
                     (i / 3, i % 3)
                 } else {
-                    (9 + (i - 27) / 4, (i - 27) % 4)
+                    (27 + (i - change_beats) / 4, (i - change_beats) % 4)
                 };
                 Beat {
                     t: i as f64 * step,
@@ -4584,23 +4886,23 @@ mod tests {
                 confidence: 0.9,
             })
             .collect();
-        (chart.finish(), 27)
+        (chart.finish(), change_beats as usize)
     }
 
     #[test]
     fn a_change_of_meter_does_not_hold_the_old_gear_for_good() {
-        // Nine slow waltz bars (nine quarter notes in all) into a fast four: nine is never a whole
+        // 27 slow waltz bars (27 quarter notes in all) into a fast four: 27 is never a whole
         // number of the four's bars, and the old rule waited for that for ever.
-        let (chart, change) = geared_waltz_into_four(&[2.6, 5.5]);
+        let (chart, change) = geared_waltz_into_four(&[1.5, 5.5]);
         assert!(chart.beat_slow[..change].iter().all(|&g| g));
         assert!(chart.beat_slow[change..].iter().all(|&g| !g));
         assert_eq!(chart.beats[change].pos, 0);
-        // Twenty-seven quarter notes of fast waltz bars into a slow four: slower is always whole.
-        let (chart, change) = geared_waltz_into_four(&[5.5, 2.6]);
+        // 81 quarter notes of fast waltz bars into a slow four: slower is always whole.
+        let (chart, change) = geared_waltz_into_four(&[5.5, 1.5]);
         assert!(chart.beat_slow[..change].iter().all(|&g| !g));
         assert!(chart.beat_slow[change..].iter().all(|&g| g));
-        assert_eq!(chart.visual_quarter_pos[change], 27.0);
-        for chart in [chart, geared_waltz_into_four(&[2.6, 5.5]).0] {
+        assert_eq!(chart.visual_quarter_pos[change], 81.0);
+        for chart in [chart, geared_waltz_into_four(&[1.5, 5.5]).0] {
             assert!(chart.visual_beat_pos.windows(2).all(|w| w[1] > w[0]));
             assert!(chart.visual_quarter_pos.windows(2).all(|w| w[1] > w[0]));
         }
@@ -4627,25 +4929,323 @@ mod tests {
             chart.beat_slow.get(i).copied().unwrap_or(false)
         };
         let sections = [(0.0, 20.0, 0.5), (20.0, 26.0, 0.9), (26.0, 50.0, 0.5)];
-        let slow = geared(&sections, &[2.6, 5.5, 2.6], 170.0, 4.8, 1.0, 4);
+        let slow = geared(&sections, &[1.5, 5.5, 1.5], 170.0, 4.8, 1.0, 4);
         assert!(at(&slow, 10.0) && at(&slow, 23.0) && at(&slow, 40.0));
         let fast = geared(&sections, &[5.5, 2.6, 5.5], 170.0, 4.8, 1.0, 4);
-        assert!(!fast.visual_pace_slow, "a short slow stretch is not judged");
+        assert!(
+            !fast.visual_pace_slow,
+            "a short slow stretch does not overturn the song's gear"
+        );
         assert!(!at(&fast, 23.0));
     }
 
     #[test]
     fn a_bar_takes_the_gear_of_the_section_at_its_middle() {
-        // 170 bpm in 4/4: a bar is 1.4118 s, bar 14 starts at 19.765.
+        // 170 bpm in 4/4: a bar is 1.4118 s, bar 20 starts at 28.2353.
         let at_bar = |line: f64| {
-            let sections = [(0.0, line, 0.5), (line, 60.0, 0.9)];
-            let chart = geared(&sections, &[2.6, 5.5], 170.0, 4.8, 1.0, 4);
+            let sections = [(0.0, line, 0.5), (line, 70.0, 0.9)];
+            let chart = geared(&sections, &[1.5, 5.5], 170.0, 4.8, 1.0, 4);
             first_fast(&chart, 0).unwrap() / 4
         };
         // The line a hair after a downbeat: that bar is mostly in the new section.
-        assert_eq!(at_bar(19.785), 14);
+        assert_eq!(at_bar(28.255), 20);
         // The line in the second half of a bar: the next bar is the first of the new section.
-        assert_eq!(at_bar(22.376), 16);
+        assert_eq!(at_bar(30.846), 22);
+    }
+
+    #[test]
+    fn audible_smooth_handles_tiny_hop_and_nan_loudness() {
+        let mut c = geared(&[(0.0, 20.0, 0.5)], &[4.0], 120.0, 4.0, 1.0, 4);
+        c.curves.hop = 1e-300;
+        c.curves.loudness = vec![0.5, f64::NAN, 1.0, 0.0];
+        c.loudness_p10 = 0.5;
+        let c = c.finish();
+        assert_eq!(c.audible_smooth.len(), 4);
+        assert!(
+            c.audible_smooth
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+        assert_eq!(audible_of(f64::NAN, 0.5), 0.0);
+        assert_eq!(audible_of(0.5, f64::NAN), 0.0);
+        assert_eq!(audible_of(f64::INFINITY, 0.5), 0.0);
+    }
+
+    #[test]
+    fn section_feel_smooth_is_c1_across_boundaries_gaps_and_zero_length_sections() {
+        // Three contiguous sections plus a zero-length section and a gap before the fourth.
+        let mut c = geared(
+            &[
+                (0.0, 30.0, 0.5),
+                (30.0, 30.0, 0.5),
+                (30.0, 50.0, 0.5),
+                (50.0, 80.0, 0.5),
+                (83.0, 110.0, 0.5),
+            ],
+            &[2.0, 9.0, 4.0, 6.0, 3.0],
+            120.0,
+            4.0,
+            1.0,
+            4,
+        );
+        // Set feel curve directly so `finish()` derives the intended per-section medians.
+        c.curves.hop = 0.5;
+        c.curves.feel = (0..=220)
+            .map(|k| {
+                let t = k as f64 * 0.5;
+                if t < 30.0 {
+                    2.0
+                } else if t < 50.0 {
+                    4.0
+                } else if t < 80.0 {
+                    6.0
+                } else {
+                    3.0
+                }
+            })
+            .collect();
+        let c = c.finish();
+        // Check continuity across every boundary (30, 50, 80, 83) and interior.
+        let step = 0.05;
+        let mut prev = c.section_feel_smooth_at(0.0);
+        for k in 1..=(110.0 / step) as usize {
+            let t = k as f64 * step;
+            let cur = c.section_feel_smooth_at(t);
+            assert!(cur.is_finite() && cur > 0.0, "{t}: {cur}");
+            assert!((cur - prev).abs() < 0.25, "jump at {t}: {prev} -> {cur}");
+            prev = cur;
+        }
+        // Explicitly check mid-boundaries, zero-length skip, and left/right derivative continuity.
+        let at_30 = c.section_feel_smooth_at(30.0);
+        let at_50 = c.section_feel_smooth_at(50.0);
+        assert!((at_30 - (2.0_f64 * 4.0).sqrt()).abs() < 1e-9, "{at_30}");
+        assert!((at_50 - (4.0_f64 * 6.0).sqrt()).abs() < 1e-9, "{at_50}");
+        let h = 1e-5;
+        for b in [30.0, 50.0, 80.0, 83.0] {
+            let dl = (c.section_feel_smooth_at(b) - c.section_feel_smooth_at(b - h)) / h;
+            let dr = (c.section_feel_smooth_at(b + h) - c.section_feel_smooth_at(b)) / h;
+            assert!(
+                (dl - dr).abs() < 1e-3,
+                "derivative kink at {b}: {dl} vs {dr}"
+            );
+        }
+        // Gap [80, 83] blends smoothly from 6.0 to 3.0.
+        assert!((c.section_feel_smooth_at(81.5) - (6.0_f64 * 3.0).sqrt()).abs() < 1e-9);
+        // Tiny sub-1e-9 gap stays at the contiguous midpoint without jumping back to `cur`.
+        let mut seam = geared(
+            &[(0.0, 30.0, 0.5), (30.0 + 5e-10, 60.0, 0.5)],
+            &[2.0, 8.0],
+            120.0,
+            4.0,
+            1.0,
+            4,
+        );
+        seam.curves.hop = 0.5;
+        seam.curves.feel = (0..=120)
+            .map(|k| if (k as f64 * 0.5) < 30.0 { 2.0 } else { 8.0 })
+            .collect();
+        let seam = seam.finish();
+        assert!(
+            (seam.section_feel_smooth_at(30.0 + 2.5e-10) - (2.0_f64 * 8.0).sqrt()).abs() < 1e-9
+        );
+    }
+
+    #[test]
+    fn section_gears_handles_continuous_gate_breakout_unmeasured_and_quiet_sections() {
+        // 1. Slow-movement breakout in a `song_slow` symphony (119 BPM slow intro -> 176 BPM Vivace).
+        let mut beats = Vec::new();
+        let mut t = 0.0;
+        let mut i = 0i64;
+        while t < 200.0 {
+            beats.push(Beat {
+                t,
+                bar: i / 4,
+                pos: i % 4,
+                strength: 1.0,
+                confidence: 0.9,
+            });
+            t += if t < 120.0 {
+                60.0 / 119.0
+            } else {
+                60.0 / 176.0
+            };
+            i += 1;
+        }
+        let mut sym = geared(
+            &[(0.0, 120.0, 0.7), (120.0, 200.0, 0.8)],
+            &[2.5, 2.8],
+            176.0,
+            2.7,
+            1.0,
+            4,
+        );
+        sym.beats = beats;
+        sym.meter_segments = vec![MeterSeg {
+            start: 0.0,
+            end: 200.0,
+            beats_per_bar: 4,
+            beat_quarter_num: 1,
+            beat_quarter_den: 1,
+            confidence: 0.9,
+        }];
+        let sym = sym.finish();
+        let sym_intervals = sym.beat_intervals();
+        assert_eq!(sym.section_gears(&sym_intervals, true), vec![false, true]);
+
+        // 2. Unmeasured middle section inherits prior gear (`slow -> None -> fast => [true, true, false]`).
+        let mut mid = geared(
+            &[(0.0, 35.0, 0.9), (35.0, 45.0, 0.0), (45.0, 80.0, 0.9)],
+            &[1.5, 0.0, 5.5],
+            170.0,
+            4.8,
+            1.0,
+            4,
+        );
+        mid.silent_spans = vec![[35.0, 45.0]];
+        let mid = mid.finish();
+        let mid_intervals = mid.beat_intervals();
+        assert_eq!(
+            mid.section_gears(&mid_intervals, false),
+            vec![true, true, false]
+        );
+
+        // 3. Fast song with a quiet slow section stays normal.
+        let mut quiet = geared(
+            &[(0.0, 30.0, 0.1), (30.0, 90.0, 0.9)],
+            &[2.0, 5.5],
+            170.0,
+            5.0,
+            1.0,
+            4,
+        );
+        quiet.loudness_p10 = 0.5;
+        let quiet = quiet.finish();
+        let quiet_intervals = quiet.beat_intervals();
+        assert_eq!(
+            quiet.section_gears(&quiet_intervals, false),
+            vec![false, false]
+        );
+
+        // 4. Continuous below-gate ramp on a drumless `song_slow` track (`gate = 120`): a brief
+        //    117 BPM dip stays slow instead of hitting a `-ln 2` cliff, while a longer 100 BPM
+        //    movement cleanly breaks out to normal.
+        let drumless_mid = |mid_len: f64, mid_bpm: f64| {
+            let end = 120.0 + mid_len;
+            let sections = [
+                (0.0, 60.0, 0.8),
+                (60.0, 60.0 + mid_len, 0.8),
+                (60.0 + mid_len, end, 0.8),
+            ];
+            let mut c = geared(&sections, &[2.5, 2.5, 2.5], 160.0, 2.5, 0.0, 4);
+            let mut beats = Vec::new();
+            let mut t = 0.0;
+            let mut i = 0i64;
+            while t < end {
+                beats.push(Beat {
+                    t,
+                    bar: i / 4,
+                    pos: i % 4,
+                    strength: 1.0,
+                    confidence: 0.9,
+                });
+                let bpm = if t >= 60.0 && t < 60.0 + mid_len {
+                    mid_bpm
+                } else {
+                    160.0
+                };
+                t += 60.0 / bpm;
+                i += 1;
+            }
+            c.beats = beats;
+            c.meter_segments = vec![MeterSeg {
+                start: 0.0,
+                end,
+                beats_per_bar: 4,
+                beat_quarter_num: 1,
+                beat_quarter_den: 1,
+                confidence: 0.9,
+            }];
+            let c = c.finish();
+            let ivs = c.beat_intervals();
+            c.section_gears(&ivs, true)
+        };
+        assert_eq!(drumless_mid(32.0, 117.0), vec![true, true, true]);
+        assert_eq!(drumless_mid(100.0, 100.0), vec![true, false, true]);
+    }
+
+    #[test]
+    fn section_gears_bookend_costs_and_song_slow_floor_hold() {
+        // Start bookend: 18 s @ 1.5 Hz gives e[0] = 2.25 * ln 2 (between 1.5 * ln 2 and 3 * ln 2).
+        let start = geared(
+            &[(0.0, 18.0, 0.8), (18.0, 78.0, 0.8)],
+            &[1.5, 5.5],
+            170.0,
+            4.8,
+            1.0,
+            4,
+        );
+        let start_ivs = start.beat_intervals();
+        assert_eq!(start.section_gears(&start_ivs, false), vec![false, false]);
+
+        // End bookend: symmetric 60 s @ 5.5 Hz followed by 18 s @ 1.5 Hz.
+        let end = geared(
+            &[(0.0, 60.0, 0.8), (60.0, 78.0, 0.8)],
+            &[5.5, 1.5],
+            170.0,
+            4.8,
+            1.0,
+            4,
+        );
+        let end_ivs = end.beat_intervals();
+        assert_eq!(end.section_gears(&end_ivs, false), vec![false, false]);
+
+        // Song-slow floor: an 80 s @ 7.0 Hz middle section stays slow when song_feel is 2.5 Hz.
+        let floor = geared(
+            &[(0.0, 40.0, 0.8), (40.0, 120.0, 0.8), (120.0, 160.0, 0.8)],
+            &[2.5, 7.0, 2.5],
+            170.0,
+            2.5,
+            1.0,
+            4,
+        );
+        let floor_ivs = floor.beat_intervals();
+        assert_eq!(
+            floor.section_gears(&floor_ivs, true),
+            vec![true, true, true]
+        );
+
+        // Trailing unmeasured section(s) retain the preceding gear on a terminal tie.
+        let mut tail = geared(
+            &[(0.0, 35.0, 0.9), (35.0, 50.0, 0.0), (50.0, 65.0, 0.0)],
+            &[1.5, 0.0, 0.0],
+            170.0,
+            4.8,
+            1.0,
+            4,
+        );
+        tail.silent_spans = vec![[35.0, 65.0]];
+        let tail = tail.finish();
+        let tail_ivs = tail.beat_intervals();
+        assert_eq!(tail.section_gears(&tail_ivs, false), vec![true, true, true]);
+
+        // Missing-feel fill compares both measured neighbors: [2, 0, 0, 8] -> [2, 2, 8, 8].
+        let mut fill = geared(
+            &[
+                (0.0, 20.0, 0.8),
+                (20.0, 40.0, 0.0),
+                (40.0, 60.0, 0.0),
+                (60.0, 80.0, 0.8),
+            ],
+            &[2.0, 0.0, 0.0, 8.0],
+            120.0,
+            4.0,
+            1.0,
+            4,
+        );
+        fill.silent_spans = vec![[20.0, 60.0]];
+        let fill = fill.finish();
+        assert!((fill.section_feel_smooth_at(30.0) - 2.0).abs() < 1e-9);
+        assert!((fill.section_feel_smooth_at(50.0) - 8.0).abs() < 1e-9);
     }
 
     #[test]
@@ -6467,5 +7067,41 @@ mod tests {
             assert_eq!(curve(&values, 0.5, t), 0.0, "t {t}");
         }
         assert_eq!(curve(&[], 0.5, 0.25), 0.0);
+    }
+
+    #[test]
+    fn section_audible_tracks_section_energy_and_handles_legacy_and_empty_charts() {
+        let with_p10 = |energy: f64, p10: f64| {
+            let mut c = geared(&[(0.0, 20.0, energy)], &[4.0], 120.0, 4.0, 1.0, 4);
+            c.loudness_p10 = p10;
+            c.finish().at(10.0)
+        };
+        assert_eq!(with_p10(0.8, 0.5).section_audible, Some(1.0));
+        assert_eq!(with_p10(0.25, 0.5).section_audible, Some(0.5));
+        assert_eq!(with_p10(0.0, 0.5).section_audible, Some(0.0));
+        // Legacy charts (loudness_p10 == 0.0) treat any positive energy as fully heard.
+        assert_eq!(with_p10(0.4, 0.0).section_audible, Some(1.0));
+        assert_eq!(with_p10(0.0, 0.0).section_audible, Some(0.0));
+        // A chart without sections leaves section_audible None.
+        let mut empty = geared(&[(0.0, 20.0, 0.5)], &[4.0], 120.0, 4.0, 1.0, 4);
+        empty.sections.clear();
+        empty.loudness_p10 = 0.5;
+        assert_eq!(empty.finish().at(0.0).section_audible, None);
+        assert_eq!(ChartState::default().section_audible, None);
+        // A silent section with section_feel == 0.0 produces sway == 1.0 even with aud == 1.0.
+        let mut silent = geared(&[(0.0, 20.0, 0.5)], &[4.0], 120.0, 4.0, 1.0, 4);
+        silent.curves.feel = vec![0.0; 41];
+        silent.loudness_p10 = 0.0;
+        let state = silent.finish().at(10.0);
+        assert_eq!(state.section_audible, Some(1.0));
+        assert_eq!(state.section_feel, 0.0);
+        assert_eq!(
+            crate::scene::signals::section_feel_sway(
+                state.section_feel,
+                state.song_feel,
+                state.section_audible.unwrap_or(1.0),
+            ),
+            1.0
+        );
     }
 }

@@ -11,6 +11,7 @@ Future<void> showVisualizerScenesDialog(BuildContext context) async {
   await $showModal<void>(
     context,
     (context, close) => _VisualizerScenesDialog(onClose: () => close(null)),
+    contentScrolls: true,
     barrierDismissible: true,
     dismissWithEsc: true,
   );

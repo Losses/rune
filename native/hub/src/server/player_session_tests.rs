@@ -10318,6 +10318,50 @@ async fn failed_pause_does_not_block_a_later_handoff() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn failed_local_departure_takes_back_an_accepted_handoff() -> Result<()> {
+    let source_dir = tempfile::tempdir()?;
+    let target_dir = tempfile::tempdir()?;
+    let source = fixture(source_dir.path()).await?;
+    let target = fixture(target_dir.path()).await?;
+    let source_id = session_audio(&source, "handoff-departure.ogg").await?;
+    let target_id = session_audio(&target, "target-original.ogg").await?;
+    let (_, _replica) = replicate_host_library(&source, &target).await?;
+    let fingerprint = pair_renderer(&source, &target).await?;
+    queue_session(&source, &[source_id]).await?;
+    queue_session(&target, &[target_id]).await?;
+    source.global_params.player.lock().await.load(0);
+    wait_player(&source, |s| s.index == Some(0) && s.ready).await?;
+    let session = target.global_params.node.session()?;
+    let (before, _) = session.playback_snapshot().await;
+
+    // Keep the departure pause behind a local request until the target has accepted the load.
+    let node = &source.global_params.node;
+    let tenure = node.local_player_tenure()?;
+    let running = tenure.enter().await?;
+    let mut handoff = std::pin::pin!(hand_off(&source, Some(fingerprint)));
+    tokio::select! {
+        result = &mut handoff => panic!("handoff finished before departure: {result:?}"),
+        ended = timeout(TEST_DEADLINE, tenure.ended()) => ended?,
+    }
+    let (loaded, _) = session.playback_snapshot().await;
+    assert!(loaded.playlist.iter().any(|entry| entry.block.is_some()));
+    source.global_params.player.lock().await.terminate();
+    wait_player(&source, |s| s.state == PlayerPlaybackState::Stopped).await?;
+    drop(running);
+    let error = timeout(TEST_DEADLINE, handoff).await?.unwrap_err();
+    assert_eq!(classify(&error), RequestErrorKind::Unavailable);
+    assert!(node.renderer_link()?.is_none());
+    assert!(matches!(node.current_player_snapshot()?, CurrentPlayer::Local));
+    let (after, _) = session.playback_snapshot().await;
+    assert_eq!(after.playlist, before.playlist);
+    assert_eq!(after.index, before.index);
+    assert_eq!(after.state, before.state);
+    node.shutdown().await?;
+    target.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn failed_handoff_load_restores_source_playback_state() -> Result<()> {
     let signals = Arc::new(RecordedSignals::default());
     let (_dirs, controller, source, _) =
@@ -15127,6 +15171,263 @@ async fn a_request_during_a_departure_is_refused_until_the_departure_has_paused(
 
     node.shutdown().await?;
     b.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_local_pause_does_not_leave_the_renderer_selected() -> Result<()> {
+    failed_local_pause_during_attach(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_attach_does_not_cancel_rollback_of_a_failed_local_pause() -> Result<()> {
+    failed_local_pause_during_attach(true).await
+}
+
+async fn failed_local_pause_during_attach(cancel_request: bool) -> Result<()> {
+    use crate::messages::{AttachRendererRequest, PlayRequest, RendererAttachmentChanged};
+
+    let a_dir = tempfile::tempdir()?;
+    let b_dir = tempfile::tempdir()?;
+    let signals = Arc::new(RecordedSignals::default());
+    let a = fixture_with_broadcaster(
+        a_dir.path(),
+        Uuid::new_v4(),
+        Duration::from_secs(300),
+        signals.clone(),
+    )
+    .await?;
+    let b = fixture(b_dir.path()).await?;
+    let node = &a.global_params.node;
+    let fingerprint = pair_renderer(&a, &b).await?;
+    let track = session_audio(&a, "failed-local-pause.ogg").await?;
+    queue_session(&a, &[track]).await?;
+    dispatch_gui_request(&a.global_params, &PlayRequest { call_id: None }).await?;
+    wait_player(&a, |status| status.state == PlayerPlaybackState::Playing).await?;
+
+    // A request still running on the local player keeps the departure from queuing Pause
+    // until the real player thread has exited, as it can during session shutdown.
+    let tenure = node.local_player_tenure()?;
+    let running = tenure.enter().await?;
+    let attach = tokio::spawn({
+        let params = a.global_params.clone();
+        async move {
+            dispatch_gui_request(
+                &params,
+                &AttachRendererRequest {
+                    fingerprint,
+                    call_id: Some(1),
+                },
+            )
+            .await
+        }
+    });
+    timeout(TEST_DEADLINE, tenure.ended()).await?;
+    let link = node
+        .renderer_link()?
+        .context("renderer was not installed")?;
+    a.global_params.player.lock().await.terminate();
+    wait_player(&a, |status| status.state == PlayerPlaybackState::Stopped).await?;
+    if cancel_request {
+        attach.abort();
+        assert!(
+            attach
+                .await
+                .err()
+                .context("attach was not cancelled")?
+                .is_cancelled()
+        );
+        drop(running);
+        wait_until("cancelled attachment to roll back", || async {
+            Ok(matches!(node.current_player_snapshot()?, CurrentPlayer::Local).then_some(()))
+        })
+        .await?;
+    } else {
+        drop(running);
+        let error = timeout(TEST_DEADLINE, attach)
+            .await??
+            .err()
+            .context("attach succeeded without a local pause")?;
+        assert_eq!(classify(&error), RequestErrorKind::Unavailable);
+    }
+    assert!(
+        node.renderer_link()?.is_none(),
+        "failed attach left its renderer selected"
+    );
+    assert!(link.is_closed());
+    assert!(matches!(node.current_player()?, CurrentPlayer::Local));
+    assert!(matches!(
+        node.current_player_snapshot()?,
+        CurrentPlayer::Local
+    ));
+    assert!(
+        signals
+            .decoded::<RendererAttachmentChanged>("RendererAttachmentChanged")
+            .last()
+            .is_some_and(|change| change.renderer.is_none())
+    );
+
+    node.shutdown().await?;
+    b.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detach_during_connect_supersedes_the_pending_attach() -> Result<()> {
+    let a_dir = tempfile::tempdir()?;
+    let b_dir = tempfile::tempdir()?;
+    let a = fixture(a_dir.path()).await?;
+    let b = fixture(b_dir.path()).await?;
+    let node = &a.global_params.node;
+    let fingerprint = pair_renderer(&a, &b).await?;
+
+    // Block the connection at its trust check before it has a link to detach.
+    let trust = node.cert_validator.write().await;
+    let mut attach = std::pin::pin!(node.attach_renderer(&fingerprint));
+    assert!(futures::poll!(&mut attach).is_pending());
+    timeout(TEST_DEADLINE, node.detach_renderer()).await??;
+    drop(trust);
+    let error = timeout(TEST_DEADLINE, attach).await?.unwrap_err();
+    assert_eq!(classify(&error), RequestErrorKind::Conflict);
+    assert!(node.renderer_link()?.is_none());
+    assert!(matches!(node.current_player_snapshot()?, CurrentPlayer::Local));
+
+    node.attach_renderer(&fingerprint).await?;
+    assert_eq!(node.renderer_link()?.unwrap().fingerprint(), fingerprint);
+    node.shutdown().await?;
+    b.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_detach_during_failed_local_pause_keeps_local_selected() -> Result<()> {
+    use crate::messages::{AttachRendererRequest, PlayRequest, RendererAttachmentChanged};
+
+    let a_dir = tempfile::tempdir()?;
+    let b_dir = tempfile::tempdir()?;
+    let signals = Arc::new(RecordedSignals::default());
+    let a = fixture_with_broadcaster(
+        a_dir.path(),
+        Uuid::new_v4(),
+        Duration::from_secs(300),
+        signals.clone(),
+    )
+    .await?;
+    let b = fixture(b_dir.path()).await?;
+    let node = &a.global_params.node;
+    let fingerprint = pair_renderer(&a, &b).await?;
+    let track = session_audio(&a, "overlapping-detach-failed-pause.ogg").await?;
+    queue_session(&a, &[track]).await?;
+    dispatch_gui_request(&a.global_params, &PlayRequest { call_id: None }).await?;
+    wait_player(&a, |status| status.state == PlayerPlaybackState::Playing).await?;
+
+    let tenure = node.local_player_tenure()?;
+    let running = tenure.enter().await?;
+    let attach = tokio::spawn({
+        let params = a.global_params.clone();
+        async move {
+            dispatch_gui_request(
+                &params,
+                &AttachRendererRequest {
+                    fingerprint,
+                    call_id: Some(1),
+                },
+            )
+            .await
+        }
+    });
+    timeout(TEST_DEADLINE, tenure.ended()).await?;
+    let link = node
+        .renderer_link()?
+        .context("renderer was not installed")?;
+    a.global_params.player.lock().await.terminate();
+    wait_player(&a, |status| status.state == PlayerPlaybackState::Stopped).await?;
+
+    // Detach overlaps the failed local pause before the tenure is released.
+    let detach = tokio::spawn({
+        let node = Arc::clone(node);
+        async move { node.detach_renderer().await }
+    });
+    wait_until("overlapping detach to clear renderer link", || async {
+        Ok(node.renderer_link()?.is_none().then_some(()))
+    })
+    .await?;
+    drop(running);
+
+    let attach_error = timeout(TEST_DEADLINE, attach)
+        .await??
+        .err()
+        .context("attach succeeded after detach and failed local pause")?;
+    assert_eq!(classify(&attach_error), RequestErrorKind::Unavailable);
+    timeout(TEST_DEADLINE, detach).await???;
+
+    assert!(node.renderer_link()?.is_none());
+    assert!(link.is_closed());
+    assert!(matches!(node.current_player()?, CurrentPlayer::Local));
+    assert!(matches!(
+        node.current_player_snapshot()?,
+        CurrentPlayer::Local
+    ));
+    assert!(
+        signals
+            .decoded::<RendererAttachmentChanged>("RendererAttachmentChanged")
+            .last()
+            .is_some_and(|change| change.renderer.is_none())
+    );
+    node.shutdown().await?;
+    b.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn detach_supersedes_a_queued_handoff() -> Result<()> {
+    let source_dir = tempfile::tempdir()?;
+    let target_dir = tempfile::tempdir()?;
+    let source = fixture(source_dir.path()).await?;
+    let target = fixture(target_dir.path()).await?;
+    let source_id = session_audio(&source, "queued-handoff-source.ogg").await?;
+    let target_id = session_audio(&target, "queued-handoff-target.ogg").await?;
+    let (_, _replica) = replicate_host_library(&source, &target).await?;
+    let fingerprint = pair_renderer(&source, &target).await?;
+    queue_session(&source, &[source_id]).await?;
+    queue_session(&target, &[target_id]).await?;
+    source.global_params.player.lock().await.load(0);
+    wait_player(&source, |s| s.index == Some(0) && s.ready).await?;
+    let session = target.global_params.node.session()?;
+    let (before, _) = session.playback_snapshot().await;
+
+    let node = &source.global_params.node;
+    let attachment = node.renderer_attachment.lock().await;
+    let handoff = tokio::spawn({
+        let source_params = source.global_params.clone();
+        let fingerprint = fingerprint.clone();
+        async move {
+            dispatch_gui_request(
+                &source_params,
+                &crate::messages::HandoffRequest {
+                    ticket: None,
+                    call_id: None,
+                    target: Some(fingerprint),
+                },
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!handoff.is_finished());
+    timeout(TEST_DEADLINE, node.detach_renderer()).await??;
+    drop(attachment);
+
+    let error = timeout(TEST_DEADLINE, handoff).await??.unwrap_err();
+    assert_eq!(classify(&error), RequestErrorKind::Conflict);
+    assert!(node.renderer_link()?.is_none());
+    assert!(matches!(node.current_player_snapshot()?, CurrentPlayer::Local));
+    let (after, _) = session.playback_snapshot().await;
+    assert_eq!(after.playlist, before.playlist);
+    assert_eq!(after.index, before.index);
+    assert_eq!(after.state, before.state);
+    node.shutdown().await?;
+    target.global_params.node.shutdown().await?;
     Ok(())
 }
 

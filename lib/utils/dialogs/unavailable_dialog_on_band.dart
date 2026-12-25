@@ -10,6 +10,20 @@ import '../../widgets/title_bar/title_bar_metrics.dart';
 /// Minimum virtual height used when an open dialog is larger than the window.
 const double dialogMinimumViewportHeight = 480;
 
+/// The least height a dialog whose content scrolls is laid out at: room for its
+/// title, its buttons and some of the content. A dialog narrower than
+/// [_roomyDialogWidth] for its text size gets [_narrowScrollingHeight], since
+/// its title and buttons take more rows. The safe area of a folded iPhone Duo on
+/// its side is about 317 high at the automatic scale.
+const double dialogMinimumScrollingHeight = 300;
+const double _narrowScrollingHeight = 440;
+const double _roomyDialogWidth = 270;
+
+/// Minimum virtual width used when an open dialog is wider than the viewport.
+/// The safe area of a folded iPhone Duo is about 279 wide at the automatic
+/// scale; a narrower viewport scrolls the dialog sideways.
+const double dialogMinimumViewportWidth = 240;
+
 class UnavailableDialogOnBand extends StatefulWidget {
   const UnavailableDialogOnBand({
     super.key,
@@ -67,43 +81,52 @@ class _UnavailableDialogOnBandState extends State<UnavailableDialogOnBand> {
   }
 }
 
+/// How [ScrollableDialogFrame] lays a dialog out against the height it can use.
+enum DialogFrameHeight {
+  /// As high as its content. The frame scrolls the whole dialog when that is
+  /// more than the space there is.
+  content,
+
+  /// No higher than the space there is, so the title and the buttons stay in
+  /// view. Only for a dialog whose content scrolls by itself. The frame scrolls
+  /// it only when there is less than the least height for that.
+  visible,
+
+  /// Exactly the space there is, for a dialog that fills the window.
+  window,
+}
+
 /// Keeps a dialog that is already open usable when the window shrinks: one
-/// stable subtree, laid out at least 320 px wide and
-/// [dialogMinimumViewportHeight] high, that scrolls in both directions rather
-/// than unmounting its form or overflowing.
+/// stable subtree, laid out at least [dialogMinimumViewportWidth] wide, that
+/// scrolls in both directions rather than unmounting its form or overflowing.
 class ScrollableDialogFrame extends StatelessWidget {
   const ScrollableDialogFrame({
     super.key,
     required this.child,
-    this.minimumHeight = dialogMinimumViewportHeight,
+    this.height = DialogFrameHeight.content,
   });
 
   final Widget child;
-
-  /// The least height the dialog is laid out at; a dialog that fills the window
-  /// by design passes 0 and is only kept from getting narrower than 320.
-  final double minimumHeight;
+  final DialogFrameHeight height;
 
   @override
   Widget build(BuildContext context) {
+    final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final width = max(320.0, constraints.maxWidth);
-        final height = max(minimumHeight, constraints.maxHeight);
-        // A dialog that fills the window keeps its exact size; one with a
-        // minimum height may grow past it, and the scroll view then reaches
-        // the rest.
-        final marked = MetaData(
-          metaData: ModalDragHitRegion.content,
-          behavior: HitTestBehavior.deferToChild,
-          child: child,
-        );
-        final content = minimumHeight == 0
-            ? SizedBox(width: width, height: height, child: marked)
-            : ConstrainedBox(
-                constraints: BoxConstraints(minWidth: width, minHeight: height),
-                child: marked,
-              );
+        final width = max(dialogMinimumViewportWidth, constraints.maxWidth);
+        final visible = constraints.maxHeight;
+        final maxHeight = switch (height) {
+          DialogFrameHeight.content => double.infinity,
+          DialogFrameHeight.visible => max(
+            min(width, kDefaultContentDialogConstraints.maxWidth) <
+                    _roomyDialogWidth * textScale
+                ? _narrowScrollingHeight
+                : dialogMinimumScrollingHeight,
+            visible,
+          ),
+          DialogFrameHeight.window => visible,
+        };
         return MetaData(
           metaData: ModalDragHitRegion.backdrop,
           behavior: HitTestBehavior.deferToChild,
@@ -111,7 +134,20 @@ class ScrollableDialogFrame extends StatelessWidget {
             scrollDirection: Axis.horizontal,
             child: SizedBox(
               width: width,
-              child: SingleChildScrollView(child: content),
+              child: SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minWidth: width,
+                    minHeight: visible,
+                    maxHeight: maxHeight,
+                  ),
+                  child: MetaData(
+                    metaData: ModalDragHitRegion.content,
+                    behavior: HitTestBehavior.deferToChild,
+                    child: child,
+                  ),
+                ),
+              ),
             ),
           ),
         );

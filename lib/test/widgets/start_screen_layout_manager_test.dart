@@ -2,8 +2,10 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
 
-Future<void> _pumpFrames(WidgetTester tester, int count) async {
-  for (var i = 0; i < count; i++) {
+/// Pumps [count] frames of 16 ms. The wave moves by one step in each frame, so a
+/// single long pump moves it only once.
+Future<void> _pumpTicks(WidgetTester tester, int count) async {
+  for (var i = 0; i < count; i += 1) {
     await tester.pump(const Duration(milliseconds: 16));
   }
 }
@@ -18,7 +20,7 @@ void main() {
 
         // Premature call before any tiles mount must be a no-op.
         manager.playAnimations(1.0);
-        await _pumpFrames(tester, 4);
+        await _pumpTicks(tester, 4);
 
         var started = 0;
         final result = manager.registerItem(0, 0, 0, () => started++);
@@ -26,7 +28,7 @@ void main() {
         expect(result.data, isNotNull);
 
         manager.playAnimations(1.0);
-        await _pumpFrames(tester, 2);
+        await _pumpTicks(tester, 2);
         expect(started, 1);
       },
     );
@@ -42,7 +44,7 @@ void main() {
 
         // Advance wave 3 ticks (distance = 3.0), well below 10.0.
         manager.playAnimations(1.0);
-        await _pumpFrames(tester, 3);
+        await _pumpTicks(tester, 3);
         expect(farStarted, 0);
 
         // Register an item at distance 0.0 behind the active wave.
@@ -51,7 +53,7 @@ void main() {
         expect(result.skipAnimation, isTrue);
 
         // Advance past the far item's distance so the wave finishes.
-        await _pumpFrames(tester, 13);
+        await _pumpTicks(tester, 12);
         expect(farStarted, 1);
         expect(lateStarted, 0);
       },
@@ -74,14 +76,14 @@ void main() {
         final result = manager.registerItem(0, 0, 5, () => farStarted++);
         expect(result.skipAnimation, isFalse);
 
-        // After 3 ticks (48ms, distance = 1.5), near item has started,
+        // After 3 ticks (distance = 1.5), near item has started,
         // but far item at distance 5.0 must NOT have snapped in at stale maxDistance 1.0.
-        await _pumpFrames(tester, 3);
+        await _pumpTicks(tester, 3);
         expect(nearStarted, 1);
         expect(farStarted, 0);
 
-        // After 8 more ticks (128ms, total distance = 5.5 > 5.0), far item starts.
-        await _pumpFrames(tester, 8);
+        // After 8 more ticks (total distance = 5.5 > 5.0), far item starts.
+        await _pumpTicks(tester, 8);
         expect(farStarted, 1);
       },
     );
@@ -94,13 +96,13 @@ void main() {
 
         // Request playback before any items mount.
         manager.playAnimations(1.0);
-        await _pumpFrames(tester, 4);
+        await _pumpTicks(tester, 4);
 
         // First registered item starts the deferred wave without a second call.
         var started = 0;
         final result = manager.registerItem(0, 0, 0, () => started++);
         expect(result.skipAnimation, isFalse);
-        await _pumpFrames(tester, 2);
+        await _pumpTicks(tester, 2);
         expect(started, 1);
 
         // Resetting before items mount clears any pending play request.
@@ -111,7 +113,7 @@ void main() {
 
         var afterResetStarted = 0;
         manager.registerItem(0, 0, 0, () => afterResetStarted++);
-        await _pumpFrames(tester, 4);
+        await _pumpTicks(tester, 4);
         expect(afterResetStarted, 0);
       },
     );

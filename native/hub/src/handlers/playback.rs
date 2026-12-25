@@ -2607,6 +2607,7 @@ async fn hand_off_to_renderer(
     expected_position: f64,
     run: &HandoffRun<'_>,
 ) -> Result<()> {
+    let generation = node.renderer_detach_generation()?;
     let (connected_link, alias) = run
         .until_cancelled(Box::pin(
             node.connect_renderer(target, RendererLinkUse::Control),
@@ -2623,9 +2624,24 @@ async fn hand_off_to_renderer(
         }
         .into());
     }
+    // Do not start the target while another attach can still roll back its selection.
+    let attachment = match run
+        .until_cancelled(async { Ok(node.renderer_attachment.lock().await) })
+        .await
+    {
+        Ok(guard) => guard,
+        Err(error) => {
+            connected_link.close();
+            return Err(error);
+        }
+    };
     if let Err(error) = run.check_cancelled() {
         connected_link.close();
         return Err(error.into());
+    }
+    if node.renderer_detach_generation()? != generation {
+        connected_link.close();
+        return Err(ExpectedRequestError::PlayerChanged.into());
     }
     let mut events = node.subscribe_handoff_playback_events();
     // The target starts the handed-off track as the load asks: playing, or paused at its place.
@@ -2651,23 +2667,30 @@ async fn hand_off_to_renderer(
         }
     };
     let target_item = response.handoff_item;
-    let target_link = connected_link.id();
-    let previous_player = node.current_player_snapshot()?;
-    node.install_renderer_link(connected_link, alias)?;
-    node.transition_current_player(previous_player, node.current_player()?)
-        .await?;
-    let link = node
-        .renderer_link()?
-        .context("renderer link disappeared after handoff load")?;
-    node.remember_handoff_block(target.to_owned(), block).await;
-    node.publish_capabilities()?;
+    // The target already owns the block. Keep its exact connection for take-back even if
+    // switching the current player fails before we can remember the block.
+    let link = Arc::new(connected_link);
+    let setup = async {
+        let previous_player = node.current_player_snapshot()?;
+        node.install_renderer_link(Arc::clone(&link), alias, Some(generation))?;
+        node.transition_current_player(previous_player, node.current_player()?)
+            .await?;
+        node.require_attached_renderer(link.id()).await?;
+        node.remember_handoff_block(target.to_owned(), block).await;
+        node.publish_capabilities()
+    }
+    .await;
+    if let Err(error) = setup {
+        return Err(roll_back_handoff_block(node, &link, block, error, run).await);
+    }
+    drop(attachment);
     let confirm = async {
         if let Err(error) = link.call(&RefreshSessionRequest { call_id: None }).await {
             warn!("Handoff succeeded, but renderer state refresh failed: {error:#}");
         }
         wait_for_handoff_start(
             &mut events,
-            target_link,
+            link.id(),
             &target_item,
             expected_position,
             expected_state,

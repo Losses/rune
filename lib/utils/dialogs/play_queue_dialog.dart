@@ -36,6 +36,7 @@ Future<void> showPlayQueueDialog(
       playOnDialog: playOnDialog,
       onClose: () => $close(null),
     ),
+    contentScrolls: true,
     barrierDismissible: true,
     dismissWithEsc: true,
   );
@@ -82,8 +83,13 @@ class _PlayQueueDialogBody extends StatelessWidget {
           title: Row(
             children: [
               const SizedBox(width: 12),
-              Text(S.of(context).queue),
-              Expanded(child: Container()),
+              Expanded(
+                child: Text(
+                  S.of(context).queue,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
               if (!remoteLibrary)
                 Tooltip(
                   message: S.of(context).playOn,

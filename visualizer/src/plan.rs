@@ -618,7 +618,7 @@ mod tests {
     /// burst, its cuts and its hits land on the beats the scenes count, not on the ones between.
     #[test]
     fn the_plan_of_a_song_with_a_slow_intro_keeps_its_cuts_on_the_visual_grid() {
-        let chart = fixtures::chart_felt(&SECTIONS, 170.0, 4.8, &[5.5, 2.6, 5.5]);
+        let chart = fixtures::chart_felt(&SECTIONS, 170.0, 4.8, &[5.5, 1.5, 5.5]);
         let lab = lab_of(fixtures::lab_scene());
         let plan = planned_with(&chart, &lab, 1);
         // Seconds from `t` to the nearest beat of the visual count.
@@ -651,6 +651,19 @@ mod tests {
             plan.hits
                 .iter()
                 .any(|&t| chart.at(t).visual_pace_divisor == 1)
+        );
+    }
+
+    #[test]
+    fn a_moderate_slow_middle_keeps_the_whole_song_at_full_pace() {
+        let chart = fixtures::chart_felt(&SECTIONS, 170.0, 4.8, &[5.5, 2.6, 5.5]);
+        assert_eq!(chart.visual_pace_divisor(), 1);
+        assert!(
+            chart
+                .profile()
+                .sections
+                .iter()
+                .all(|s| s.visual_pace_divisor == 1)
         );
     }
 
@@ -966,5 +979,52 @@ how = "follow"
         let (with, plan) = time(Some(&lab));
         eprintln!("plan of 300 s: {without:.2?} without series, {with:.2?} with");
         assert_eq!(plan.series.unwrap().buckets, 6000);
+    }
+
+    #[test]
+    fn equal_loudness_dense_section_cuts_more_often_than_sparse_with_same_tier_and_looks() {
+        let sections = [(0.0, 80.0, 0.5), (80.0, 160.0, 0.5)];
+        let lab = lab_of(fixtures::lab_scene());
+        let sparse_then_dense = fixtures::chart_felt(&sections, 120.0, 4.5, &[3.0, 7.0]);
+        let flat = fixtures::chart_felt(&sections, 120.0, 4.5, &[4.5, 4.5]);
+        let varied = planned_with(&sparse_then_dense, &lab, 1);
+        let plain = planned_with(&flat, &lab, 1);
+
+        // Both sections are equal-loudness Normal sections, and tier and looks are unchanged.
+        assert_eq!(varied.sections[0].tier, Tier::Normal);
+        assert_eq!(varied.sections[1].tier, Tier::Normal);
+        assert_eq!(
+            varied.sections.iter().map(|s| s.tier).collect::<Vec<_>>(),
+            plain.sections.iter().map(|s| s.tier).collect::<Vec<_>>()
+        );
+        assert_eq!(varied.looks, plain.looks);
+
+        let intervals = |plan: &SongPlan, start: f64, end: f64| -> Vec<f64> {
+            let times: Vec<f64> = plan
+                .cuts
+                .iter()
+                .filter(|c| c.fill == 0 && c.time >= start && c.time < end)
+                .map(|c| c.time)
+                .collect();
+            times.windows(2).map(|w| w[1] - w[0]).collect()
+        };
+        let plain_first = intervals(&plain, 0.0, 80.0);
+        let plain_second = intervals(&plain, 80.0, 160.0);
+        assert_eq!(plain_first.len(), plain_second.len());
+        let sparse = intervals(&varied, 0.0, 80.0);
+        let dense = intervals(&varied, 80.0, 160.0);
+        let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len() as f64;
+        assert!(
+            dense.len() > sparse.len(),
+            "dense cuts {} vs sparse cuts {}",
+            dense.len(),
+            sparse.len()
+        );
+        assert!(
+            mean(&dense) < mean(&sparse),
+            "dense mean {} vs sparse mean {}",
+            mean(&dense),
+            mean(&sparse)
+        );
     }
 }

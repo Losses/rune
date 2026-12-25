@@ -781,6 +781,20 @@ void main() {
 
     final list = tester.getRect(find.byType(ListView));
     expect(tester.getRect(find.byType(AddLibrarySettingButton)).top, list.top);
+
+    // The list is as high as the page lets it be, so its last row is at its
+    // bottom only when the rows are too many to show at once.
+    final position = tester
+        .state<ScrollableState>(
+          find.descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          ),
+        )
+        .position;
+    expect(position.maxScrollExtent, greaterThan(0));
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pump();
     expect(
       tester.getRect(find.byType(SettingsButton).last).bottom,
       list.bottom,
@@ -920,15 +934,16 @@ void main() {
 class _Libraries extends ChangeNotifier implements LibraryRegistryProvider {
   @override
   final records = [
-    LibraryRecordSummary(
-      shareSync: false,
-      recordId: 'record-1',
-      alias: 'music',
-      kind: const LibraryRecordKindSummaryLocal(
-        libraryId: 'library-1',
-        path: '/music',
+    for (var i = 1; i <= 12; i += 1)
+      LibraryRecordSummary(
+        shareSync: false,
+        recordId: 'record-$i',
+        alias: 'music $i',
+        kind: LibraryRecordKindSummaryLocal(
+          libraryId: 'library-$i',
+          path: '/music $i',
+        ),
       ),
-    ),
   ];
 
   @override

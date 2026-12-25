@@ -111,6 +111,7 @@ Future<void> showAddLibraryGuide(
       dependencies: dependencies,
       navigateIfFailed: navigateIfFailed,
     ),
+    contentScrolls: true,
   );
 }
 
@@ -158,26 +159,35 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     return NoShortcuts(
       ContentDialog(
         title: Column(children: [SizedBox(height: 8), Text(s.addLibrary)]),
-        content: SingleChildScrollView(
-          child: switch (_step) {
-            1 => _sourceContent(s),
-            2 =>
-              _selected == AddLibrarySource.subsonic
-                  ? _subsonicContent(s)
-                  : _selected == AddLibrarySource.webDav
-                  ? _webDavContent(s)
-                  : _selected == AddLibrarySource.s3
-                  ? _s3Content(s)
-                  : _deviceContent(s),
-            3 => _libraryContent(s),
-            4 =>
-              _selected == AddLibrarySource.subsonic
-                  ? _subsonicModesContent(s)
-                  : _deviceUsageContent(s),
-            5 => _localModeContent(s),
-            6 => _shareModeContent(s),
-            _ => const SizedBox.shrink(),
-          },
+        // The one scroll view of the dialog: a list with its own would take the
+        // drags, and its last rows could not be reached in a low window.
+        content: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: _showsList ? 420 : double.infinity,
+          ),
+          child: SingleChildScrollView(
+            // Each step starts at its top.
+            key: ValueKey(_step),
+            child: switch (_step) {
+              1 => _sourceContent(s),
+              2 =>
+                _selected == AddLibrarySource.subsonic
+                    ? _subsonicContent(s)
+                    : _selected == AddLibrarySource.webDav
+                    ? _webDavContent(s)
+                    : _selected == AddLibrarySource.s3
+                    ? _s3Content(s)
+                    : _deviceContent(s),
+              3 => _libraryContent(s),
+              4 =>
+                _selected == AddLibrarySource.subsonic
+                    ? _subsonicModesContent(s)
+                    : _deviceUsageContent(s),
+              5 => _localModeContent(s),
+              6 => _shareModeContent(s),
+              _ => const SizedBox.shrink(),
+            },
+          ),
         ),
         actions: [
           if (_step > 1)
@@ -194,10 +204,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
               child: Text(s.back),
             ),
           Button(onPressed: () => widget.$close(null), child: Text(s.cancel)),
-          if (_step == 2 &&
-              (_selected == AddLibrarySource.subsonic ||
-                  _selected == AddLibrarySource.webDav ||
-                  _selected == AddLibrarySource.s3))
+          if (_step == 2 && _isRemoteForm)
             Button(
               onPressed: _canSubmitOpenDal && !_registeringOpenDal
                   ? _registerOpenDal
@@ -208,6 +215,14 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       ),
     );
   }
+
+  /// Whether this step lists the devices or the libraries of one.
+  bool get _showsList => _step == 3 || (_step == 2 && !_isRemoteForm);
+
+  bool get _isRemoteForm =>
+      _selected == AddLibrarySource.subsonic ||
+      _selected == AddLibrarySource.webDav ||
+      _selected == AddLibrarySource.s3;
 
   Widget _sourceContent(AppLocalizations s) => Column(
     mainAxisSize: MainAxisSize.min,
@@ -736,9 +751,10 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         .where((client) => client.status == ClientStatus.approved)
         .toList();
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 420, maxHeight: 420),
-      child: ListView(
-        shrinkWrap: true,
+      constraints: const BoxConstraints(maxWidth: 420),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (loading)
             const Padding(
@@ -812,9 +828,11 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
             if (selected)
-              Button(
-                onPressed: enabled ? onConfirm : null,
-                child: Text(S.of(context).confirm),
+              Flexible(
+                child: Button(
+                  onPressed: enabled ? onConfirm : null,
+                  child: Text(S.of(context).confirm),
+                ),
               ),
           ],
         ),
@@ -841,38 +859,39 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       return Text(s.noSharedLibraries);
     }
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 420, maxHeight: 420),
-      child: ListView.builder(
-        shrinkWrap: true,
-        itemCount: response!.libraries.length,
-        itemBuilder: (context, index) {
-          final library = response.libraries[index];
-          final selected = _selectedLibraryId == library.libraryId;
-          return PeerLibraryRow(
-            library: library,
-            selected: selected,
-            subtitle: '',
-            onSelectionChange: (_) =>
-                setState(() => _selectedLibraryId = library.libraryId),
-            actionsBuilder: (_) => Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                if (selected)
-                  Button(
-                    onPressed: _busy.contains(library.libraryId)
-                        ? null
-                        : library.kind == PeerLibraryKind.remoteService
-                        ? () => _sync(library)
-                        : () => setState(() {
-                            _step = 4;
-                            _selectedChoice = null;
-                          }),
-                    child: Text(s.confirm),
-                  ),
-              ],
+      constraints: const BoxConstraints(maxWidth: 420),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final library in response!.libraries)
+            PeerLibraryRow(
+              library: library,
+              selected: _selectedLibraryId == library.libraryId,
+              subtitle: '',
+              onSelectionChange: (_) =>
+                  setState(() => _selectedLibraryId = library.libraryId),
+              actionsBuilder: (_) => Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  if (_selectedLibraryId == library.libraryId)
+                    Flexible(
+                      child: Button(
+                        onPressed: _busy.contains(library.libraryId)
+                            ? null
+                            : library.kind == PeerLibraryKind.remoteService
+                            ? () => _sync(library)
+                            : () => setState(() {
+                                _step = 4;
+                                _selectedChoice = null;
+                              }),
+                        child: Text(s.confirm),
+                      ),
+                    ),
+                ],
+              ),
             ),
-          );
-        },
+        ],
       ),
     );
   }
@@ -1036,31 +1055,33 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
             if (selected)
-              Button(
-                onPressed:
-                    source == AddLibrarySource.appleMusic && _addingAppleMusic
-                    ? null
-                    : () {
-                        if (source == AddLibrarySource.runeDevice) {
-                          Provider.of<BroadcastProvider>(
-                            context,
-                            listen: false,
-                          ).fetchPairedServers();
-                        }
-                        if (source == AddLibrarySource.runeDevice ||
-                            source == AddLibrarySource.subsonic ||
-                            source == AddLibrarySource.webDav ||
-                            source == AddLibrarySource.s3) {
-                          setState(() => _step = 2);
-                        } else if (source == AddLibrarySource.localFolder) {
-                          _chooseLocalFolder();
-                        } else if (source == AddLibrarySource.appleMusic) {
-                          _addAppleMusic();
-                        } else {
-                          widget.$close(source);
-                        }
-                      },
-                child: Text(S.of(context).confirm),
+              Flexible(
+                child: Button(
+                  onPressed:
+                      source == AddLibrarySource.appleMusic && _addingAppleMusic
+                      ? null
+                      : () {
+                          if (source == AddLibrarySource.runeDevice) {
+                            Provider.of<BroadcastProvider>(
+                              context,
+                              listen: false,
+                            ).fetchPairedServers();
+                          }
+                          if (source == AddLibrarySource.runeDevice ||
+                              source == AddLibrarySource.subsonic ||
+                              source == AddLibrarySource.webDav ||
+                              source == AddLibrarySource.s3) {
+                            setState(() => _step = 2);
+                          } else if (source == AddLibrarySource.localFolder) {
+                            _chooseLocalFolder();
+                          } else if (source == AddLibrarySource.appleMusic) {
+                            _addAppleMusic();
+                          } else {
+                            widget.$close(source);
+                          }
+                        },
+                  child: Text(S.of(context).confirm),
+                ),
               ),
           ],
         ),

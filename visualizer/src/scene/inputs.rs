@@ -1120,9 +1120,9 @@ mod tests {
     #[test]
     fn a_slow_intro_into_a_fast_chorus_counts_every_beat_once_and_never_goes_back() {
         use crate::scene::fixtures::chart_felt;
-        // 170 bpm in 4/4: an intro of 20 s that feels 2.6 Hz, then a chorus that feels 5.5.
-        let sections = [(0.0, 20.0, 0.5), (20.0, 60.0, 0.9)];
-        let chart = chart_felt(&sections, 170.0, 4.8, &[2.6, 5.5]);
+        // 170 bpm in 4/4: an intro of 26 s that feels 1.5 Hz, then a chorus that feels 5.5.
+        let sections = [(0.0, 26.0, 0.5), (26.0, 60.0, 0.9)];
+        let chart = chart_felt(&sections, 170.0, 4.8, &[1.5, 5.5]);
         assert!(chart.at(10.0).visual_pace_slow);
         let mut events = EventCounter::default();
         let (mut last_beat, mut last_clock) = (f32::MIN, f32::MIN);
@@ -1147,12 +1147,12 @@ mod tests {
             }
             if m.beats > 0 {
                 let pos = state.grid_beat.floor() as usize % 4;
-                positions[usize::from(t > 20.0)][pos] += 1;
+                positions[usize::from(t > 26.0)][pos] += 1;
             }
             beats += m.beats;
             hits += m.hits;
             // The first bars of the chorus, once the clock has settled on the new meter.
-            if t > 30.0 {
+            if t > 36.0 {
                 late_locked &= m.locked > 0.99;
                 if m.bars > 0 {
                     assert_eq!(m.meter, 4.0);
@@ -1176,9 +1176,9 @@ mod tests {
     #[test]
     fn a_seek_in_a_slow_intro_keeps_the_downbeats_of_the_fast_chorus_after_it() {
         use crate::scene::fixtures::chart_felt;
-        // 170 bpm in 4/4: a slow intro (shown at half its beat) of 20 s, then a fast chorus.
-        let sections = [(0.0, 20.0, 0.5), (20.0, 60.0, 0.9)];
-        let chart = chart_felt(&sections, 170.0, 4.8, &[2.6, 5.5]);
+        // 170 bpm in 4/4: a slow intro (shown at half its beat) of 26 s, then a fast chorus.
+        let sections = [(0.0, 26.0, 0.5), (26.0, 60.0, 0.9)];
+        let chart = chart_felt(&sections, 170.0, 4.8, &[1.5, 5.5]);
         assert!(chart.at(10.0).visual_pace_slow);
         // Seeks to every offset a slow bar (two shown beats, so four quarter notes) can land on.
         for seek in [9.7, 10.1, 10.5, 10.9, 11.3, 11.9, 12.4, 13.37] {
@@ -1197,7 +1197,7 @@ mod tests {
                     "the clock went back at {t} (seek {seek})"
                 );
                 last_clock = m.clock;
-                if t > 30.0 && m.bars > 0 {
+                if t > 36.0 && m.bars > 0 {
                     assert_eq!(m.meter, 4.0);
                     assert_eq!(
                         m.clock.floor() as i64 % 4,

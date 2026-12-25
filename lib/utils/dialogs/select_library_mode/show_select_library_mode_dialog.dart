@@ -12,6 +12,7 @@ Future<LibraryInitializeMode?> showSelectLibraryModeDialog(
     context,
     (context, $close) => SelectLibraryModeDialog(onClose: $close),
     dismissWithEsc: true,
+    contentScrolls: true,
     barrierDismissible: true,
   );
 }

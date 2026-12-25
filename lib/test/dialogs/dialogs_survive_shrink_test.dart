@@ -6,6 +6,8 @@ import 'package:rune/bindings/bindings.dart' hide WalSelfTestResult;
 import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/broadcast.dart';
 import 'package:rune/providers/library_manager.dart';
+import 'package:rune/providers/library_home.dart';
+import 'package:rune/screens/settings_library_home/constants/library_home_items.dart';
 import 'package:rune/providers/library_open_state.dart';
 import 'package:rune/providers/library_registry.dart';
 import 'package:rune/providers/request_capabilities.dart';
@@ -19,6 +21,9 @@ import 'package:rune/utils/dialogs/add_library/add_library_guide.dart';
 import 'package:rune/utils/api/renderers.dart';
 import 'package:rune/utils/dialogs/play_on/play_on_dialog.dart';
 import 'package:rune/utils/dialogs/play_queue_dialog.dart';
+import 'package:rune/utils/dialogs/settings/show_language_picker_dialog.dart';
+import 'package:rune/utils/dialogs/settings/show_library_home_dialog.dart';
+import 'package:rune/utils/dialogs/settings/show_theme_color_picker_dialog.dart';
 import 'package:rune/utils/dialogs/subsonic/subsonic_relogin_dialog.dart';
 import 'package:rune/utils/router/navigation.dart';
 import 'package:rune/widgets/ax_reveal/widgets/reveal_effect_context.dart';
@@ -27,6 +32,7 @@ import 'package:rune/widgets/visualizer/lab/lab_filter.dart';
 import 'package:rune/widgets/visualizer/lab/lab_series.dart';
 import 'package:rune/widgets/visualizer/lab/lab_views.dart';
 import 'package:rune/providers/responsive_providers.dart';
+import 'package:rune/screens/settings_library/utils/show_apple_music_sync_dialog.dart';
 import 'package:rune/screens/settings_library/utils/show_reset_library_dialog.dart';
 import 'package:rune/utils/dialogs/information/confirm.dart';
 import 'package:rune/utils/dialogs/information/error.dart';
@@ -70,6 +76,9 @@ class _Responsive extends ChangeNotifier implements ResponsiveProvider {
 
 /// The layouts a window can shrink to while a dialog is open.
 const _layouts = <(String, Size, DeviceType)>[
+  ('folded iPhone Duo', Size(278.7, 800), DeviceType.zune),
+  ('dialog frame floor', Size(240, 800), DeviceType.zune),
+  ('a small window', Size(240, 320), DeviceType.zune),
   ('dock', Size(100, 800), DeviceType.dock),
   ('band', Size(1280, 120), DeviceType.band),
   ('belt', Size(1280, 200), DeviceType.belt),
@@ -84,6 +93,7 @@ Future<_Responsive> _pumpHarness(
   required Widget home,
   List<SingleChildWidget> providers = const [],
   TransitionBuilder? appBuilder,
+  Locale? locale,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(1280, 800);
@@ -98,6 +108,7 @@ Future<_Responsive> _pumpHarness(
       ],
       child: FluentApp(
         builder: appBuilder,
+        locale: locale,
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: home,
@@ -129,7 +140,8 @@ Future<void> _shrinkAndRestore(
     await tester.pump();
     expect(tester.takeException(), isNull, reason: 'overflow in the $name');
     for (final control in controls) {
-      await tester.ensureVisible(control);
+      // Its center: a button can be wider than the dock.
+      await Scrollable.ensureVisible(tester.element(control), alignment: 0.5);
       await tester.pump();
       expect(
         control.hitTestable(),
@@ -172,6 +184,7 @@ Future<void> _survivesShrinking(
   Future<void> Function(WidgetTester tester, String layout)? atLayout,
   Future<void> Function(WidgetTester tester)? afterRestore,
   TransitionBuilder? appBuilder,
+  Locale? locale,
 }) async {
   final responsive = await _pumpHarness(
     tester,
@@ -181,6 +194,7 @@ Future<void> _survivesShrinking(
     ),
     providers: providers,
     appBuilder: appBuilder,
+    locale: locale,
   );
   await tester.tap(find.text('open'));
   if (settle) {
@@ -358,6 +372,38 @@ void main() {
     );
   });
 
+  testWidgets('the Apple Music sync dialog survives the window shrinking', (
+    tester,
+  ) async {
+    final registry = LibraryRegistryProvider(
+      loadRecords: () async => ListLibraryRecordsResponse(
+        records: const [],
+        invalidRecords: const [],
+        lastOpenRecord: null,
+      ),
+    );
+    addTearDown(registry.dispose);
+    final manager = LibraryManagerProvider(sendScanRequest: (_) {});
+    addTearDown(manager.dispose);
+    await _survivesShrinking(
+      tester,
+      (context) => showAppleMusicSyncDialog(
+        context,
+        recordId: 'record',
+        onMixesChanged: (_, _) {},
+      ),
+      hasField: false,
+      controls: [
+        find.widgetWithText(FilledButton, 'Start sync'),
+        find.widgetWithText(Button, 'Cancel'),
+      ],
+      providers: [
+        ChangeNotifierProvider<LibraryRegistryProvider>.value(value: registry),
+        ChangeNotifierProvider<LibraryManagerProvider>.value(value: manager),
+      ],
+    );
+  });
+
   testWidgets('the add-library guide form survives the window shrinking', (
     tester,
   ) async {
@@ -489,6 +535,7 @@ void main() {
           initialIndex: 0,
           onClose: () => close(false),
         ),
+        contentScrolls: true,
       ),
       hasField: false,
     );
@@ -735,6 +782,7 @@ void main() {
           $close: close,
           run: run,
         ),
+        contentScrolls: true,
       ),
       hasField: false,
       controls: [find.widgetWithText(Button, 'Close')],
@@ -847,6 +895,183 @@ void main() {
         await tester.tap(find.widgetWithText(Button, 'Close'));
         await tester.pumpAndSettle();
         expect(find.text('Creak'), findsNothing);
+      },
+    );
+  });
+
+  testWidgets('the theme color dialog survives the window shrinking', (
+    tester,
+  ) async {
+    await _survivesShrinking(
+      tester,
+      (context) => showThemeColorPickerDialog(
+        context,
+        selectedColor: null,
+        onSelectColor: (_) {},
+      ),
+      hasField: false,
+      controls: [find.widgetWithText(Button, 'Close')],
+    );
+  });
+
+  testWidgets('the language picker dialog survives the window shrinking', (
+    tester,
+  ) async {
+    await _survivesShrinking(
+      tester,
+      showLanguagePickerDialog,
+      hasField: false,
+      controls: [find.widgetWithText(Button, 'Close')],
+    );
+  });
+
+  testWidgets('the library home dialog survives the window shrinking', (
+    tester,
+  ) async {
+    await _survivesShrinking(
+      tester,
+      showLibraryHomeDialog,
+      hasField: false,
+      controls: [find.widgetWithText(Button, 'Close')],
+      providers: [
+        ChangeNotifierProvider(
+          create: (_) => LibraryHomeProvider(readStored: () async => null),
+        ),
+      ],
+    );
+  });
+
+  testWidgets(
+    'the library home drop-down survives the window shrinking under its menu',
+    (tester) async {
+      final responsive = await _pumpHarness(
+        tester,
+        home: Builder(
+          builder: (context) => Button(
+            child: const Text('open'),
+            onPressed: () => showLibraryHomeDialog(context),
+          ),
+        ),
+        providers: [
+          ChangeNotifierProvider(
+            create: (_) => LibraryHomeProvider(readStored: () async => null),
+          ),
+        ],
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      final comboBox = find.byType(ComboBox<LibraryHomeSetting>).first;
+      final state = tester.state(comboBox);
+      // The rows only show the option they have, and none has this one.
+      final option = find.text('Oldest').hitTestable();
+      expect(option, findsNothing);
+      await tester.tap(comboBox);
+      await tester.pumpAndSettle();
+      expect(option, findsOneWidget);
+
+      // The row changes between its two layouts under the open menu. Fluent
+      // closes the menu then; the drop-down stays, and opens again.
+      tester.view.physicalSize = const Size(278.7, 800);
+      responsive.change(DeviceType.zune);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(tester.state(comboBox), same(state));
+      tester.view.physicalSize = const Size(1280, 800);
+      responsive.change(DeviceType.tv);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(tester.state(comboBox), same(state));
+      await tester.tap(comboBox);
+      await tester.pumpAndSettle();
+      expect(option, findsOneWidget);
+    },
+  );
+
+  for (final (name, button, open) in <(String, String, _Open)>[
+    (
+      'library mode',
+      'Cancel',
+      (context) => showSelectLibraryModeDialog(context),
+    ),
+    (
+      'log detail',
+      'Close',
+      (context) => $showModal<bool>(
+        context,
+        (context, close) => LogDetailDialog(
+          logs: const [
+            LogDetail(
+              id: 1,
+              level: LogDetailLevel.error,
+              domain: 'scan',
+              detail: 'A long detail of what went wrong while scanning.',
+              date: 0,
+            ),
+          ],
+          initialIndex: 0,
+          onClose: () => close(false),
+        ),
+        contentScrolls: true,
+      ),
+    ),
+  ]) {
+    testWidgets('the $name dialog survives the window shrinking with large '
+        'text', (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await _survivesShrinking(
+        tester,
+        open,
+        hasField: false,
+        controls: [
+          find.widgetWithText(
+            button == 'Close' ? FilledButton : Button,
+            button,
+          ),
+        ],
+      );
+    });
+  }
+
+  testWidgets('a long pair label stays in the search dialog with large text', (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _survivesShrinking(
+      tester,
+      (context) => $showModal<DiscoveredDeviceMessage>(
+        context,
+        (context, close) => SearchRemoteDeviceDialog(
+          $close: close,
+          initialDevices: const [
+            DiscoveredDeviceMessage(
+              alias: 'Bedroom',
+              deviceModel: 'MacBook Pro',
+              deviceType: DeviceTypeMessage.desktop,
+              fingerprint: 'peer-fingerprint',
+              lastSeenUnixEpoch: 0,
+              addresses: ['192.0.2.1:7863'],
+            ),
+          ],
+        ),
+      ),
+      locale: const Locale('uk'),
+      hasField: false,
+      settle: false,
+      controls: [
+        find.widgetWithText(Button, 'Створити пару'),
+        find.widgetWithText(Button, 'Скасувати'),
+      ],
+      providers: [
+        ChangeNotifierProvider(
+          create: (_) => ScreenSizeProvider.withWriter(null, (_) async {}),
+        ),
+      ],
+      afterOpen: (tester) async {
+        await tester.tap(find.text('Bedroom'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
       },
     );
   });
