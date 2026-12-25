@@ -25,6 +25,17 @@ pub const DEFAULT_HUE_DEG: f32 = 180.0;
 /// a higher-rate lyrics overlay (matches `GradientContainer._minFrameInterval`).
 pub const BG_CACHE_INTERVAL_SECS: f32 = 1.0 / 30.0;
 
+/// Consecutive frame interval at or above which `bg_cache_fbo` would have 0%
+/// reuse; render directly to `target_fbo` to avoid redundant offscreen double-writes.
+const BG_CACHE_DIRECT_DT_SECS: f32 = BG_CACHE_INTERVAL_SECS * 0.85;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BgCacheAction {
+    DirectDraw,
+    RenderCacheAndBlit,
+    BlitCached,
+}
+
 // YIQ color-space conversion constants matching `gradient_container.dart`.
 const RGB_TO_Y_PRIME: [f32; 3] = [0.299, 0.587, 0.114];
 const RGB_TO_I: [f32; 3] = [0.596, -0.275, -0.321];
@@ -602,6 +613,7 @@ pub struct CoverWallGlRenderer {
     bg_cache_h: u32,
     bg_cache_flip_y: bool,
     last_bg_render_time: Option<f32>,
+    last_render_time: Option<f32>,
     gpu: Option<CoverWallGpuState>,
 }
 
@@ -624,6 +636,7 @@ impl CoverWallGlRenderer {
             bg_cache_h: 0,
             bg_cache_flip_y: false,
             last_bg_render_time: None,
+            last_render_time: None,
             gpu: None,
         }
     }
@@ -677,6 +690,34 @@ impl CoverWallGlRenderer {
         self.bg_cache_h = height;
         self.bg_cache_flip_y = flip_y;
         self.last_bg_render_time = Some(now_secs);
+        self.last_render_time = Some(now_secs);
+    }
+
+    fn mark_bg_direct_rendered(&mut self, now_secs: f32) {
+        self.bg_cache_valid = false;
+        self.last_bg_render_time = Some(now_secs);
+        self.last_render_time = Some(now_secs);
+    }
+
+    fn choose_bg_cache_action(
+        &self,
+        now_secs: f32,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> BgCacheAction {
+        if !self.should_rerender_bg_cache(now_secs, width, height, flip_y) {
+            return BgCacheAction::BlitCached;
+        }
+        let is_low_freq = match self.last_render_time {
+            None => true,
+            Some(prev) => now_secs < prev || (now_secs - prev) >= BG_CACHE_DIRECT_DT_SECS,
+        };
+        if is_low_freq {
+            BgCacheAction::DirectDraw
+        } else {
+            BgCacheAction::RenderCacheAndBlit
+        }
     }
 
     /// Queue a static RGBA8 cover-wall mosaic image for GPU upload on the next render.
@@ -1018,6 +1059,7 @@ impl CoverWallGlRenderer {
                 unsafe { release_bg_cache_gpu(gl, gpu) };
             }
             self.invalidate_bg_cache();
+            self.last_render_time = None;
             unsafe {
                 self.draw_shader_pass(
                     gl,
@@ -1037,7 +1079,38 @@ impl CoverWallGlRenderer {
             return Ok((target_fbo, out_tex_id));
         }
 
-        let need_rerender = self.should_rerender_bg_cache(now_secs, width, height, flip_y);
+        let mut action = self.choose_bg_cache_action(now_secs, width, height, flip_y);
+        if action == BgCacheAction::BlitCached {
+            let cache_missing = self
+                .gpu
+                .as_ref()
+                .is_none_or(|gpu| gpu.bg_cache_fbo.is_none() || gpu.bg_cache_w != width || gpu.bg_cache_h != height);
+            if cache_missing {
+                action = BgCacheAction::DirectDraw;
+            }
+        }
+
+        if action == BgCacheAction::DirectDraw {
+            unsafe {
+                self.draw_shader_pass(
+                    gl,
+                    empty_vao,
+                    target_fbo,
+                    width,
+                    height,
+                    flip_y,
+                    shader_time,
+                    floor_z,
+                    &gradients,
+                    &sway_mat,
+                    &turn_mat,
+                    mouse_scaled,
+                );
+            }
+            self.mark_bg_direct_rendered(now_secs);
+            return Ok((target_fbo, out_tex_id));
+        }
+
         let cache_fbo = {
             let Some(gpu) = self.gpu.as_mut() else {
                 bail!("cover_wall GPU state missing after initialization");
@@ -1054,7 +1127,7 @@ impl CoverWallGlRenderer {
             gpu.bg_cache_fbo
         };
 
-        if need_rerender || !self.bg_cache_valid {
+        if action == BgCacheAction::RenderCacheAndBlit || !self.bg_cache_valid {
             unsafe {
                 self.draw_shader_pass(
                     gl,
@@ -1072,6 +1145,8 @@ impl CoverWallGlRenderer {
                 );
             }
             self.mark_bg_cache_rendered(now_secs, width, height, flip_y);
+        } else {
+            self.last_render_time = Some(now_secs);
         }
 
         // Blit cached background FBO into the final destination so lyrics can
@@ -1571,5 +1646,61 @@ mod tests {
         assert!(!r.should_rerender_bg_cache(3.01, 1080, 2424, true));
         r.queue_clear_cover_texture();
         assert!(r.should_rerender_bg_cache(3.01, 1080, 2424, true));
+    }
+
+    #[test]
+    fn bg_cache_action_switches_between_direct_draw_and_cached_blit() {
+        let mut r = CoverWallGlRenderer::new();
+
+        // First frame draws directly without allocating or blitting bg_cache_fbo.
+        assert_eq!(
+            r.choose_bg_cache_action(1.000, 2340, 1024, true),
+            BgCacheAction::DirectDraw
+        );
+        r.mark_bg_direct_rendered(1.000);
+        assert!(!r.bg_cache_valid);
+
+        // Steady ~27-30 fps frames (dt >= 33.33ms) stay on DirectDraw.
+        assert_eq!(
+            r.choose_bg_cache_action(1.036, 2340, 1024, true),
+            BgCacheAction::DirectDraw
+        );
+        r.mark_bg_direct_rendered(1.036);
+        assert_eq!(
+            r.choose_bg_cache_action(1.072, 2340, 1024, true),
+            BgCacheAction::DirectDraw
+        );
+        r.mark_bg_direct_rendered(1.072);
+
+        // Sudden burst into 60 fps (dt = 16.6ms < 28.33ms) builds the cache.
+        assert_eq!(
+            r.choose_bg_cache_action(1.0886, 2340, 1024, true),
+            BgCacheAction::RenderCacheAndBlit
+        );
+        r.mark_bg_cache_rendered(1.0886, 2340, 1024, true);
+        assert!(r.bg_cache_valid);
+
+        // Next 60 fps frame (+16.6ms) hits the valid cache.
+        assert_eq!(
+            r.choose_bg_cache_action(1.1052, 2340, 1024, true),
+            BgCacheAction::BlitCached
+        );
+        r.last_render_time = Some(1.1052);
+
+        // Next 60 fps frame (+33.5ms since cache render, dt = 16.9ms) refreshes cache.
+        assert_eq!(
+            r.choose_bg_cache_action(1.1221, 2340, 1024, true),
+            BgCacheAction::RenderCacheAndBlit
+        );
+        r.mark_bg_cache_rendered(1.1221, 2340, 1024, true);
+
+        // Falling back to low-frequency (~28 fps, dt = 35ms) returns to DirectDraw
+        // and clears bg_cache_valid so a future 60 fps burst never reads stale pixels.
+        assert_eq!(
+            r.choose_bg_cache_action(1.1571, 2340, 1024, true),
+            BgCacheAction::DirectDraw
+        );
+        r.mark_bg_direct_rendered(1.1571);
+        assert!(!r.bg_cache_valid);
     }
 }
