@@ -11,12 +11,11 @@ import java.io.File
 
 class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private class TextureEntry(
-        val producer: TextureRegistry.SurfaceProducer,
+        val surfaceTextureEntry: TextureRegistry.SurfaceTextureEntry,
         val nativeHandle: Long,
         var width: Int,
         var height: Int,
         var surface: Surface?,
-        var surfaceAttached: Boolean = true,
     )
 
     private var channel: MethodChannel? = null
@@ -39,13 +38,12 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val snapshot = entries.values.toList()
         entries.clear()
         for (entry in snapshot) {
-            entry.producer.setCallback(null)
-            entry.surface = null
-            entry.surfaceAttached = false
             if (nativeLoaded) {
                 nativeDispose(entry.nativeHandle)
             }
-            entry.producer.release()
+            entry.surface?.release()
+            entry.surface = null
+            entry.surfaceTextureEntry.release()
         }
 
         textureRegistry = null
@@ -105,10 +103,11 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
         val sceneId = call.argument<String>("sceneId") ?: "growth"
 
-        val producer = registry.createSurfaceProducer()
-        producer.setSize(width, height)
+        val surfaceTextureEntry = registry.createSurfaceTexture()
+        val surfaceTexture = surfaceTextureEntry.surfaceTexture()
+        surfaceTexture.setDefaultBufferSize(width, height)
 
-        val initialSurface = producer.surface
+        val initialSurface = Surface(surfaceTexture)
         val handle = nativeCreate(
             initialSurface,
             width,
@@ -119,7 +118,8 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             sceneId,
         )
         if (handle == 0L) {
-            producer.release()
+            initialSurface.release()
+            surfaceTextureEntry.release()
             result.error(
                 "CREATE_FAILED",
                 "Failed to initialize native Android EGL/GLES 3.0 renderer",
@@ -128,41 +128,15 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
 
-        val textureId = producer.id()
+        val textureId = surfaceTextureEntry.id()
         val entry = TextureEntry(
-            producer = producer,
+            surfaceTextureEntry = surfaceTextureEntry,
             nativeHandle = handle,
             width = width,
             height = height,
             surface = initialSurface,
         )
         entries[textureId] = entry
-
-        producer.setCallback(
-            object : TextureRegistry.SurfaceProducer.Callback {
-                override fun onSurfaceAvailable() {
-                    val active = entries[textureId] ?: return
-                    active.producer.setSize(active.width, active.height)
-                    val newSurface = active.producer.surface
-                    active.surface = newSurface
-                    active.surfaceAttached = true
-                    nativeAttachSurface(
-                        active.nativeHandle,
-                        newSurface,
-                        active.width,
-                        active.height,
-                    )
-                    nativeRequestFrame(active.nativeHandle)
-                }
-
-                override fun onSurfaceCleanup() {
-                    val active = entries[textureId] ?: return
-                    active.surfaceAttached = false
-                    active.surface = null
-                    nativeDetachSurface(active.nativeHandle)
-                }
-            },
-        )
 
         nativeRequestFrame(handle)
         result.success(textureId)
@@ -185,20 +159,10 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
         val width = clampDimension(rawWidth)
         val height = clampDimension(rawHeight)
-        entry.producer.setSize(width, height)
+        entry.surfaceTextureEntry.surfaceTexture().setDefaultBufferSize(width, height)
         entry.width = width
         entry.height = height
-        if (entry.surfaceAttached) {
-            val updatedSurface = entry.producer.surface
-            if (updatedSurface !== entry.surface) {
-                entry.surface = updatedSurface
-                nativeAttachSurface(entry.nativeHandle, updatedSurface, width, height)
-            } else {
-                nativeResize(entry.nativeHandle, width, height)
-            }
-        } else {
-            nativeResize(entry.nativeHandle, width, height)
-        }
+        nativeResize(entry.nativeHandle, width, height)
         result.success(null)
     }
 
@@ -459,11 +423,10 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
         val entry = entries.remove(textureId)
         if (entry != null) {
-            entry.producer.setCallback(null)
-            entry.surface = null
-            entry.surfaceAttached = false
             nativeDispose(entry.nativeHandle)
-            entry.producer.release()
+            entry.surface?.release()
+            entry.surface = null
+            entry.surfaceTextureEntry.release()
         }
         result.success(null)
     }
