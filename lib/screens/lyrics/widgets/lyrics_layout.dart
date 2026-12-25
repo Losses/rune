@@ -14,6 +14,7 @@ import '../../../widgets/playback_controller/lyric_button.dart';
 import '../../../widgets/rune_clickable.dart';
 import '../../../widgets/tile/cover_art.dart';
 import '../../../widgets/navigation_bar/page_content_frame.dart';
+import '../../../widgets/router/static_content_snapshot.dart';
 import '../../../widgets/cover_wall_background/gradient_container.dart';
 import '../../../widgets/cover_wall_background/cover_wall_background.dart';
 import '../../../widgets/cover_wall_background/unified_cover_wall_gl_surface.dart';
@@ -177,7 +178,7 @@ class LyricsLayoutState extends State<LyricsLayout> {
                       width: constraints.maxWidth / 5 * 2,
                       height: constraints.maxHeight,
                       child: const Padding(
-                        padding: EdgeInsets.only(right: 36),
+                        padding: EdgeInsets.only(right: 12),
                         child: Align(
                           alignment: Alignment.centerRight,
                           child: CoverArtFrame(),
@@ -215,7 +216,7 @@ class LyricsLayoutState extends State<LyricsLayout> {
                 const Positioned(
                   top: 0,
                   left: 0,
-                  child: LyricsBackButton(),
+                  child: RepaintBoundary(child: LyricsBackButton()),
                 ),
               ],
             );
@@ -263,31 +264,39 @@ class CoverArtFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        border: Border.all(color: Colors.white, width: 4),
-        boxShadow: axShadow(9),
-      ),
-      child: Selector<PlaybackStatusProvider, (String, String, String, double)>(
-        selector: (context, playbackStatusProvider) {
-          final s = playbackStatusProvider.playbackStatus;
+    return Selector<PlaybackStatusProvider, (String, String, String, double)>(
+      selector: (context, playbackStatusProvider) {
+        final s = playbackStatusProvider.playbackStatus;
 
-          return (
-            s.coverArtPath ?? "",
-            s.album ?? "",
-            s.artist ?? "",
-            s.duration
-          );
-        },
-        builder: (context, p, child) {
-          return CoverArt(
-            key: p.$1.isNotEmpty ? ValueKey(p.$1) : null,
-            path: p.$1,
-            hint: (p.$2, p.$3, 'Total Time ${formatTime(p.$4)}'),
-            size: 220,
-          );
-        },
-      ),
+        return (
+          s.coverArtPath ?? "",
+          s.album ?? "",
+          s.artist ?? "",
+          s.duration,
+        );
+      },
+      builder: (context, p, child) {
+        return StaticContentSnapshot(
+          path: '/lyrics',
+          ignoreRouteAllowlist: true,
+          invalidationKey: p,
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Container(
+              decoration: BoxDecoration(
+                border: Border.all(color: Colors.white, width: 4),
+                boxShadow: axShadow(9),
+              ),
+              child: CoverArt(
+                key: p.$1.isNotEmpty ? ValueKey(p.$1) : null,
+                path: p.$1,
+                hint: (p.$2, p.$3, 'Total Time ${formatTime(p.$4)}'),
+                size: 220,
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
