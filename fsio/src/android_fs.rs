@@ -1175,6 +1175,163 @@ impl FileIo for AndroidFsIo {
         }
     }
 
+    fn existing_candidates(&self, candidates: &[PathBuf]) -> Result<Vec<PathBuf>, FileIoError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let parent = candidates[0].parent().unwrap_or_else(|| Path::new(""));
+        let mut names = Vec::with_capacity(candidates.len());
+        let mut all_same_parent = true;
+        for candidate in candidates {
+            let candidate_parent = candidate.parent().unwrap_or_else(|| Path::new(""));
+            if candidate_parent != parent {
+                all_same_parent = false;
+                break;
+            }
+            let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+                all_same_parent = false;
+                break;
+            };
+            if candidate.to_str().is_none() {
+                all_same_parent = false;
+                break;
+            }
+            names.push(name);
+        }
+
+        if !all_same_parent {
+            let mut existing = Vec::new();
+            for candidate in candidates {
+                if self.exists(candidate)? {
+                    existing.push(candidate.clone());
+                }
+            }
+            return Ok(existing);
+        }
+
+        let parent_str = Self::path_str(parent)?;
+
+        // 1. Check SQLite fs_cache for any already-cached candidate hits (0 Binder IPC).
+        let (cached_hits, cached_parent_url) = {
+            let conn = self.lock_db()?;
+            let mut hits = Vec::new();
+            let mut stmt = conn
+                .prepare("SELECT 1 FROM fs_cache WHERE path = ?1")
+                .map_err(|e| FileIoError::Database(e.to_string()))?;
+            for candidate in candidates {
+                let candidate_str = Self::path_str(candidate)?;
+                let exists = stmt
+                    .query_row(params![candidate_str], |_| Ok(()))
+                    .map(|_| true)
+                    .or_else(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                        other => Err(other),
+                    })
+                    .map_err(|e| FileIoError::Database(e.to_string()))?;
+                if exists {
+                    hits.push(candidate.clone());
+                }
+            }
+            let parent_url = if parent_str.is_empty() {
+                None
+            } else {
+                match conn.query_row(
+                    "SELECT content_url FROM fs_cache WHERE path = ?1",
+                    params![parent_str],
+                    |row| row.get::<_, String>(0),
+                ) {
+                    Ok(url) => Some(url),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(FileIoError::Database(e.to_string())),
+                }
+            };
+            (hits, parent_url)
+        };
+
+        if !cached_hits.is_empty() {
+            return Ok(cached_hits);
+        }
+
+        // 2. If parent content_url is cached, issue a single Children query and match all names.
+        if let Some(parent_url) = cached_parent_url {
+            if let Ok(rows) = query_rows(&parent_url, SafQuery::Children) {
+                let mut source = JniSafSource;
+                let mut found = Vec::new();
+                let mut to_cache = Vec::new();
+                for (candidate, name) in candidates.iter().zip(names.iter()) {
+                    if let Some(row) = rows.iter().find(|r| r.filename == *name) {
+                        let url = source.document_uri(&parent_url, &row.document_id)?;
+                        found.push(candidate.clone());
+                        to_cache.push((
+                            candidate.clone(),
+                            SafDocument {
+                                url,
+                                filename: row.filename.clone(),
+                                size: row.size,
+                                is_dir: row.is_dir,
+                            },
+                        ));
+                    }
+                }
+                if !to_cache.is_empty() {
+                    let conn = self.lock_db()?;
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        )
+                        .map_err(|e| FileIoError::Database(e.to_string()))?;
+                    for (candidate, doc) in to_cache {
+                        stmt.execute(params![
+                            Self::path_str(&candidate)?,
+                            doc.url,
+                            parent_str,
+                            doc.filename,
+                            doc.is_dir,
+                            doc.size as i64,
+                        ])
+                        .map_err(|e| FileIoError::Database(e.to_string()))?;
+                    }
+                }
+                return Ok(found);
+            }
+        }
+
+        // 3. Parent URL not cached or single enumeration failed: reuse one SafResolver.
+        let mut source = JniSafSource;
+        let mut resolver = SafResolver::new(&mut source, &self.root_uri);
+        let resolved = resolver.resolve_existing_siblings(parent, &names)?;
+        if resolved.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut found = Vec::with_capacity(resolved.len());
+        let conn = self.lock_db()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+        for (name, doc) in resolved {
+            let path = if parent.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                parent.join(&name)
+            };
+            stmt.execute(params![
+                Self::path_str(&path)?,
+                doc.url,
+                parent_str,
+                doc.filename,
+                doc.is_dir,
+                doc.size as i64,
+            ])
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+            found.push(path);
+        }
+        Ok(found)
+    }
+
     fn entry_exists(&self, path: &Path) -> Result<bool, FileIoError> {
         self.exists(path)
     }

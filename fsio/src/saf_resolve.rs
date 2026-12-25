@@ -98,6 +98,41 @@ impl<'a, S: SafSource> SafResolver<'a, S> {
         Ok(current)
     }
 
+    /// Resolve every existing sibling `name` inside `parent` using a single
+    /// parent listing memoized by this resolver. Preserves input order.
+    pub fn resolve_existing_siblings(
+        &mut self,
+        parent: &Path,
+        names: &[&str],
+    ) -> Result<Vec<(String, SafDocument)>, FileIoError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let parent_doc = match self.resolve(parent, false) {
+            Ok(doc) => doc,
+            Err(FileIoError::PathNotFound(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut found = Vec::new();
+        for name in names {
+            if let Some(row) = self.child_row(&parent_doc.url, name)? {
+                let url = self
+                    .source
+                    .document_uri(&parent_doc.url, &row.document_id)?;
+                found.push((
+                    (*name).to_string(),
+                    SafDocument {
+                        url,
+                        filename: row.filename,
+                        size: row.size,
+                        is_dir: row.is_dir,
+                    },
+                ));
+            }
+        }
+        Ok(found)
+    }
+
     fn root_document(&mut self) -> Result<SafDocument, FileIoError> {
         if let Some(root) = &self.root {
             return Ok(root.clone());
@@ -511,6 +546,69 @@ mod tests {
         assert!(
             matches!(file_err, FileIoError::Saf(ref msg) if msg == "create document: SecurityException"),
             "unexpected file error: {file_err:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_existing_siblings_lists_parent_once_when_all_missing() {
+        let mut source = FakeSource::library(50);
+        let mut resolver = SafResolver::new(&mut source, ROOT_URI);
+        let names = [
+            "track-000.ttml",
+            "track-000.lrc",
+            "track-000.lrcx",
+            "track-000.vtt",
+            "track-000.srt",
+        ];
+        let found = resolver
+            .resolve_existing_siblings(Path::new(""), &names)
+            .unwrap();
+        assert!(found.is_empty());
+        assert_eq!(source.listing_count(ROOT_URI, SafQuery::Root), 1);
+        assert_eq!(
+            source.listing_count(&document_url("root"), SafQuery::Children),
+            1
+        );
+        // Only the root document URI itself is built; zero URIs built for missing siblings.
+        assert_eq!(source.uri_builds, 1);
+    }
+
+    #[test]
+    fn resolve_existing_siblings_preserves_candidate_priority_order() {
+        let mut source = FakeSource::library(0);
+        let children = source.children.get_mut(&document_url("root")).unwrap();
+        children.push(FakeEntry::file("s-srt", "song.srt", 10));
+        children.push(FakeEntry::file("s-lrc", "song.lrc", 20));
+        children.push(FakeEntry::file("s-ttml", "song.ttml", 30));
+
+        let mut resolver = SafResolver::new(&mut source, ROOT_URI);
+        let names = ["song.ttml", "song.lrc", "song.lrcx", "song.vtt", "song.srt"];
+        let found = resolver
+            .resolve_existing_siblings(Path::new(""), &names)
+            .unwrap();
+        let found_names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(found_names, vec!["song.ttml", "song.lrc", "song.srt"]);
+        assert_eq!(source.listing_count(ROOT_URI, SafQuery::Root), 1);
+        assert_eq!(
+            source.listing_count(&document_url("root"), SafQuery::Children),
+            1
+        );
+        // 1 for root + 3 for matched siblings.
+        assert_eq!(source.uri_builds, 4);
+    }
+
+    #[test]
+    fn resolve_existing_siblings_missing_parent_returns_empty() {
+        let mut source = FakeSource::library(0);
+        let mut resolver = SafResolver::new(&mut source, ROOT_URI);
+        let found = resolver
+            .resolve_existing_siblings(Path::new("no-such-album"), &["song.lrc"])
+            .unwrap();
+        assert!(found.is_empty());
+        assert_eq!(source.listing_count(ROOT_URI, SafQuery::Root), 1);
+        assert_eq!(
+            source.listing_count(&document_url("root"), SafQuery::Children),
+            1
         );
     }
 }

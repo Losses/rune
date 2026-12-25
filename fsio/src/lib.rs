@@ -307,6 +307,18 @@ pub trait FileIo: Send + Sync {
         cancel: Option<&CancellationToken>,
     ) -> Result<DirWalk, FileIoError>;
     fn exists(&self, path: &Path) -> Result<bool, FileIoError>;
+    /// Return the subset of `candidates` that exist, preserving their original
+    /// order. Backends with costly per-path lookups (such as Android SAF) can
+    /// batch sibling probes into a single directory listing.
+    fn existing_candidates(&self, candidates: &[PathBuf]) -> Result<Vec<PathBuf>, FileIoError> {
+        let mut existing = Vec::new();
+        for candidate in candidates {
+            if self.exists(candidate)? {
+                existing.push(candidate.clone());
+            }
+        }
+        Ok(existing)
+    }
     /// Checks the entry itself, including links with a missing target.
     fn entry_exists(&self, _path: &Path) -> Result<bool, FileIoError> {
         Err(FileIoError::NotSupported("directory entry lookup".into()))
@@ -481,7 +493,10 @@ pub mod self_test;
 
 #[cfg(test)]
 mod tests {
-    use super::modification_time_token;
+    use super::{modification_time_token, FileIo, StdFsIo};
+    use std::env;
+    use std::fs;
+    use std::process as std_process;
 
     #[test]
     fn modification_time_is_a_token_only_once_its_step_has_passed() {
@@ -489,5 +504,28 @@ mod tests {
         assert_eq!(modification_time_token(100, 101), None);
         assert_eq!(modification_time_token(100, 102), Some("100".to_string()));
         assert_eq!(modification_time_token(101, 100), Some("101".to_string()));
+    }
+
+    #[test]
+    fn default_existing_candidates_preserves_order_and_skips_missing() {
+        let dir = env::temp_dir().join(format!("fsio-candidates-test-{}", std_process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lrc = dir.join("song.lrc");
+        let srt = dir.join("song.srt");
+        fs::write(&lrc, "[00:01.00]a").unwrap();
+        fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nb").unwrap();
+
+        let candidates = vec![
+            dir.join("song.ttml"),
+            lrc.clone(),
+            dir.join("song.lrcx"),
+            dir.join("song.vtt"),
+            srt.clone(),
+        ];
+        let found = StdFsIo::new().existing_candidates(&candidates).unwrap();
+        assert_eq!(found, vec![lrc, srt]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
