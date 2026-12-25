@@ -55,9 +55,7 @@ pub(crate) fn language_of(name: &str, evidence: &Evidence) -> Option<Language> {
 
 /// Whether so many of an artist's song titles have kana that the artist is Japanese.
 fn titles_look_japanese(kana_titles: usize, titles: usize) -> bool {
-    // TODO(human): decide from the two counts.
-    let _ = (kana_titles, titles);
-    false
+    titles > 0 && kana_titles * 5 >= titles
 }
 
 fn starts_with_a_surname(name: &str) -> bool {

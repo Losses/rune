@@ -159,6 +159,9 @@ fn an_undecided_name_stays_in_pinyin() {
 fn song_titles_settle_an_undecided_name() {
     assert_eq!(read_name("星野源", &song_titles(10, 2)).group, "H");
     assert_eq!(read_name("王菲", &song_titles(20, 1)).group, "W");
+    // It is the share that counts, however many or few songs there are.
+    assert_eq!(read_name("王菲", &song_titles(100, 2)).group, "W");
+    assert_eq!(read_name("星野源", &song_titles(1, 1)).group, "H");
     assert_eq!(read_name("星野源", &song_titles(0, 0)).group, "X");
 }
 
