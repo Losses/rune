@@ -1,0 +1,23 @@
+[package]
+name = "name-reading"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "How the name of an artist or album is read, for the letter it is listed under."
+license = "MPL-2.0"
+
+[lib]
+name = "name_reading"
+path = "src/lib.rs"
+
+[dependencies]
+deunicode = "1.6.0"
+encoding_rs = "0.8"
+# The build script downloads the dictionary this exact version pins by SHA-256. The offline
+# Nix build serves the same file (see `nix/packages/rune.nix`), so change both together.
+lindera = { version = "=7.4.3", default-features = false, features = ["embed-ipadic"] }
+log = "0.4.22"
+unicode-normalization = "0.1"
+
+[lints]
+workspace = true
