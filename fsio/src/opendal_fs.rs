@@ -326,7 +326,16 @@ impl OpenDalFsIo {
                         Ok::<_, FileIoError>((dir_key, entries))
                     });
                 }
-                let Some(joined) = in_flight.join_next().await else {
+                let joined = if let Some(token) = cancel {
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => return Err(FileIoError::Cancelled),
+                        next = in_flight.join_next() => next,
+                    }
+                } else {
+                    in_flight.join_next().await
+                };
+                let Some(joined) = joined else {
                     break;
                 };
                 let (dir_key, entries) = joined.map_err(|_| remote_error("list"))??;
@@ -506,6 +515,33 @@ mod tests {
         assert_eq!(&buf, &data[tail_pos_2 as usize..tail_pos_2 as usize + 16]);
         assert_eq!(fetches.borrow().len(), 2);
     }
+
+    #[test]
+    fn range_window_short_tail_fetch_and_underflow_return_zero() {
+        use super::{DualWindowCache, RangeWindow};
+        use opendal::Buffer;
+
+        let mut cache = DualWindowCache::default();
+        let mut buf = [0u8; 16];
+        let total = 1024 * 1024u64;
+        let tail_pos = total - 128;
+
+        // Simulate a file that shrank between stat and range read: the tail
+        // fetch returns fewer bytes than (pos - start).
+        let n = cache
+            .read_at(tail_pos, total, &mut buf, |_start, _end| {
+                Ok(Buffer::from(vec![1u8; 16]))
+            })
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // Reading before a window's start offset must also return 0 safely.
+        let window = RangeWindow {
+            start: 100,
+            bytes: Buffer::from(vec![7u8; 32]),
+        };
+        assert_eq!(window.read_into(50, &mut buf), 0);
+    }
 }
 
 fn remote_error(operation: &str) -> FileIoError {
@@ -576,8 +612,17 @@ impl RangeWindow {
     }
 
     fn read_into(&self, pos: u64, buf: &mut [u8]) -> usize {
-        let offset = (pos - self.start) as usize;
-        let count = (self.bytes.len() - offset).min(buf.len());
+        let Some(rel) = pos.checked_sub(self.start) else {
+            return 0;
+        };
+        let Ok(offset) = usize::try_from(rel) else {
+            return 0;
+        };
+        let available = self.bytes.len().saturating_sub(offset);
+        if available == 0 {
+            return 0;
+        }
+        let count = available.min(buf.len());
         self.bytes
             .slice(offset..offset + count)
             .copy_to_slice(&mut buf[..count]);

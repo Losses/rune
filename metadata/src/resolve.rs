@@ -289,6 +289,9 @@ struct CachedDirectoryResources {
     artwork: Vec<Artwork>,
 }
 
+/// Maximum number of directory resource lookup results kept in [`DirectoryResourceCache`].
+const MAX_DIRECTORY_RESOURCE_ENTRIES: usize = 1024;
+
 /// Scan-scoped cache of directory listings, `scans/` attachment folders, and
 /// probed sidecar artwork metadata keyed by directory path.
 #[derive(Default)]
@@ -304,7 +307,10 @@ impl DirectoryResourceCache {
 
     async fn get_or_load(&self, fsio: &FsIo, directory: &Path) -> Option<CachedDirectoryResources> {
         let cell = {
-            let mut map = self.directories.lock().unwrap();
+            let mut map = self.directories.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_DIRECTORY_RESOURCE_ENTRIES && !map.contains_key(directory) {
+                map.clear();
+            }
             Arc::clone(
                 map.entry(directory.to_path_buf())
                     .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),

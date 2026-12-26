@@ -270,6 +270,8 @@ struct ScanPass<'a> {
     force: bool,
     incomplete_walk: bool,
     unreadable: HashSet<PathBuf>,
+    resource_cache: Arc<metadata::resolve::DirectoryResourceCache>,
+    external_cover_cache: Arc<::metadata::cover_art::ExternalCoverCache>,
 }
 
 impl ScanPass<'_> {
@@ -364,8 +366,8 @@ async fn sync_file_descriptions_inner(
     // Read file contents before taking the write lock. Savepoints isolate bad files.
     let mut outcome = ScanOutcome::default();
     let mut rejected = HashSet::new();
-    let resource_cache = Arc::new(metadata::resolve::DirectoryResourceCache::new());
-    let external_cover_cache = Arc::new(::metadata::cover_art::ExternalCoverCache::new());
+    let resource_cache = Arc::clone(&pass.resource_cache);
+    let external_cover_cache = Arc::clone(&pass.external_cover_cache);
     use sea_orm::QuerySelect;
     for batch in descriptions.chunks_mut(WRITE_BATCH_SIZE) {
         let batch_dirs: Vec<String> = batch
