@@ -27,6 +27,7 @@ import '../../utils/router/router_transition_parameter.dart';
 import '../../widgets/artist_page/release_spans.dart';
 import '../../widgets/artist_page/release_tile.dart';
 import '../../widgets/belt_container.dart';
+import '../../widgets/section/horizontal_section_container.dart';
 import '../../widgets/ax_reveal/widgets/reveal_effect_context.dart';
 import '../../widgets/context_menu_wrapper.dart';
 import '../../widgets/navigation_bar/flip_text.dart';
@@ -275,11 +276,17 @@ void main() {
           .toList();
       expect(headings.map((x) => x.groupTitle), ['Releases', 'Tracks']);
       expect(headings.map((x) => x.onTitleTap), everyElement(isNull));
-      final titleLarge = FluentTheme.of(
-        tester.element(find.text('Releases')),
-      ).typography.titleLarge;
+      final headingElement = tester.element(find.text('Releases'));
+      final titleLarge = FluentTheme.of(headingElement).typography.titleLarge;
+      final expectedStyle = titleLarge?.copyWith(
+        color: titleLarge.color?.withValues(
+          alpha:
+              titleLarge.color!.a *
+              HorizontalSectionContainer.defaultTitleOpacity,
+        ),
+      );
       for (final heading in ['Releases', 'Tracks']) {
-        expect(tester.widget<Text>(find.text(heading)).style, titleLarge);
+        expect(tester.widget<Text>(find.text(heading)).style, expectedStyle);
       }
       final list = tester.widget<QueryTrackListView>(
         find.byType(QueryTrackListView),

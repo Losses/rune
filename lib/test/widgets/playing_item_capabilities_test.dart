@@ -72,6 +72,13 @@ class _StatusProvider extends ChangeNotifier implements PlaybackStatusProvider {
   final PlaybackStatusState playbackStatus = PlaybackStatusState();
 
   @override
+  final ValueNotifier<({double progressSeconds, double progressPercentage})>
+  progressNotifier = ValueNotifier((
+    progressSeconds: 0.0,
+    progressPercentage: 0.0,
+  ));
+
+  @override
   PlayingItem? get playingItem => _item;
 
   set playingItem(PlayingItem? item) {

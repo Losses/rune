@@ -6,6 +6,7 @@ import '../../utils/context_menu/track_item_context_menu.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../widgets/context_menu_wrapper.dart';
 import 'context_menu_test_harness.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 
 const _trackKey = Key('track');
 
@@ -99,7 +100,7 @@ void main() {
     );
 
     expect(find.byType(ContentDialog), findsNothing);
-    expect(find.byType(MenuFlyout), findsOneWidget);
+    expect(find.byType(StaticMenuFlyout), findsOneWidget);
     expect(find.text('Start playing'), findsOneWidget);
     expect(find.text('Add to playlist'), findsOneWidget);
     expect(find.text('Add to mix'), findsNothing);
@@ -125,7 +126,7 @@ void main() {
       targetKey: _trackKey,
     );
 
-    expect(find.byType(MenuFlyout), findsOneWidget);
+    expect(find.byType(StaticMenuFlyout), findsOneWidget);
     expect(find.text('Add to playlist'), findsOneWidget);
     expect(find.text('Add to mix'), findsOneWidget);
     expect(mixLoads, 1);

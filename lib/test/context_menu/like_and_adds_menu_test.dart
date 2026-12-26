@@ -290,7 +290,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(likes.written, [(track, false)]);
-      expect(find.byType(MenuFlyout), findsNothing);
+      expect(find.byType(StaticMenuFlyout), findsNothing);
       await tester.pump(const Duration(seconds: 1));
     });
 
@@ -312,7 +312,7 @@ void main() {
         capabilities: snapshot(setLiked: const RequestCapabilityHidden()),
       );
 
-      expect(find.byType(MenuFlyout), findsOneWidget);
+      expect(find.byType(StaticMenuFlyout), findsOneWidget);
       expect(find.text(like), findsNothing);
       expect(likes.read, isEmpty);
       await tester.pump(const Duration(seconds: 1));
@@ -334,7 +334,7 @@ void main() {
         ),
       );
 
-      expect(find.byType(MenuFlyout), findsOneWidget);
+      expect(find.byType(StaticMenuFlyout), findsOneWidget);
       expect(find.text(like), findsNothing);
       expect(likes.read, isEmpty);
       await tester.pump(const Duration(seconds: 1));
@@ -421,7 +421,7 @@ void main() {
         ),
       );
 
-      expect(find.byType(MenuFlyout), findsNothing);
+      expect(find.byType(StaticMenuFlyout), findsNothing);
       expect(find.byType(ContentDialog), findsOneWidget);
       await tester.pump(const Duration(seconds: 1));
     });
@@ -521,7 +521,7 @@ void main() {
     testWidgets('has no Like and no adds in the track menu', (tester) async {
       final likes = await openTrackMenu(tester, replica: true);
 
-      expect(find.byType(MenuFlyout), findsOneWidget);
+      expect(find.byType(StaticMenuFlyout), findsOneWidget);
       expect(find.text(like), findsNothing);
       expect(find.text(addToPlaylist), findsNothing);
       expect(find.text(addToMix), findsNothing);
@@ -533,7 +533,7 @@ void main() {
       testWidgets('has no adds in the menu of ${type.name}', (tester) async {
         await openCollectionMenu(tester, type, replica: true);
 
-        expect(find.byType(MenuFlyout), findsOneWidget);
+        expect(find.byType(StaticMenuFlyout), findsOneWidget);
         expect(find.text(addToPlaylist), findsNothing);
         expect(find.text(addToMix), findsNothing);
         await tester.pump(const Duration(seconds: 1));

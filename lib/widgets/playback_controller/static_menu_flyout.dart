@@ -162,8 +162,8 @@ class StaticFlyoutContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isPlaying = context.select<PlaybackStatusProvider, bool>(
-      (p) => p.playbackStatus.state == PlaybackState.playing,
+    final isPlaying = context.select<PlaybackStatusProvider?, bool>(
+      (p) => p?.playbackStatus.state == PlaybackState.playing,
     );
     final path =
         pathOverride ??

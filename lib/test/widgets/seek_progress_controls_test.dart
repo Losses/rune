@@ -123,15 +123,21 @@ void registerSeekProgressControlsTest({
       await tester.pump();
     }
 
-    final controllerSlider = find.byType(ControllerProgressSlider);
-    final coverSlider = find.byType(Slider);
+    final controllerSlider = find.descendant(
+      of: find.byType(ControllerProgressBar),
+      matching: find.byType(ControllerProgressSlider),
+    );
+    final coverSlider = find.descendant(
+      of: find.byType(CoverArtPageProgressBar),
+      matching: find.byType(ControllerProgressSlider),
+    );
     List<bool> enabledControls() {
       expect(controllerSlider, findsOneWidget);
       expect(coverSlider, findsOneWidget);
       return [
         tester.widget<ControllerProgressSlider>(controllerSlider).onChanged !=
             null,
-        tester.widget<Slider>(coverSlider).onChanged != null,
+        tester.widget<ControllerProgressSlider>(coverSlider).onChanged != null,
       ];
     }
 
@@ -142,7 +148,7 @@ void registerSeekProgressControlsTest({
     await deliver(PlaybackState.playing, ready: true);
     final activeCallbacks = <ValueChanged<double>>[
       tester.widget<ControllerProgressSlider>(controllerSlider).onChanged!,
-      tester.widget<Slider>(coverSlider).onChanged!,
+      tester.widget<ControllerProgressSlider>(coverSlider).onChanged!,
     ];
     await deliver(PlaybackState.stopped, ready: false);
     expect(status.playbackStatus.ready, isTrue, reason: 'retained status');

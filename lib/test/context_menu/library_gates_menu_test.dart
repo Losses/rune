@@ -11,6 +11,7 @@ import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../widgets/context_menu_wrapper.dart';
 import '../widgets/capability_gate_test.dart' show snapshot;
 import 'context_menu_test_harness.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 
 const _roaming = 'Start roaming';
 const _playOn = 'Play on';
@@ -233,14 +234,14 @@ Future<void> _openMenu(
     targetKey: _targetKey,
   );
   expect(find.byType(ContentDialog), findsNothing);
-  expect(find.byType(MenuFlyout), findsOneWidget);
+  expect(find.byType(StaticMenuFlyout), findsOneWidget);
 }
 
 /// Closes the open menus, so the next window of the test starts without them.
 Future<void> _closeMenus(WidgetTester tester) async {
   await tester.tapAt(Offset.zero);
   await tester.pumpAndSettle();
-  expect(find.byType(MenuFlyout), findsNothing);
+  expect(find.byType(StaticMenuFlyout), findsNothing);
 }
 
 /// The entries of the large menu of a collection or a track of [record].

@@ -38,6 +38,7 @@ import '../utils/router/router_aware_flyout_controller.dart';
 import '../widgets/app_viewport.dart';
 import '../widgets/router/no_effect_page_route.dart';
 import '../widgets/track_list/utils/internal_media_file.dart';
+import '../widgets/playback_controller/static_menu_flyout.dart';
 
 const _scope = HistoryPeriodScopeYear(year: 2026);
 const _access = (
@@ -1707,7 +1708,7 @@ void main() {
       await checkAlpha();
       await tester.tap(_button('Map lens'));
       await tester.pumpAndSettle();
-      final menu = find.byType(MenuFlyout);
+      final menu = find.byType(StaticMenuFlyout);
       expect(FluentTheme.of(tester.element(menu)).brightness, Brightness.dark);
       themes.value = FluentThemeData(
         brightness: Brightness.light,
@@ -1805,12 +1806,12 @@ void main() {
       await _page(tester, library: _Library());
       await tester.tap(_button('Map lens'));
       await tester.pumpAndSettle();
-      expect(find.byType(MenuFlyout), findsOneWidget);
+      expect(find.byType(StaticMenuFlyout), findsOneWidget);
       await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
       await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
       await tester.tapAt(const Offset(40, 50));
       await tester.pumpAndSettle();
-      expect(find.byType(MenuFlyout), findsNothing);
+      expect(find.byType(StaticMenuFlyout), findsNothing);
       expect(find.byType(CosmosSky), findsOneWidget);
       expect(_sky(tester).lens, CosmosLens.semantic);
     },
@@ -1833,16 +1834,16 @@ void main() {
         await tester.pumpAndSettle();
       }
       expect(focused()?.label, trigger.label);
-      expect(find.byType(MenuFlyout), findsNothing);
+      expect(find.byType(StaticMenuFlyout), findsNothing);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
-      expect(find.byType(MenuFlyout), findsOneWidget);
+      expect(find.byType(StaticMenuFlyout), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pumpAndSettle();
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(_sky(tester).lens, CosmosLens.instruments);
-      expect(find.byType(MenuFlyout), findsNothing);
+      expect(find.byType(StaticMenuFlyout), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -2394,7 +2395,7 @@ void main() {
       await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
-      expect(find.byType(MenuFlyout), findsNothing);
+      expect(find.byType(StaticMenuFlyout), findsNothing);
       expect(_sky(tester).lens, CosmosLens.instruments);
       expect(tester.takeException(), isNull);
     });
@@ -2403,10 +2404,10 @@ void main() {
       await _page(tester, library: _Library(), size: size, reduce: true);
       await tester.tap(_button('Map controls'));
       await tester.pumpAndSettle();
-      expect(find.byType(MenuFlyout), findsOneWidget);
+      expect(find.byType(StaticMenuFlyout), findsOneWidget);
       await tester.tap(find.text('Routes'));
       await tester.pumpAndSettle();
-      expect(find.byType(MenuFlyout), findsNothing);
+      expect(find.byType(StaticMenuFlyout), findsNothing);
       final sidebar = tester
           .widget<CosmosSidebar>(find.byType(CosmosSidebar))
           .controller;
@@ -2524,16 +2525,16 @@ void main() {
       for (final percentage in AppScaleProvider.supportedPercentages) {
         await tester.tap(_button('Map lens'));
         await tester.pumpAndSettle();
-        expect(find.byType(MenuFlyout), findsOneWidget);
+        expect(find.byType(StaticMenuFlyout), findsOneWidget);
         await zoom.setPercentage(percentage);
         await tester.pumpAndSettle();
-        if (find.byType(MenuFlyout).evaluate().isNotEmpty) {
+        if (find.byType(StaticMenuFlyout).evaluate().isNotEmpty) {
           expect(find.text('Mood').hitTestable(), findsOneWidget);
           await tester.tapAt(const Offset(12, 12));
           await tester.pumpAndSettle();
         }
         expect(tester.takeException(), isNull);
-        expect(find.byType(MenuFlyout), findsNothing);
+        expect(find.byType(StaticMenuFlyout), findsNothing);
         expect(find.byType(CosmosSky), findsOneWidget);
       }
     },
