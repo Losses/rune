@@ -872,10 +872,11 @@ impl SessionTokens {
         changed
     }
 
-    /// Replaces the developer token in place while preserving the user token. Returns `true` when
-    /// signed in and the developer token actually changed.
+    /// Replaces the developer token in place while preserving the user token, and increments
+    /// `token_changes` before releasing the token mutex so no pinned writer can observe the new
+    /// token ahead of the epoch bump. Returns `true` when signed in and the token changed.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn update_developer(&self, new_developer_token: &str) -> bool {
+    fn update_developer(&self, new_developer_token: &str, token_changes: &AtomicU64) -> bool {
         if new_developer_token.is_empty() {
             return false;
         }
@@ -887,6 +888,7 @@ impl SessionTokens {
             return false;
         }
         tokens.developer = new_developer_token.to_owned();
+        token_changes.fetch_add(1, Ordering::SeqCst);
         true
     }
 
@@ -1532,16 +1534,20 @@ impl AppleMusicBinding {
     }
 
     /// Updates the developer token of a signed-in binding in place without signing out or
-    /// discarding cached lists. Increments `token_changes` when the active token changes so any
-    /// overlapping pinned sync stops as `Interrupted` rather than `SignInRequired`.
+    /// discarding cached lists. Increments `token_changes` while holding the token mutex so any
+    /// overlapping pinned sync stops as `Interrupted` rather than `SignInRequired`, and schedules
+    /// another import pass if a background import was active when the epoch changed.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn update_developer_token(&self, new_developer_token: &str) -> bool {
         let gate = hold_gate(&self.sign_in_gate);
-        let changed = self.tokens.update_developer(new_developer_token);
-        if changed {
-            self.token_changes.fetch_add(1, Ordering::SeqCst);
-        }
+        let was_importing = self.importing.load(Ordering::SeqCst);
+        let changed = self
+            .tokens
+            .update_developer(new_developer_token, &self.token_changes);
         drop(gate);
+        if changed && was_importing {
+            self.import_in_background();
+        }
         changed
     }
 
