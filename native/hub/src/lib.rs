@@ -10,6 +10,7 @@ mod apple_music_account;
 mod apple_music_artists;
 mod apple_music_binding;
 mod apple_music_classes;
+mod apple_music_desktop;
 mod apple_music_held;
 mod apple_music_import;
 mod apple_music_sync;
@@ -178,6 +179,9 @@ async fn main() {
     start_standalone_request_receivers();
     tokio::spawn(handlers::gpu::receive_gpu_benchmark_requests());
     tokio::spawn(session::hosted::receive_hosted_player_events(
+        node::node_slot(),
+    ));
+    tokio::spawn(apple_music_desktop::receive_desktop_requests(
         node::node_slot(),
     ));
     tokio::spawn(receive_node_requests(

@@ -954,7 +954,25 @@ impl PlayerSession {
                 Arc::downgrade(node),
                 String::new(),
             )));
-        // Only this device's own player: the host that plays a hosted track is the app here.
+        // Only this device's own player: the host that plays a hosted track is the app here,
+        // except on Linux where the resident desktop Apple Music host handles `appleMusic`.
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = node.desktop_apple_music.clone() {
+            player
+                .lock()
+                .await
+                .set_host_bridge(Arc::new(hosted::RoutingHostBridge::new(
+                    Arc::downgrade(node),
+                    desktop,
+                    hosted::JsonHostBridge::to_app(),
+                )));
+        } else {
+            player
+                .lock()
+                .await
+                .set_host_bridge(Arc::new(hosted::JsonHostBridge::to_app()));
+        }
+        #[cfg(not(target_os = "linux"))]
         player
             .lock()
             .await
@@ -1013,6 +1031,10 @@ impl PlayerSession {
             state.playback_mode(),
             state.queue_revision,
         );
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = node.desktop_apple_music.clone() {
+            desktop.on_session_attached(node, &session).await;
+        }
         Ok(session)
     }
 

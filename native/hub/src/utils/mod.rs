@@ -2176,11 +2176,18 @@ pub(crate) async fn sign_out_service_library_on_node(
     request: &SignOutServiceLibraryRequest,
     node: &Arc<NodeContext>,
 ) -> Result<()> {
-    let (record_id, _) = service_signing_in_here(node, &request.record_id)?;
+    let (record_id, service) = service_signing_in_here(node, &request.record_id)?;
     node.services.sign_out(record_id);
+    let wipe_result = if service == ServiceKind::AppleMusic
+        && let Some(desktop) = &node.desktop_apple_music
+    {
+        desktop.sign_out_and_wipe(node).await
+    } else {
+        Ok(())
+    };
     node.item_capabilities_changed();
     publish_records_changed(node).await;
-    Ok(())
+    wipe_result
 }
 
 /// Keeps whether a sync of the Apple Music library of the request's record appends the catalog

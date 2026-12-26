@@ -112,7 +112,10 @@ class AutomaticDeviceSignIn {
   }
 
   Future<void> _signIn(String recordId) async {
-    final failure = await signIns.signIn(recordId);
+    final failure = await signIns.signIn(
+      recordId,
+      prompt: signIns.allowsBackgroundPrompt(recordId),
+    );
     if (failure == null ||
         !failure.userMustAct ||
         signIns.registry.openRecordId != recordId) {

@@ -136,6 +136,28 @@ class _GatedHost implements AuthorizingHost {
   ) {}
 }
 
+class _ManagedHost extends _Host implements ManagedSignInHost {
+  _ManagedHost(super.results, {required this.onCredentialRejected});
+
+  final Future<bool> Function(String recordId) onCredentialRejected;
+  final rejected = <String>[];
+
+  @override
+  bool get allowInteractiveStartupPrompt => false;
+
+  @override
+  bool get canAuthorize => true;
+
+  @override
+  bool get canPlayHere => true;
+
+  @override
+  Future<bool> credentialRejected(String recordId) async {
+    rejected.add(recordId);
+    return onCredentialRejected(recordId);
+  }
+}
+
 class _StuckHost implements AuthorizingHost {
   @override
   Future<HostAuthorizationResult> authorize({bool interactive = false}) =>
@@ -319,6 +341,21 @@ void main() {
         _strings.appleMusicAccountUnavailableAndroid,
       ),
       (
+        TargetPlatform.linux,
+        HostAuthorizationFailure.unsupported,
+        _strings.appleMusicNeedsBrowserLinux,
+      ),
+      (
+        TargetPlatform.linux,
+        HostAuthorizationFailure.refused,
+        _strings.appleMusicAccessDeniedLinux,
+      ),
+      (
+        TargetPlatform.linux,
+        HostAuthorizationFailure.account,
+        _strings.appleMusicAccountUnavailableLinux,
+      ),
+      (
         TargetPlatform.macOS,
         HostAuthorizationFailure.refused,
         _strings.appleMusicAccessDenied,
@@ -365,6 +402,7 @@ void main() {
       (TargetPlatform.macOS, _strings.appleMusicSubtitle),
       (TargetPlatform.iOS, _strings.appleMusicSubtitleIOS),
       (TargetPlatform.android, _strings.appleMusicSubtitleAndroid),
+      (TargetPlatform.linux, _strings.appleMusicSubtitleLinux),
     ]) {
       test('says where it plays on ${platform.name}', () {
         debugDefaultTargetPlatformOverride = platform;
@@ -729,6 +767,23 @@ void main() {
 
         expect(host.calls, [false, true]);
         expect(hub.signIns, ['apple-record user-token developer-token']);
+      },
+    );
+
+    test(
+      'startup never prompts interactively for a ManagedSignInHost',
+      () async {
+        final hub = _Hub(lastOpen: 'apple-record');
+        addTearDown(hub.registry.dispose);
+        final host = _ManagedHost(
+          [_refused, _authorization],
+          onCredentialRejected: (_) async => false,
+        );
+
+        await hub.signInsWith(host).signInAtStartup();
+
+        expect(host.calls, [false]);
+        expect(hub.signIns, isEmpty);
       },
     );
 
@@ -1644,6 +1699,195 @@ void main() {
         expect(hub.registry.openRecordId, 'apple-record');
         expect(find.byType(ContentDialog), findsNothing);
       });
+    });
+
+    group('ManagedSignInHost recovery', () {
+      testWidgets(
+        'automatic sign-in never prompts interactively before Retry',
+        (tester) async {
+          final hub = await _hub(open: 'apple-record');
+          final contextOf = await _context(tester);
+          final host = _ManagedHost(
+            [_refused, _refused, _authorization],
+            onCredentialRejected: (_) async => false,
+          );
+          final automatic = automaticFor(hub, contextOf, host);
+
+          automatic.needsSignIn('apple-record');
+          await tester.pumpAndSettle();
+
+          expect(host.calls, [false]);
+          expect(events, ['chooser']);
+          expect(find.text(_strings.loginFailed), findsOneWidget);
+
+          await tester.tap(find.text(_strings.playOnRetry));
+          await tester.pumpAndSettle();
+
+          expect(host.calls, [false, false, true]);
+          expect(hub.signIns, ['apple-record user-token developer-token']);
+          expect(events, ['chooser', 'library']);
+          expect(find.byType(ContentDialog), findsNothing);
+        },
+      );
+
+      test(
+        'remoteNotAuthorized refreshes developer token and retries silently once',
+        () async {
+          final hub = await _hub();
+          var attempts = 0;
+          final registry = LibraryRegistryProvider(
+            loadRecords: () async => const ListLibraryRecordsResponse(
+              records: [_appleRecord],
+              invalidRecords: [],
+              lastOpenRecord: null,
+            ),
+            signInService: (_, signIn) async {
+              final platform = signIn as ServiceSignInPlatform;
+              hub.signIns.add(
+                '${platform.userToken} ${platform.developerToken}',
+              );
+              attempts++;
+              if (attempts == 1) {
+                throw _hubRefused(
+                  RegisterLibraryFailureKind.remoteNotAuthorized,
+                );
+              }
+            },
+          );
+          addTearDown(registry.dispose);
+          await registry.ready;
+
+          final host = _ManagedHost(
+            [
+              const HostAuthorization(
+                token: 'user-token',
+                developerToken: 'stale-dev',
+              ),
+              const HostAuthorization(
+                token: 'user-token',
+                developerToken: 'fresh-dev',
+              ),
+            ],
+            onCredentialRejected: (_) async => true,
+          );
+          final signIns = DeviceSignIns(
+            registry,
+            methods: platformSignInMethods,
+            hosts: {AppleMusicHost.family: host},
+            policy: policy,
+          );
+
+          final failure = await signIns.signIn('apple-record');
+          expect(failure, isNull);
+          expect(host.rejected, ['apple-record']);
+          expect(host.calls, [false, false]);
+          expect(hub.signIns, ['user-token stale-dev', 'user-token fresh-dev']);
+          expect(signIns.policy.awaitingRetry, isEmpty);
+        },
+      );
+
+      test(
+        'remoteNotAuthorized calls credentialRejected only once even if retry fails again',
+        () async {
+          final hub = await _hub()
+            ..signInFailure = _hubRefused(
+              RegisterLibraryFailureKind.remoteNotAuthorized,
+            );
+          final host = _ManagedHost(
+            [_authorization],
+            onCredentialRejected: (_) async => true,
+          );
+          final signIns = hub.signInsWith(host, policy: policy);
+
+          final failure = await signIns.signIn('apple-record');
+          expect(failure, isNotNull);
+          expect(host.rejected, ['apple-record']);
+          expect(host.calls, [false, false]);
+          expect(hub.signIns, hasLength(2));
+        },
+      );
+
+      testWidgets(
+        'remoteNotAuthorized clearing user token breaks Retry loop with interactive sign-in',
+        (tester) async {
+          final hub = await _hub();
+          var cleared = false;
+          final registry = LibraryRegistryProvider(
+            loadRecords: () async => const ListLibraryRecordsResponse(
+              records: [_appleRecord],
+              invalidRecords: [],
+              lastOpenRecord: null,
+            ),
+            openRecord: (recordId, callId) async {
+              hub.opens.add(recordId);
+              return OpenLibraryResponse(
+                callId: Uint64.fromBigInt(BigInt.from(callId)),
+                recordId: recordId,
+                generation: Uint64.fromBigInt(BigInt.one),
+              );
+            },
+            signInService: (_, signIn) async {
+              final platform = signIn as ServiceSignInPlatform;
+              hub.signIns.add(platform.userToken);
+              if (platform.userToken == 'bad-token') {
+                throw _hubRefused(
+                  RegisterLibraryFailureKind.remoteNotAuthorized,
+                );
+              }
+            },
+          );
+          addTearDown(registry.dispose);
+          await registry.ready;
+
+          final host = _ManagedHost(
+            [
+              const HostAuthorization(
+                token: 'bad-token',
+                developerToken: 'dev',
+              ),
+              _refused,
+              const HostAuthorization(
+                token: 'fresh-token',
+                developerToken: 'dev',
+              ),
+            ],
+            onCredentialRejected: (_) async {
+              cleared = true;
+              return false;
+            },
+          );
+          final signIns = DeviceSignIns(
+            registry,
+            methods: platformSignInMethods,
+            hosts: {AppleMusicHost.family: host},
+            policy: policy,
+          );
+
+          final failure = await signIns.signIn('apple-record');
+          expect(failure, isNotNull);
+          expect(cleared, isTrue);
+          expect(host.rejected, ['apple-record']);
+          expect(hub.signIns, ['bad-token']);
+
+          final contextOf = await _context(tester);
+          var reopened = false;
+          unawaited(
+            showDeviceSignInFailure(
+              contextOf(),
+              signIns,
+              'apple-record',
+              failure!,
+            ).then((value) => reopened = value),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text(_strings.playOnRetry));
+          await tester.pumpAndSettle();
+
+          expect(reopened, isTrue);
+          expect(host.calls, [false, false, true]);
+          expect(hub.signIns, ['bad-token', 'fresh-token']);
+        },
+      );
     });
   });
 

@@ -30,3 +30,67 @@ pub struct PlayerHostChanged {
 }
 
 crate::implement_rinf_rust_signal_trait!(PlayerHostChanged);
+
+/// Queries capability and sign-in status of the resident desktop Apple Music host.
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct DesktopAppleMusicStatusRequest {
+    pub request_id: u64,
+}
+
+/// Capability and sign-in status returned by the resident desktop Apple Music host.
+#[derive(Clone, Serialize, Deserialize, RustSignal)]
+pub struct DesktopAppleMusicStatusResponse {
+    pub request_id: u64,
+    pub available: bool,
+    pub can_authorize: bool,
+    pub can_play: bool,
+    pub authorized: bool,
+    pub online: bool,
+    pub failure_reason: Option<String>,
+}
+
+/// Requests silent (`interactive: false`) or interactive sign-in on the desktop host.
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct DesktopAppleMusicAuthorizeRequest {
+    pub request_id: u64,
+    pub interactive: bool,
+}
+
+/// Outcome of a desktop Apple Music sign-in attempt.
+#[derive(Clone, Serialize, Deserialize, RustSignal)]
+pub struct DesktopAppleMusicAuthorizeResponse {
+    pub request_id: u64,
+    pub authorized: bool,
+    pub user_token: Option<String>,
+    pub developer_token: Option<String>,
+    pub failure: Option<String>,
+}
+
+/// Reports that the hub rejected an Apple Music credential so the host checks/refreshes the
+/// developer token before clearing the user token.
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct DesktopAppleMusicCredentialRejectedRequest {
+    pub request_id: u64,
+    pub record_id: String,
+}
+
+/// Outcome of handling a rejected Apple Music credential on the desktop host.
+#[derive(Clone, Serialize, Deserialize, RustSignal)]
+pub struct DesktopAppleMusicCredentialRejectedResponse {
+    pub request_id: u64,
+    pub developer_token_refreshed: bool,
+    pub user_token_cleared: bool,
+}
+
+/// Device-local notification emitted whenever desktop Apple Music auth, playback capability,
+/// or reachability changes.
+#[derive(Clone, Serialize, Deserialize, RustSignal)]
+pub struct DesktopAppleMusicHostChanged {
+    pub authorized: bool,
+    pub can_play: bool,
+    pub online: bool,
+    pub access_lost: bool,
+    pub network_back: bool,
+}
+
+crate::implement_rinf_rust_signal_trait!(DesktopAppleMusicHostChanged);
