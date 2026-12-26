@@ -3,7 +3,7 @@ use crate::entities::{media_files, sync_download_jobs};
 use anyhow::{Result, ensure};
 #[cfg(not(target_os = "android"))]
 use fsio::FileIoError;
-use fsio::{FsIo, is_document_provider_error, is_document_root_unavailable};
+use fsio::{FsIo, StorageLocation, is_document_provider_error, is_document_root_unavailable};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 use std::path::Component;
 use std::{
@@ -74,6 +74,12 @@ fn resolve_local_row_path(
         .library_path_prefix(root)
         .unwrap_or(Path::new(""))
         .join(&relative);
+    // Remote backends (WebDAV/S3) are read-only catalogs where per-row
+    // canonicalize/stat calls trigger a network round-trip per file. Trust the
+    // validated catalog path here and let playback report missing objects on open.
+    if fsio.storage() == StorageLocation::Remote {
+        return Ok(Some(path));
+    }
     #[cfg(target_os = "android")]
     {
         return Ok(fsio.is_file_sync(&path)?.then_some(path));
@@ -112,7 +118,8 @@ fn resolve_local_row_path(
 
 fn row_path(fsio: &FsIo, root: &Path, row: &media_files::Model) -> Result<Option<PathBuf>> {
     #[cfg(not(target_os = "android"))]
-    let canonical_root = if row.local_available
+    let canonical_root = if fsio.storage() != StorageLocation::Remote
+        && row.local_available
         && !row.file_name.is_empty()
         && Path::new(&row.directory).starts_with(super::content::MANAGED_AUDIO_DIRECTORY)
     {
@@ -147,8 +154,9 @@ pub async fn materialized_path<C: ConnectionTrait>(
 /// eligibility for already-loaded `media_files` rows in a single batched pass.
 ///
 /// Computes `has_remote_content` in-memory, hoists `canonical_download_path`
-/// once per batch, performs at most one `fsio.canonicalize` per local file, and
-/// queries `sync_download_jobs` only when at least one row lacks local audio.
+/// once per batch (skipping it on remote backends), performs at most one
+/// `fsio.canonicalize` per local file (zero on remote backends), and queries
+/// `sync_download_jobs` only when at least one row lacks local audio.
 pub async fn resolve_files_access<C: ConnectionTrait>(
     db: &C,
     fsio: &FsIo,
@@ -173,11 +181,13 @@ pub async fn resolve_files_access<C: ConnectionTrait>(
     let root = root.to_path_buf();
     let probes = task::spawn_blocking(move || -> Result<Vec<LocalProbe>> {
         #[cfg(not(target_os = "android"))]
-        let canonical_root = if owned_files.iter().any(|row| {
-            row.local_available
-                && !row.file_name.is_empty()
-                && Path::new(&row.directory).starts_with(super::content::MANAGED_AUDIO_DIRECTORY)
-        }) {
+        let canonical_root = if fsio.storage() != StorageLocation::Remote
+            && owned_files.iter().any(|row| {
+                row.local_available
+                    && !row.file_name.is_empty()
+                    && Path::new(&row.directory)
+                        .starts_with(super::content::MANAGED_AUDIO_DIRECTORY)
+            }) {
             super::content::canonical_download_path(&fsio, &root).ok()
         } else {
             None
@@ -446,6 +456,327 @@ mod tests {
         assert_eq!(avail[&2], AudioAvailability::ImportPending);
         assert_eq!(avail[&3], AudioAvailability::RemoteOnly);
         assert_eq!(avail[&total], AudioAvailability::Unavailable);
+
+        Ok(())
+    }
+
+    struct CountingFsIo {
+        inner: FsIo,
+        storage: StorageLocation,
+        canonicalize_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        canonicalize_path_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        is_file_sync_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        exists_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl fsio::FileIo for CountingFsIo {
+        fn name(&self) -> &'static str {
+            "CountingFsIo"
+        }
+
+        fn storage(&self) -> StorageLocation {
+            self.storage
+        }
+
+        fn open(
+            &self,
+            path: &Path,
+            open_mode: fsio::OpenMode,
+        ) -> Result<Box<dyn fsio::FileStream>, fsio::FileIoError> {
+            self.inner.open(path, open_mode)
+        }
+
+        async fn open_async(
+            &self,
+            path: &Path,
+            open_mode: fsio::OpenMode,
+        ) -> Result<Box<dyn fsio::FileStream>, fsio::FileIoError> {
+            self.inner.open_async(path, open_mode).await
+        }
+
+        fn read(&self, path: &Path) -> Result<Vec<u8>, fsio::FileIoError> {
+            self.inner.read(path)
+        }
+
+        fn read_to_string(&self, path: &Path) -> Result<String, fsio::FileIoError> {
+            self.inner.read_to_string(path)
+        }
+
+        async fn write(&self, path: &Path, contents: &[u8]) -> Result<(), fsio::FileIoError> {
+            self.inner.write(path, contents).await
+        }
+
+        async fn write_string(&self, path: &Path, contents: &str) -> Result<(), fsio::FileIoError> {
+            self.inner.write_string(path, contents).await
+        }
+
+        async fn create_dir(
+            &self,
+            parent: &Path,
+            name: &str,
+        ) -> Result<PathBuf, fsio::FileIoError> {
+            self.inner.create_dir(parent, name).await
+        }
+
+        fn create_dir_all(&self, path: &Path) -> Result<(), fsio::FileIoError> {
+            self.inner.create_dir_all(path)
+        }
+
+        async fn read_dir(&self, path: &Path) -> Result<Vec<fsio::FsNode>, fsio::FileIoError> {
+            self.inner.read_dir(path).await
+        }
+
+        async fn remove_file(&self, path: &Path) -> Result<(), fsio::FileIoError> {
+            self.inner.remove_file(path).await
+        }
+
+        async fn remove_dir_all(&self, path: &Path) -> Result<(), fsio::FileIoError> {
+            self.inner.remove_dir_all(path).await
+        }
+
+        fn walk_dir(
+            &self,
+            path: &Path,
+            follow_links: bool,
+            cancel: Option<&tokio_util::sync::CancellationToken>,
+        ) -> Result<fsio::DirWalk, fsio::FileIoError> {
+            self.inner.walk_dir(path, follow_links, cancel)
+        }
+
+        fn exists(&self, path: &Path) -> Result<bool, fsio::FileIoError> {
+            self.exists_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.exists(path)
+        }
+
+        async fn is_file(&self, path: &Path) -> Result<bool, fsio::FileIoError> {
+            self.inner.is_file(path).await
+        }
+
+        fn is_file_sync(&self, path: &Path) -> Result<bool, fsio::FileIoError> {
+            self.is_file_sync_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.is_file_sync(path)
+        }
+
+        async fn is_dir(&self, path: &Path) -> Result<bool, fsio::FileIoError> {
+            self.inner.is_dir(path).await
+        }
+
+        fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, fsio::FileIoError> {
+            self.canonicalize_path_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.canonicalize_path(path)
+        }
+
+        fn canonicalize_path_str(&self, path: &str) -> Result<PathBuf, fsio::FileIoError> {
+            self.canonicalize_path_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.canonicalize_path_str(path)
+        }
+
+        fn canonicalize(&self, path: &Path) -> Result<fsio::FsNode, fsio::FileIoError> {
+            self.canonicalize_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.canonicalize(path)
+        }
+
+        fn canonicalize_str(&self, path: &str) -> Result<fsio::FsNode, fsio::FileIoError> {
+            self.canonicalize_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.canonicalize_str(path)
+        }
+
+        fn modified_time(&self, path: &Path) -> Result<u64, fsio::FileIoError> {
+            self.inner.modified_time(path)
+        }
+
+        async fn ensure_file(&self, path: &Path) -> Result<fsio::FsNode, fsio::FileIoError> {
+            self.inner.ensure_file(path).await
+        }
+
+        async fn ensure_directory(&self, path: &Path) -> Result<fsio::FsNode, fsio::FileIoError> {
+            self.inner.ensure_directory(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_files_access_on_remote_fs_skips_per_file_stat_calls() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _ = migration::initialize_node_id("cccccccc-cccc-4ccc-8ccc-cccccccccccc".into());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let digest = "b".repeat(64);
+        let root = Path::new("/remote/music");
+
+        let canonicalize_calls = Arc::new(AtomicUsize::new(0));
+        let canonicalize_path_calls = Arc::new(AtomicUsize::new(0));
+        let is_file_sync_calls = Arc::new(AtomicUsize::new(0));
+        let exists_calls = Arc::new(AtomicUsize::new(0));
+        let fsio = FsIo::from_inner(Arc::new(CountingFsIo {
+            inner: FsIo::new_noop(),
+            storage: StorageLocation::Remote,
+            canonicalize_calls: Arc::clone(&canonicalize_calls),
+            canonicalize_path_calls: Arc::clone(&canonicalize_path_calls),
+            is_file_sync_calls: Arc::clone(&is_file_sync_calls),
+            exists_calls: Arc::clone(&exists_calls),
+        }));
+
+        let models = vec![
+            media_files::Model {
+                id: 1,
+                file_name: "track_1.flac".to_owned(),
+                directory: "album".to_owned(),
+                extension: "flac".to_owned(),
+                file_hash: "h1".to_owned(),
+                last_modified: "1704067200".to_owned(),
+                change_token: None,
+                cover_art_uuid: None,
+                cover_art_checked_at: None,
+                sample_rate: 44100,
+                duration: 120.into(),
+                source_uuid: Uuid::new_v4().to_string(),
+                local_available: true,
+                content_hash: None,
+                content_size: None,
+            },
+            media_files::Model {
+                id: 2,
+                file_name: "synced.flac".to_owned(),
+                directory: super::super::content::MANAGED_AUDIO_DIRECTORY.to_owned(),
+                extension: "flac".to_owned(),
+                file_hash: "h2".to_owned(),
+                last_modified: "1704067200".to_owned(),
+                change_token: None,
+                cover_art_uuid: None,
+                cover_art_checked_at: None,
+                sample_rate: 44100,
+                duration: 120.into(),
+                source_uuid: Uuid::new_v4().to_string(),
+                local_available: true,
+                content_hash: Some(digest.clone()),
+                content_size: Some(42),
+            },
+            media_files::Model {
+                id: 3,
+                file_name: String::new(),
+                directory: String::new(),
+                extension: "flac".to_owned(),
+                file_hash: "h3".to_owned(),
+                last_modified: "1704067200".to_owned(),
+                change_token: None,
+                cover_art_uuid: None,
+                cover_art_checked_at: None,
+                sample_rate: 44100,
+                duration: 120.into(),
+                source_uuid: Uuid::new_v4().to_string(),
+                local_available: false,
+                content_hash: Some(digest),
+                content_size: Some(42),
+            },
+        ];
+
+        let resolved = resolve_files_access(&db, &fsio, root, &models).await?;
+        assert_eq!(canonicalize_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(canonicalize_path_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(is_file_sync_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(exists_calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(resolved[&1].availability, AudioAvailability::Local);
+        assert_eq!(
+            resolved[&1].local_path,
+            Some(root.join("album").join("track_1.flac"))
+        );
+        assert_eq!(resolved[&2].availability, AudioAvailability::Local);
+        assert_eq!(resolved[&2].origin, AudioOrigin::SyncedCopy);
+        assert_eq!(
+            resolved[&2].local_path,
+            Some(
+                root.join(super::super::content::MANAGED_AUDIO_DIRECTORY)
+                    .join("synced.flac")
+            )
+        );
+        assert_eq!(resolved[&3].availability, AudioAvailability::RemoteOnly);
+        assert!(resolved[&3].local_path.is_none());
+        assert!(resolved[&3].has_remote_content);
+
+        // Path traversal must still be rejected on remote backends.
+        let invalid = media_files::Model {
+            id: 4,
+            file_name: "escape.flac".to_owned(),
+            directory: "../outside".to_owned(),
+            ..models[0].clone()
+        };
+        assert!(
+            resolve_files_access(&db, &fsio, root, &[invalid])
+                .await
+                .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_files_access_on_local_fs_preserves_missing_and_symlink_behavior() -> Result<()>
+    {
+        let _ = migration::initialize_node_id("cccccccc-cccc-4ccc-8ccc-cccccccccccc".into());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let temp_dir = tempfile::tempdir()?;
+        let album_dir = temp_dir.path().join("album");
+        std::fs::create_dir_all(&album_dir)?;
+        let target_path = album_dir.join("real.flac");
+        let link_path = album_dir.join("link.flac");
+        std::fs::write(&target_path, b"audio")?;
+        std::os::unix::fs::symlink(&target_path, &link_path)?;
+
+        let fsio = FsIo::new();
+        let models = vec![
+            media_files::Model {
+                id: 1,
+                file_name: "link.flac".to_owned(),
+                directory: "album".to_owned(),
+                extension: "flac".to_owned(),
+                file_hash: "h1".to_owned(),
+                last_modified: "1704067200".to_owned(),
+                change_token: None,
+                cover_art_uuid: None,
+                cover_art_checked_at: None,
+                sample_rate: 44100,
+                duration: 120.into(),
+                source_uuid: Uuid::new_v4().to_string(),
+                local_available: true,
+                content_hash: None,
+                content_size: None,
+            },
+            media_files::Model {
+                id: 2,
+                file_name: "missing.flac".to_owned(),
+                directory: "album".to_owned(),
+                extension: "flac".to_owned(),
+                file_hash: "h2".to_owned(),
+                last_modified: "1704067200".to_owned(),
+                change_token: None,
+                cover_art_uuid: None,
+                cover_art_checked_at: None,
+                sample_rate: 44100,
+                duration: 120.into(),
+                source_uuid: Uuid::new_v4().to_string(),
+                local_available: true,
+                content_hash: None,
+                content_size: None,
+            },
+        ];
+
+        let resolved = resolve_files_access(&db, &fsio, temp_dir.path(), &models).await?;
+        assert_eq!(resolved[&1].availability, AudioAvailability::Local);
+        assert_eq!(resolved[&1].local_path, Some(link_path));
+        assert_eq!(resolved[&2].availability, AudioAvailability::Unavailable);
+        assert!(resolved[&2].local_path.is_none());
 
         Ok(())
     }

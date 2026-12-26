@@ -52,8 +52,7 @@ pub(crate) fn shared_subsonic_stream_http_client() -> Result<Client> {
 }
 
 use database::actions::file::{
-    AudioAvailability, AudioOrigin, audio_availability, get_files_by_ids, remote_content_ids,
-    resolve_files_access,
+    AudioAvailability, AudioOrigin, get_files_by_ids, resolve_files_access,
 };
 use std::{
     any::{Any, TypeId},
@@ -3795,54 +3794,57 @@ pub async fn files_to_playback_request<P: AsRef<Path>>(
 ) -> Result<Vec<(PlayingItem, PlaybackSource)>> {
     let ids: Vec<i32> = files.iter().filter_map(|file| file.file_id).collect();
     let library_uuid = library_id.parse::<uuid::Uuid>()?;
-    let availability = audio_availability(db, fsio, lib_path.as_ref(), &ids).await?;
-    let remote_content = remote_content_ids(db, &ids).await?;
-    let fsio_for_paths = fsio.clone();
-    let root = lib_path.as_ref().to_path_buf();
-    let files_for_paths = files.to_vec();
-    let local_paths = task::spawn_blocking(move || {
-        files_for_paths
-            .iter()
-            .map(|file| match file.file_id {
-                Some(_) => {
-                    let relative = Path::new(&file.directory).join(&file.file_name);
-                    match fsio_for_paths.library_path_prefix(&root) {
-                        Some(prefix) => fsio_for_paths
-                            .canonicalize_path(&prefix.join(relative))
-                            .ok(),
-                        // The decoder opens the file through the granted document tree.
-                        None => Some(relative),
-                    }
-                }
-                None if let PlayingItem::IndependentFile(path) = &file.item => {
-                    fsio_for_paths.canonicalize_path_str(path).ok()
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .context("playback source path task failed")?;
+    let model_rows = get_files_by_ids(db, &ids).await?;
+    let access_map = resolve_files_access(db, fsio, lib_path.as_ref(), &model_rows).await?;
+
+    let independent_indices: Vec<(usize, String)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, file)| match (file.file_id, &file.item) {
+            (None, PlayingItem::IndependentFile(path)) => Some((idx, path.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut independent_paths = HashMap::with_capacity(independent_indices.len());
+    if !independent_indices.is_empty() {
+        let fsio_for_paths = fsio.clone();
+        let resolved = task::spawn_blocking(move || {
+            independent_indices
+                .into_iter()
+                .filter_map(|(idx, path)| {
+                    fsio_for_paths
+                        .canonicalize_path_str(&path)
+                        .ok()
+                        .map(|canonical| (idx, canonical))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .context("playback source path task failed")?;
+        independent_paths.extend(resolved);
+    }
+
     Ok(files
         .iter()
-        .zip(local_paths)
-        .filter_map(|(file, local_path)| {
+        .enumerate()
+        .filter_map(|(idx, file)| {
             let source = match file.file_id {
-                Some(id)
-                    if matches!(
-                        availability.get(&id),
-                        Some(AudioAvailability::RemoteOnly)
-                            | Some(AudioAvailability::ImportPending)
-                    ) && remote_content.contains(&id) =>
-                {
-                    PlaybackSource::LibraryStream
+                Some(id) => {
+                    let access = access_map.get(&id)?;
+                    match access.availability {
+                        AudioAvailability::RemoteOnly | AudioAvailability::ImportPending
+                            if access.has_remote_content =>
+                        {
+                            PlaybackSource::LibraryStream
+                        }
+                        AudioAvailability::Local => {
+                            PlaybackSource::Local(access.local_path.clone()?)
+                        }
+                        _ => return None,
+                    }
                 }
-                Some(id) if !matches!(availability.get(&id), Some(AudioAvailability::Local)) => {
-                    return None;
-                }
-                Some(_) => PlaybackSource::Local(local_path?),
                 None if matches!(&file.item, PlayingItem::IndependentFile(_)) => {
-                    PlaybackSource::Local(local_path?)
+                    PlaybackSource::Local(independent_paths.remove(&idx)?)
                 }
                 None => return None,
             };
@@ -4413,6 +4415,358 @@ mod library_failure_classification_tests {
             local_open_failure(&generic),
             OpenLibraryFailureKind::Storage
         );
+    }
+}
+
+#[cfg(test)]
+mod files_to_playback_request_tests {
+    use super::*;
+
+    struct CountingFsIo {
+        inner: FsIo,
+        storage: fsio::StorageLocation,
+        canonicalize_calls: Arc<std::sync::atomic::AtomicUsize>,
+        canonicalize_path_calls: Arc<std::sync::atomic::AtomicUsize>,
+        is_file_sync_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl fsio::FileIo for CountingFsIo {
+        fn name(&self) -> &'static str {
+            "CountingFsIo"
+        }
+
+        fn storage(&self) -> fsio::StorageLocation {
+            self.storage
+        }
+
+        fn open(
+            &self,
+            path: &Path,
+            open_mode: fsio::OpenMode,
+        ) -> StdResult<Box<dyn fsio::FileStream>, fsio::FileIoError> {
+            self.inner.open(path, open_mode)
+        }
+
+        async fn open_async(
+            &self,
+            path: &Path,
+            open_mode: fsio::OpenMode,
+        ) -> StdResult<Box<dyn fsio::FileStream>, fsio::FileIoError> {
+            self.inner.open_async(path, open_mode).await
+        }
+
+        fn read(&self, path: &Path) -> StdResult<Vec<u8>, fsio::FileIoError> {
+            self.inner.read(path)
+        }
+
+        fn read_to_string(&self, path: &Path) -> StdResult<String, fsio::FileIoError> {
+            self.inner.read_to_string(path)
+        }
+
+        async fn write(&self, path: &Path, contents: &[u8]) -> StdResult<(), fsio::FileIoError> {
+            self.inner.write(path, contents).await
+        }
+
+        async fn write_string(
+            &self,
+            path: &Path,
+            contents: &str,
+        ) -> StdResult<(), fsio::FileIoError> {
+            self.inner.write_string(path, contents).await
+        }
+
+        async fn create_dir(
+            &self,
+            parent: &Path,
+            name: &str,
+        ) -> StdResult<PathBuf, fsio::FileIoError> {
+            self.inner.create_dir(parent, name).await
+        }
+
+        fn create_dir_all(&self, path: &Path) -> StdResult<(), fsio::FileIoError> {
+            self.inner.create_dir_all(path)
+        }
+
+        async fn read_dir(&self, path: &Path) -> StdResult<Vec<fsio::FsNode>, fsio::FileIoError> {
+            self.inner.read_dir(path).await
+        }
+
+        async fn remove_file(&self, path: &Path) -> StdResult<(), fsio::FileIoError> {
+            self.inner.remove_file(path).await
+        }
+
+        async fn remove_dir_all(&self, path: &Path) -> StdResult<(), fsio::FileIoError> {
+            self.inner.remove_dir_all(path).await
+        }
+
+        fn walk_dir(
+            &self,
+            path: &Path,
+            follow_links: bool,
+            cancel: Option<&tokio_util::sync::CancellationToken>,
+        ) -> StdResult<fsio::DirWalk, fsio::FileIoError> {
+            self.inner.walk_dir(path, follow_links, cancel)
+        }
+
+        fn exists(&self, path: &Path) -> StdResult<bool, fsio::FileIoError> {
+            self.inner.exists(path)
+        }
+
+        async fn is_file(&self, path: &Path) -> StdResult<bool, fsio::FileIoError> {
+            self.inner.is_file(path).await
+        }
+
+        fn is_file_sync(&self, path: &Path) -> StdResult<bool, fsio::FileIoError> {
+            self.is_file_sync_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.is_file_sync(path)
+        }
+
+        async fn is_dir(&self, path: &Path) -> StdResult<bool, fsio::FileIoError> {
+            self.inner.is_dir(path).await
+        }
+
+        fn canonicalize_path(&self, path: &Path) -> StdResult<PathBuf, fsio::FileIoError> {
+            self.canonicalize_path_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.canonicalize_path(path)
+        }
+
+        fn canonicalize_path_str(&self, path: &str) -> StdResult<PathBuf, fsio::FileIoError> {
+            self.canonicalize_path_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.canonicalize_path_str(path)
+        }
+
+        fn canonicalize(&self, path: &Path) -> StdResult<fsio::FsNode, fsio::FileIoError> {
+            self.canonicalize_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.canonicalize(path)
+        }
+
+        fn canonicalize_str(&self, path: &str) -> StdResult<fsio::FsNode, fsio::FileIoError> {
+            self.canonicalize_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.canonicalize_str(path)
+        }
+
+        fn modified_time(&self, path: &Path) -> StdResult<u64, fsio::FileIoError> {
+            self.inner.modified_time(path)
+        }
+
+        async fn ensure_file(&self, path: &Path) -> StdResult<fsio::FsNode, fsio::FileIoError> {
+            self.inner.ensure_file(path).await
+        }
+
+        async fn ensure_directory(
+            &self,
+            path: &Path,
+        ) -> StdResult<fsio::FsNode, fsio::FileIoError> {
+            self.inner.ensure_directory(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn files_to_playback_request_remote_fs_makes_zero_stat_calls() -> Result<()> {
+        use migration::{Migrator, MigratorTrait};
+        use sea_orm::{Database, EntityTrait, Set};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use uuid::Uuid;
+
+        let _ = migration::initialize_node_id("dddddddd-dddd-4ddd-8ddd-dddddddddddd".into());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let digest = "c".repeat(64);
+        let lib_id = Uuid::new_v4().to_string();
+        let root = PathBuf::from("/remote/library");
+
+        let local_uuid = Uuid::new_v4().to_string();
+        let remote_uuid = Uuid::new_v4().to_string();
+        media_files::Entity::insert(media_files::ActiveModel {
+            id: Set(1),
+            file_name: Set("track_1.flac".to_owned()),
+            directory: Set("album".to_owned()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set("h1".to_owned()),
+            last_modified: Set("1704067200".to_owned()),
+            sample_rate: Set(44100),
+            duration: Set(120.into()),
+            source_uuid: Set(local_uuid.clone()),
+            local_available: Set(true),
+            content_hash: Set(None),
+            content_size: Set(None),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await?;
+        media_files::Entity::insert(media_files::ActiveModel {
+            id: Set(2),
+            file_name: Set(String::new()),
+            directory: Set(String::new()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set("h2".to_owned()),
+            last_modified: Set("1704067200".to_owned()),
+            sample_rate: Set(44100),
+            duration: Set(120.into()),
+            source_uuid: Set(remote_uuid.clone()),
+            local_available: Set(false),
+            content_hash: Set(Some(digest)),
+            content_size: Set(Some(99)),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await?;
+
+        let canonicalize_calls = Arc::new(AtomicUsize::new(0));
+        let canonicalize_path_calls = Arc::new(AtomicUsize::new(0));
+        let is_file_sync_calls = Arc::new(AtomicUsize::new(0));
+        let fsio = FsIo::from_inner(Arc::new(CountingFsIo {
+            inner: FsIo::new_noop(),
+            storage: fsio::StorageLocation::Remote,
+            canonicalize_calls: Arc::clone(&canonicalize_calls),
+            canonicalize_path_calls: Arc::clone(&canonicalize_path_calls),
+            is_file_sync_calls: Arc::clone(&is_file_sync_calls),
+        }));
+
+        let handles = vec![
+            MediaFileHandle {
+                file_id: Some(1),
+                file_uuid: Some(Uuid::parse_str(&local_uuid)?),
+                directory: "album".to_owned(),
+                file_name: "track_1.flac".to_owned(),
+                extension: "flac".to_owned(),
+                last_modified: "1704067200".to_owned(),
+                local_available: true,
+                item: PlayingItem::Unknown,
+            },
+            MediaFileHandle {
+                file_id: Some(2),
+                file_uuid: Some(Uuid::parse_str(&remote_uuid)?),
+                directory: String::new(),
+                file_name: String::new(),
+                extension: "flac".to_owned(),
+                last_modified: "1704067200".to_owned(),
+                local_available: false,
+                item: PlayingItem::Unknown,
+            },
+        ];
+
+        let prepared = files_to_playback_request(&fsio, &db, &lib_id, &root, &handles).await?;
+        assert_eq!(canonicalize_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(canonicalize_path_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(is_file_sync_calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(prepared.len(), 2);
+        assert!(matches!(
+            &prepared[0].1,
+            PlaybackSource::Local(path) if path == &root.join("album").join("track_1.flac")
+        ));
+        assert!(matches!(&prepared[1].1, PlaybackSource::LibraryStream));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn files_to_playback_request_local_fs_canonicalizes_each_file_once() -> Result<()> {
+        use migration::{Migrator, MigratorTrait};
+        use sea_orm::{Database, EntityTrait, Set};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use uuid::Uuid;
+
+        let _ = migration::initialize_node_id("dddddddd-dddd-4ddd-8ddd-dddddddddddd".into());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let temp_dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(temp_dir.path().join("album"))?;
+        let track_path = temp_dir.path().join("album").join("track_1.flac");
+        std::fs::write(&track_path, b"audio")?;
+
+        let lib_id = Uuid::new_v4().to_string();
+        let local_uuid = Uuid::new_v4().to_string();
+        let remote_uuid = Uuid::new_v4().to_string();
+        let digest = "d".repeat(64);
+        media_files::Entity::insert(media_files::ActiveModel {
+            id: Set(1),
+            file_name: Set("track_1.flac".to_owned()),
+            directory: Set("album".to_owned()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set("h1".to_owned()),
+            last_modified: Set("1704067200".to_owned()),
+            sample_rate: Set(44100),
+            duration: Set(120.into()),
+            source_uuid: Set(local_uuid.clone()),
+            local_available: Set(true),
+            content_hash: Set(None),
+            content_size: Set(None),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await?;
+        media_files::Entity::insert(media_files::ActiveModel {
+            id: Set(2),
+            file_name: Set(String::new()),
+            directory: Set(String::new()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set("h2".to_owned()),
+            last_modified: Set("1704067200".to_owned()),
+            sample_rate: Set(44100),
+            duration: Set(120.into()),
+            source_uuid: Set(remote_uuid.clone()),
+            local_available: Set(false),
+            content_hash: Set(Some(digest)),
+            content_size: Set(Some(99)),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await?;
+
+        let canonicalize_calls = Arc::new(AtomicUsize::new(0));
+        let canonicalize_path_calls = Arc::new(AtomicUsize::new(0));
+        let is_file_sync_calls = Arc::new(AtomicUsize::new(0));
+        let fsio = FsIo::from_inner(Arc::new(CountingFsIo {
+            inner: FsIo::new(),
+            storage: fsio::StorageLocation::Local,
+            canonicalize_calls: Arc::clone(&canonicalize_calls),
+            canonicalize_path_calls: Arc::clone(&canonicalize_path_calls),
+            is_file_sync_calls: Arc::clone(&is_file_sync_calls),
+        }));
+
+        let handles = vec![
+            MediaFileHandle {
+                file_id: Some(1),
+                file_uuid: Some(Uuid::parse_str(&local_uuid)?),
+                directory: "album".to_owned(),
+                file_name: "track_1.flac".to_owned(),
+                extension: "flac".to_owned(),
+                last_modified: "1704067200".to_owned(),
+                local_available: true,
+                item: PlayingItem::Unknown,
+            },
+            MediaFileHandle {
+                file_id: Some(2),
+                file_uuid: Some(Uuid::parse_str(&remote_uuid)?),
+                directory: String::new(),
+                file_name: String::new(),
+                extension: "flac".to_owned(),
+                last_modified: "1704067200".to_owned(),
+                local_available: false,
+                item: PlayingItem::Unknown,
+            },
+        ];
+
+        let prepared =
+            files_to_playback_request(&fsio, &db, &lib_id, &temp_dir.path(), &handles).await?;
+        assert_eq!(canonicalize_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(canonicalize_path_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(is_file_sync_calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(prepared.len(), 2);
+        assert!(matches!(
+            &prepared[0].1,
+            PlaybackSource::Local(path) if path == &track_path
+        ));
+        assert!(matches!(&prepared[1].1, PlaybackSource::LibraryStream));
+        Ok(())
     }
 }
 
