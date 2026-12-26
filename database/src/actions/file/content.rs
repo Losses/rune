@@ -110,16 +110,36 @@ pub(crate) fn run_with_verified_content<T>(
     expected: &BlobRef,
     work: impl FnOnce() -> Result<T>,
 ) -> Result<Option<T>> {
+    run_with_captured_content(fsio, path, Some(expected), work)
+        .map(|result| result.map(|(_, output)| output))
+}
+
+/// Execute `work` and capture the file's verified content identity.
+///
+/// When `expected` is provided, returns `Ok(None)` if the file does not match
+/// it before or after `work`. When `expected` is `None` (for example after a
+/// remote scan deferred full-file hashing), computes the identity once before
+/// `work` and re-hashes afterwards only if the `(size, mtime)` snapshot changed
+/// or is unavailable.
+pub(crate) fn run_with_captured_content<T>(
+    fsio: &FsIo,
+    path: &Path,
+    expected: Option<&BlobRef>,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<Option<(BlobRef, T)>> {
     let before = file_version_snapshot(fsio, path);
-    if hash_file(fsio, path)? != *expected {
+    let computed = hash_file(fsio, path)?;
+    if let Some(expected) = expected
+        && computed != *expected
+    {
         return Ok(None);
     }
     let output = work()?;
     let unchanged = before.is_some() && file_version_snapshot(fsio, path) == before;
-    if !unchanged && hash_file(fsio, path)? != *expected {
+    if !unchanged && hash_file(fsio, path)? != computed {
         return Ok(None);
     }
-    Ok(Some(output))
+    Ok(Some((computed, output)))
 }
 
 /// Return the local download path after validating all remote components.

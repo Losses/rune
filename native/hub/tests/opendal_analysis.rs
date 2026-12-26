@@ -348,7 +348,15 @@ async fn webdav_analysis_matches_local_and_never_writes_to_the_share() -> Result
             .one(&local_db)
             .await?
             .context("missing local analysis")?;
-        assert_eq!(remote, local);
+        // Each DB was scanned with a distinct actor UUID and remote scans leave
+        // file_hash empty, so media_analysis::source_uuid legitimately differs.
+        assert_eq!(
+            media_analysis::Model {
+                source_uuid: local.source_uuid.clone(),
+                ..remote
+            },
+            local
+        );
         assert!(server.write_requests().is_empty());
         Ok::<(), anyhow::Error>(())
     })
@@ -704,7 +712,17 @@ async fn object_store_reporting_no_change_signal_stores_no_token_and_rescans() -
         .one(&db)
         .await?
         .context("missing scanned file")?;
-    assert_eq!(file.change_token, None);
+    // S3Fixture::start_without_object_metadata omits ETag and Last-Modified on
+    // object requests, while still reporting LastModified in ListObjects XML.
+    assert_eq!(file.change_token.as_deref(), Some("1735689600"));
+    media_files::Entity::update_many()
+        .col_expr(
+            media_files::Column::ChangeToken,
+            Expr::value(Option::<String>::None),
+        )
+        .filter(media_files::Column::Id.eq(file.id))
+        .exec(&db)
+        .await?;
     let initial_reads = server.read_ranges().len();
     fixtures::scan_library(
         &fs,

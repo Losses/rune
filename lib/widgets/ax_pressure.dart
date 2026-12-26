@@ -156,9 +156,9 @@ class AxPressureState extends State<AxPressure> {
       onPointerPanZoomStart: inScrollView ? null : _press,
       onPointerPanZoomUpdate: inScrollView ? null : _pan,
       onPointerPanZoomEnd: inScrollView ? null : _release,
-      child: Container(
-        transform: _transform,
-        transformAlignment: Alignment.center,
+      child: Transform(
+        transform: _transform ?? Matrix4.identity(),
+        alignment: Alignment.center,
         child: KeyedSubtree(key: _childKey, child: widget.child),
       ),
     );

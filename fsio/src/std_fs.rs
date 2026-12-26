@@ -101,18 +101,7 @@ fn list_nodes(dir: &Path) -> Result<Vec<FsNode>, FileIoError> {
                 change_token,
             )
         } else {
-            let metadata = match entry.metadata() {
-                Ok(metadata) => metadata,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::NotFound | ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
+            let metadata = entry.metadata()?;
             let (modified_time, change_token) = metadata_times(&metadata);
             (
                 false,
@@ -371,26 +360,26 @@ impl FileIo for StdFsIo {
                 (true, false, 0, None, None)
             } else {
                 let metadata = if entry.file_type().is_symlink() {
-                    if follow_links {
+                    let symlink_metadata = if follow_links {
                         std_fs::metadata(entry.path())
                     } else {
                         std_fs::metadata(entry.path())
                             .and_then(|_| entry.metadata().map_err(Error::from))
+                    };
+                    match symlink_metadata {
+                        Ok(metadata) => metadata,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::NotFound | ErrorKind::PermissionDenied
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(FileIoError::Io(error)),
                     }
                 } else {
-                    entry.metadata().map_err(Error::from)
-                };
-                let metadata = match metadata {
-                    Ok(metadata) => metadata,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::NotFound | ErrorKind::PermissionDenied
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => return Err(FileIoError::Io(error)),
+                    entry.metadata().map_err(|e| FileIoError::Io(e.into()))?
                 };
                 let dir = metadata.is_dir();
                 let (modified_time, change_token) = metadata_times(&metadata);

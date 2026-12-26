@@ -8,6 +8,7 @@ import 'package:material_symbols_icons/symbols.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/providers/visualizer_lab.dart';
 import 'package:rune/providers/visualizer_scenes.dart';
+import 'package:rune/widgets/playback_controller/static_menu_flyout.dart';
 import 'package:rune/widgets/visualizer/lab/lab_cards.dart';
 import 'package:rune/widgets/visualizer/lab/lab_equal_height_row.dart';
 import 'package:rune/widgets/visualizer/lab/lab_menu.dart';
@@ -674,7 +675,7 @@ void main() {
       );
       await tester.tap(find.text('Torii Sea'));
       await tester.pumpAndSettle();
-      final menu = find.byType(MenuFlyout);
+      final menu = find.byType(StaticMenuFlyout);
       expect(menu, findsOneWidget);
       expect(FluentTheme.of(tester.element(menu)).brightness, Brightness.dark);
       expect(

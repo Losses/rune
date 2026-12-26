@@ -281,7 +281,20 @@ impl FileIo for FailingReadIo {
         cancel: Option<&CancellationToken>,
     ) -> Result<DirWalk, FileIoError> {
         self.fault.check(path, DocumentOperation::Walk)?;
-        self.inner.walk_dir(path, follow_links, cancel)
+        let mut walk = self.inner.walk_dir(path, follow_links, cancel)?;
+        if let ReadFault::Document {
+            path: target,
+            operation: DocumentOperation::ModifiedTime,
+            ..
+        } = &self.fault
+        {
+            for node in &mut walk.nodes {
+                if node.path == *target {
+                    node.modified_time = None;
+                }
+            }
+        }
+        Ok(walk)
     }
 
     fn exists(&self, path: &Path) -> Result<bool, FileIoError> {

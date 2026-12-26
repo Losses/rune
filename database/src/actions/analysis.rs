@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use uuid::Uuid;
 
-use crate::actions::file::run_with_verified_content;
+use crate::actions::file::run_with_captured_content;
 use crate::actions::semantic_tone::{
     SinglePassAnalysisOutput, analyze_audio_and_default_semantic_tone_single_pass,
     upsert_semantic_tone_prediction,
@@ -109,11 +109,11 @@ where
         },
         |db,
          file: media_files::Model,
-         analysis_result: Result<Option<SinglePassAnalysisOutput>>| async move {
+         analysis_result: Result<Option<(BlobRef, SinglePassAnalysisOutput)>>| async move {
             match analysis_result {
                 Ok(analysis_result) => {
-                    if let Some(x) = analysis_result {
-                        match insert_analysis_result(db, &file, x).await {
+                    if let Some((source, output)) = analysis_result {
+                        match insert_analysis_result(db, &file, source, output).await {
                             Ok(()) => BatchResult::Processed,
                             Err(error) => BatchResult::TaskFailed(error),
                         }
@@ -164,29 +164,25 @@ fn analysis_file(
     file: &media_files::Model,
     lib_path: &Path,
     cancel_token: Option<CancellationToken>,
-) -> Result<Option<SinglePassAnalysisOutput>> {
+) -> Result<Option<(BlobRef, SinglePassAnalysisOutput)>> {
     // Construct the full path to the file
     let file_path = resolve_analysis_path(lib_path, &file.directory, &file.file_name);
 
-    let Some(expected) = verified_source(file) else {
-        info!(
-            "Skipping analysis for file {} because it has no verified content identity",
-            file.id
-        );
-        return Ok(None);
-    };
+    let expected = verified_source(file);
 
     // The file row can be older than the bytes at the path. Only analyze the
-    // content the row describes, using the shared snapshot + hash guard.
-    let Some(analysis_result) = run_with_verified_content(fsio, &file_path, &expected, || {
-        analyze_audio_and_default_semantic_tone_single_pass(
-            fsio,
-            &file_path,
-            1024, // Example window size
-            512,  // Example overlap size
-            cancel_token,
-        )
-    })?
+    // content the row describes, or capture the identity once when a remote
+    // scan deferred full-file hashing.
+    let Some((source, analysis_result)) =
+        run_with_captured_content(fsio, &file_path, expected.as_ref(), || {
+            analyze_audio_and_default_semantic_tone_single_pass(
+                fsio,
+                &file_path,
+                1024, // Example window size
+                512,  // Example overlap size
+                cancel_token,
+            )
+        })?
     else {
         info!(
             "Discarding analysis for file {} because its source changed before or during analysis",
@@ -195,7 +191,7 @@ fn analysis_file(
         return Ok(None);
     };
 
-    Ok(analysis_result)
+    Ok(analysis_result.map(|output| (source, output)))
 }
 
 /// Insert the normalized analysis result (and single-pass full Semantic Tone prediction,
@@ -204,10 +200,12 @@ fn analysis_file(
 /// # Arguments
 /// * `main_db` - A reference to the database connection.
 /// * `observed` - The file row the analysis was started from.
+/// * `computed_source` - The verified content identity captured during analysis.
 /// * `output` - The single-pass normalized acoustic analysis and optional Semantic Tone prediction.
 async fn insert_analysis_result(
     main_db: &DatabaseConnection,
     observed: &media_files::Model,
+    computed_source: BlobRef,
     output: SinglePassAnalysisOutput,
 ) -> Result<()> {
     let result = output.normalized;
@@ -238,15 +236,30 @@ async fn insert_analysis_result(
         txn.rollback().await?;
         return Ok(());
     }
-    let (Some(source_hash), Some(source_size)) =
-        (current.content_hash.clone(), current.content_size)
-    else {
-        info!(
-            "Discarding analysis for file {} because it has no verified content identity",
-            observed.id
-        );
-        txn.rollback().await?;
-        return Ok(());
+    let (source_hash, source_size) = match (current.content_hash.clone(), current.content_size) {
+        (Some(hash), Some(size)) => (hash, size),
+        (None, _) if observed.content_hash.is_none() => {
+            let size = i64::try_from(computed_source.size)
+                .context("Analyzed file size exceeds supported range")?;
+            media_files::Entity::update_many()
+                .col_expr(
+                    media_files::Column::ContentHash,
+                    Expr::value(Some(computed_source.digest.clone())),
+                )
+                .col_expr(media_files::Column::ContentSize, Expr::value(Some(size)))
+                .filter(media_files::Column::Id.eq(current.id))
+                .exec(&txn)
+                .await?;
+            (computed_source.digest, size)
+        }
+        _ => {
+            info!(
+                "Discarding analysis for file {} because it has no verified content identity",
+                observed.id
+            );
+            txn.rollback().await?;
+            return Ok(());
+        }
     };
 
     let mut new_analysis = media_analysis::ActiveModel {

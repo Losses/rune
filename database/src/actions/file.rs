@@ -17,7 +17,9 @@ pub use content::{
     cached_blob_path, catalog_track, hash_file, is_managed_directory, local_audio_path,
     remote_content_ids, validate_digest, validate_extension,
 };
-pub(crate) use content::{canonical_download_path, run_with_verified_content};
+pub(crate) use content::{
+    canonical_download_path, run_with_captured_content, run_with_verified_content,
+};
 pub use integrity::{ManagedAudioVerifier, VerificationStep};
 
 use sea_orm::ExprTrait;
