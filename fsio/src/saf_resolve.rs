@@ -123,6 +123,7 @@ pub(crate) struct SafRow {
     pub filename: String,
     pub size: usize,
     pub is_dir: bool,
+    pub last_modified: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +132,7 @@ pub(crate) struct SafDocument {
     pub filename: String,
     pub size: usize,
     pub is_dir: bool,
+    pub last_modified: Option<u64>,
 }
 
 pub(crate) trait SafSource {
@@ -184,6 +186,7 @@ impl<'a, S: SafSource> SafResolver<'a, S> {
                         filename: row.filename,
                         size: row.size,
                         is_dir: row.is_dir,
+                        last_modified: row.last_modified,
                     }
                 }
                 None => {
@@ -249,6 +252,7 @@ impl<'a, S: SafSource> SafResolver<'a, S> {
                         filename: row.filename,
                         size: row.size,
                         is_dir: row.is_dir,
+                        last_modified: row.last_modified,
                     },
                 ));
             }
@@ -288,6 +292,7 @@ impl<'a, S: SafSource> SafResolver<'a, S> {
                     filename: row.filename,
                     size: row.size,
                     is_dir: row.is_dir,
+                    last_modified: row.last_modified,
                 })
             }
             _ => Err(FileIoError::DocumentListingIncomplete(
@@ -442,6 +447,7 @@ mod tests {
                     filename: entry.filename.clone(),
                     size: entry.size,
                     is_dir: entry.is_dir,
+                    last_modified: None,
                 })
                 .collect())
         }
@@ -491,6 +497,7 @@ mod tests {
                 filename: name.to_string(),
                 size: 0,
                 is_dir,
+                last_modified: None,
             }
         }
     }

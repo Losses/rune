@@ -243,12 +243,77 @@ const MAX_DECODED_EXTERNAL_COVERS: usize = 64;
 #[derive(Default)]
 pub struct ExternalCoverCache {
     dir_entries: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+    dir_listings: Mutex<HashMap<PathBuf, Arc<Vec<::fsio::FsNode>>>>,
     decoded_covers: Mutex<HashMap<PathBuf, std::result::Result<Arc<CoverArt>, String>>>,
+    cover_metadata: Mutex<HashMap<PathBuf, (String, u32, u32)>>,
 }
 
 impl ExternalCoverCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn get_cached_dir_listing(
+        &self,
+        directory: &Path,
+    ) -> Option<Arc<Vec<::fsio::FsNode>>> {
+        self.dir_listings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(directory)
+            .cloned()
+    }
+
+    pub(crate) fn insert_dir_listing(
+        &self,
+        directory: &Path,
+        mut entries: Vec<::fsio::FsNode>,
+    ) -> Arc<Vec<::fsio::FsNode>> {
+        entries.sort_unstable_by(|a, b| a.filename.cmp(&b.filename));
+        let selected = select_external_cover_from_entries(&entries);
+        let shared = Arc::new(entries);
+        {
+            let mut dir_listings = self.dir_listings.lock().unwrap_or_else(|e| e.into_inner());
+            if dir_listings.len() >= MAX_DIR_COVER_ENTRIES && !dir_listings.contains_key(directory)
+            {
+                dir_listings.clear();
+            }
+            dir_listings.insert(directory.to_path_buf(), Arc::clone(&shared));
+        }
+        {
+            let mut dir_entries = self.dir_entries.lock().unwrap_or_else(|e| e.into_inner());
+            if dir_entries.len() >= MAX_DIR_COVER_ENTRIES && !dir_entries.contains_key(directory) {
+                dir_entries.clear();
+            }
+            dir_entries.insert(directory.to_path_buf(), selected);
+        }
+        shared
+    }
+
+    pub(crate) fn get_cover_metadata(&self, cover_path: &Path) -> Option<(String, u32, u32)> {
+        self.cover_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cover_path)
+            .cloned()
+    }
+
+    pub(crate) fn insert_cover_metadata(
+        &self,
+        cover_path: &Path,
+        mime_type: String,
+        width: u32,
+        height: u32,
+    ) {
+        let mut cover_metadata = self
+            .cover_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cover_metadata.len() >= MAX_DIR_COVER_ENTRIES && !cover_metadata.contains_key(cover_path)
+        {
+            cover_metadata.clear();
+        }
+        cover_metadata.insert(cover_path.to_path_buf(), (mime_type, width, height));
     }
 
     pub fn find_in_directory(&self, fsio: &FsIo, directory: &Path) -> Result<Option<PathBuf>> {
@@ -260,13 +325,41 @@ impl ExternalCoverCache {
         {
             return Ok(cached.clone());
         }
-        let resolved = find_external_cover_via_read_dir(fsio, directory)?;
-        let mut dir_entries = self.dir_entries.lock().unwrap_or_else(|e| e.into_inner());
-        if dir_entries.len() >= MAX_DIR_COVER_ENTRIES && !dir_entries.contains_key(directory) {
-            dir_entries.clear();
+        if let Some(entries) = self.get_cached_dir_listing(directory) {
+            let resolved = select_external_cover_from_entries(&entries);
+            let mut dir_entries = self.dir_entries.lock().unwrap_or_else(|e| e.into_inner());
+            if dir_entries.len() >= MAX_DIR_COVER_ENTRIES && !dir_entries.contains_key(directory) {
+                dir_entries.clear();
+            }
+            dir_entries.insert(directory.to_path_buf(), resolved.clone());
+            return Ok(resolved);
         }
-        dir_entries.insert(directory.to_path_buf(), resolved.clone());
-        Ok(resolved)
+        let entries = match read_dir_blocking(fsio, directory) {
+            Ok(entries) => entries,
+            Err(::fsio::FileIoError::PathNotFound(_)) => {
+                let mut dir_entries = self.dir_entries.lock().unwrap_or_else(|e| e.into_inner());
+                if dir_entries.len() >= MAX_DIR_COVER_ENTRIES
+                    && !dir_entries.contains_key(directory)
+                {
+                    dir_entries.clear();
+                }
+                dir_entries.insert(directory.to_path_buf(), None);
+                return Ok(None);
+            }
+            Err(::fsio::FileIoError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut dir_entries = self.dir_entries.lock().unwrap_or_else(|e| e.into_inner());
+                if dir_entries.len() >= MAX_DIR_COVER_ENTRIES
+                    && !dir_entries.contains_key(directory)
+                {
+                    dir_entries.clear();
+                }
+                dir_entries.insert(directory.to_path_buf(), None);
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let shared = self.insert_dir_listing(directory, entries);
+        Ok(select_external_cover_from_entries(&shared))
     }
 
     pub fn read_cover(&self, fsio: &FsIo, cover_path: &Path) -> Result<Arc<CoverArt>> {
@@ -281,7 +374,13 @@ impl ExternalCoverCache {
                 Err(message) => Err(anyhow::anyhow!("{message}")),
             };
         }
-        let result = read_external_cover(fsio, cover_path).map(Arc::new);
+        let result = (|| -> Result<Arc<CoverArt>> {
+            let raw = fsio.read(cover_path)?;
+            if let Some((mime_type, width, height)) = probe_image_metadata_bytes(&raw) {
+                self.insert_cover_metadata(cover_path, mime_type, width, height);
+            }
+            cover_from_bytes(raw).map(Arc::new)
+        })();
         let cache_entry = match &result {
             Ok(art) => Ok(Arc::clone(art)),
             Err(error) => Err(format!("{error:#}")),
@@ -298,6 +397,15 @@ impl ExternalCoverCache {
         decoded_covers.insert(cover_path.to_path_buf(), cache_entry);
         result
     }
+}
+
+fn probe_image_metadata_bytes(bytes: &[u8]) -> Option<(String, u32, u32)> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mime_type = reader.format()?.to_mime_type().to_owned();
+    let (width, height) = reader.into_dimensions().ok()?;
+    Some((mime_type, width, height))
 }
 
 /// Inspect embedded and external artwork, keeping inspection errors distinct from absence.
@@ -477,9 +585,19 @@ fn read_dir_blocking(
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| handle.block_on(fsio.read_dir(directory)))
         }
-        Ok(_) => Err(::fsio::FileIoError::NotSupported(
-            "remote read_dir on current-thread runtime".into(),
-        )),
+        Ok(_) => std::thread::scope(|s| {
+            s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(::fsio::FileIoError::Io)?
+                    .block_on(fsio.read_dir(directory))
+            })
+            .join()
+            .map_err(|_| {
+                ::fsio::FileIoError::Io(std::io::Error::other("read_dir thread panicked"))
+            })?
+        }),
         Err(_) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -512,10 +630,6 @@ fn select_external_cover_from_entries(entries: &[::fsio::FsNode]) -> Option<Path
         }
         None
     }
-}
-
-fn find_external_cover_via_read_dir(fsio: &FsIo, directory: &Path) -> Result<Option<PathBuf>> {
-    find_external_cover_in_directory(fsio, directory)
 }
 
 fn fallback_to_external_cover(

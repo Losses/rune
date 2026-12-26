@@ -41,7 +41,13 @@ fn open_document(uri: &str, mode: &str) -> Result<fs::File, FileIoError> {
 
 const DOCUMENTS_CONTRACT: &str = "android/provider/DocumentsContract";
 const DOCUMENT_URI: &str = "(Landroid/net/Uri;Ljava/lang/String;)Landroid/net/Uri;";
-const DOCUMENT_COLUMNS: [&str; 4] = ["document_id", "_display_name", "_size", "mime_type"];
+const DOCUMENT_COLUMNS: [&str; 5] = [
+    "document_id",
+    "_display_name",
+    "_size",
+    "mime_type",
+    "last_modified",
+];
 
 fn parse_uri<'local>(env: &mut JNIEnv<'local>, url: &str) -> anyhow::Result<JObject<'local>> {
     let url = env.new_string(url)?;
@@ -124,8 +130,9 @@ fn read_rows(env: &mut JNIEnv, cursor: &JObject, sort: bool) -> anyhow::Result<V
     let move_to_next = env.get_method_id(&cursor_class, "moveToNext", "()Z")?;
     let get_string = env.get_method_id(&cursor_class, "getString", "(I)Ljava/lang/String;")?;
     let get_long = env.get_method_id(&cursor_class, "getLong", "(I)J")?;
+    let is_null = env.get_method_id(&cursor_class, "isNull", "(I)Z")?;
 
-    let mut columns = [0; 4];
+    let mut columns = [0; 5];
     for (index, name) in DOCUMENT_COLUMNS.iter().enumerate() {
         let column = env.new_string(name)?;
         // SAFETY: `get_column_index` was resolved from `cursor`'s class with `(Ljava/lang/String;)I`.
@@ -171,12 +178,38 @@ fn read_rows(env: &mut JNIEnv, cursor: &JObject, sort: bool) -> anyhow::Result<V
             .max(0) as usize;
             let mime = cursor_optional_string_unchecked(env, cursor, get_string, columns[3])?
                 .unwrap_or_default();
+            // SAFETY: `is_null` was resolved from `cursor`'s class with `(I)Z`.
+            let last_modified_is_null = unsafe {
+                env.call_method_unchecked(
+                    cursor,
+                    is_null,
+                    ReturnType::Primitive(Primitive::Boolean),
+                    &[JValue::Int(columns[4]).as_jni()],
+                )?
+            }
+            .z()?;
+            let last_modified = if last_modified_is_null {
+                None
+            } else {
+                // SAFETY: `get_long` was resolved from `cursor`'s class with `(I)J`.
+                let ms = unsafe {
+                    env.call_method_unchecked(
+                        cursor,
+                        get_long,
+                        ReturnType::Primitive(Primitive::Long),
+                        &[JValue::Int(columns[4]).as_jni()],
+                    )?
+                }
+                .j()?;
+                (ms > 0).then_some((ms / 1000) as u64)
+            };
             let is_dir = mime == DIRECTORY_MIME_TYPE;
             Ok(SafRow {
                 document_id,
                 filename,
                 size,
                 is_dir,
+                last_modified,
             })
         })?;
         rows.push(row);
@@ -241,7 +274,11 @@ fn query_with<T>(
                 &[(&tree).into(), (&id).into()],
             )?
             .l()?;
-        let projection = env.new_object_array(4, "java/lang/String", JObject::null())?;
+        let projection = env.new_object_array(
+            DOCUMENT_COLUMNS.len() as i32,
+            "java/lang/String",
+            JObject::null(),
+        )?;
         for (index, name) in DOCUMENT_COLUMNS.iter().enumerate() {
             let column = env.new_string(name)?;
             env.set_object_array_element(&projection, index as i32, column)?;
@@ -287,6 +324,7 @@ fn query_documents(url: &str, target: SafQuery) -> Result<Vec<SafDocument>, File
                     size: row.size,
                     url: uri_string(env, &uri, "toString")?,
                     is_dir: row.is_dir,
+                    last_modified: row.last_modified,
                 })
             })?;
             files.push(file);
@@ -333,6 +371,7 @@ fn create_document(
             filename: name.to_string(),
             size: 0,
             is_dir,
+            last_modified: None,
         })
     })
 }
@@ -357,7 +396,11 @@ fn query_document_by_uri(url: &str) -> Result<SafDocument, FileIoError> {
     let operation = Operation::Item("read document metadata");
     with_saf(operation, |env| {
         let (resolver, uri) = resolver_and_uri(env, url)?;
-        let projection = env.new_object_array(4, "java/lang/String", JObject::null())?;
+        let projection = env.new_object_array(
+            DOCUMENT_COLUMNS.len() as i32,
+            "java/lang/String",
+            JObject::null(),
+        )?;
         for (index, name) in DOCUMENT_COLUMNS.iter().enumerate() {
             let column = env.new_string(name)?;
             env.set_object_array_element(&projection, index as i32, column)?;
@@ -397,6 +440,7 @@ fn query_document_by_uri(url: &str) -> Result<SafDocument, FileIoError> {
             filename: row.filename,
             size: row.size,
             is_dir: row.is_dir,
+            last_modified: row.last_modified,
         })
     })
 }
@@ -541,19 +585,20 @@ impl AndroidFsIo {
         )
         .map_err(|e| FileIoError::Database(e.to_string()))?;
 
-        // Schema v2 caches entry metadata (filename/is_dir/size) so listings
-        // don't need a provider IPC per entry. Old caches lack these columns;
-        // the cache is disposable, so drop and rebuild.
-        let has_v2_schema = {
+        // Schema v3 caches entry metadata (filename/is_dir/size/last_modified) so
+        // listings and modified_time lookups don't need a provider IPC or FUSE fd
+        // open per entry. Old caches lack these columns; the cache is disposable,
+        // so drop and rebuild.
+        let has_v3_schema = {
             let mut stmt = db
                 .prepare("PRAGMA table_info(fs_cache)")
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             let mut columns = stmt
                 .query_map([], |row| row.get::<_, String>(1))
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
-            columns.any(|column| column.is_ok_and(|name| name == "is_dir"))
+            columns.any(|column| column.is_ok_and(|name| name == "last_modified"))
         };
-        if !has_v2_schema {
+        if !has_v3_schema {
             db.execute("DROP TABLE IF EXISTS fs_cache", [])
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
         }
@@ -564,7 +609,8 @@ impl AndroidFsIo {
                 parent TEXT NOT NULL,
                 filename TEXT NOT NULL,
                 is_dir INTEGER NOT NULL,
-                size INTEGER NOT NULL
+                size INTEGER NOT NULL,
+                last_modified INTEGER
             )",
             [],
         )
@@ -651,6 +697,7 @@ impl AndroidFsIo {
             filename: String,
             is_dir: bool,
             size: i64,
+            last_modified: Option<i64>,
         }
 
         fn walk(
@@ -670,6 +717,7 @@ impl AndroidFsIo {
                     filename: f.filename.clone(),
                     is_dir: f.is_dir,
                     size: f.size as i64,
+                    last_modified: f.last_modified.map(|secs| secs as i64),
                 });
 
                 if f.is_dir {
@@ -695,7 +743,7 @@ impl AndroidFsIo {
         {
             let mut stmt = tx
                 .prepare_cached(
-                    "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size, last_modified) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             for entry in &entries {
@@ -706,6 +754,7 @@ impl AndroidFsIo {
                     entry.filename,
                     entry.is_dir,
                     entry.size,
+                    entry.last_modified,
                 ])
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             }
@@ -757,7 +806,7 @@ impl AndroidFsIo {
         let parent_str = Self::path_str(parent)?;
         let conn = self.lock_db()?;
         conn.execute(
-            "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size, last_modified) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 path_str,
                 file.url,
@@ -765,6 +814,7 @@ impl AndroidFsIo {
                 file.filename,
                 file.is_dir,
                 file.size as i64,
+                file.last_modified.map(|secs| secs as i64),
             ],
         )
         .map_err(|e| FileIoError::Database(e.to_string()))?;
@@ -783,18 +833,25 @@ impl AndroidFsIo {
     }
 
     /// Read cached metadata for `path`; resolves live and caches on miss.
-    fn get_cached_meta(&self, path: &Path) -> Result<(String, bool, u64), FileIoError> {
+    fn get_cached_meta(
+        &self,
+        path: &Path,
+    ) -> Result<(String, bool, u64, Option<u64>), FileIoError> {
         let path_str = Self::path_str(path)?;
         let cached = {
             let conn = self.lock_db()?;
             match conn.query_row(
-                "SELECT filename, is_dir, size FROM fs_cache WHERE path = ?1",
+                "SELECT filename, is_dir, size, last_modified FROM fs_cache WHERE path = ?1",
                 params![path_str],
                 |row| {
+                    let last_modified = row
+                        .get::<_, Option<i64>>(3)?
+                        .and_then(|secs| (secs > 0).then_some(secs as u64));
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, bool>(1)?,
                         row.get::<_, i64>(2)? as u64,
+                        last_modified,
                     ))
                 },
             ) {
@@ -809,13 +866,17 @@ impl AndroidFsIo {
         self.resolve_uri(path)?;
         let conn = self.lock_db()?;
         conn.query_row(
-            "SELECT filename, is_dir, size FROM fs_cache WHERE path = ?1",
+            "SELECT filename, is_dir, size, last_modified FROM fs_cache WHERE path = ?1",
             params![path_str],
             |row| {
+                let last_modified = row
+                    .get::<_, Option<i64>>(3)?
+                    .and_then(|secs| (secs > 0).then_some(secs as u64));
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, bool>(1)?,
                     row.get::<_, i64>(2)? as u64,
+                    last_modified,
                 ))
             },
         )
@@ -920,14 +981,23 @@ impl AndroidFsIo {
 
     fn read_dir_sync(&self, path: &Path) -> Result<Vec<FsNode>, FileIoError> {
         let path_str = Self::path_str(path)?;
+        let now = std_time::SystemTime::now()
+            .duration_since(std_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let conn = self.lock_db()?;
         let mut stmt = conn
-            .prepare("SELECT path, filename, is_dir, size FROM fs_cache WHERE parent = ?1")
+            .prepare("SELECT path, filename, is_dir, size, last_modified FROM fs_cache WHERE parent = ?1")
             .map_err(|e| FileIoError::Database(e.to_string()))?;
         let rows = stmt
             .query_map(params![path_str], |row| {
                 let path_str: String = row.get(0)?;
                 let is_dir: bool = row.get(2)?;
+                let modified_time = row
+                    .get::<_, Option<i64>>(4)?
+                    .and_then(|secs| (secs > 0).then_some(secs as u64));
+                let change_token =
+                    modified_time.and_then(|secs| crate::modification_time_token(secs, now));
                 Ok(FsNode {
                     filename: row.get(1)?,
                     raw_path: path_str.clone(),
@@ -935,8 +1005,8 @@ impl AndroidFsIo {
                     is_dir,
                     is_file: !is_dir,
                     size: row.get::<_, i64>(3)? as u64,
-                    modified_time: None,
-                    change_token: None,
+                    modified_time,
+                    change_token,
                 })
             })
             .map_err(|e| FileIoError::Database(e.to_string()))?;
@@ -965,7 +1035,7 @@ impl AndroidFsIo {
         if from.parent() != to.parent() || from == to {
             return Err(FileIoError::InvalidPath);
         }
-        let (_, is_dir, size) = self.get_cached_meta(from)?;
+        let (_, is_dir, size, last_modified) = self.get_cached_meta(from)?;
         if is_dir || self.exists(to)? {
             return Err(FileIoError::InvalidPath);
         }
@@ -998,8 +1068,15 @@ impl AndroidFsIo {
         tx.execute("DELETE FROM fs_cache WHERE path=?1", params![from_str])
             .map_err(|e| FileIoError::Database(e.to_string()))?;
         tx.execute(
-            "INSERT OR REPLACE INTO fs_cache(path,content_url,parent,filename,is_dir,size) VALUES(?1,?2,?3,?4,0,?5)",
-            params![to_str, uri, to_parent_str, name, size as i64],
+            "INSERT OR REPLACE INTO fs_cache(path,content_url,parent,filename,is_dir,size,last_modified) VALUES(?1,?2,?3,?4,0,?5,?6)",
+            params![
+                to_str,
+                uri,
+                to_parent_str,
+                name,
+                size as i64,
+                last_modified.map(|secs| secs as i64),
+            ],
         )
         .map_err(|e| FileIoError::Database(e.to_string()))?;
         tx.commit()
@@ -1177,12 +1254,21 @@ impl FileIo for AndroidFsIo {
         cancel: Option<&CancellationToken>,
     ) -> Result<DirWalk, FileIoError> {
         let path_str = Self::path_str(path)?;
+        let now = std_time::SystemTime::now()
+            .duration_since(std_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let conn = self.lock_db()?;
 
         let mut nodes = Vec::new();
         let mut collect = |row: &rusqlite::Row| -> rusqlite::Result<FsNode> {
             let path_str: String = row.get(0)?;
             let is_dir: bool = row.get(2)?;
+            let modified_time = row
+                .get::<_, Option<i64>>(4)?
+                .and_then(|secs| (secs > 0).then_some(secs as u64));
+            let change_token =
+                modified_time.and_then(|secs| crate::modification_time_token(secs, now));
             Ok(FsNode {
                 filename: row.get(1)?,
                 raw_path: path_str.clone(),
@@ -1190,14 +1276,14 @@ impl FileIo for AndroidFsIo {
                 is_dir,
                 is_file: !is_dir,
                 size: row.get::<_, i64>(3)? as u64,
-                modified_time: None,
-                change_token: None,
+                modified_time,
+                change_token,
             })
         };
 
         if path_str.is_empty() {
             let mut stmt = conn
-                .prepare("SELECT path, filename, is_dir, size FROM fs_cache")
+                .prepare("SELECT path, filename, is_dir, size, last_modified FROM fs_cache")
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             let rows = stmt
                 .query_map([], &mut collect)
@@ -1211,7 +1297,7 @@ impl FileIo for AndroidFsIo {
         } else {
             let mut stmt = conn
                 .prepare(
-                    "SELECT path, filename, is_dir, size FROM fs_cache WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+                    "SELECT path, filename, is_dir, size, last_modified FROM fs_cache WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
                 )
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             let rows = stmt
@@ -1351,6 +1437,7 @@ impl FileIo for AndroidFsIo {
                                 filename: row.filename.clone(),
                                 size: row.size,
                                 is_dir: row.is_dir,
+                                last_modified: row.last_modified,
                             },
                         ));
                     }
@@ -1359,7 +1446,7 @@ impl FileIo for AndroidFsIo {
                     let conn = self.lock_db()?;
                     let mut stmt = conn
                         .prepare_cached(
-                            "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size, last_modified) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         )
                         .map_err(|e| FileIoError::Database(e.to_string()))?;
                     for (candidate, doc) in to_cache {
@@ -1370,6 +1457,7 @@ impl FileIo for AndroidFsIo {
                             doc.filename,
                             doc.is_dir,
                             doc.size as i64,
+                            doc.last_modified.map(|secs| secs as i64),
                         ])
                         .map_err(|e| FileIoError::Database(e.to_string()))?;
                     }
@@ -1399,7 +1487,7 @@ impl FileIo for AndroidFsIo {
         let conn = self.lock_db()?;
         let mut stmt = conn
             .prepare_cached(
-                "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size, last_modified) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
             .map_err(|e| FileIoError::Database(e.to_string()))?;
         for (name, doc) in resolved {
@@ -1415,6 +1503,7 @@ impl FileIo for AndroidFsIo {
                 doc.filename,
                 doc.is_dir,
                 doc.size as i64,
+                doc.last_modified.map(|secs| secs as i64),
             ])
             .map_err(|e| FileIoError::Database(e.to_string()))?;
             found.push(path);
@@ -1430,7 +1519,7 @@ impl FileIo for AndroidFsIo {
         let this = self.clone();
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let (_, is_dir, _) = this.get_cached_meta(&path)?;
+            let (_, is_dir, _, _) = this.get_cached_meta(&path)?;
             Ok(!is_dir)
         })
         .await
@@ -1439,7 +1528,7 @@ impl FileIo for AndroidFsIo {
 
     fn is_file_sync(&self, path: &Path) -> Result<bool, FileIoError> {
         match self.get_cached_meta(path) {
-            Ok((_, is_dir, _)) => Ok(!is_dir),
+            Ok((_, is_dir, _, _)) => Ok(!is_dir),
             Err(FileIoError::PathNotFound(_)) => Ok(false),
             Err(error) => Err(error),
         }
@@ -1449,7 +1538,7 @@ impl FileIo for AndroidFsIo {
         let this = self.clone();
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let (_, is_dir, _) = this.get_cached_meta(&path)?;
+            let (_, is_dir, _, _) = this.get_cached_meta(&path)?;
             Ok(is_dir)
         })
         .await
@@ -1478,7 +1567,12 @@ impl FileIo for AndroidFsIo {
 
     fn canonicalize(&self, path: &Path) -> Result<FsNode, FileIoError> {
         let real_path = self.canonicalize_path(path)?;
-        let (filename, is_dir, size) = self.get_cached_meta(path)?;
+        let (filename, is_dir, size, modified_time) = self.get_cached_meta(path)?;
+        let now = std_time::SystemTime::now()
+            .duration_since(std_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let change_token = modified_time.and_then(|secs| crate::modification_time_token(secs, now));
         Ok(FsNode {
             filename,
             raw_path: real_path.to_str().unwrap_or_default().to_string(),
@@ -1486,13 +1580,16 @@ impl FileIo for AndroidFsIo {
             is_dir,
             is_file: !is_dir,
             size,
-            modified_time: None,
-            change_token: None,
+            modified_time,
+            change_token,
         })
     }
 
     fn modified_time(&self, path: &Path) -> Result<u64, FileIoError> {
-        // fstat on the SAF fd goes through FUSE getattr and carries real mtime
+        if let Ok((_, _, _, Some(secs))) = self.get_cached_meta(path) {
+            return Ok(secs);
+        }
+        // Fallback: fstat on the SAF fd goes through FUSE getattr and carries real mtime
         let file = self.open_sync(path, OpenMode::Read)?;
         let modified = file
             .metadata()?
@@ -1506,6 +1603,13 @@ impl FileIo for AndroidFsIo {
         if path.contains(':') {
             let file = query_document_by_uri(path)?;
             let canon_path = self.canonicalize_path_str(path)?;
+            let now = std_time::SystemTime::now()
+                .duration_since(std_time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let modified_time = file.last_modified;
+            let change_token =
+                modified_time.and_then(|secs| crate::modification_time_token(secs, now));
             Ok(FsNode {
                 filename: file.filename,
                 raw_path: canon_path.to_str().unwrap_or_default().to_string(),
@@ -1513,8 +1617,8 @@ impl FileIo for AndroidFsIo {
                 is_dir: file.is_dir,
                 is_file: !file.is_dir,
                 size: file.size as u64,
-                modified_time: None,
-                change_token: None,
+                modified_time,
+                change_token,
             })
         } else {
             self.canonicalize(Path::new(path))

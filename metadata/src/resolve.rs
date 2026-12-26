@@ -298,11 +298,27 @@ const MAX_DIRECTORY_RESOURCE_ENTRIES: usize = 1024;
 pub struct DirectoryResourceCache {
     directories:
         Mutex<HashMap<PathBuf, Arc<tokio::sync::OnceCell<Option<CachedDirectoryResources>>>>>,
+    cover_cache: Arc<crate::cover_art::ExternalCoverCache>,
 }
 
 impl DirectoryResourceCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a [`DirectoryResourceCache`] sharing an existing [`ExternalCoverCache`]
+    /// so directory listings and sidecar cover metadata are reused across both caches.
+    pub fn with_cover_cache(cover_cache: Arc<crate::cover_art::ExternalCoverCache>) -> Self {
+        Self {
+            directories: Mutex::new(HashMap::new()),
+            cover_cache,
+        }
+    }
+
+    /// Return the shared [`ExternalCoverCache`] backing directory listings and
+    /// probed cover metadata for this resource cache.
+    pub fn cover_cache(&self) -> &Arc<crate::cover_art::ExternalCoverCache> {
+        &self.cover_cache
     }
 
     async fn get_or_load(&self, fsio: &FsIo, directory: &Path) -> Option<CachedDirectoryResources> {
@@ -318,9 +334,14 @@ impl DirectoryResourceCache {
         };
         let fsio = fsio.clone();
         let dir = directory.to_path_buf();
+        let cover_cache = Arc::clone(&self.cover_cache);
         cell.get_or_init(move || async move {
-            let mut entries = fsio.read_dir(&dir).await.ok()?;
-            entries.sort_unstable_by(|a, b| a.filename.cmp(&b.filename));
+            let entries = if let Some(cached) = cover_cache.get_cached_dir_listing(&dir) {
+                cached
+            } else {
+                let raw = fsio.read_dir(&dir).await.ok()?;
+                cover_cache.insert_dir_listing(&dir, raw)
+            };
             let scans = entries
                 .iter()
                 .filter(|entry| entry.is_dir && entry.filename.trim().eq_ignore_ascii_case("scans"))
@@ -330,9 +351,10 @@ impl DirectoryResourceCache {
                 })
                 .collect();
             // Remote FsIo streams must be opened off the async runtime.
-            let artwork = tokio::task::spawn_blocking(move || sidecar_artwork(&fsio, &entries))
-                .await
-                .unwrap_or_default();
+            let artwork =
+                tokio::task::spawn_blocking(move || sidecar_artwork(&fsio, &entries, &cover_cache))
+                    .await
+                    .unwrap_or_default();
             Some(CachedDirectoryResources { scans, artwork })
         })
         .await
@@ -409,7 +431,11 @@ fn apply_discovered_artwork(artwork: Vec<Artwork>, base: &mut MetadataBase) {
     }
 }
 
-fn sidecar_artwork(fsio: &FsIo, entries: &[FsNode]) -> Vec<Artwork> {
+fn sidecar_artwork(
+    fsio: &FsIo,
+    entries: &[FsNode],
+    cover_cache: &crate::cover_art::ExternalCoverCache,
+) -> Vec<Artwork> {
     entries
         .iter()
         .filter(|entry| entry.is_file)
@@ -424,13 +450,23 @@ fn sidecar_artwork(fsio: &FsIo, entries: &[FsNode]) -> Vec<Artwork> {
                 _ => return None,
             };
 
-            // Validate the real image type and read dimensions without decoding pixels.
-            let bytes = fsio.open(&entry.path, fsio::OpenMode::Read).ok()?;
-            let reader = image::ImageReader::new(std::io::BufReader::new(bytes))
-                .with_guessed_format()
-                .ok()?;
-            let mime_type = reader.format()?.to_mime_type().to_owned();
-            let (width, height) = reader.into_dimensions().ok()?;
+            // Reuse image format and dimensions already probed during external cover
+            // extraction so the file is not opened twice.
+            let (mime_type, width, height) = if let Some(meta) =
+                cover_cache.get_cover_metadata(&entry.path)
+            {
+                meta
+            } else {
+                // Validate the real image type and read dimensions without decoding pixels.
+                let bytes = fsio.open(&entry.path, fsio::OpenMode::Read).ok()?;
+                let reader = image::ImageReader::new(std::io::BufReader::new(bytes))
+                    .with_guessed_format()
+                    .ok()?;
+                let mime_type = reader.format()?.to_mime_type().to_owned();
+                let (width, height) = reader.into_dimensions().ok()?;
+                cover_cache.insert_cover_metadata(&entry.path, mime_type.clone(), width, height);
+                (mime_type, width, height)
+            };
             Some(Artwork {
                 info: ArtworkInfo {
                     kind,
@@ -1405,4 +1441,233 @@ fn links(tags: &mut Tags<'_>) -> Option<Vec<MetadataLink>> {
         }
     }
     (!links.is_empty()).then_some(links)
+}
+
+#[cfg(test)]
+mod cache_sharing_tests {
+    use super::*;
+    use crate::cover_art::fallback_to_external_cover_with_cache;
+    use async_trait::async_trait;
+    use fsio::{DirWalk, FileIo, FileIoError, FileStream, OpenMode, StorageLocation};
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{Rgb, RgbImage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    struct CountingFsIo {
+        inner: FsIo,
+        read_dir_calls: AtomicUsize,
+        cover_open_calls: AtomicUsize,
+        cover_path: PathBuf,
+    }
+
+    #[async_trait]
+    impl FileIo for CountingFsIo {
+        fn name(&self) -> &'static str {
+            "Counting"
+        }
+
+        fn storage(&self) -> StorageLocation {
+            self.inner.storage()
+        }
+
+        fn open(
+            &self,
+            path: &Path,
+            open_mode: OpenMode,
+        ) -> Result<Box<dyn FileStream>, FileIoError> {
+            if path == self.cover_path {
+                self.cover_open_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.open(path, open_mode)
+        }
+
+        async fn open_async(
+            &self,
+            path: &Path,
+            open_mode: OpenMode,
+        ) -> Result<Box<dyn FileStream>, FileIoError> {
+            if path == self.cover_path {
+                self.cover_open_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.open_async(path, open_mode).await
+        }
+
+        fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
+            if path == self.cover_path {
+                self.cover_open_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.read(path)
+        }
+
+        fn read_to_string(&self, path: &Path) -> Result<String, FileIoError> {
+            self.inner.read_to_string(path)
+        }
+
+        async fn write(&self, path: &Path, contents: &[u8]) -> Result<(), FileIoError> {
+            self.inner.write(path, contents).await
+        }
+
+        async fn write_string(&self, path: &Path, contents: &str) -> Result<(), FileIoError> {
+            self.inner.write_string(path, contents).await
+        }
+
+        async fn create_dir(&self, parent: &Path, name: &str) -> Result<PathBuf, FileIoError> {
+            self.inner.create_dir(parent, name).await
+        }
+
+        fn create_dir_all(&self, path: &Path) -> Result<(), FileIoError> {
+            self.inner.create_dir_all(path)
+        }
+
+        async fn read_dir(&self, path: &Path) -> Result<Vec<FsNode>, FileIoError> {
+            self.read_dir_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_dir(path).await
+        }
+
+        async fn remove_file(&self, path: &Path) -> Result<(), FileIoError> {
+            self.inner.remove_file(path).await
+        }
+
+        async fn remove_dir_all(&self, path: &Path) -> Result<(), FileIoError> {
+            self.inner.remove_dir_all(path).await
+        }
+
+        fn walk_dir(
+            &self,
+            path: &Path,
+            follow_links: bool,
+            cancel: Option<&CancellationToken>,
+        ) -> Result<DirWalk, FileIoError> {
+            self.inner.walk_dir(path, follow_links, cancel)
+        }
+
+        fn exists(&self, path: &Path) -> Result<bool, FileIoError> {
+            self.inner.exists(path)
+        }
+
+        async fn is_file(&self, path: &Path) -> Result<bool, FileIoError> {
+            self.inner.is_file(path).await
+        }
+
+        async fn is_dir(&self, path: &Path) -> Result<bool, FileIoError> {
+            self.inner.is_dir(path).await
+        }
+
+        fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, FileIoError> {
+            self.inner.canonicalize_path(path)
+        }
+
+        fn canonicalize_path_str(&self, path: &str) -> Result<PathBuf, FileIoError> {
+            self.inner.canonicalize_path_str(path)
+        }
+
+        fn canonicalize(&self, path: &Path) -> Result<FsNode, FileIoError> {
+            self.inner.canonicalize(path)
+        }
+
+        fn canonicalize_str(&self, path: &str) -> Result<FsNode, FileIoError> {
+            self.inner.canonicalize_str(path)
+        }
+
+        fn modified_time(&self, path: &Path) -> Result<u64, FileIoError> {
+            self.inner.modified_time(path)
+        }
+
+        async fn ensure_file(&self, path: &Path) -> Result<FsNode, FileIoError> {
+            self.inner.ensure_file(path).await
+        }
+
+        async fn ensure_directory(&self, path: &Path) -> Result<FsNode, FileIoError> {
+            self.inner.ensure_directory(path).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unified_cache_lists_dir_and_reads_cover_once() {
+        let lib_dir =
+            std::env::temp_dir().join(format!("rune-unified-cache-test-{}", std::process::id()));
+        let album_dir = lib_dir.join("Album");
+        let _ = std::fs::remove_dir_all(&lib_dir);
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        let img = RgbImage::from_fn(16, 16, |x, y| Rgb([(x * 16) as u8, (y * 16) as u8, 128]));
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 85)
+            .encode_image(&img)
+            .unwrap();
+        let cover_path = album_dir.join("cover.jpg");
+        std::fs::write(&cover_path, &jpeg_bytes).unwrap();
+        let track_path = album_dir.join("01.flac");
+        std::fs::write(&track_path, b"").unwrap();
+
+        let counting = Arc::new(CountingFsIo {
+            inner: FsIo::new(),
+            read_dir_calls: AtomicUsize::new(0),
+            cover_open_calls: AtomicUsize::new(0),
+            cover_path: cover_path.clone(),
+        });
+        let fs = FsIo::from_inner(Arc::clone(&counting) as Arc<dyn FileIo>);
+
+        let resource_cache = Arc::new(DirectoryResourceCache::new());
+        let cover_cache = Arc::clone(resource_cache.cover_cache());
+        let fs_for_cover = fs.clone();
+        let track_for_cover = track_path.clone();
+        let lib_for_cover = lib_dir.clone();
+
+        let art = tokio::task::spawn_blocking(move || {
+            fallback_to_external_cover_with_cache(
+                &fs_for_cover,
+                &track_for_cover,
+                &lib_for_cover,
+                &cover_cache,
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(art.is_some());
+
+        let mut local_metadata = LocalMetadata {
+            album: AlbumMetadata {
+                base: MetadataBase::default(),
+                title: String::new(),
+                needs_review: false,
+                source: AlbumSource::Local {
+                    directory_path: album_dir.to_string_lossy().into_owned(),
+                },
+                extra_resources: None,
+                barcode: None,
+                catalog_number: None,
+                labels: None,
+                release_country: None,
+                release_type: None,
+                release_secondary_types: BTreeMap::new(),
+                release_status: None,
+                disc_count: None,
+                total_tracks: None,
+                declared_track_count: None,
+                replaygain_album_gain_db: None,
+                replaygain_album_peak: None,
+                replaygain_reference_lufs: None,
+            },
+            disc: DiscMetadata::default(),
+            audio: AudioMetadata::default(),
+            diagnostics: ParseDiagnostics::default(),
+            embedded_picture: None,
+        };
+        local_metadata
+            .discover_resources_with_cache(&fs, &resource_cache)
+            .await;
+
+        let artwork = local_metadata.album.base.artwork.unwrap();
+        assert_eq!(artwork.len(), 1);
+        assert_eq!(artwork[0].info.mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(artwork[0].info.width, Some(16));
+        assert_eq!(artwork[0].info.height, Some(16));
+        assert_eq!(counting.read_dir_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(counting.cover_open_calls.load(Ordering::Relaxed), 1);
+
+        let _ = std::fs::remove_dir_all(&lib_dir);
+    }
 }
