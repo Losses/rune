@@ -475,7 +475,6 @@ async fn sync_file_descriptions_inner(
                                 .as_deref()
                                 .unwrap_or_else(|| Path::new(""));
                             let mut resolved = read_local(&fs, &prepared.raw_node, root)?;
-                            let had_embedded_bytes = resolved.embedded_picture.is_some();
                             let embedded_cover =
                                 resolved.embedded_picture.take().and_then(|bytes| {
                                     match ::metadata::cover_art::cover_from_bytes(bytes) {
@@ -496,7 +495,6 @@ async fn sync_file_descriptions_inner(
                             let cover_inspection = if embedded_cover.is_some() {
                                 (embedded_cover, true)
                             } else if !eager_content_hash
-                                && !had_embedded_bytes
                                 && let Some(lib_root) = prepared.lib_path.as_deref()
                             {
                                 match ::metadata::cover_art::fallback_to_external_cover_with_cache(
@@ -983,8 +981,14 @@ async fn sync_file_descriptions_inner(
                                         .is_some_and(|old_size| old_size != size_value)
                                 })
                             } else {
-                                file.change_token != description.change_token
-                                    || file.last_modified != description.last_modified
+                                let token_changed = match (
+                                    file.change_token.as_deref(),
+                                    description.change_token.as_deref(),
+                                ) {
+                                    (Some(old), Some(new)) => old != new,
+                                    _ => false,
+                                };
+                                token_changed || file.last_modified != description.last_modified
                             }
                         });
                         let file = match (&existing, &metadata) {

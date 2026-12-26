@@ -228,6 +228,11 @@ pub fn extract_cover_art_binary<P: AsRef<Path>>(
         .flatten()
 }
 
+/// Maximum number of directory cover lookup results kept in [`ExternalCoverCache`].
+const MAX_DIR_COVER_ENTRIES: usize = 1024;
+/// Maximum number of decoded external cover images kept in [`ExternalCoverCache`].
+const MAX_DECODED_EXTERNAL_COVERS: usize = 64;
+
 /// Scan-scoped cache for external cover art discovery and decoding.
 ///
 /// Caches both the highest-priority external artwork path per directory
@@ -256,10 +261,11 @@ impl ExternalCoverCache {
             return Ok(cached.clone());
         }
         let resolved = find_external_cover_via_read_dir(fsio, directory)?;
-        self.dir_entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(directory.to_path_buf(), resolved.clone());
+        let mut dir_entries = self.dir_entries.lock().unwrap_or_else(|e| e.into_inner());
+        if dir_entries.len() >= MAX_DIR_COVER_ENTRIES && !dir_entries.contains_key(directory) {
+            dir_entries.clear();
+        }
+        dir_entries.insert(directory.to_path_buf(), resolved.clone());
         Ok(resolved)
     }
 
@@ -280,10 +286,16 @@ impl ExternalCoverCache {
             Ok(art) => Ok(Arc::clone(art)),
             Err(error) => Err(format!("{error:#}")),
         };
-        self.decoded_covers
+        let mut decoded_covers = self
+            .decoded_covers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cover_path.to_path_buf(), cache_entry);
+            .unwrap_or_else(|e| e.into_inner());
+        if decoded_covers.len() >= MAX_DECODED_EXTERNAL_COVERS
+            && !decoded_covers.contains_key(cover_path)
+        {
+            decoded_covers.clear();
+        }
+        decoded_covers.insert(cover_path.to_path_buf(), cache_entry);
         result
     }
 }
@@ -721,6 +733,64 @@ mod inspection_tests {
         assert_eq!(found_first, found_second);
         assert!(Arc::ptr_eq(&art_first, &art_second));
         assert_eq!(art_first.crc, art_second.crc);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn external_cover_cache_bounds_decoded_covers() {
+        let dir = env::temp_dir().join(format!("rune-ext-cover-bound-{}", std_process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let img = RgbImage::from_fn(16, 16, |x, y| Rgb([(x * 8) as u8, (y * 8) as u8, 64]));
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 80)
+            .encode_image(&img)
+            .unwrap();
+
+        let total = MAX_DECODED_EXTERNAL_COVERS + 16;
+        let mut paths = Vec::with_capacity(total);
+        for i in 0..total {
+            let path = dir.join(format!("cover_{i}.jpg"));
+            std::fs::write(&path, &jpeg_bytes).unwrap();
+            paths.push(path);
+        }
+
+        let fs = FsIo::new();
+        let cache = ExternalCoverCache::new();
+        let first_path = paths[0].clone();
+        let paths_for_task = paths.clone();
+
+        let (len_after_fill, len_after_overflow, art_first, art_reloaded) =
+            tokio::task::spawn_blocking(move || {
+                let first = cache.read_cover(&fs, &first_path).unwrap();
+                for path in &paths_for_task[1..MAX_DECODED_EXTERNAL_COVERS] {
+                    let _ = cache.read_cover(&fs, path).unwrap();
+                }
+                let len_at_cap = cache
+                    .decoded_covers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len();
+                for path in &paths_for_task[MAX_DECODED_EXTERNAL_COVERS..] {
+                    let _ = cache.read_cover(&fs, path).unwrap();
+                }
+                let len_after = cache
+                    .decoded_covers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len();
+                let reloaded = cache.read_cover(&fs, &first_path).unwrap();
+                (len_at_cap, len_after, first, reloaded)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(len_after_fill, MAX_DECODED_EXTERNAL_COVERS);
+        assert!(len_after_overflow <= MAX_DECODED_EXTERNAL_COVERS);
+        assert!(!Arc::ptr_eq(&art_first, &art_reloaded));
+        assert_eq!(art_first.crc, art_reloaded.crc);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

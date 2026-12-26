@@ -990,7 +990,9 @@ async fn run_share_worker(
                     Ok(Ok(()))
                 }
                 Ok(SharePassOutcome::Deferred) => Ok(Ok(())),
-                Ok(SharePassOutcome::LocalError) => Ok(Ok(())),
+                Ok(SharePassOutcome::LocalError) => Err(anyhow::anyhow!(
+                    "share sync failed due to a local database or library registry error"
+                )),
                 Ok(SharePassOutcome::NotInShare) => Err(ExpectedRequestError::invalid_input(
                     "the library is not stored in a shared folder",
                 )
