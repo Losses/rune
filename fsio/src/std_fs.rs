@@ -371,7 +371,12 @@ impl FileIo for StdFsIo {
                 (true, false, 0, None, None)
             } else {
                 let metadata = if entry.file_type().is_symlink() {
-                    std_fs::metadata(entry.path())
+                    if follow_links {
+                        std_fs::metadata(entry.path())
+                    } else {
+                        std_fs::metadata(entry.path())
+                            .and_then(|_| entry.metadata().map_err(Error::from))
+                    }
                 } else {
                     entry.metadata().map_err(Error::from)
                 };
@@ -387,11 +392,12 @@ impl FileIo for StdFsIo {
                     }
                     Err(error) => return Err(FileIoError::Io(error)),
                 };
+                let dir = metadata.is_dir();
                 let (modified_time, change_token) = metadata_times(&metadata);
                 (
-                    metadata.is_dir(),
+                    dir,
                     metadata.is_file(),
-                    metadata.len(),
+                    if dir { 0 } else { metadata.len() },
                     modified_time,
                     change_token,
                 )
@@ -578,23 +584,63 @@ mod tests {
     #[tokio::test]
     async fn read_dir_and_walk_dir_skip_broken_symlinks() {
         let root = tempfile::tempdir().unwrap();
+        let target_root = tempfile::tempdir().unwrap();
         let valid = root.path().join("valid.flac");
         fs::write(&valid, b"audio").unwrap();
         let broken = root.path().join("broken.flac");
         std::os::unix::fs::symlink(root.path().join("missing-target.flac"), &broken).unwrap();
+        let target_dir = target_root.path().join("linked-dir");
+        fs::create_dir(&target_dir).unwrap();
+        let dir_link = root.path().join("dir-link");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+        let file_link = root.path().join("file-link.flac");
+        std::os::unix::fs::symlink(&valid, &file_link).unwrap();
 
         let io = StdFsIo::new();
 
         let direct = io.read_dir(root.path()).await.unwrap();
-        assert_eq!(direct.len(), 1);
-        assert_eq!(direct[0].path, valid);
+        assert_eq!(direct.len(), 3);
+        assert!(direct.iter().any(|node| node.path == valid));
+        assert!(direct.iter().any(|node| node.path == dir_link));
+        assert!(direct.iter().any(|node| node.path == file_link));
+        assert!(!direct.iter().any(|node| node.path == broken));
 
         let walk = io.walk_dir(root.path(), false, None).unwrap();
         assert!(walk.nodes.iter().any(|node| node.path == valid));
         assert!(!walk.nodes.iter().any(|node| node.path == broken));
+        let dir_link_node = walk
+            .nodes
+            .iter()
+            .find(|node| node.path == dir_link)
+            .expect("valid dir symlink listed");
+        assert!(!dir_link_node.is_dir);
+        assert!(!dir_link_node.is_file);
+        let file_link_node = walk
+            .nodes
+            .iter()
+            .find(|node| node.path == file_link)
+            .expect("valid file symlink listed");
+        assert!(!file_link_node.is_dir);
+        assert!(!file_link_node.is_file);
 
         let walk_follow = io.walk_dir(root.path(), true, None).unwrap();
         assert!(walk_follow.nodes.iter().any(|node| node.path == valid));
         assert!(!walk_follow.nodes.iter().any(|node| node.path == broken));
+        let dir_link_follow = walk_follow
+            .nodes
+            .iter()
+            .find(|node| node.path == dir_link)
+            .expect("followed dir symlink listed");
+        assert!(dir_link_follow.is_dir);
+        assert!(!dir_link_follow.is_file);
+        assert_eq!(dir_link_follow.size, 0);
+        let file_link_follow = walk_follow
+            .nodes
+            .iter()
+            .find(|node| node.path == file_link)
+            .expect("followed file symlink listed");
+        assert!(file_link_follow.is_file);
+        assert!(!file_link_follow.is_dir);
+        assert_eq!(file_link_follow.size, 5);
     }
 }
