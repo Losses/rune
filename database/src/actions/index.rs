@@ -236,6 +236,7 @@ mod tests {
                 raw_tags: BTreeMap::from([("ALBUM".to_owned(), vec!["Shared Album".to_owned()])]),
                 ..Default::default()
             },
+            embedded_picture: None,
         }
     }
 

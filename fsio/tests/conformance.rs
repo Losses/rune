@@ -453,6 +453,8 @@ async fn default_read_dir_details_derives_from_nodes() {
         is_dir: false,
         is_file: true,
         size: 9,
+        modified_time: None,
+        change_token: None,
     };
     let details = DirEntryDetails::from_node(node);
     assert_eq!(details.kind, EntryKind::File);
@@ -461,11 +463,12 @@ async fn default_read_dir_details_derives_from_nodes() {
     assert_eq!(details.modified, None);
 
     let fsio = FsIo::new_noop();
-    assert!(fsio
-        .read_dir_details(Path::new("any"))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        fsio.read_dir_details(Path::new("any"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

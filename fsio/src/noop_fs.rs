@@ -173,6 +173,8 @@ impl FileIo for NoOpFsIo {
             is_dir: false,
             is_file: false,
             size: 0,
+            modified_time: None,
+            change_token: None,
         })
     }
 
@@ -189,6 +191,8 @@ impl FileIo for NoOpFsIo {
             is_dir: false,
             is_file: false,
             size: 0,
+            modified_time: None,
+            change_token: None,
         })
     }
 

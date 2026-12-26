@@ -17,11 +17,28 @@ use std::io::ErrorKind;
 use std::time as std_time;
 use tokio::task;
 
+fn metadata_times(metadata: &std_fs::Metadata) -> (Option<u64>, Option<String>) {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std_time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
+    let token = modified.and_then(|secs| {
+        let now = std_time::SystemTime::now()
+            .duration_since(std_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        crate::modification_time_token(secs, now)
+    });
+    (modified, token)
+}
+
 /// The canonical form of `path` with its metadata, or `InvalidPath` when that
 /// form is not valid Unicode.
 fn canonical_node(path: &Path) -> Result<FsNode, FileIoError> {
     let path = dunce::canonicalize(path).map_err(FileIoError::Io)?;
     let metadata = std_fs::metadata(&path)?;
+    let (modified_time, change_token) = metadata_times(&metadata);
     Ok(FsNode {
         filename: path
             .file_name()
@@ -33,6 +50,8 @@ fn canonical_node(path: &Path) -> Result<FsNode, FileIoError> {
         is_dir: metadata.is_dir(),
         is_file: metadata.is_file(),
         size: metadata.len(),
+        modified_time,
+        change_token,
     })
 }
 
@@ -57,19 +76,29 @@ fn list_nodes(dir: &Path) -> Result<Vec<FsNode>, FileIoError> {
             continue;
         };
         let file_type = entry.file_type()?;
-        let (is_dir, is_file, size) = if file_type.is_dir() {
-            (true, false, 0)
+        let (is_dir, is_file, size, modified_time, change_token) = if file_type.is_dir() {
+            (true, false, 0, None, None)
         } else if file_type.is_symlink() {
             let metadata = entry.metadata()?;
             let dir = metadata.is_dir();
+            let (modified_time, change_token) = metadata_times(&metadata);
             (
                 dir,
                 metadata.is_file(),
                 if dir { 0 } else { metadata.len() },
+                modified_time,
+                change_token,
             )
         } else {
             let metadata = entry.metadata()?;
-            (false, metadata.is_file(), metadata.len())
+            let (modified_time, change_token) = metadata_times(&metadata);
+            (
+                false,
+                metadata.is_file(),
+                metadata.len(),
+                modified_time,
+                change_token,
+            )
         };
         nodes.push(FsNode {
             filename: filename.to_string(),
@@ -78,6 +107,8 @@ fn list_nodes(dir: &Path) -> Result<Vec<FsNode>, FileIoError> {
             is_dir,
             is_file,
             size,
+            modified_time,
+            change_token,
         });
     }
     Ok(nodes)
@@ -313,11 +344,19 @@ impl FileIo for StdFsIo {
                     continue;
                 }
             };
-            let (is_dir, is_file, size) = if entry.file_type().is_dir() {
-                (true, false, 0)
+            let (is_dir, is_file, size, modified_time, change_token) = if entry.file_type().is_dir()
+            {
+                (true, false, 0, None, None)
             } else {
                 let metadata = entry.metadata().map_err(|e| FileIoError::Io(e.into()))?;
-                (metadata.is_dir(), metadata.is_file(), metadata.len())
+                let (modified_time, change_token) = metadata_times(&metadata);
+                (
+                    metadata.is_dir(),
+                    metadata.is_file(),
+                    metadata.len(),
+                    modified_time,
+                    change_token,
+                )
             };
             walk.nodes.push(FsNode {
                 filename,
@@ -326,6 +365,8 @@ impl FileIo for StdFsIo {
                 is_dir,
                 is_file,
                 size,
+                modified_time,
+                change_token,
             });
         }
         Ok(walk)
@@ -368,6 +409,7 @@ impl FileIo for StdFsIo {
     fn canonicalize_str(&self, path: &str) -> Result<FsNode, FileIoError> {
         let path = self.canonicalize_path_str(path)?;
         let metadata = std_fs::metadata(&path)?;
+        let (modified_time, change_token) = metadata_times(&metadata);
         Ok(FsNode {
             filename: path
                 .file_name()
@@ -379,6 +421,8 @@ impl FileIo for StdFsIo {
             is_dir: metadata.is_dir(),
             is_file: metadata.is_file(),
             size: metadata.len(),
+            modified_time,
+            change_token,
         })
     }
 

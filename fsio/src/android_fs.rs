@@ -7,13 +7,13 @@ use std::{
 };
 
 use async_trait::async_trait;
+use jni::JNIEnv;
 use jni::objects::{JMethodID, JObject, JString, JValue};
 use jni::signature::{Primitive, ReturnType};
-use jni::JNIEnv;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use tokio_util::sync::CancellationToken;
 
-use super::android_jni::{checked_result, with_document_cursor, with_document_env, Operation};
+use super::android_jni::{Operation, checked_result, with_document_cursor, with_document_env};
 use super::saf_resolve::{SafDocument, SafQuery, SafResolver, SafRow, SafSource};
 use super::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
 use std::time as std_time;
@@ -878,6 +878,8 @@ impl AndroidFsIo {
                     is_dir,
                     is_file: !is_dir,
                     size: row.get::<_, i64>(3)? as u64,
+                    modified_time: None,
+                    change_token: None,
                 })
             })
             .map_err(|e| FileIoError::Database(e.to_string()))?;
@@ -1124,6 +1126,8 @@ impl FileIo for AndroidFsIo {
                 is_dir,
                 is_file: !is_dir,
                 size: row.get::<_, i64>(3)? as u64,
+                modified_time: None,
+                change_token: None,
             })
         };
 
@@ -1396,6 +1400,8 @@ impl FileIo for AndroidFsIo {
             is_dir,
             is_file: !is_dir,
             size,
+            modified_time: None,
+            change_token: None,
         })
     }
 
@@ -1421,6 +1427,8 @@ impl FileIo for AndroidFsIo {
                 is_dir: file.is_dir,
                 is_file: !file.is_dir,
                 size: file.size as u64,
+                modified_time: None,
+                change_token: None,
             })
         } else {
             self.canonicalize(Path::new(path))

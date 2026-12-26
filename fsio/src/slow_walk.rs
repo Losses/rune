@@ -111,6 +111,8 @@ impl FileIo for SlowWalkIo {
                 is_dir: false,
                 is_file: true,
                 size: 0,
+                modified_time: None,
+                change_token: None,
             });
         }
         Ok(walk)

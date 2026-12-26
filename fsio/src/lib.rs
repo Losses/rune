@@ -83,6 +83,8 @@ pub struct FsNode {
     pub is_dir: bool,
     pub is_file: bool,
     pub size: u64,
+    pub modified_time: Option<u64>,
+    pub change_token: Option<String>,
 }
 
 /// What an entry listed by [`FileIo::read_dir_details`] is, after following links.
@@ -129,7 +131,7 @@ impl DirEntryDetails {
             name: node.filename,
             path: node.path,
             kind,
-            modified: None,
+            modified: node.modified_time,
         }
     }
 }
@@ -483,9 +485,9 @@ mod android_fs;
 #[cfg(target_os = "android")]
 mod android_jni;
 #[cfg(target_os = "android")]
-pub use android_fs::read_android_document;
-#[cfg(target_os = "android")]
 use android_fs::AndroidFsIo;
+#[cfg(target_os = "android")]
+pub use android_fs::read_android_document;
 
 mod noop_fs;
 use noop_fs::NoOpFsIo;
@@ -494,7 +496,7 @@ pub mod self_test;
 
 #[cfg(test)]
 mod tests {
-    use super::{modification_time_token, FileIo, StdFsIo};
+    use super::{FileIo, StdFsIo, modification_time_token};
     use std::env;
     use std::fs;
     use std::process as std_process;

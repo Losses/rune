@@ -355,6 +355,8 @@ mod tests {
             is_dir: false,
             is_file: true,
             size: 0,
+            modified_time: None,
+            change_token: None,
         }];
         let fsio = FsIo::new();
         let set = load_ignore_set(&fsio, &nodes);

@@ -186,8 +186,7 @@ impl OpenDalFsIo {
             handle: self.handle.clone(),
             position: 0,
             length: metadata.content_length(),
-            buffer_start: 0,
-            buffer: Buffer::new(),
+            cache: DualWindowCache::default(),
         }))
     }
 
@@ -209,6 +208,8 @@ impl OpenDalFsIo {
             is_dir: meta.is_dir(),
             is_file: meta.is_file(),
             size: meta.content_length(),
+            modified_time: opendal_modified_time(&meta),
+            change_token: opendal_change_token(&meta),
         })
     }
 
@@ -228,6 +229,8 @@ impl OpenDalFsIo {
             is_dir: metadata.is_dir(),
             is_file: metadata.is_file(),
             size: metadata.content_length(),
+            modified_time: opendal_modified_time(metadata),
+            change_token: opendal_change_token(metadata),
         })
     }
 
@@ -261,6 +264,8 @@ impl OpenDalFsIo {
                     is_dir: true,
                     is_file: false,
                     size: 0,
+                    modified_time: None,
+                    change_token: None,
                 })
             }
             Err(error) => Err(error),
@@ -407,7 +412,7 @@ fn path_string(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_open_error, path_to_key, OpenDalErrorKind};
+    use super::{OpenDalErrorKind, classify_open_error, path_to_key};
     use opendal::{Error, ErrorKind};
     use std::path::Path;
 
@@ -444,6 +449,63 @@ mod tests {
             "library/nested/track.ogg"
         );
     }
+
+    #[test]
+    fn dual_window_cache_reuses_head_and_tail_without_refetch() {
+        use super::{DualWindowCache, REMOTE_PRIMARY_WINDOW_BYTES, REMOTE_TAIL_WINDOW_BYTES};
+        use opendal::Buffer;
+
+        let total = 1024 * 1024usize;
+        let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let fetches = std::cell::RefCell::new(Vec::<(u64, u64)>::new());
+        let mut fetch = |start: u64, end: u64| {
+            fetches.borrow_mut().push((start, end));
+            Ok(Buffer::from(data[start as usize..end as usize].to_vec()))
+        };
+
+        let mut cache = DualWindowCache::default();
+        let mut buf = [0u8; 16];
+
+        // 1. Head read populates primary window.
+        let n = cache
+            .read_at(0, total as u64, &mut buf, &mut fetch)
+            .unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(&buf, &data[0..16]);
+        assert_eq!(*fetches.borrow(), vec![(0, REMOTE_PRIMARY_WINDOW_BYTES)]);
+
+        // 2. Tail read populates dedicated tail window without evicting primary.
+        let tail_pos = total as u64 - 128;
+        let n = cache
+            .read_at(tail_pos, total as u64, &mut buf, &mut fetch)
+            .unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(&buf, &data[tail_pos as usize..tail_pos as usize + 16]);
+        assert_eq!(
+            *fetches.borrow(),
+            vec![
+                (0, REMOTE_PRIMARY_WINDOW_BYTES),
+                (total as u64 - REMOTE_TAIL_WINDOW_BYTES, total as u64),
+            ]
+        );
+
+        // 3. Returning to head hits cached primary window (no new fetch).
+        let n = cache
+            .read_at(1024, total as u64, &mut buf, &mut fetch)
+            .unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(&buf, &data[1024..1040]);
+        assert_eq!(fetches.borrow().len(), 2);
+
+        // 4. Returning to tail hits cached tail window (no new fetch).
+        let tail_pos_2 = total as u64 - 1024;
+        let n = cache
+            .read_at(tail_pos_2, total as u64, &mut buf, &mut fetch)
+            .unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(&buf, &data[tail_pos_2 as usize..tail_pos_2 as usize + 16]);
+        assert_eq!(fetches.borrow().len(), 2);
+    }
 }
 
 fn remote_error(operation: &str) -> FileIoError {
@@ -476,6 +538,93 @@ fn map_open_error(error: &opendal::Error, operation: &str) -> FileIoError {
     }
 }
 
+fn opendal_modified_time(meta: &opendal::Metadata) -> Option<u64> {
+    meta.last_modified()
+        .map(SystemTime::from)
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+}
+
+fn opendal_change_token(meta: &opendal::Metadata) -> Option<String> {
+    meta.etag()
+        .map(str::to_owned)
+        .or_else(|| opendal_modified_time(meta).map(|secs| secs.to_string()))
+}
+
+const REMOTE_PRIMARY_WINDOW_BYTES: u64 = 256 * 1024;
+const REMOTE_TAIL_WINDOW_BYTES: u64 = 64 * 1024;
+
+struct RangeWindow {
+    start: u64,
+    bytes: Buffer,
+}
+
+impl Default for RangeWindow {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            bytes: Buffer::new(),
+        }
+    }
+}
+
+impl RangeWindow {
+    fn contains(&self, pos: u64) -> bool {
+        !self.bytes.is_empty()
+            && pos >= self.start
+            && pos < self.start.saturating_add(self.bytes.len() as u64)
+    }
+
+    fn read_into(&self, pos: u64, buf: &mut [u8]) -> usize {
+        let offset = (pos - self.start) as usize;
+        let count = (self.bytes.len() - offset).min(buf.len());
+        self.bytes
+            .slice(offset..offset + count)
+            .copy_to_slice(&mut buf[..count]);
+        count
+    }
+}
+
+/// Maintains a primary sliding window (256 KiB) for sequential/head reads and a
+/// dedicated tail window (64 KiB) so footer probes near EOF do not evict the
+/// primary head buffer.
+#[derive(Default)]
+struct DualWindowCache {
+    primary: RangeWindow,
+    tail: RangeWindow,
+}
+
+impl DualWindowCache {
+    fn read_at(
+        &mut self,
+        pos: u64,
+        length: u64,
+        buf: &mut [u8],
+        mut fetch: impl FnMut(u64, u64) -> io::Result<Buffer>,
+    ) -> io::Result<usize> {
+        if buf.is_empty() || pos >= length {
+            return Ok(0);
+        }
+        if self.primary.contains(pos) {
+            return Ok(self.primary.read_into(pos, buf));
+        }
+        if self.tail.contains(pos) {
+            return Ok(self.tail.read_into(pos, buf));
+        }
+        let in_tail = length > REMOTE_TAIL_WINDOW_BYTES && pos >= length - REMOTE_TAIL_WINDOW_BYTES;
+        if in_tail {
+            let start = length - REMOTE_TAIL_WINDOW_BYTES;
+            let bytes = fetch(start, length)?;
+            self.tail = RangeWindow { start, bytes };
+            return Ok(self.tail.read_into(pos, buf));
+        }
+        let end = pos.saturating_add(REMOTE_PRIMARY_WINDOW_BYTES).min(length);
+        let bytes = fetch(pos, end)?;
+        self.primary = RangeWindow { start: pos, bytes };
+        Ok(self.primary.read_into(pos, buf))
+    }
+}
+
 /// A remote file read in ranges. A read blocks until the runtime that opened the
 /// file has completed its request; the reader holds no runtime work, so the file
 /// can be dropped on any thread, also on one that drives a runtime.
@@ -484,37 +633,26 @@ struct RemoteFile {
     handle: Handle,
     position: u64,
     length: u64,
-    buffer_start: u64,
-    buffer: Buffer,
+    cache: DualWindowCache,
 }
 
 impl Read for RemoteFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.position >= self.length {
-            return Ok(0);
-        }
-        if self.position < self.buffer_start
-            || self.position >= self.buffer_start.saturating_add(self.buffer.len() as u64)
-        {
-            let end = self.position.saturating_add(256 * 1024).min(self.length);
-            let request = self.reader.read(self.position..end);
-            let bytes = self.handle.block_on(request).map_err(|error| {
-                let mapped = map_open_error(&error, "read");
-                let kind = match mapped {
-                    FileIoError::PermissionDenied(_) => IoErrorKind::PermissionDenied,
-                    FileIoError::PathNotFound(_) => IoErrorKind::NotFound,
-                    _ => IoErrorKind::Other,
-                };
-                IoError::new(kind, mapped)
+        let reader = &self.reader;
+        let handle = &self.handle;
+        let count = self
+            .cache
+            .read_at(self.position, self.length, buf, |start, end| {
+                handle.block_on(reader.read(start..end)).map_err(|error| {
+                    let mapped = map_open_error(&error, "read");
+                    let kind = match mapped {
+                        FileIoError::PermissionDenied(_) => IoErrorKind::PermissionDenied,
+                        FileIoError::PathNotFound(_) => IoErrorKind::NotFound,
+                        _ => IoErrorKind::Other,
+                    };
+                    IoError::new(kind, mapped)
+                })
             })?;
-            self.buffer_start = self.position;
-            self.buffer = bytes;
-        }
-        let offset = (self.position - self.buffer_start) as usize;
-        let count = (self.buffer.len() - offset).min(buf.len());
-        self.buffer
-            .slice(offset..offset + count)
-            .copy_to_slice(&mut buf[..count]);
         self.position += count as u64;
         Ok(count)
     }
@@ -689,24 +827,13 @@ impl FileIo for OpenDalFsIo {
     }
     fn modified_time(&self, path: &Path) -> Result<u64, FileIoError> {
         let key = self.key(path)?;
-        self.run("stat", self.operator.stat(&key)).map(|meta| {
-            meta.last_modified()
-                .map(SystemTime::from)
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs())
-                .unwrap_or_default()
-        })
+        self.run("stat", self.operator.stat(&key))
+            .map(|meta| opendal_modified_time(&meta).unwrap_or_default())
     }
     fn change_token(&self, path: &Path) -> Result<Option<String>, FileIoError> {
         let key = self.key(path)?;
-        self.run("stat", self.operator.stat(&key)).map(|meta| {
-            meta.etag().map(str::to_owned).or_else(|| {
-                meta.last_modified()
-                    .map(SystemTime::from)
-                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                    .map(|duration| duration.as_secs().to_string())
-            })
-        })
+        self.run("stat", self.operator.stat(&key))
+            .map(|meta| opendal_change_token(&meta))
     }
     async fn ensure_file(&self, path: &Path) -> Result<FsNode, FileIoError> {
         let path = path.to_path_buf();

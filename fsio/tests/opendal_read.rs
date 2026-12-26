@@ -416,11 +416,11 @@ async fn large_remote_reads_and_end_seek_use_ranges() {
                 ranges.iter().all(Option::is_some),
                 "full object GET observed: {ranges:?}"
             );
+            let file_len = 64 * 1024 * 1024usize;
             assert!(
-                ranges
-                    .iter()
-                    .flatten()
-                    .any(|range| *range == (64 * 1024 * 1024 - 8, 64 * 1024 * 1024 - 1)),
+                ranges.iter().flatten().any(|&(start, end)| {
+                    end == file_len - 1 && start <= file_len - 8 && end - start < 1024 * 1024
+                }),
                 "unexpected end-seek ranges: {ranges:?}"
             );
         }

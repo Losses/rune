@@ -159,10 +159,16 @@ pub fn describe_file(
         .map(String::from)
         .unwrap_or_else(|| String::from(""));
 
-    // Get last modified time through the fs abstraction: on Android the
-    // tree-relative path does not exist on the local filesystem.
-    let last_modified = fsio.modified_time(&file_path)?.to_string();
-    let change_token = fsio.change_token(&file_path)?;
+    // Reuse traversal metadata when the backend already provided it during
+    // listing; fall back to backend lookups only for missing fields.
+    let last_modified = match fs_node.modified_time {
+        Some(seconds) => seconds.to_string(),
+        None => fsio.modified_time(&file_path)?.to_string(),
+    };
+    let change_token = match &fs_node.change_token {
+        Some(token) => Some(token.clone()),
+        None => fsio.change_token(&file_path)?,
+    };
 
     Ok(FileDescription {
         lib_path: lib_path.clone(),
@@ -250,5 +256,132 @@ mod tests {
             Some("Artist/Album/Track.flac")
         );
         assert_eq!(to_unix_path_string(PathBuf::from("")).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn describe_file_skips_backend_stat_when_node_carries_metadata() {
+        use ::fsio::{FileIo, FileIoError, FileStream, OpenMode, StorageLocation};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingMetaFs {
+            modified_calls: Arc<AtomicUsize>,
+            token_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl FileIo for CountingMetaFs {
+            fn name(&self) -> &'static str {
+                "CountingMeta"
+            }
+            fn storage(&self) -> StorageLocation {
+                StorageLocation::Remote
+            }
+            fn open(&self, _: &Path, _: OpenMode) -> Result<Box<dyn FileStream>, FileIoError> {
+                Err(FileIoError::NotSupported("open".into()))
+            }
+            async fn open_async(
+                &self,
+                _: &Path,
+                _: OpenMode,
+            ) -> Result<Box<dyn FileStream>, FileIoError> {
+                Err(FileIoError::NotSupported("open".into()))
+            }
+            fn read(&self, _: &Path) -> Result<Vec<u8>, FileIoError> {
+                Err(FileIoError::NotSupported("read".into()))
+            }
+            fn read_to_string(&self, _: &Path) -> Result<String, FileIoError> {
+                Err(FileIoError::NotSupported("read".into()))
+            }
+            async fn write(&self, _: &Path, _: &[u8]) -> Result<(), FileIoError> {
+                Err(FileIoError::NotSupported("write".into()))
+            }
+            async fn write_string(&self, _: &Path, _: &str) -> Result<(), FileIoError> {
+                Err(FileIoError::NotSupported("write".into()))
+            }
+            async fn create_dir(&self, _: &Path, _: &str) -> Result<PathBuf, FileIoError> {
+                Err(FileIoError::NotSupported("create_dir".into()))
+            }
+            fn create_dir_all(&self, _: &Path) -> Result<(), FileIoError> {
+                Err(FileIoError::NotSupported("create_dir_all".into()))
+            }
+            async fn read_dir(&self, _: &Path) -> Result<Vec<FsNode>, FileIoError> {
+                Ok(Vec::new())
+            }
+            async fn remove_file(&self, _: &Path) -> Result<(), FileIoError> {
+                Err(FileIoError::NotSupported("remove_file".into()))
+            }
+            async fn remove_dir_all(&self, _: &Path) -> Result<(), FileIoError> {
+                Err(FileIoError::NotSupported("remove_dir_all".into()))
+            }
+            fn walk_dir(
+                &self,
+                _: &Path,
+                _: bool,
+                _: Option<&tokio_util::sync::CancellationToken>,
+            ) -> Result<::fsio::DirWalk, FileIoError> {
+                Ok(::fsio::DirWalk::default())
+            }
+            fn exists(&self, _: &Path) -> Result<bool, FileIoError> {
+                Ok(false)
+            }
+            async fn is_file(&self, _: &Path) -> Result<bool, FileIoError> {
+                Ok(false)
+            }
+            async fn is_dir(&self, _: &Path) -> Result<bool, FileIoError> {
+                Ok(false)
+            }
+            fn canonicalize_path(&self, p: &Path) -> Result<PathBuf, FileIoError> {
+                Ok(p.to_path_buf())
+            }
+            fn canonicalize_path_str(&self, p: &str) -> Result<PathBuf, FileIoError> {
+                Ok(PathBuf::from(p))
+            }
+            fn canonicalize(&self, p: &Path) -> Result<FsNode, FileIoError> {
+                Err(FileIoError::PathNotFound(p.display().to_string()))
+            }
+            fn canonicalize_str(&self, p: &str) -> Result<FsNode, FileIoError> {
+                Err(FileIoError::PathNotFound(p.to_string()))
+            }
+            fn modified_time(&self, _: &Path) -> Result<u64, FileIoError> {
+                self.modified_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(1700000000)
+            }
+            fn change_token(&self, _: &Path) -> Result<Option<String>, FileIoError> {
+                self.token_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("fallback-etag".into()))
+            }
+            async fn ensure_file(&self, p: &Path) -> Result<FsNode, FileIoError> {
+                Err(FileIoError::PathNotFound(p.display().to_string()))
+            }
+            async fn ensure_directory(&self, p: &Path) -> Result<FsNode, FileIoError> {
+                Err(FileIoError::PathNotFound(p.display().to_string()))
+            }
+        }
+
+        let modified_calls = Arc::new(AtomicUsize::new(0));
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let fsio = FsIo::from_inner(Arc::new(CountingMetaFs {
+            modified_calls: Arc::clone(&modified_calls),
+            token_calls: Arc::clone(&token_calls),
+        }));
+        let node = FsNode {
+            filename: "track.flac".into(),
+            path: PathBuf::from("album/track.flac"),
+            raw_path: "album/track.flac".into(),
+            is_dir: false,
+            is_file: true,
+            size: 1234,
+            modified_time: Some(1735689600),
+            change_token: Some("etag-123".into()),
+        };
+
+        let desc = describe_file(&fsio, &node, &None).expect("describe");
+        assert_eq!(desc.last_modified, "1735689600");
+        assert_eq!(desc.change_token.as_deref(), Some("etag-123"));
+        assert_eq!(modified_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(token_calls.load(Ordering::SeqCst), 0);
     }
 }

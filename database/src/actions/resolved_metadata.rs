@@ -1387,6 +1387,7 @@ mod tests {
                 raw_tags: BTreeMap::from([("ALBUM".to_owned(), vec!["Fresh Album".to_owned()])]),
                 ..Default::default()
             },
+            embedded_picture: None,
         }
     }
 

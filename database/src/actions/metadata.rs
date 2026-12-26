@@ -14,6 +14,7 @@ use crate::entities::{
     sync_download_jobs, sync_download_jobs::Column,
 };
 use crate::error::ExpectedError;
+use crate::sync::model as sync_model;
 use sea_orm::sqlx::Error;
 use sea_orm::{ExprTrait, sea_query::Query};
 use std::collections::HashSet;
@@ -318,6 +319,29 @@ async fn reserved_download_paths<C: ConnectionTrait>(
     Ok(reserved)
 }
 
+async fn attach_embedded_cover(
+    tx: &sea_orm::DatabaseTransaction,
+    embedded_cover: Option<(::metadata::cover_art::CoverArt, String)>,
+    attached_artworks: &mut HashSet<Uuid>,
+    authors: &mut Vec<sync_model::PendingAuthor>,
+) -> Result<(Option<String>, Option<String>)> {
+    let Some((art, digest)) = embedded_cover else {
+        return Ok((None, None));
+    };
+    let id = migration::catalog_identity::artwork(&digest);
+    let size = art.data.len() as u64;
+    if !attached_artworks.contains(&id) {
+        super::cover_art::attach_body(tx, id, &digest, size, art.data, Some(art.primary_color))
+            .await?;
+        attached_artworks.insert(id);
+        authors.push(sync_model::PendingAuthor::Source(sync_model::ObjectKey {
+            collection: sync_model::Collection::Artworks,
+            id,
+        }));
+    }
+    Ok((Some(id.to_string()), Some(chrono::Utc::now().to_rfc3339())))
+}
+
 async fn reconcile_recordings_if_needed(
     main_db: &DatabaseConnection,
     any_committed: bool,
@@ -436,14 +460,34 @@ async fn sync_file_descriptions_inner(
                         let size =
                             i64::try_from(size).context("File size exceeds supported range")?;
                         let digest = hasher.finalize().to_hex().to_string();
-                        let metadata = if !force && resolved && old_hash.as_ref() == Some(&digest) {
-                            None
+                        let (metadata, embedded_cover) = if !force
+                            && resolved
+                            && old_hash.as_ref() == Some(&digest)
+                        {
+                            (None, None)
                         } else {
                             let root = prepared
                                 .lib_path
                                 .as_deref()
                                 .unwrap_or_else(|| Path::new(""));
-                            let resolved = read_local(&fs, &prepared.raw_node, root)?;
+                            let mut resolved = read_local(&fs, &prepared.raw_node, root)?;
+                            let embedded_cover =
+                                resolved.embedded_picture.take().and_then(|bytes| {
+                                    match ::metadata::cover_art::cover_from_bytes(bytes) {
+                                        Ok(art) => {
+                                            let digest =
+                                                blake3::hash(&art.data).to_hex().to_string();
+                                            Some((art, digest))
+                                        }
+                                        Err(error) => {
+                                            warn!(
+                                                "Cannot decode embedded artwork for {}: {error:#}",
+                                                prepared.file_name
+                                            );
+                                            None
+                                        }
+                                    }
+                                });
                             let mut metadata =
                                 metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
                             if let Some(title) = filename_title(&resolved) {
@@ -456,26 +500,29 @@ async fn sync_file_descriptions_inner(
                                     .context("Audio stream has no sample rate")?,
                                 resolved.audio.base.duration_ms.unwrap_or_default() as f64 / 1000.0,
                             );
-                            Some((
-                                FileMetadata {
-                                    path: prepared.raw_node.path.clone(),
-                                    metadata,
-                                },
-                                resolved,
-                            ))
+                            (
+                                Some((
+                                    FileMetadata {
+                                        path: prepared.raw_node.path.clone(),
+                                        metadata,
+                                    },
+                                    resolved,
+                                )),
+                                embedded_cover,
+                            )
                         };
-                        Ok((prepared, metadata, digest, size))
+                        Ok((prepared, metadata, embedded_cover, digest, size))
                     })
                     .await
                     .context("Metadata worker failed");
                     let result = match result {
-                        Ok(Ok((prepared, mut metadata, digest, size))) => {
+                        Ok(Ok((prepared, mut metadata, embedded_cover, digest, size))) => {
                             if let Some((_, resolved)) = &mut metadata {
                                 resolved
                                     .discover_resources_with_cache(&fs_disc, &resource_cache)
                                     .await;
                             }
-                            Ok(Ok((prepared, metadata, digest, size)))
+                            Ok(Ok((prepared, metadata, embedded_cover, digest, size)))
                         }
                         other => other,
                     };
@@ -493,7 +540,7 @@ async fn sync_file_descriptions_inner(
                 .as_mut()
                 .expect("prepared index points to Some description");
             let prepared = joined?;
-            let (prepared, metadata, digest, size) = match prepared {
+            let (prepared, metadata, embedded_cover, digest, size) = match prepared {
                 Ok(value) => value,
                 Err(e) if is_document_scan_interrupted(&e) => return Err(e),
                 Err(e) => {
@@ -507,7 +554,15 @@ async fn sync_file_descriptions_inner(
             if existing.is_none() && prepared.lib_path.is_some() {
                 new_digests.insert(digest.clone());
             }
-            unpacked.push((idx, existing, prepared, metadata, digest, size));
+            unpacked.push((
+                idx,
+                existing,
+                prepared,
+                metadata,
+                embedded_cover,
+                digest,
+                size,
+            ));
         }
         let mut moved_hashes: HashSet<String> = HashSet::new();
         if !new_digests.is_empty() {
@@ -525,7 +580,7 @@ async fn sync_file_descriptions_inner(
         }
 
         let mut ready_indices = Vec::new();
-        for (idx, mut existing, prepared, metadata, digest, size) in unpacked {
+        for (idx, mut existing, prepared, metadata, embedded_cover, digest, size) in unpacked {
             let description = batch[idx]
                 .as_mut()
                 .expect("prepared index points to Some description");
@@ -559,7 +614,15 @@ async fn sync_file_descriptions_inner(
             }
             *description = prepared;
 
-            ready_indices.push((idx, existing, metadata, digest, size, moved_from));
+            ready_indices.push((
+                idx,
+                existing,
+                metadata,
+                embedded_cover,
+                digest,
+                size,
+                moved_from,
+            ));
         }
         if ready_indices.is_empty() {
             continue;
@@ -601,12 +664,13 @@ async fn sync_file_descriptions_inner(
             let mut authored_parents = collections::BTreeSet::new();
             let mut parent_cache = resolved_metadata::portable::ParentCache::new();
             let mut store_cache = resolved_metadata::StoreBatchCache::default();
+            let mut attached_artworks: HashSet<Uuid> = HashSet::new();
             let mut batch_authors = Vec::new();
             let all_fresh_batch = scan.is_some()
                 && ready_indices.len() >= 2
                 && ready_indices
                     .iter()
-                    .all(|(idx, existing, metadata, _, _, _)| {
+                    .all(|(idx, existing, metadata, _, _, _, _)| {
                         if existing.is_some() || metadata.is_none() {
                             return false;
                         }
@@ -624,12 +688,14 @@ async fn sync_file_descriptions_inner(
                 let mut fresh_authored_parents = authored_parents.clone();
                 let mut fresh_parent_cache = parent_cache.clone();
                 let mut fresh_store_cache = store_cache.clone();
+                let mut fresh_attached_artworks = attached_artworks.clone();
+                let mut fresh_cover_authors = Vec::new();
                 let mut fresh_authors = Vec::new();
                 let fresh_result: Result<usize> = async {
                     let mut active_files = Vec::with_capacity(ready_indices.len());
                     let mut pending_models = Vec::with_capacity(ready_indices.len());
                     let mut source_uuids = Vec::with_capacity(ready_indices.len());
-                    for (idx, _, _, digest, size, _) in &ready_indices {
+                    for (idx, _, _, embedded_cover, digest, size, _) in &ready_indices {
                         let description = batch[*idx]
                             .as_mut()
                             .expect("ready index points to Some description");
@@ -646,6 +712,13 @@ async fn sync_file_descriptions_inner(
                             .expect("Unable to convert track duration");
                         let source_uuid = Uuid::new_v4().to_string();
                         source_uuids.push(source_uuid.clone());
+                        let (cover_art_uuid, cover_art_checked_at) = attach_embedded_cover(
+                            &fresh_sp,
+                            embedded_cover.clone(),
+                            &mut fresh_attached_artworks,
+                            &mut fresh_cover_authors,
+                        )
+                        .await?;
                         active_files.push(media_files::ActiveModel {
                             file_name: ActiveValue::Set(description.file_name.to_string()),
                             directory: ActiveValue::Set(description.directory.clone()),
@@ -655,6 +728,8 @@ async fn sync_file_descriptions_inner(
                             duration: ActiveValue::Set(duration),
                             last_modified: ActiveValue::Set(description.last_modified.clone()),
                             change_token: ActiveValue::Set(description.change_token.clone()),
+                            cover_art_uuid: ActiveValue::Set(cover_art_uuid.clone()),
+                            cover_art_checked_at: ActiveValue::Set(cover_art_checked_at.clone()),
                             source_uuid: ActiveValue::Set(source_uuid.clone()),
                             local_available: ActiveValue::Set(true),
                             content_hash: ActiveValue::Set(Some(digest.clone())),
@@ -669,8 +744,8 @@ async fn sync_file_descriptions_inner(
                             file_hash: new_hash,
                             last_modified: description.last_modified.clone(),
                             change_token: description.change_token.clone(),
-                            cover_art_uuid: None,
-                            cover_art_checked_at: None,
+                            cover_art_uuid,
+                            cover_art_checked_at,
                             sample_rate,
                             duration,
                             source_uuid,
@@ -699,7 +774,7 @@ async fn sync_file_descriptions_inner(
                         }
                     }
                     let mut all_tag_models = Vec::new();
-                    for (model, (_, _, metadata, _, _, _)) in
+                    for (model, (_, _, metadata, _, _, _, _)) in
                         pending_models.iter_mut().zip(ready_indices.iter())
                     {
                         let file_id = *id_by_uuid
@@ -722,7 +797,7 @@ async fn sync_file_descriptions_inner(
                     let fresh_pairs: Vec<(&media_files::Model, &LocalMetadata)> = pending_models
                         .iter()
                         .zip(ready_indices.iter())
-                        .map(|(model, (_, _, metadata, _, _, _))| {
+                        .map(|(model, (_, _, metadata, _, _, _, _))| {
                             let (_, resolved) =
                                 metadata.as_ref().expect("fresh batch requires metadata");
                             (model, resolved)
@@ -752,6 +827,8 @@ async fn sync_file_descriptions_inner(
                         authored_parents = fresh_authored_parents;
                         parent_cache = fresh_parent_cache;
                         store_cache = fresh_store_cache;
+                        attached_artworks = fresh_attached_artworks;
+                        batch_authors.extend(fresh_cover_authors);
                         batch_authors.extend(fresh_authors);
                         outcome.saved += saved;
                         handled_by_fresh_batch = true;
@@ -788,7 +865,9 @@ async fn sync_file_descriptions_inner(
                 // Release parsed LocalMetadata before sync authoring allocates its buffers.
                 drop(ready_indices);
             } else {
-                for (idx, existing, metadata, digest, size, moved_from) in ready_indices {
+                for (idx, existing, metadata, embedded_cover, digest, size, moved_from) in
+                    ready_indices
+                {
                     let description = batch[idx]
                         .as_mut()
                         .expect("ready index points to Some description");
@@ -838,6 +917,8 @@ async fn sync_file_descriptions_inner(
                     let mut newly_authored_parents = Vec::new();
                     let mut new_parent_cache = Vec::new();
                     let mut file_store_cache = store_cache.clone();
+                    let mut file_attached_artworks = attached_artworks.clone();
+                    let mut file_cover_authors = Vec::new();
                     let mut file_authors = Vec::new();
                     let result: Result<()> = async {
                         let content_changed = existing.as_ref().is_some_and(|file| {
@@ -857,6 +938,13 @@ async fn sync_file_descriptions_inner(
                                 let crc = description
                                     .get_crc(fsio)
                                     .with_context(|| "Failed to get CRC")?;
+                                let (cover_art_uuid, cover_art_checked_at) = attach_embedded_cover(
+                                    &txn,
+                                    embedded_cover,
+                                    &mut file_attached_artworks,
+                                    &mut file_cover_authors,
+                                )
+                                .await?;
                                 let mut active_model: media_files::ActiveModel =
                                     file.clone().into();
                                 active_model.directory =
@@ -875,8 +963,9 @@ async fn sync_file_descriptions_inner(
                                     Decimal::from_f64(duration_in_seconds)
                                         .expect("Unable to convert track duration"),
                                 );
-                                active_model.cover_art_uuid = ActiveValue::Set(None);
-                                active_model.cover_art_checked_at = ActiveValue::Set(None);
+                                active_model.cover_art_uuid = ActiveValue::Set(cover_art_uuid);
+                                active_model.cover_art_checked_at =
+                                    ActiveValue::Set(cover_art_checked_at);
                                 active_model.local_available = ActiveValue::Set(true);
                                 active_model.content_hash = ActiveValue::Set(Some(digest));
                                 active_model.content_size = ActiveValue::Set(Some(size));
@@ -907,8 +996,32 @@ async fn sync_file_descriptions_inner(
                                     .with_context(|| "Failed to update file metadata status")?
                             }
                             (None, Some((metadata, _))) => {
-                                insert_new_file(fsio, &txn, metadata, description, digest, size)
-                                    .await?
+                                let inserted = insert_new_file(
+                                    fsio,
+                                    &txn,
+                                    metadata,
+                                    description,
+                                    digest,
+                                    size,
+                                )
+                                .await?;
+                                let (cover_art_uuid, cover_art_checked_at) = attach_embedded_cover(
+                                    &txn,
+                                    embedded_cover,
+                                    &mut file_attached_artworks,
+                                    &mut file_cover_authors,
+                                )
+                                .await?;
+                                if cover_art_uuid.is_some() {
+                                    let mut active_model: media_files::ActiveModel =
+                                        inserted.into();
+                                    active_model.cover_art_uuid = ActiveValue::Set(cover_art_uuid);
+                                    active_model.cover_art_checked_at =
+                                        ActiveValue::Set(cover_art_checked_at);
+                                    active_model.update(&txn).await?
+                                } else {
+                                    inserted
+                                }
                             }
                             (None, None) => unreachable!("New files always have metadata"),
                         };
@@ -968,6 +1081,8 @@ async fn sync_file_descriptions_inner(
                             authored_parents.extend(newly_authored_parents);
                             parent_cache.extend(new_parent_cache);
                             store_cache = file_store_cache;
+                            attached_artworks = file_attached_artworks;
+                            batch_authors.extend(file_cover_authors);
                             batch_authors.extend(file_authors);
                             outcome.saved += 1;
                         }
@@ -2520,6 +2635,7 @@ mod cleanup_tests {
                 ..Default::default()
             },
             diagnostics: Default::default(),
+            embedded_picture: None,
         };
         resolved_metadata::store(&tx, &missing, &missing_meta, None).await?;
         resolved_metadata::reconcile_recordings(&tx).await?;

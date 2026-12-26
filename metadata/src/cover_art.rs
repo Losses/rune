@@ -446,13 +446,33 @@ pub fn find_external_cover_in_directory(fsio: &FsIo, directory: &Path) -> Result
         return Ok(None);
     }
 
-    for name in EXTERNAL_COVER_NAMES {
-        let path = directory.join(name);
-        if fsio.exists(&path)? {
-            return Ok(Some(path));
+    let entries = match read_dir_blocking(fsio, directory) {
+        Ok(entries) => entries,
+        Err(::fsio::FileIoError::PathNotFound(_)) => return Ok(None),
+        Err(::fsio::FileIoError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
         }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(select_external_cover_from_entries(&entries))
+}
+
+fn read_dir_blocking(
+    fsio: &FsIo,
+    directory: &Path,
+) -> std::result::Result<Vec<::fsio::FsNode>, ::fsio::FileIoError> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fsio.read_dir(directory)))
+        }
+        Ok(_) => Err(::fsio::FileIoError::NotSupported(
+            "remote read_dir on current-thread runtime".into(),
+        )),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(::fsio::FileIoError::Io)?
+            .block_on(fsio.read_dir(directory)),
     }
-    Ok(None)
 }
 
 fn select_external_cover_from_entries(entries: &[::fsio::FsNode]) -> Option<PathBuf> {
@@ -482,16 +502,6 @@ fn select_external_cover_from_entries(entries: &[::fsio::FsNode]) -> Option<Path
 }
 
 fn find_external_cover_via_read_dir(fsio: &FsIo, directory: &Path) -> Result<Option<PathBuf>> {
-    if fsio.storage() == ::fsio::StorageLocation::Local {
-        return find_external_cover_in_directory(fsio, directory);
-    }
-    if let Ok(handle) = tokio::runtime::Handle::try_current()
-        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        && let Ok(entries) =
-            tokio::task::block_in_place(|| handle.block_on(fsio.read_dir(directory)))
-    {
-        return Ok(select_external_cover_from_entries(&entries));
-    }
     find_external_cover_in_directory(fsio, directory)
 }
 

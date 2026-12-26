@@ -47,6 +47,9 @@ pub struct LocalMetadata {
     pub disc: DiscMetadata,
     pub audio: AudioMetadata,
     pub diagnostics: ParseDiagnostics,
+    /// Raw bytes of the first embedded picture captured during the metadata scan
+    /// pass so callers can persist cover art without re-opening the audio file.
+    pub embedded_picture: Option<Vec<u8>>,
 }
 
 impl LocalMetadata {
@@ -242,9 +245,9 @@ fn tagged_bool(value: &str) -> Option<bool> {
     }
 }
 
-fn embedded_artwork(pictures: Vec<Picture>, path: &str) -> Vec<Artwork> {
+fn embedded_artwork(pictures: &[Picture], path: &str) -> Vec<Artwork> {
     pictures
-        .into_iter()
+        .iter()
         .enumerate()
         .filter_map(|(index, picture)| {
             let kind = match picture.kind.to_ascii_lowercase().as_str() {
@@ -262,8 +265,8 @@ fn embedded_artwork(pictures: Vec<Picture>, path: &str) -> Vec<Artwork> {
             Some(Artwork {
                 info: ArtworkInfo {
                     kind,
-                    description: nonempty(picture.description),
-                    mime_type: nonempty(picture.mime),
+                    description: nonempty(picture.description.clone()),
+                    mime_type: nonempty(picture.mime.clone()),
                     width: dimensions.map(|size| size.0),
                     height: dimensions.map(|size| size.1),
                 },
@@ -510,7 +513,7 @@ fn read_location(
     }
 
     // Embedded image references use the native picture order.
-    let artwork = embedded_artwork(snapshot.pictures, &path);
+    let artwork = embedded_artwork(&snapshot.pictures, &path);
     if !artwork.is_empty() {
         audio.base.artwork = Some(artwork);
         set_source(
@@ -519,9 +522,14 @@ fn read_location(
             source(MetadataSourceKind::EmbeddedArtwork, &path, None),
         );
     }
-    audio.file_modified_at = fsio
-        .modified_time(&node.path)
-        .ok()
+    resolved.embedded_picture = snapshot
+        .pictures
+        .into_iter()
+        .next()
+        .map(|picture| picture.data);
+    audio.file_modified_at = node
+        .modified_time
+        .or_else(|| fsio.modified_time(&node.path).ok())
         .and_then(|seconds| jiff::Timestamp::from_second(seconds.try_into().ok()?).ok())
         .map(|timestamp| timestamp.to_string());
 
@@ -751,6 +759,7 @@ fn resolve(
             unresolved_credits: unresolved_credits(raw, &path),
             ..Default::default()
         },
+        embedded_picture: None,
     }
 }
 
