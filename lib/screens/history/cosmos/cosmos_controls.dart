@@ -540,6 +540,7 @@ class _MapFlyoutState extends State<_MapFlyout> {
                               ? MenuFlyout.itemsPadding
                               : EdgeInsets.zero,
                           child: FlyoutListTile(
+                            margin: EdgeInsets.zero,
                             autofocus: index == math.max(0, selected),
                             icon: width >= 152 ? Icon(choice.icon) : null,
                             semanticLabel: choice.title,
