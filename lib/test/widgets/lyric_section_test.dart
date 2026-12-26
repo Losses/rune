@@ -5,7 +5,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../bindings/bindings.dart';
-import '../../providers/request_capabilities.dart';
 import '../../screens/lyrics/widgets/lyric_line.dart';
 import '../../screens/lyrics/widgets/lyric_section.dart';
 import '../../screens/lyrics/widgets/simple_lyric_section.dart';

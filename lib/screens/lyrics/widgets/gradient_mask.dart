@@ -134,10 +134,10 @@ class ViewportGradientMaskItem extends SingleChildRenderObjectWidget {
   @override
   void updateRenderObject(
     BuildContext context,
-    covariant _RenderViewportGradientMaskItem renderObject,
+    RenderObject renderObject,
   ) {
     final scope = ViewportGradientMaskScope.of(context);
-    renderObject
+    (renderObject as _RenderViewportGradientMaskItem)
       ..viewportKey = scope.viewportKey
       ..percentage = scope.percentage
       ..bleed = scope.bleed

@@ -9,7 +9,6 @@ import 'package:provider/provider.dart';
 import 'package:rune_gl_texture/rune_gl_texture.dart';
 
 import '../../bindings/bindings.dart';
-import '../../providers/request_capabilities.dart';
 import '../../providers/responsive_providers.dart';
 import '../../screens/lyrics/widgets/lyric_display.dart';
 import '../../screens/lyrics/widgets/lyric_line.dart';

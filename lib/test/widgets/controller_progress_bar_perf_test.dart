@@ -129,7 +129,7 @@ void main() {
 
         sendProgress(0.200, 40.0);
         await tester.pump();
-        tester.binding.pipelineOwner.flushSemantics();
+        tester.binding.rootPipelineOwner.flushSemantics();
 
         final initialLayouts = parentLayouts;
         final semanticsFinder = find.ancestor(

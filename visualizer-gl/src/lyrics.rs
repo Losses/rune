@@ -316,10 +316,10 @@ pub fn compute_gaussian_kernel(sigma_px: f32) -> ([f32; MAX_BLUR_RADIUS + 1], us
     let inv_2_sigma2 = 1.0 / (2.0 * sigma_px * sigma_px);
 
     let mut sum = 0.0_f32;
-    for i in 0..=radius {
+    for (i, weight) in weights.iter_mut().enumerate().take(radius + 1) {
         let d = i as f32 * step_px;
         let w = (-d * d * inv_2_sigma2).exp();
-        weights[i] = w;
+        *weight = w;
         sum += if i == 0 { w } else { 2.0 * w };
     }
 
@@ -456,7 +456,7 @@ fn line_intersects_viewport(y: f32, height: f32, pad_px: f32, vp_h: f32) -> bool
 
 /// Extract the alpha byte from each premultiplied RGBA8 pixel (`4` bytes/px -> `1` byte/px).
 pub fn extract_alpha_from_rgba(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4).map(|px| px[3]).collect()
+    rgba.as_chunks::<4>().0.iter().map(|px| px[3]).collect()
 }
 
 /// Cached lyric line texture entry (`GL_R8` alpha-only, 4x smaller than `RGBA8`)
@@ -1251,11 +1251,7 @@ impl LyricsGlRenderer {
                     gpu.out_target = Some(created);
                 }
                 match gpu.out_target.as_ref() {
-                    Some(t) => (
-                        Some(t.fbo),
-                        glow::NativeTexture::from(t.texture).0.get(),
-                        false,
-                    ),
+                    Some(t) => (Some(t.fbo), t.texture.0.get(), false),
                     None => bail!("lyrics output target allocation failed"),
                 }
             }

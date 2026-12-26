@@ -17,6 +17,7 @@ import '../../utils/dialogs/add_to_playlist/add_to_playlist_dialog.dart';
 import '../../utils/playing_item.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../widgets/context_menu_wrapper.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 import '../widgets/capability_gate_test.dart' show snapshot;
 
 const like = 'Liked';
@@ -542,7 +543,7 @@ void main() {
 }
 
 /// The labels of the buttons of a band menu.
-List<String> _band(FlyoutContent content) {
+List<String> _band(StaticFlyoutContent content) {
   final bar = (content.child as Container).child as CommandBar;
   return bar.primaryItems
       .whereType<CommandBarButton>()
