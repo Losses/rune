@@ -3076,7 +3076,8 @@ mod remote_profile_tests {
         let ext_bytes_before = counter.bytes_read(&ext_track);
 
         // scan_cover_arts must treat both tracks as already current and never re-open them.
-        crate::actions::cover_art::scan_cover_arts(
+        use crate::actions::cover_art::scan_cover_arts;
+        scan_cover_arts(
             Arc::new(remote_fs),
             &db,
             &temp_dir,

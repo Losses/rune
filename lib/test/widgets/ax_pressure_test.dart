@@ -41,17 +41,17 @@ void main() {
       ),
     );
     await tester.pump();
-    final container = tester.widget<Container>(
+    final transform = tester.widget<Transform>(
       find
           .descendant(
             of: find.byType(AxPressure),
-            matching: find.byType(Container),
+            matching: find.byType(Transform),
           )
           .first,
     );
     // A point just right of center tilts around Y; global widget origin is irrelevant.
-    expect(container.transform!.entry(0, 2).abs(), lessThan(0.1));
-    expect(container.transform!.entry(0, 2).abs(), greaterThan(0.001));
+    expect(transform.transform.entry(0, 2).abs(), lessThan(0.1));
+    expect(transform.transform.entry(0, 2).abs(), greaterThan(0.001));
   });
   testWidgets('changing viewport metrics cancels an active tilt', (
     tester,
@@ -79,29 +79,29 @@ void main() {
           )
           .first,
     );
-    Matrix4? transform() => tester
-        .widget<Container>(
+    Matrix4 transform() => tester
+        .widget<Transform>(
           find
               .descendant(
                 of: find.byType(AxPressure),
-                matching: find.byType(Container),
+                matching: find.byType(Transform),
               )
               .first,
         )
         .transform;
-    expect(transform(), isNull);
+    expect(transform(), Matrix4.identity());
     listener().onPointerDown!(const PointerDownEvent(position: Offset(80, 50)));
     await tester.pump();
-    expect(transform()!.entry(0, 2).abs(), greaterThan(0.001));
+    expect(transform().entry(0, 2).abs(), greaterThan(0.001));
     await tester.pumpWidget(build(2));
-    expect(transform(), isNull);
+    expect(transform(), Matrix4.identity());
     listener().onPointerMove!(const PointerMoveEvent(position: Offset(90, 50)));
     await tester.pump();
-    expect(transform(), isNull);
+    expect(transform(), Matrix4.identity());
     listener().onPointerUp!(const PointerUpEvent(position: Offset(90, 50)));
     listener().onPointerDown!(const PointerDownEvent(position: Offset(80, 50)));
     await tester.pump();
-    expect(transform()!.entry(0, 2).abs(), greaterThan(0.001));
+    expect(transform().entry(0, 2).abs(), greaterThan(0.001));
   });
 
   testWidgets('LinkTile stays mounted and invokes onPressed on tap', (

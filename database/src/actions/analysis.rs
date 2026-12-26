@@ -861,6 +861,10 @@ mod tests {
         insert_analysis_result(
             &db,
             &observed,
+            BlobRef {
+                digest: "a".repeat(64),
+                size: 100,
+            },
             SinglePassAnalysisOutput {
                 normalized: normalized_result(0.5),
                 semantic_tone: None,

@@ -220,6 +220,7 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
 mod tests {
     use super::*;
     use crate::entities::media_files;
+    use crate::test_fixtures::causal_library::SqlLibrary;
     use fsio::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
     use sea_orm::{EntityTrait, Set};
     use std::sync::{
@@ -247,7 +248,11 @@ mod tests {
             None
         }
 
-        fn open(&self, _path: &Path, _open_mode: OpenMode) -> Result<Box<dyn FileStream>, FileIoError> {
+        fn open(
+            &self,
+            _path: &Path,
+            _open_mode: OpenMode,
+        ) -> Result<Box<dyn FileStream>, FileIoError> {
             Err(FileIoError::NotSupported("open".into()))
         }
 
@@ -356,11 +361,7 @@ mod tests {
     #[tokio::test]
     async fn get_file_path_returns_tree_relative_path_when_prefix_is_none() -> Result<()> {
         let library_id = Uuid::new_v4();
-        let library = crate::test_fixtures::causal_library::SqlLibrary::new(
-            library_id,
-            Uuid::new_v4(),
-        )
-        .await?;
+        let library = SqlLibrary::new(library_id, Uuid::new_v4()).await?;
 
         let present_uuid = Uuid::new_v4();
         let missing_uuid = Uuid::new_v4();
@@ -397,7 +398,8 @@ mod tests {
             canonicalize_called: Arc::clone(&canonicalize_called),
         }));
 
-        let lib_path = Path::new("content://com.android.externalstorage.documents/tree/primary%3AMusic");
+        let lib_path =
+            Path::new("content://com.android.externalstorage.documents/tree/primary%3AMusic");
         let paths = LibraryItemProcessor
             .get_file_path(
                 &fsio,

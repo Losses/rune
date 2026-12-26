@@ -525,13 +525,14 @@ async fn owner_doc_count(
     entry_type: CollectionQueryType,
     id: i32,
 ) -> Result<u64> {
+    use crate::actions::search::fts5_owner_match;
     use sea_orm::PaginatorTrait;
     let key = id.to_string();
     let entry_type = entry_type.to_string();
     let mut query = search_index::Entity::find()
         .filter(search_index::Column::Key.eq(&key))
         .filter(search_index::Column::EntryType.eq(&entry_type));
-    if let Some(fts_match) = crate::actions::search::fts5_owner_match(&key, &entry_type) {
+    if let Some(fts_match) = fts5_owner_match(&key, &entry_type) {
         query = query.filter(fts_match);
     }
     Ok(query.count(db).await?)
