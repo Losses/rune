@@ -638,7 +638,7 @@
   "appleMusicNeedsNewerMacOS": "Apple Music을 사용하려면 macOS 14 이상이 필요합니다.",
   "appleMusicNeedsNewerIOS": "Apple Music을 사용하려면 iOS 16.1 이상이 필요합니다.",
   "appleMusicNeedsAppAndroid": "Apple Music을 사용하려면 Apple Music 앱이 필요합니다. Google Play에서 설치하고 로그인한 다음 다시 시도하세요.",
-  "appleMusicNeedsBrowserLinux": "Linux에서 Apple Music을 사용하려면 Snap이나 Flatpak 없이 설치된 Google Chrome, Microsoft Edge 또는 Mozilla Firefox가 필요합니다.",
+  "appleMusicNeedsBrowserLinux": "Linux에서 Apple Music을 사용하려면 Snap이나 Flatpak 없이 설치된 DRM 지원 브라우저(Chrome, Edge, Brave, Vivaldi, Opera, Firefox 등)가 필요합니다.",
   "appleMusicAccountUnavailable": "이 Mac의 Apple 계정으로는 Apple Music을 사용할 수 없습니다. 음악 앱에서 계정을 확인한 다음 다시 시도하세요.",
   "appleMusicAccountUnavailableIOS": "이 기기의 Apple 계정으로는 Apple Music을 사용할 수 없습니다. 음악 앱에서 계정을 확인한 다음 다시 시도하세요.",
   "appleMusicAccountUnavailableAndroid": "Apple Music 앱의 Apple 계정으로는 Apple Music을 사용할 수 없습니다. Apple Music 앱에서 계정을 확인한 다음 다시 시도하세요.",

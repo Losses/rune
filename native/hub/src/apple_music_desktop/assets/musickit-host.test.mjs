@@ -110,7 +110,7 @@ test('classifyError maps CONTENT_RESTRICTED to contentRestricted, never notAutho
   );
 });
 
-test('probeEmeCapabilities checks persistentState required, SW_SECURE_CRYPTO, and Widevine early stop', async () => {
+test('probeEmeCapabilities checks persistentState required, SW_SECURE_CRYPTO, and Widevine pass/fail', async () => {
   const seen = [];
   const nav = {
     async requestMediaKeySystemAccess(ks, config) {
@@ -123,7 +123,7 @@ test('probeEmeCapabilities checks persistentState required, SW_SECURE_CRYPTO, an
           },
         };
       }
-      throw new Error('should not probe playready after widevine succeeds');
+      throw new Error(`unexpected key system: ${ks}`);
     },
   };
   const report = await host.probeEmeCapabilities(
@@ -132,12 +132,25 @@ test('probeEmeCapabilities checks persistentState required, SW_SECURE_CRYPTO, an
     { isSecureContext: true },
   );
   assert.equal(seen.length, 1);
+  assert.equal(seen[0].ks, 'com.widevine.alpha');
   assert.equal(seen[0].config[0].persistentState, 'required');
   assert.equal(seen[0].config[0].audioCapabilities[0].robustness, 'SW_SECURE_CRYPTO');
   assert.equal(seen[0].config[0].videoCapabilities[0].robustness, 'SW_SECURE_CRYPTO');
   assert.equal(report.capabilityPassed, true);
   assert.equal(report.fullTrackVerified, false);
   assert.equal(report.eme.widevine.ok, true);
+
+  const disabledReport = await host.probeEmeCapabilities(
+    {
+      async requestMediaKeySystemAccess() {
+        throw new Error('Widevine CDM disabled');
+      },
+    },
+    { isTypeSupported: (t) => t.includes('mp4a.40.2') },
+    { isSecureContext: true },
+  );
+  assert.equal(disabledReport.capabilityPassed, false);
+  assert.equal(disabledReport.eme.widevine.ok, false);
 });
 
 test('P0-1 & P1-1: only completed (10) emits trackEnded, Rust advances queue, and Next emits zero trackEnded', async () => {

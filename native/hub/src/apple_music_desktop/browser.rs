@@ -1,14 +1,17 @@
-//! Official allowlisted browser discovery, trust validation, and launch configuration.
+//! Allowlisted Linux browser discovery, trust validation, and launch configuration.
 //!
-//! Security & compliance invariants (RFC v2 P0-3):
+//! Security & compliance invariants:
 //! - Automatic scanning NEVER reads user-writable `.desktop` entries or arbitrary `PATH` binaries.
-//! - Only allowlisted system paths for Google Chrome, Microsoft Edge, and Mozilla Firefox are
-//!   considered; Flatpak and Snap sandboxed paths are explicitly rejected in Phase 1.
+//! - Only allowlisted system paths for DRM-capable Chromium-family and Gecko-family browsers are
+//!   considered; Flatpak and Snap sandboxed paths are explicitly rejected.
 //! - Candidate executables must resolve via `canonicalize()` to non-world-writable files (and on
 //!   Linux, owned by root or under `/nix/store/`).
 //! - Explicit override via `RUNE_APPLE_MUSIC_BROWSER` is allowed with a warning log.
 //! - Chromium flags NEVER include `--disable-component-update` or `--mute-audio`.
-//! - Firefox preparation writes `<profile>/user.js` and NEVER copies CDMs from user profiles.
+//! - Brave profile preparation enables `brave.widevine_opted_in` in `<profile>/Local State` and
+//!   Gecko profile preparation writes `<profile>/user.js`, without ever copying CDM binaries.
+//! - Every discovered browser is probed at runtime for live Widevine EME + MSE AAC support before
+//!   selection because DRM may be disabled or absent on some installations.
 
 use std::env::consts::ARCH;
 use std::fs::{self, File, OpenOptions};
@@ -19,21 +22,31 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use log::warn;
+use serde_json::{Map, Value};
 
 use crate::apple_music_desktop::token_store::BrowserFingerprint;
 
 /// Explicit environment variable override for choosing a browser executable.
 pub(crate) const BROWSER_OVERRIDE_ENV: &str = "RUNE_APPLE_MUSIC_BROWSER";
 
-/// Warm-up timeout for a cold Firefox profile fetching Widevine GMP from Mozilla.
-pub(crate) const FIREFOX_COLD_WARMUP_TIMEOUT: Duration = Duration::from_secs(45);
+/// Warm-up timeout for browsers whose isolated profile may fetch Widevine CDM on first run
+/// (Gecko GMP downloads and Brave component updater after opt-in).
+pub(crate) const COLD_CDM_WARMUP_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Supported official browser families.
+/// Supported Linux browser families probed for Widevine EME support at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BrowserFamily {
     Chrome,
     Edge,
+    Brave,
+    Vivaldi,
+    Opera,
+    Chromium,
     Firefox,
+    Zen,
+    Floorp,
+    Waterfox,
+    LibreWolf,
 }
 
 impl BrowserFamily {
@@ -41,12 +54,28 @@ impl BrowserFamily {
         match self {
             Self::Chrome => "chrome",
             Self::Edge => "edge",
+            Self::Brave => "brave",
+            Self::Vivaldi => "vivaldi",
+            Self::Opera => "opera",
+            Self::Chromium => "chromium",
             Self::Firefox => "firefox",
+            Self::Zen => "zen",
+            Self::Floorp => "floorp",
+            Self::Waterfox => "waterfox",
+            Self::LibreWolf => "librewolf",
         }
     }
 
     pub(crate) fn is_chromium(self) -> bool {
-        matches!(self, Self::Chrome | Self::Edge)
+        matches!(
+            self,
+            Self::Chrome | Self::Edge | Self::Brave | Self::Vivaldi | Self::Opera | Self::Chromium
+        )
+    }
+
+    /// Whether a cold isolated profile may need extra time to download Widevine CDM automatically.
+    pub(crate) fn needs_cold_cdm_warmup(self) -> bool {
+        !self.is_chromium() || matches!(self, Self::Brave)
     }
 }
 
@@ -65,9 +94,13 @@ pub(crate) enum BrowserLaunchMode {
     InteractiveAuth,
 }
 
-/// Official system install paths scanned automatically (order defines preference).
+/// Official system install paths scanned automatically (order defines probe preference).
+///
+/// Note: Opera GX has no official native Linux release; Chromium-family and Gecko-family browsers
+/// whose Widevine CDM may be disabled or packaged separately are all verified by the runtime EME
+/// probe before use.
 const ALLOWLIST_PATHS: &[(BrowserFamily, &str)] = &[
-    // Google Chrome (amd64 & 2026 aarch64 packages).
+    // Google Chrome (bundled Widevine on amd64 & aarch64).
     (BrowserFamily::Chrome, "/opt/google/chrome/google-chrome"),
     (BrowserFamily::Chrome, "/usr/bin/google-chrome-stable"),
     (BrowserFamily::Chrome, "/usr/bin/google-chrome"),
@@ -75,7 +108,7 @@ const ALLOWLIST_PATHS: &[(BrowserFamily, &str)] = &[
         BrowserFamily::Chrome,
         "/run/current-system/sw/bin/google-chrome-stable",
     ),
-    // Microsoft Edge.
+    // Microsoft Edge (bundled Widevine).
     (BrowserFamily::Edge, "/opt/microsoft/msedge/microsoft-edge"),
     (BrowserFamily::Edge, "/usr/bin/microsoft-edge-stable"),
     (BrowserFamily::Edge, "/usr/bin/microsoft-edge"),
@@ -83,12 +116,65 @@ const ALLOWLIST_PATHS: &[(BrowserFamily, &str)] = &[
         BrowserFamily::Edge,
         "/run/current-system/sw/bin/microsoft-edge-stable",
     ),
-    // Mozilla Firefox.
+    // Brave (Widevine opt-in written to isolated Local State; verified by EME probe).
+    (BrowserFamily::Brave, "/opt/brave.com/brave/brave"),
+    (BrowserFamily::Brave, "/usr/bin/brave-browser-stable"),
+    (BrowserFamily::Brave, "/usr/bin/brave-browser"),
+    (BrowserFamily::Brave, "/usr/bin/brave"),
+    (BrowserFamily::Brave, "/run/current-system/sw/bin/brave"),
+    // Vivaldi (Widevine verified by EME probe).
+    (BrowserFamily::Vivaldi, "/opt/vivaldi/vivaldi"),
+    (BrowserFamily::Vivaldi, "/usr/bin/vivaldi-stable"),
+    (BrowserFamily::Vivaldi, "/usr/bin/vivaldi"),
+    (BrowserFamily::Vivaldi, "/run/current-system/sw/bin/vivaldi"),
+    // Opera (Widevine verified by EME probe).
+    (
+        BrowserFamily::Opera,
+        "/usr/lib/x86_64-linux-gnu/opera/opera",
+    ),
+    (BrowserFamily::Opera, "/opt/opera/opera"),
+    (BrowserFamily::Opera, "/usr/bin/opera-stable"),
+    (BrowserFamily::Opera, "/usr/bin/opera"),
+    (BrowserFamily::Opera, "/run/current-system/sw/bin/opera"),
+    // Chromium (passes EME probe when distro/package provides Widevine, skipped otherwise).
+    (BrowserFamily::Chromium, "/usr/bin/chromium"),
+    (BrowserFamily::Chromium, "/usr/bin/chromium-browser"),
+    (
+        BrowserFamily::Chromium,
+        "/run/current-system/sw/bin/chromium",
+    ),
+    // Mozilla Firefox (Gecko GMP auto-fetches Widevine when EME prefs are enabled).
     (BrowserFamily::Firefox, "/usr/bin/firefox"),
+    (BrowserFamily::Firefox, "/usr/bin/firefox-esr"),
     (BrowserFamily::Firefox, "/usr/lib/firefox/firefox"),
     (BrowserFamily::Firefox, "/usr/lib64/firefox/firefox"),
     (BrowserFamily::Firefox, "/opt/firefox/firefox"),
     (BrowserFamily::Firefox, "/run/current-system/sw/bin/firefox"),
+    // Zen Browser (Gecko-based).
+    (BrowserFamily::Zen, "/usr/bin/zen-browser"),
+    (BrowserFamily::Zen, "/usr/bin/zen"),
+    (BrowserFamily::Zen, "/opt/zen/zen"),
+    (BrowserFamily::Zen, "/run/current-system/sw/bin/zen-browser"),
+    (BrowserFamily::Zen, "/run/current-system/sw/bin/zen"),
+    // Floorp (Gecko-based).
+    (BrowserFamily::Floorp, "/usr/bin/floorp"),
+    (BrowserFamily::Floorp, "/opt/floorp/floorp"),
+    (BrowserFamily::Floorp, "/run/current-system/sw/bin/floorp"),
+    // Waterfox (Gecko-based).
+    (BrowserFamily::Waterfox, "/usr/bin/waterfox"),
+    (BrowserFamily::Waterfox, "/opt/waterfox/waterfox"),
+    (
+        BrowserFamily::Waterfox,
+        "/run/current-system/sw/bin/waterfox",
+    ),
+    // LibreWolf (Gecko-based; EME enabled only inside Rune's isolated profile user.js).
+    (BrowserFamily::LibreWolf, "/usr/bin/librewolf"),
+    (BrowserFamily::LibreWolf, "/usr/lib/librewolf/librewolf"),
+    (BrowserFamily::LibreWolf, "/opt/librewolf/librewolf"),
+    (
+        BrowserFamily::LibreWolf,
+        "/run/current-system/sw/bin/librewolf",
+    ),
 ];
 
 /// Returns `true` when `path` lies inside a Flatpak or Snap sandbox (deferred in Phase 1).
@@ -199,10 +285,26 @@ fn infer_family_from_path(path: &Path) -> BrowserFamily {
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if name.contains("firefox") {
+    if name.contains("librewolf") {
+        BrowserFamily::LibreWolf
+    } else if name.contains("waterfox") {
+        BrowserFamily::Waterfox
+    } else if name.contains("floorp") {
+        BrowserFamily::Floorp
+    } else if name == "zen" || name.starts_with("zen-") || name.contains("zen-browser") {
+        BrowserFamily::Zen
+    } else if name.contains("firefox") {
         BrowserFamily::Firefox
     } else if name.contains("edge") || name.contains("msedge") {
         BrowserFamily::Edge
+    } else if name.contains("brave") {
+        BrowserFamily::Brave
+    } else if name.contains("vivaldi") {
+        BrowserFamily::Vivaldi
+    } else if name.contains("opera") {
+        BrowserFamily::Opera
+    } else if name.contains("chromium") {
+        BrowserFamily::Chromium
     } else {
         BrowserFamily::Chrome
     }
@@ -287,8 +389,48 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes Firefox EME preferences into `<profile>/user.js` without copying any CDM binaries.
-pub(crate) fn prepare_firefox_profile(profile_dir: &Path) -> Result<()> {
+/// Enables Brave's Widevine opt-in inside Rune's isolated `<profile>/Local State` without
+/// touching the user's personal profile or copying any CDM binaries.
+pub(crate) fn prepare_brave_profile(profile_dir: &Path) -> Result<()> {
+    ensure_private_dir(profile_dir)?;
+    let state_path = profile_dir.join("Local State");
+    let mut root: Map<String, Value> = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|val| val.as_object().cloned())
+        .unwrap_or_default();
+    let brave_entry = root
+        .entry("brave".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !brave_entry.is_object() {
+        *brave_entry = Value::Object(Map::new());
+    }
+    if let Some(brave_obj) = brave_entry.as_object_mut() {
+        brave_obj.insert("widevine_opted_in".to_owned(), Value::Bool(true));
+    }
+    let bytes =
+        serde_json::to_vec_pretty(&Value::Object(root)).context("serialize Brave Local State")?;
+    let tmp_path = profile_dir.join("Local State.tmp");
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp_path)
+        .context("open Brave Local State temp file")?;
+    file.write_all(&bytes)
+        .context("write Brave Local State temp file")?;
+    file.sync_all()
+        .context("sync Brave Local State temp file")?;
+    fs::rename(&tmp_path, &state_path).context("replace Brave Local State")?;
+    Ok(())
+}
+
+/// Writes Gecko EME preferences into `<profile>/user.js` without copying any CDM binaries.
+pub(crate) fn prepare_gecko_profile(profile_dir: &Path) -> Result<()> {
     ensure_private_dir(profile_dir)?;
     let prefs_path = profile_dir.join("user.js");
     let contents = "\
@@ -306,9 +448,9 @@ user_pref(\"media.hardwaremediakeys.enabled\", false);
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&prefs_path).context("open Firefox user.js")?;
+    let mut file = options.open(&prefs_path).context("open Gecko user.js")?;
     file.write_all(contents.as_bytes())
-        .context("write Firefox user.js")?;
+        .context("write Gecko user.js")?;
     Ok(())
 }
 
@@ -325,6 +467,9 @@ pub(crate) fn build_launch_command(
     ensure_private_dir(&profile_dir)?;
     let mut cmd = Command::new(&browser.canonical_path);
     if browser.family.is_chromium() {
+        if browser.family == BrowserFamily::Brave {
+            prepare_brave_profile(&profile_dir)?;
+        }
         cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
         cmd.arg("--no-first-run");
         cmd.arg("--no-default-browser-check");
@@ -343,7 +488,7 @@ pub(crate) fn build_launch_command(
             }
         }
     } else {
-        prepare_firefox_profile(&profile_dir)?;
+        prepare_gecko_profile(&profile_dir)?;
         cmd.arg("-no-remote");
         cmd.arg("-profile");
         cmd.arg(profile_dir);
@@ -441,14 +586,78 @@ mod tests {
     }
 
     #[test]
-    fn firefox_profile_writes_eme_user_js_without_copying_cdm() {
+    fn gecko_profile_writes_eme_user_js_without_copying_cdm() {
         let dir = TempDir::new().unwrap();
         let profile = dir.path().join("ff-profile");
-        prepare_firefox_profile(&profile).unwrap();
+        prepare_gecko_profile(&profile).unwrap();
         let text = fs::read_to_string(profile.join("user.js")).unwrap();
         assert!(text.contains("media.eme.enabled"));
         assert!(text.contains("media.gmp-widevinecdm.enabled"));
         assert!(text.contains("media.hardwaremediakeys.enabled\", false"));
         assert!(!profile.join("gmp-widevinecdm").exists());
+    }
+
+    #[test]
+    fn brave_profile_enables_widevine_opt_in_and_preserves_existing_state() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("brave-profile");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(
+            profile.join("Local State"),
+            r#"{"os_crypt":{"encrypted_key":"keep"},"brave":{"other":1}}"#,
+        )
+        .unwrap();
+
+        prepare_brave_profile(&profile).unwrap();
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(profile.join("Local State")).unwrap())
+                .unwrap();
+        assert_eq!(parsed["brave"]["widevine_opted_in"], Value::Bool(true));
+        assert_eq!(parsed["brave"]["other"], Value::from(1));
+        assert_eq!(parsed["os_crypt"]["encrypted_key"], Value::from("keep"));
+    }
+
+    #[test]
+    fn infer_family_recognizes_chromium_and_gecko_forks() {
+        assert_eq!(
+            infer_family_from_path(Path::new("/opt/brave.com/brave/brave")),
+            BrowserFamily::Brave
+        );
+        assert_eq!(
+            infer_family_from_path(Path::new("/usr/bin/vivaldi-stable")),
+            BrowserFamily::Vivaldi
+        );
+        assert_eq!(
+            infer_family_from_path(Path::new("/usr/bin/opera")),
+            BrowserFamily::Opera
+        );
+        assert_eq!(
+            infer_family_from_path(Path::new("/usr/bin/chromium-browser")),
+            BrowserFamily::Chromium
+        );
+        assert_eq!(
+            infer_family_from_path(Path::new("/usr/bin/zen-browser")),
+            BrowserFamily::Zen
+        );
+        assert_eq!(
+            infer_family_from_path(Path::new("/usr/bin/floorp")),
+            BrowserFamily::Floorp
+        );
+        assert_eq!(
+            infer_family_from_path(Path::new("/usr/bin/waterfox")),
+            BrowserFamily::Waterfox
+        );
+        assert_eq!(
+            infer_family_from_path(Path::new("/usr/bin/librewolf")),
+            BrowserFamily::LibreWolf
+        );
+        assert!(BrowserFamily::Brave.is_chromium());
+        assert!(BrowserFamily::Brave.needs_cold_cdm_warmup());
+        assert!(BrowserFamily::Vivaldi.is_chromium());
+        assert!(BrowserFamily::Opera.is_chromium());
+        assert!(BrowserFamily::Chromium.is_chromium());
+        assert!(!BrowserFamily::Zen.is_chromium());
+        assert!(BrowserFamily::Zen.needs_cold_cdm_warmup());
+        assert!(!BrowserFamily::LibreWolf.is_chromium());
     }
 }

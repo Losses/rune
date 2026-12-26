@@ -638,7 +638,7 @@
   "appleMusicNeedsNewerMacOS": "Для Apple Music потрібна macOS 14 або новіша.",
   "appleMusicNeedsNewerIOS": "Для Apple Music потрібна iOS 16.1 або новіша.",
   "appleMusicNeedsAppAndroid": "Для Apple Music потрібна програма Apple Music. Інсталюйте її з Google Play, увійдіть і спробуйте ще раз.",
-  "appleMusicNeedsBrowserLinux": "Для роботи Apple Music у Linux потрібно встановити Google Chrome, Microsoft Edge або Mozilla Firefox без Snap і Flatpak.",
+  "appleMusicNeedsBrowserLinux": "Для роботи Apple Music у Linux потрібен браузер із підтримкою DRM (наприклад, Chrome, Edge, Brave, Vivaldi, Opera або Firefox), установлений без Snap і Flatpak.",
   "appleMusicAccountUnavailable": "Apple Account на цьому Mac не може користуватися Apple Music. Перевірте обліковий запис у програмі \"Музика\" і спробуйте ще раз.",
   "appleMusicAccountUnavailableIOS": "Apple Account на цьому пристрої не може користуватися Apple Music. Перевірте обліковий запис у програмі \"Музика\" і спробуйте ще раз.",
   "appleMusicAccountUnavailableAndroid": "Apple Account у програмі Apple Music не може користуватися Apple Music. Перевірте обліковий запис у програмі Apple Music і спробуйте ще раз.",

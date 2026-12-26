@@ -1804,7 +1804,7 @@
   "appleMusicNeedsNewerMacOS": "Apple Music 需要 macOS 14 抑是較新的版本。",
   "appleMusicNeedsNewerIOS": "Apple Music 需要 iOS 16.1 抑是較新的版本。",
   "appleMusicNeedsAppAndroid": "需要先安裝 Apple Music App。請對 Google Play 安裝並且登入，了後閣試一擺。",
-  "appleMusicNeedsBrowserLinux": "Linux 頂懸的 Apple Music 需要毋是透過 Snap 抑是 Flatpak 安裝的 Google Chrome、Microsoft Edge 抑是 Mozilla Firefox。",
+  "appleMusicNeedsBrowserLinux": "Linux 頂懸的 Apple Music 需要毋是透過 Snap 抑是 Flatpak 安裝、而且有開 DRM 的瀏覽器（像 Chrome、Edge、Brave、Vivaldi、Opera 抑是 Firefox）。",
   "appleMusicAccountUnavailable": "這台 Mac 的 Apple 帳號無法度使用 Apple Music。請佇「音樂」App 檢查帳號，了後閣試一擺。",
   "appleMusicAccountUnavailableIOS": "這台裝置的 Apple 帳號無法度使用 Apple Music。請佇「音樂」App 檢查帳號，了後閣試一擺。",
   "appleMusicAccountUnavailableAndroid": "Apple Music App 內底的 Apple 帳號無法度使用 Apple Music。請佇 Apple Music App 檢查帳號，了後閣試一擺。",

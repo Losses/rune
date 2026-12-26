@@ -1890,7 +1890,7 @@
   "appleMusicNeedsNewerMacOS": "Apple Music 利用為 macOS 14 以降必要。",
   "appleMusicNeedsNewerIOS": "Apple Music 利用為 iOS 16.1 以降必要。",
   "appleMusicNeedsAppAndroid": "Apple Music 利用為 Apple Music App 必要。自 Google Play 導入、認証後、再試行下。",
-  "appleMusicNeedsBrowserLinux": "Linux 上 Apple Music 利用為、Snap・Flatpak 不使用之 Google Chrome、Microsoft Edge、或 Mozilla Firefox 導入必要。",
+  "appleMusicNeedsBrowserLinux": "Linux 上 Apple Music 利用為、Snap・Flatpak 不使用之 DRM 対応閲覧器（Chrome、Edge、Brave、Vivaldi、Opera、Firefox 等）導入必要。",
   "appleMusicAccountUnavailable": "此 Mac 上 Apple Account、Apple Music 利用不可。音楽 App 内 Apple Account 確認後、再試行下。",
   "appleMusicAccountUnavailableIOS": "本機上 Apple Account、Apple Music 利用不可。音楽 App 内 Apple Account 確認後、再試行下。",
   "appleMusicAccountUnavailableAndroid": "Apple Music App 内 Apple Account、Apple Music 利用不可。Apple Music App 内 Apple Account 確認後、再試行下。",

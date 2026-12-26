@@ -2873,9 +2873,9 @@
   "@appleMusicNeedsAppAndroid": {
     "description": "Error on Android when the Apple Music app is not installed. DNT: Apple Music, Google Play."
   },
-  "appleMusicNeedsBrowserLinux": "Apple Music on Linux needs Google Chrome, Microsoft Edge, or Mozilla Firefox installed without Snap or Flatpak.",
+  "appleMusicNeedsBrowserLinux": "Apple Music on Linux needs a DRM-enabled browser such as Chrome, Edge, Brave, Vivaldi, Opera, or Firefox, installed without Snap or Flatpak.",
   "@appleMusicNeedsBrowserLinux": {
-    "description": "Error on Linux when no supported browser is installed. DNT: Apple Music, Linux, Google Chrome, Microsoft Edge, Mozilla Firefox, Snap, Flatpak."
+    "description": "Error on Linux when no supported DRM-enabled browser is available. DNT: Apple Music, Linux, DRM, Chrome, Edge, Brave, Vivaldi, Opera, Firefox, Snap, Flatpak."
   },
   "appleMusicAccountUnavailable": "The Apple Account on this Mac can't use Apple Music. Check the account in the Music app, then try again.",
   "@appleMusicAccountUnavailable": {

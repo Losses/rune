@@ -638,7 +638,7 @@
   "appleMusicNeedsNewerMacOS": "Apple Music bezonas macOS 14 aŭ pli novan.",
   "appleMusicNeedsNewerIOS": "Apple Music bezonas iOS 16.1 aŭ pli novan.",
   "appleMusicNeedsAppAndroid": "Apple Music bezonas la aplikaĵon Apple Music. Instalu ĝin el Google Play, ensalutu, kaj poste reprovu.",
-  "appleMusicNeedsBrowserLinux": "Apple Music en Linux bezonas, ke Google Chrome, Microsoft Edge aŭ Mozilla Firefox estu instalita sen Snap aŭ Flatpak.",
+  "appleMusicNeedsBrowserLinux": "Apple Music en Linux bezonas retumilon kun DRM, ekzemple Chrome, Edge, Brave, Vivaldi, Opera aŭ Firefox, instalitan sen Snap aŭ Flatpak.",
   "appleMusicAccountUnavailable": "La Apple-konto en tiu ĉi Mac ne povas uzi Apple Music. Kontrolu la konton en la aplikaĵo Muziko, kaj poste reprovu.",
   "appleMusicAccountUnavailableIOS": "La Apple-konto en tiu ĉi aparato ne povas uzi Apple Music. Kontrolu la konton en la aplikaĵo Muziko, kaj poste reprovu.",
   "appleMusicAccountUnavailableAndroid": "La Apple-konto en la aplikaĵo Apple Music ne povas uzi Apple Music. Kontrolu la konton en la aplikaĵo Apple Music, kaj poste reprovu.",

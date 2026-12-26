@@ -30,8 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::apple_music_binding::APPLE_MUSIC_HOST;
 use crate::apple_music_desktop::browser::{
-    BrowserFamily, BrowserLaunchMode, DiscoveredBrowser, FIREFOX_COLD_WARMUP_TIMEOUT,
-    build_launch_command, discover_browsers,
+    BrowserLaunchMode, COLD_CDM_WARMUP_TIMEOUT, DiscoveredBrowser, build_launch_command,
+    discover_browsers,
 };
 use crate::apple_music_desktop::developer_token::{DevTokenVerification, DeveloperTokenStore};
 use crate::apple_music_desktop::loopback::LoopbackServer;
@@ -1074,8 +1074,8 @@ impl ActorState {
             return false;
         }
         loopback.send(json!({ "type": "init", "mode": "probe" }));
-        let timeout = if browser.family == BrowserFamily::Firefox {
-            FIREFOX_COLD_WARMUP_TIMEOUT
+        let timeout = if browser.family.needs_cold_cdm_warmup() {
+            COLD_CDM_WARMUP_TIMEOUT
         } else {
             CHROMIUM_PROBE_TIMEOUT
         };
@@ -1277,8 +1277,8 @@ impl ActorState {
             "developerToken": dev_token,
             "userToken": user_token,
         }));
-        let ready_timeout = if browser.family == BrowserFamily::Firefox {
-            FIREFOX_COLD_WARMUP_TIMEOUT
+        let ready_timeout = if browser.family.needs_cold_cdm_warmup() {
+            COLD_CDM_WARMUP_TIMEOUT
         } else {
             CHROMIUM_PROBE_TIMEOUT
         };

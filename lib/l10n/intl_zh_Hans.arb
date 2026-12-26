@@ -1864,7 +1864,7 @@
   "appleMusicNeedsNewerMacOS": "Apple Music 需要 macOS 14 或更高版本。",
   "appleMusicNeedsNewerIOS": "Apple Music 需要 iOS 16.1 或更高版本。",
   "appleMusicNeedsAppAndroid": "需要先安装 Apple Music App。请从 Google Play 安装并登录，然后重试。",
-  "appleMusicNeedsBrowserLinux": "Linux 上的 Apple Music 需要未通过 Snap 或 Flatpak 安装的 Google Chrome、Microsoft Edge 或 Mozilla Firefox。",
+  "appleMusicNeedsBrowserLinux": "Linux 上的 Apple Music 需要未通过 Snap 或 Flatpak 安装且已启用 DRM 的浏览器（例如 Chrome、Edge、Brave、Vivaldi、Opera 或 Firefox）。",
   "appleMusicAccountUnavailable": "这台 Mac 上的 Apple 账户无法使用 Apple Music。请在“音乐”App 中检查账户，然后重试。",
   "appleMusicAccountUnavailableIOS": "这台设备上的 Apple 账户无法使用 Apple Music。请在“音乐”App 中检查账户，然后重试。",
   "appleMusicAccountUnavailableAndroid": "Apple Music App 中的 Apple 账户无法使用 Apple Music。请在 Apple Music App 中检查账户，然后重试。",

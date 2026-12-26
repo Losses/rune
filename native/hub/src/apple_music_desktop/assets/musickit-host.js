@@ -1,5 +1,5 @@
 /*
- * Shared MusicKit JS v3 host for Rune desktop Apple Music playback.
+ * MusicKit JS v3 host for Rune Linux Apple Music playback.
  *
  * Security & compliance invariants:
  *   - Dynamically loads MusicKit JS v3 only from Apple's official CDN after mutual HMAC auth.
@@ -21,12 +21,7 @@
   const DISCONNECT_CLOSE_DELAY_MS = 3000;
   const PROGRESS_INTERVAL_MS = 2000;
   const DEFAULT_COMPLETED_STATE = 10;
-
-  const EME_CANDIDATES = [
-    { field: 'widevine', keySystem: 'com.widevine.alpha' },
-    { field: 'playreadyRecommendation', keySystem: 'com.microsoft.playready.recommendation' },
-    { field: 'playreadyLegacy', keySystem: 'com.microsoft.playready' },
-  ];
+  const WIDEVINE_KEY_SYSTEM = 'com.widevine.alpha';
 
   function buildEmeConfig() {
     return [
@@ -198,53 +193,33 @@
         mediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'),
     );
     const config = buildEmeConfig();
-    const eme = {};
-    for (const candidate of EME_CANDIDATES) {
-      try {
-        if (!nav || typeof nav.requestMediaKeySystemAccess !== 'function') {
-          throw new Error('requestMediaKeySystemAccess unavailable');
-        }
-        const access = await nav.requestMediaKeySystemAccess(candidate.keySystem, config);
-        const keys = await access.createMediaKeys();
-        eme[candidate.field] = {
-          ok: Boolean(keys),
-          keySystem: access.keySystem || candidate.keySystem,
-          name: null,
-          message: null,
-        };
-      } catch (err) {
-        const info = sanitizeError(err);
-        eme[candidate.field] = {
-          ok: false,
-          keySystem: candidate.keySystem,
-          name: info.name,
-          message: info.message,
-        };
+    let widevine;
+    try {
+      if (!nav || typeof nav.requestMediaKeySystemAccess !== 'function') {
+        throw new Error('requestMediaKeySystemAccess unavailable');
       }
-      if (candidate.field === 'widevine' && eme.widevine.ok) {
-        for (const rest of EME_CANDIDATES.slice(1)) {
-          eme[rest.field] = {
-            ok: false,
-            keySystem: rest.keySystem,
-            name: null,
-            message: 'skipped_widevine_ok',
-          };
-        }
-        break;
-      }
+      const access = await nav.requestMediaKeySystemAccess(WIDEVINE_KEY_SYSTEM, config);
+      const keys = await access.createMediaKeys();
+      widevine = {
+        ok: Boolean(keys),
+        keySystem: access.keySystem || WIDEVINE_KEY_SYSTEM,
+        name: null,
+        message: null,
+      };
+    } catch (err) {
+      const info = sanitizeError(err);
+      widevine = {
+        ok: false,
+        keySystem: WIDEVINE_KEY_SYSTEM,
+        name: info.name,
+        message: info.message,
+      };
     }
-    const capabilityPassed = Boolean(
-      win &&
-        win.isSecureContext &&
-        mseAac &&
-        ((eme.widevine && eme.widevine.ok) ||
-          (eme.playreadyRecommendation && eme.playreadyRecommendation.ok) ||
-          (eme.playreadyLegacy && eme.playreadyLegacy.ok)),
-    );
+    const capabilityPassed = Boolean(win && win.isSecureContext && mseAac && widevine.ok);
     return {
       isSecureContext: Boolean(win && win.isSecureContext),
       mseAac,
-      eme,
+      eme: { widevine },
       capabilityPassed,
       fullTrackVerified: false,
     };
