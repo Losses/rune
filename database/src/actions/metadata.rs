@@ -313,12 +313,14 @@ async fn reserved_download_paths<C: ConnectionTrait>(
 
 async fn attach_embedded_cover(
     tx: &sea_orm::DatabaseTransaction,
-    embedded_cover: Option<(::metadata::cover_art::CoverArt, String)>,
+    cover_inspection: (Option<(::metadata::cover_art::CoverArt, String)>, bool),
     attached_artworks: &mut HashSet<Uuid>,
     authors: &mut Vec<sync_model::PendingAuthor>,
 ) -> Result<(Option<String>, Option<String>)> {
+    let (embedded_cover, checked) = cover_inspection;
     let Some((art, digest)) = embedded_cover else {
-        return Ok((None, None));
+        let checked_at = checked.then(|| chrono::Utc::now().to_rfc3339());
+        return Ok((None, checked_at));
     };
     let id = migration::catalog_identity::artwork(&digest);
     let size = art.data.len() as u64;
@@ -363,6 +365,7 @@ async fn sync_file_descriptions_inner(
     let mut outcome = ScanOutcome::default();
     let mut rejected = HashSet::new();
     let resource_cache = Arc::new(metadata::resolve::DirectoryResourceCache::new());
+    let external_cover_cache = Arc::new(::metadata::cover_art::ExternalCoverCache::new());
     use sea_orm::QuerySelect;
     for batch in descriptions.chunks_mut(WRITE_BATCH_SIZE) {
         let batch_dirs: Vec<String> = batch
@@ -444,6 +447,7 @@ async fn sync_file_descriptions_inner(
                 let fs = fsio.clone();
                 let fs_disc = fsio.clone();
                 let resource_cache = Arc::clone(&resource_cache);
+                let external_cover_cache = Arc::clone(&external_cover_cache);
                 let old_hash = existing.as_ref().and_then(|file| file.content_hash.clone());
                 let eager_content_hash = profile.eager_content_hash;
                 async move {
@@ -459,17 +463,22 @@ async fn sync_file_descriptions_inner(
                         } else {
                             (None, None)
                         };
-                        let (metadata, embedded_cover) =
-                            if !force && resolved && digest.is_some() && old_hash == digest {
-                                (None, None)
-                            } else {
-                                let root = prepared
-                                    .lib_path
-                                    .as_deref()
-                                    .unwrap_or_else(|| Path::new(""));
-                                let mut resolved = read_local(&fs, &prepared.raw_node, root)?;
-                                let embedded_cover = resolved.embedded_picture.take().and_then(
-                                    |bytes| match ::metadata::cover_art::cover_from_bytes(bytes) {
+                        let (metadata, embedded_cover) = if !force
+                            && resolved
+                            && digest.is_some()
+                            && old_hash == digest
+                        {
+                            (None, (None, false))
+                        } else {
+                            let root = prepared
+                                .lib_path
+                                .as_deref()
+                                .unwrap_or_else(|| Path::new(""));
+                            let mut resolved = read_local(&fs, &prepared.raw_node, root)?;
+                            let had_embedded_bytes = resolved.embedded_picture.is_some();
+                            let embedded_cover =
+                                resolved.embedded_picture.take().and_then(|bytes| {
+                                    match ::metadata::cover_art::cover_from_bytes(bytes) {
                                         Ok(art) => {
                                             let digest =
                                                 blake3::hash(&art.data).to_hex().to_string();
@@ -482,34 +491,59 @@ async fn sync_file_descriptions_inner(
                                             );
                                             None
                                         }
-                                    },
-                                );
-                                let mut metadata = metadata::reader::legacy_tags(
-                                    &resolved.diagnostics.raw_tags,
-                                    None,
-                                );
-                                if let Some(title) = filename_title(&resolved) {
-                                    insert_filename_title(&mut metadata, title);
+                                    }
+                                });
+                            let cover_inspection = if embedded_cover.is_some() {
+                                (embedded_cover, true)
+                            } else if !eager_content_hash
+                                && !had_embedded_bytes
+                                && let Some(lib_root) = prepared.lib_path.as_deref()
+                            {
+                                match ::metadata::cover_art::fallback_to_external_cover_with_cache(
+                                    &fs,
+                                    &prepared.raw_node.path,
+                                    lib_root,
+                                    &external_cover_cache,
+                                ) {
+                                    Ok(Some(art)) => {
+                                        let digest = blake3::hash(&art.data).to_hex().to_string();
+                                        (Some((art, digest)), true)
+                                    }
+                                    Ok(None) => (None, true),
+                                    Err(error) => {
+                                        warn!(
+                                            "Cannot inspect external artwork for {}: {error:#}",
+                                            prepared.file_name
+                                        );
+                                        (None, false)
+                                    }
                                 }
-                                prepared.set_codec_information(
-                                    resolved
-                                        .audio
-                                        .sample_rate
-                                        .context("Audio stream has no sample rate")?,
-                                    resolved.audio.base.duration_ms.unwrap_or_default() as f64
-                                        / 1000.0,
-                                );
-                                (
-                                    Some((
-                                        FileMetadata {
-                                            path: prepared.raw_node.path.clone(),
-                                            metadata,
-                                        },
-                                        resolved,
-                                    )),
-                                    embedded_cover,
-                                )
+                            } else {
+                                (None, false)
                             };
+                            let mut metadata =
+                                metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
+                            if let Some(title) = filename_title(&resolved) {
+                                insert_filename_title(&mut metadata, title);
+                            }
+                            prepared.set_codec_information(
+                                resolved
+                                    .audio
+                                    .sample_rate
+                                    .context("Audio stream has no sample rate")?,
+                                resolved.audio.base.duration_ms.unwrap_or_default() as f64 / 1000.0,
+                            );
+                            (
+                                Some((
+                                    FileMetadata {
+                                        path: prepared.raw_node.path.clone(),
+                                        metadata,
+                                    },
+                                    resolved,
+                                )),
+                                cover_inspection,
+                            )
+                        };
                         Ok((prepared, metadata, embedded_cover, digest, size))
                     })
                     .await
@@ -939,14 +973,19 @@ async fn sync_file_descriptions_inner(
                     let mut file_authors = Vec::new();
                     let result: Result<()> = async {
                         let content_changed = existing.as_ref().is_some_and(|file| {
-                            digest.as_deref().is_some_and(|digest_value| {
-                                file.content_hash
-                                    .as_deref()
-                                    .is_some_and(|old_hash| old_hash != digest_value)
-                            }) || size.is_some_and(|size_value| {
-                                file.content_size
-                                    .is_some_and(|old_size| old_size != size_value)
-                            })
+                            if profile.eager_content_hash {
+                                digest.as_deref().is_some_and(|digest_value| {
+                                    file.content_hash
+                                        .as_deref()
+                                        .is_some_and(|old_hash| old_hash != digest_value)
+                                }) || size.is_some_and(|size_value| {
+                                    file.content_size
+                                        .is_some_and(|old_size| old_size != size_value)
+                                })
+                            } else {
+                                file.change_token != description.change_token
+                                    || file.last_modified != description.last_modified
+                            }
                         });
                         let file = match (&existing, &metadata) {
                             (Some(file), Some((metadata, _))) => {
@@ -956,13 +995,24 @@ async fn sync_file_descriptions_inner(
                                 let sample_rate: i32 = sample_rate
                                     .try_into()
                                     .with_context(|| "Failed to convert sample rate")?;
-                                let crc = if profile.eager_content_hash {
-                                    description
-                                        .get_crc(fsio)
-                                        .with_context(|| "Failed to get CRC")?
-                                } else {
-                                    String::new()
-                                };
+                                let (crc, next_content_hash, next_content_size) =
+                                    if profile.eager_content_hash {
+                                        (
+                                            description
+                                                .get_crc(fsio)
+                                                .with_context(|| "Failed to get CRC")?,
+                                            digest,
+                                            size,
+                                        )
+                                    } else if content_changed {
+                                        (String::new(), None, None)
+                                    } else {
+                                        (
+                                            file.file_hash.clone(),
+                                            file.content_hash.clone(),
+                                            file.content_size,
+                                        )
+                                    };
                                 let (cover_art_uuid, cover_art_checked_at) = attach_embedded_cover(
                                     &txn,
                                     embedded_cover,
@@ -992,8 +1042,8 @@ async fn sync_file_descriptions_inner(
                                 active_model.cover_art_checked_at =
                                     ActiveValue::Set(cover_art_checked_at);
                                 active_model.local_available = ActiveValue::Set(true);
-                                active_model.content_hash = ActiveValue::Set(digest);
-                                active_model.content_size = ActiveValue::Set(size);
+                                active_model.content_hash = ActiveValue::Set(next_content_hash);
+                                active_model.content_size = ActiveValue::Set(next_content_size);
                                 let updated = active_model
                                     .update(&txn)
                                     .await
@@ -1013,8 +1063,14 @@ async fn sync_file_descriptions_inner(
                                 active_model.change_token =
                                     ActiveValue::Set(description.change_token.clone());
                                 active_model.local_available = ActiveValue::Set(true);
-                                active_model.content_hash = ActiveValue::Set(digest);
-                                active_model.content_size = ActiveValue::Set(size);
+                                if profile.eager_content_hash {
+                                    active_model.content_hash = ActiveValue::Set(digest);
+                                    active_model.content_size = ActiveValue::Set(size);
+                                } else if content_changed {
+                                    active_model.file_hash = ActiveValue::Set(String::new());
+                                    active_model.content_hash = ActiveValue::Set(None);
+                                    active_model.content_size = ActiveValue::Set(None);
+                                }
                                 active_model
                                     .update(&txn)
                                     .await
@@ -1038,7 +1094,7 @@ async fn sync_file_descriptions_inner(
                                     &mut file_cover_authors,
                                 )
                                 .await?;
-                                if cover_art_uuid.is_some() {
+                                if cover_art_uuid.is_some() || cover_art_checked_at.is_some() {
                                     let mut active_model: media_files::ActiveModel =
                                         inserted.into();
                                     active_model.cover_art_uuid = ActiveValue::Set(cover_art_uuid);
@@ -2729,7 +2785,19 @@ mod remote_profile_tests {
     use fsio::counting_read::counting_reads;
     use fsio::{DirWalk, FileIo, FileIoError, FileStream, FsIo, FsNode, OpenMode, StorageLocation};
 
-    struct RemoteProfileIo(FsIo);
+    struct RemoteProfileIo {
+        inner: FsIo,
+        token: Arc<std::sync::Mutex<String>>,
+    }
+
+    impl RemoteProfileIo {
+        fn new(inner: FsIo, token: &str) -> Self {
+            Self {
+                inner,
+                token: Arc::new(std::sync::Mutex::new(token.to_owned())),
+            }
+        }
+    }
 
     #[async_trait]
     impl FileIo for RemoteProfileIo {
@@ -2746,7 +2814,7 @@ mod remote_profile_tests {
             path: &Path,
             open_mode: OpenMode,
         ) -> Result<Box<dyn FileStream>, FileIoError> {
-            self.0.open(path, open_mode)
+            self.inner.open(path, open_mode)
         }
 
         async fn open_async(
@@ -2754,43 +2822,43 @@ mod remote_profile_tests {
             path: &Path,
             open_mode: OpenMode,
         ) -> Result<Box<dyn FileStream>, FileIoError> {
-            self.0.open_async(path, open_mode).await
+            self.inner.open_async(path, open_mode).await
         }
 
         fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
-            self.0.read(path)
+            self.inner.read(path)
         }
 
         fn read_to_string(&self, path: &Path) -> Result<String, FileIoError> {
-            self.0.read_to_string(path)
+            self.inner.read_to_string(path)
         }
 
         async fn write(&self, path: &Path, contents: &[u8]) -> Result<(), FileIoError> {
-            self.0.write(path, contents).await
+            self.inner.write(path, contents).await
         }
 
         async fn write_string(&self, path: &Path, contents: &str) -> Result<(), FileIoError> {
-            self.0.write_string(path, contents).await
+            self.inner.write_string(path, contents).await
         }
 
         async fn create_dir(&self, parent: &Path, name: &str) -> Result<PathBuf, FileIoError> {
-            self.0.create_dir(parent, name).await
+            self.inner.create_dir(parent, name).await
         }
 
         fn create_dir_all(&self, path: &Path) -> Result<(), FileIoError> {
-            self.0.create_dir_all(path)
+            self.inner.create_dir_all(path)
         }
 
         async fn read_dir(&self, path: &Path) -> Result<Vec<FsNode>, FileIoError> {
-            self.0.read_dir(path).await
+            self.inner.read_dir(path).await
         }
 
         async fn remove_file(&self, path: &Path) -> Result<(), FileIoError> {
-            self.0.remove_file(path).await
+            self.inner.remove_file(path).await
         }
 
         async fn remove_dir_all(&self, path: &Path) -> Result<(), FileIoError> {
-            self.0.remove_dir_all(path).await
+            self.inner.remove_dir_all(path).await
         }
 
         fn walk_dir(
@@ -2799,59 +2867,60 @@ mod remote_profile_tests {
             follow_links: bool,
             cancel: Option<&CancellationToken>,
         ) -> Result<DirWalk, FileIoError> {
-            let mut walk = self.0.walk_dir(path, follow_links, cancel)?;
+            let mut walk = self.inner.walk_dir(path, follow_links, cancel)?;
+            let token = self.token.lock().unwrap().clone();
             for node in &mut walk.nodes {
                 // Mirror remote backends that return ETags/change tokens in listing metadata.
-                node.change_token = Some("etag-v1".to_owned());
+                node.change_token = Some(token.clone());
             }
             Ok(walk)
         }
 
         fn exists(&self, path: &Path) -> Result<bool, FileIoError> {
-            self.0.exists(path)
+            self.inner.exists(path)
         }
 
         async fn is_file(&self, path: &Path) -> Result<bool, FileIoError> {
-            self.0.is_file(path).await
+            self.inner.is_file(path).await
         }
 
         async fn is_dir(&self, path: &Path) -> Result<bool, FileIoError> {
-            self.0.is_dir(path).await
+            self.inner.is_dir(path).await
         }
 
         fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, FileIoError> {
-            self.0.canonicalize_path(path)
+            self.inner.canonicalize_path(path)
         }
 
         fn canonicalize_path_str(&self, path: &str) -> Result<PathBuf, FileIoError> {
-            self.0.canonicalize_path_str(path)
+            self.inner.canonicalize_path_str(path)
         }
 
         fn canonicalize(&self, path: &Path) -> Result<FsNode, FileIoError> {
-            self.0.canonicalize(path)
+            self.inner.canonicalize(path)
         }
 
         fn canonicalize_str(&self, path: &str) -> Result<FsNode, FileIoError> {
-            self.0.canonicalize_str(path)
+            self.inner.canonicalize_str(path)
         }
 
         fn modified_time(&self, path: &Path) -> Result<u64, FileIoError> {
-            self.0.modified_time(path)
+            self.inner.modified_time(path)
         }
 
         fn change_token(&self, path: &Path) -> Result<Option<String>, FileIoError> {
             // Return a deterministic token so the second scan can exercise the fast path
             // without waiting for filesystem timestamp granularity.
             let _ = path;
-            Ok(Some("etag-v1".to_owned()))
+            Ok(Some(self.token.lock().unwrap().clone()))
         }
 
         async fn ensure_file(&self, path: &Path) -> Result<FsNode, FileIoError> {
-            self.0.ensure_file(path).await
+            self.inner.ensure_file(path).await
         }
 
         async fn ensure_directory(&self, path: &Path) -> Result<FsNode, FileIoError> {
-            self.0.ensure_directory(path).await
+            self.inner.ensure_directory(path).await
         }
     }
 
@@ -2871,7 +2940,7 @@ mod remote_profile_tests {
         let library = open_library(db.clone(), actor, None).await?;
         let store = library.record_store();
         let (counting_fs, counter) = counting_reads();
-        let remote_fs = FsIo::from_inner(Arc::new(RemoteProfileIo(counting_fs)));
+        let remote_fs = FsIo::from_inner(Arc::new(RemoteProfileIo::new(counting_fs, "etag-v1")));
 
         assert!(!remote_fs.io_profile().eager_content_hash);
         assert_eq!(remote_fs.io_profile().scan_worker_concurrency, 2);
@@ -2926,6 +2995,223 @@ mod remote_profile_tests {
         )
         .await?;
         assert_eq!(counter.bytes_read(&track_path), bytes_after_first);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_track_without_embedded_cover_sets_checked_at_and_avoids_reopen() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("rune-remote-cover-{}", Uuid::new_v4()));
+        let bare_dir = temp_dir.join("bare");
+        let external_dir = temp_dir.join("with_external");
+        std::fs::create_dir_all(&bare_dir)?;
+        std::fs::create_dir_all(&external_dir)?;
+
+        let bare_track = bare_dir.join("bare.flac");
+        write_tagged_flac(
+            &bare_track,
+            2,
+            &[("TITLE", "Bare Track"), ("ARTIST", "Artist")],
+        )?;
+
+        let ext_track = external_dir.join("ext.flac");
+        write_tagged_flac(
+            &ext_track,
+            2,
+            &[("TITLE", "External Track"), ("ARTIST", "Artist")],
+        )?;
+        // Minimal valid 2x2 PNG as external album cover.
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([12, 34, 56])))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        std::fs::write(external_dir.join("cover.png"), png)?;
+
+        let actor = Uuid::new_v4();
+        let db = memory_database(actor).await?;
+        let library = open_library(db.clone(), actor, None).await?;
+        let store = library.record_store();
+        let (counting_fs, counter) = counting_reads();
+        let remote_fs = FsIo::from_inner(Arc::new(RemoteProfileIo::new(counting_fs, "etag-v1")));
+
+        scan_audio_library(
+            &remote_fs,
+            &db,
+            "node-remote",
+            &temp_dir,
+            ScanOptions {
+                cleanup: false,
+                force: false,
+                missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+                cancel_token: None,
+            },
+            |_, _| {},
+            &store,
+        )
+        .await?;
+
+        let files = media_files::Entity::find().all(&db).await?;
+        assert_eq!(files.len(), 2);
+        let bare = files
+            .iter()
+            .find(|f| f.file_name == "bare.flac")
+            .expect("bare.flac indexed");
+        let ext = files
+            .iter()
+            .find(|f| f.file_name == "ext.flac")
+            .expect("ext.flac indexed");
+
+        assert!(bare.cover_art_checked_at.is_some());
+        assert_eq!(bare.cover_art_uuid, None);
+        assert!(ext.cover_art_checked_at.is_some());
+        assert!(ext.cover_art_uuid.is_some());
+
+        let bare_bytes_before = counter.bytes_read(&bare_track);
+        let ext_bytes_before = counter.bytes_read(&ext_track);
+
+        // scan_cover_arts must treat both tracks as already current and never re-open them.
+        crate::actions::cover_art::scan_cover_arts(
+            Arc::new(remote_fs),
+            &db,
+            &temp_dir,
+            8,
+            |_, _| {},
+            None,
+            &store,
+        )
+        .await?;
+
+        assert_eq!(counter.bytes_read(&bare_track), bare_bytes_before);
+        assert_eq!(counter.bytes_read(&ext_track), ext_bytes_before);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_change_token_invalidates_analysis_and_unchanged_force_preserves_digests()
+    -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("rune-remote-inv-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir)?;
+        let track_path = temp_dir.join("track.flac");
+        write_tagged_flac(&track_path, 2, &[("TITLE", "Track"), ("ARTIST", "Artist")])?;
+
+        let actor = Uuid::new_v4();
+        let db = memory_database(actor).await?;
+        let library = open_library(db.clone(), actor, None).await?;
+        let store = library.record_store();
+        let (counting_fs, _) = counting_reads();
+        let wrapper = Arc::new(RemoteProfileIo::new(counting_fs, "etag-v1"));
+        let token = Arc::clone(&wrapper.token);
+        let remote_fs = FsIo::from_inner(wrapper);
+
+        scan_audio_library(
+            &remote_fs,
+            &db,
+            "node-remote",
+            &temp_dir,
+            ScanOptions {
+                cleanup: false,
+                force: false,
+                missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+                cancel_token: None,
+            },
+            |_, _| {},
+            &store,
+        )
+        .await?;
+
+        let file = media_files::Entity::find()
+            .one(&db)
+            .await?
+            .expect("indexed file");
+        let fake_digest = blake3::hash(b"remote-fixture").to_hex().to_string();
+        let mut active: media_files::ActiveModel = file.clone().into();
+        active.file_hash = ActiveValue::Set("deadbeef".to_owned());
+        active.content_hash = ActiveValue::Set(Some(fake_digest.clone()));
+        active.content_size = ActiveValue::Set(Some(42));
+        active.update(&db).await?;
+
+        media_analysis::Entity::insert(media_analysis::ActiveModel {
+            file_id: ActiveValue::Set(file.id),
+            analysis_version: ActiveValue::Set(1),
+            source_hash: ActiveValue::Set(Some(fake_digest.clone())),
+            source_size: ActiveValue::Set(Some(42)),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await?;
+
+        // Forced re-scan with unchanged change_token & last_modified must preserve digests and analysis.
+        scan_audio_library(
+            &remote_fs,
+            &db,
+            "node-remote",
+            &temp_dir,
+            ScanOptions {
+                cleanup: false,
+                force: true,
+                missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+                cancel_token: None,
+            },
+            |_, _| {},
+            &store,
+        )
+        .await?;
+
+        let after_force = media_files::Entity::find_by_id(file.id)
+            .one(&db)
+            .await?
+            .expect("file after forced rescan");
+        assert_eq!(after_force.file_hash, "deadbeef");
+        assert_eq!(
+            after_force.content_hash.as_deref(),
+            Some(fake_digest.as_str())
+        );
+        assert_eq!(after_force.content_size, Some(42));
+        assert!(
+            media_analysis::Entity::find()
+                .filter(media_analysis::Column::FileId.eq(file.id))
+                .one(&db)
+                .await?
+                .is_some()
+        );
+
+        // Changing change_token must invalidate media_analysis and clear stale digests.
+        *token.lock().unwrap() = "etag-v2".to_owned();
+        scan_audio_library(
+            &remote_fs,
+            &db,
+            "node-remote",
+            &temp_dir,
+            ScanOptions {
+                cleanup: false,
+                force: false,
+                missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+                cancel_token: None,
+            },
+            |_, _| {},
+            &store,
+        )
+        .await?;
+
+        let after_change = media_files::Entity::find_by_id(file.id)
+            .one(&db)
+            .await?
+            .expect("file after token change");
+        assert_eq!(after_change.change_token.as_deref(), Some("etag-v2"));
+        assert!(after_change.file_hash.is_empty());
+        assert_eq!(after_change.content_hash, None);
+        assert_eq!(after_change.content_size, None);
+        assert!(
+            media_analysis::Entity::find()
+                .filter(media_analysis::Column::FileId.eq(file.id))
+                .one(&db)
+                .await?
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
         db.close().await?;

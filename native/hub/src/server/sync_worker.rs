@@ -742,6 +742,14 @@ impl ShareWorkerState {
 ///
 /// With `force`, the pass pulls and pushes whatever the schedule says. The caller decides
 /// whether a backoff holds the pass back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharePassOutcome {
+    NotInShare,
+    Deferred,
+    LocalError,
+    Completed(bool),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn share_library_pass(
     global: &Arc<NodeContext>,
@@ -752,7 +760,7 @@ async fn share_library_pass(
     timers: &ShareWorkerTimers,
     notify: &Arc<dyn Fn(Uuid) + Send + Sync>,
     force: bool,
-) -> Result<Option<bool>, ShareSyncFailure> {
+) -> Result<SharePassOutcome, ShareSyncFailure> {
     // Asked of the registry before acquiring, so that this worker never opens a library that
     // is not stored in a shared folder.
     let in_share = match registry {
@@ -766,7 +774,8 @@ async fn share_library_pass(
                     log::warn!(
                         "Could not read local library registry for share sync {id}: {error:#}"
                     );
-                    return Ok(Some(false));
+                    state.record_failure(id);
+                    return Ok(SharePassOutcome::LocalError);
                 }
             };
             loaded
@@ -776,21 +785,22 @@ async fn share_library_pass(
     };
     if !in_share {
         state.forget(id);
-        return Ok(None);
+        return Ok(SharePassOutcome::NotInShare);
     }
     if global.library_pool.is_scanning(id) {
         log::debug!("Deferring share sync for library {id} while scan is active");
-        return Ok(Some(false));
+        return Ok(SharePassOutcome::Deferred);
     }
     let library = match global.library_pool.acquire_served_background(id).await {
         Ok(Some(library)) => library,
         Ok(None) => {
             state.forget(id);
-            return Ok(None);
+            return Ok(SharePassOutcome::NotInShare);
         }
         Err(error) => {
             log::warn!("Could not acquire local library {id} for share sync: {error:#}");
-            return Ok(Some(false));
+            state.record_failure(id);
+            return Ok(SharePassOutcome::LocalError);
         }
     };
     let cache_path = PathBuf::from(global.config_path.as_str())
@@ -823,7 +833,8 @@ async fn share_library_pass(
         Ok(pending) => pending,
         Err(error) => {
             log::warn!("Could not read local pending share changes for library {id}: {error:#}");
-            return Ok(Some(false));
+            state.record_failure(id);
+            return Ok(SharePassOutcome::LocalError);
         }
     };
     let schedule = state.schedules.entry(id).or_default();
@@ -863,7 +874,7 @@ async fn share_library_pass(
             None => false,
         });
     if !pull_due && !push_due {
-        return Ok(Some(false));
+        return Ok(SharePassOutcome::Completed(false));
     }
     let pass_notify = pass_notification(global, &library, notify);
     let pulled = share_sync_pass(
@@ -883,7 +894,7 @@ async fn share_library_pass(
     if push_due {
         schedule.last_push = now;
     }
-    Ok(Some(pulled || push_due))
+    Ok(SharePassOutcome::Completed(pulled || push_due))
 }
 
 fn report_share_sync_success(global: &NodeContext, id: Uuid) {
@@ -971,14 +982,16 @@ async fn run_share_worker(
                 return;
             };
             let answer = match result {
-                Ok(Some(did_work)) => {
+                Ok(SharePassOutcome::Completed(did_work)) => {
                     state.retry.remove(&id);
                     if did_work {
                         report_share_sync_success(&global, id);
                     }
                     Ok(Ok(()))
                 }
-                Ok(None) => Err(ExpectedRequestError::invalid_input(
+                Ok(SharePassOutcome::Deferred) => Ok(Ok(())),
+                Ok(SharePassOutcome::LocalError) => Ok(Ok(())),
+                Ok(SharePassOutcome::NotInShare) => Err(ExpectedRequestError::invalid_input(
                     "the library is not stored in a shared folder",
                 )
                 .into()),
@@ -1038,12 +1051,16 @@ async fn run_share_worker(
                 return;
             };
             match result {
-                Ok(did_work) => {
+                Ok(SharePassOutcome::Completed(did_work)) => {
                     state.retry.remove(&id);
-                    if did_work == Some(true) {
+                    if did_work {
                         report_share_sync_success(&global, id);
                     }
                 }
+                Ok(SharePassOutcome::NotInShare) => {
+                    state.retry.remove(&id);
+                }
+                Ok(SharePassOutcome::Deferred | SharePassOutcome::LocalError) => {}
                 Err(failure) => {
                     state.record_failure(id);
                     global.gui_broadcaster.broadcast(&LibrarySyncStatusUpdated {

@@ -469,6 +469,7 @@ fn read_dir_blocking(
             "remote read_dir on current-thread runtime".into(),
         )),
         Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .map_err(::fsio::FileIoError::Io)?
             .block_on(fsio.read_dir(directory)),
@@ -529,7 +530,7 @@ fn fallback_to_external_cover(
     Ok(None)
 }
 
-fn fallback_to_external_cover_with_cache(
+pub fn fallback_to_external_cover_with_cache(
     fsio: &FsIo,
     file_path: &Path,
     lib_path: &Path,

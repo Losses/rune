@@ -257,7 +257,7 @@ impl Drop for ScanGuard {
             }
         };
         if finished {
-            self.pool.scan_finished.notify_waiters();
+            self.pool.scan_finished.notify_one();
         }
     }
 }

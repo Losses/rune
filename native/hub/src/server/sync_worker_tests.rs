@@ -3720,7 +3720,7 @@ async fn share_library_pass_defers_while_scan_is_active_and_preserves_pending_st
     )
     .await;
 
-    assert_eq!(result, Ok(Some(false)));
+    assert_eq!(result, Ok(SharePassOutcome::Deferred));
     assert!(!state.sessions.contains_key(&share_id));
     assert!(!state.retry.contains_key(&share_id));
     assert_eq!(
@@ -3771,8 +3771,11 @@ async fn share_library_pass_does_not_map_local_registry_error_to_store_unavailab
     )
     .await;
 
-    assert_eq!(result, Ok(Some(false)));
-    assert!(!state.retry.contains_key(&share_id));
+    assert_eq!(result, Ok(SharePassOutcome::LocalError));
+    assert!(
+        state.retry.contains_key(&share_id),
+        "local error must schedule/retain exponential backoff"
+    );
     assert!(!state.sessions.contains_key(&share_id));
     Ok(())
 }
