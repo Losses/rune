@@ -32,6 +32,7 @@ class AxPressure extends StatefulWidget {
 }
 
 class AxPressureState extends State<AxPressure> {
+  final GlobalKey _childKey = GlobalKey();
   Matrix4? _transform;
   Size? _viewportSize;
   double? _pixelRatio;
@@ -158,7 +159,7 @@ class AxPressureState extends State<AxPressure> {
       child: Container(
         transform: _transform,
         transformAlignment: Alignment.center,
-        child: widget.child,
+        child: KeyedSubtree(key: _childKey, child: widget.child),
       ),
     );
   }

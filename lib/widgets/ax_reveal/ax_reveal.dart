@@ -104,7 +104,7 @@ class _AxRevealState extends State<AxReveal> {
         builder: (context, child) {
           final localPosition = _controller!.localPosition;
           if (localPosition == null) {
-            return child!;
+            return CustomPaint(child: child);
           }
           final logicFrame = _controller!.mouseDownAnimateLogicFrame;
           final renderBox =

@@ -273,12 +273,14 @@ class _RuneRouterFrameImplementationState
         children: [
           if (_showBrandingAnimation)
             BrandingAnimation(
+              key: const ValueKey('branding_animation'),
               onMainMount: _handleBrandingMainMount,
               onMainReveal: _handleBrandingMainReveal,
               onCompleted: _handleBrandingAnimationCompleted,
             ),
           if (_mainContentMounted)
             ScaleFadeContainer(
+              key: const ValueKey('main_content_scale_fade'),
               revealed: _mainContentRevealed,
               duration: disableBrandingAnimation
                   ? const Duration(milliseconds: 200)

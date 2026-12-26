@@ -64,6 +64,49 @@ void main() {
       await _unmount(tester);
     });
 
+    testWidgets(
+      'keeps ScaleFadeContainer and content mounted when branding completes',
+      (tester) async {
+        var initCount = 0;
+        var disposeCount = 0;
+        await _pumpFrame(
+          tester,
+          brandingDisabled: false,
+          content: _LifecycleProbe(
+            onInit: () => initCount++,
+            onDispose: () => disposeCount++,
+            child: const Text(_contentLabel),
+          ),
+        );
+
+        // Mount phase (3200ms): content mounts once, hidden behind branding.
+        await tester.pump(const Duration(milliseconds: 3300));
+        expect(find.byType(BrandingAnimation), findsOneWidget);
+        expect(find.byType(ScaleFadeContainer), findsOneWidget);
+        expect(initCount, 1);
+        expect(disposeCount, 0);
+
+        final scaleFadeStateBefore = tester.state<ScaleFadeContainerState>(
+          find.byType(ScaleFadeContainer),
+        );
+
+        // Advance past reveal handoff (3850ms) and branding removal (4000ms).
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(find.byType(BrandingAnimation), findsNothing);
+        expect(find.byType(ScaleFadeContainer), findsOneWidget);
+        final scaleFadeStateAfter = tester.state<ScaleFadeContainerState>(
+          find.byType(ScaleFadeContainer),
+        );
+        expect(identical(scaleFadeStateAfter, scaleFadeStateBefore), isTrue);
+        expect(initCount, 1);
+        expect(disposeCount, 0);
+
+        await _unmount(tester);
+      },
+    );
+
     testWidgets('delivers taps immediately when the animation is disabled', (
       tester,
     ) async {
@@ -493,4 +536,36 @@ class _WindowControls extends ChangeNotifier
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _LifecycleProbe extends StatefulWidget {
+  const _LifecycleProbe({
+    required this.onInit,
+    required this.onDispose,
+    required this.child,
+  });
+
+  final VoidCallback onInit;
+  final VoidCallback onDispose;
+  final Widget child;
+
+  @override
+  State<_LifecycleProbe> createState() => _LifecycleProbeState();
+}
+
+class _LifecycleProbeState extends State<_LifecycleProbe> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  void dispose() {
+    widget.onDispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

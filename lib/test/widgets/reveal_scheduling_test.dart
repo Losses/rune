@@ -211,4 +211,71 @@ void main() {
       expect(tester.binding.hasScheduledFrame, isFalse);
     },
   );
+
+  testWidgets('hover enter and exit keep child State mounted', (tester) async {
+    var initCount = 0;
+    var disposeCount = 0;
+    await tester.pumpWidget(
+      FluentApp(
+        home: RevealEffectContext(
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 100,
+              height: 100,
+              child: AxReveal(
+                child: _ChildProbe(
+                  onInit: () => initCount++,
+                  onDispose: () => disposeCount++,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(initCount, 1);
+    expect(disposeCount, 0);
+
+    final state = tester.state<RevealEffectContextState>(
+      find.byType(RevealEffectContext),
+    );
+    state.updateMousePosition(const Offset(20, 20));
+    await tester.pumpAndSettle();
+    expect(initCount, 1);
+    expect(disposeCount, 0);
+
+    state.updateMousePosition(null);
+    await tester.pumpAndSettle();
+    expect(initCount, 1);
+    expect(disposeCount, 0);
+  });
+}
+
+class _ChildProbe extends StatefulWidget {
+  const _ChildProbe({required this.onInit, required this.onDispose});
+
+  final VoidCallback onInit;
+  final VoidCallback onDispose;
+
+  @override
+  State<_ChildProbe> createState() => _ChildProbeState();
+}
+
+class _ChildProbeState extends State<_ChildProbe> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  void dispose() {
+    widget.onDispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.expand();
 }
