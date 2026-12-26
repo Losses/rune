@@ -468,6 +468,7 @@ pub use opendal_object_store::{ObjectStoreCapabilities, OpenDalObjectStore};
 pub mod counting_read;
 #[cfg(feature = "test-fixtures")]
 pub mod failing_read;
+mod opendal_pool;
 #[cfg(feature = "test-fixtures")]
 pub mod slow_walk;
 #[cfg(feature = "test-fixtures")]

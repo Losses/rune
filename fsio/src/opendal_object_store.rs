@@ -1,13 +1,11 @@
 //! OpenDAL-backed object storage for the library's `.rune/sync/` namespace.
-use std::{collections::BTreeSet, fmt, time::Duration};
+use std::{collections::BTreeSet, fmt};
 
-use opendal::{services, ErrorKind, HttpTransporter, OperationContext, Operator as AsyncOperator};
-use opendal_http_transport_reqwest::ReqwestTransport;
+use opendal::{services, ErrorKind, Operator as AsyncOperator};
 use sync::share::{ConditionalGet, ObjectStore, ObjectTag, ObjectValue, ProbeObject, StoreError};
 
-use crate::opendal_fs::shared_tls_config;
+use crate::opendal_pool::{apply_object_store_pool, shared_endpoint_transport};
 use crate::OpenDalConfig;
-use reqwest::Client;
 use sync::protocol;
 use uuid::Uuid;
 
@@ -33,15 +31,9 @@ impl fmt::Debug for OpenDalObjectStore {
 impl OpenDalObjectStore {
     /// Construct a share store rooted below `<backend-root>/.rune/sync/`.
     pub fn new(config: OpenDalConfig) -> Result<Self, StoreError> {
-        let http_client = Client::builder()
-            .tls_backend_preconfigured(shared_tls_config())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|error| {
-                StoreError::Permanent(format!("configure OpenDAL transport: {error}"))
-            })?;
-        let transport = HttpTransporter::new(ReqwestTransport::new(http_client));
+        let transport = shared_endpoint_transport(&config, None).map_err(|error| {
+            StoreError::Permanent(format!("configure OpenDAL transport: {error}"))
+        })?;
         let operator = match config {
             OpenDalConfig::WebDav {
                 endpoint,
@@ -55,9 +47,7 @@ impl OpenDalObjectStore {
                     .root(&root)
                     .username(&username)
                     .password(&password);
-                AsyncOperator::new(builder)
-                    .map_err(map_error)?
-                    .with_context(OperationContext::new().with_http_transport(transport.clone()))
+                apply_object_store_pool(AsyncOperator::new(builder).map_err(map_error)?, &transport)
             }
             OpenDalConfig::S3 {
                 endpoint,
@@ -76,9 +66,7 @@ impl OpenDalObjectStore {
                     .access_key_id(&access_key_id)
                     .secret_access_key(&secret_access_key)
                     .disable_config_load();
-                AsyncOperator::new(builder)
-                    .map_err(map_error)?
-                    .with_context(OperationContext::new().with_http_transport(transport.clone()))
+                apply_object_store_pool(AsyncOperator::new(builder).map_err(map_error)?, &transport)
             }
         };
         Ok(Self { operator })

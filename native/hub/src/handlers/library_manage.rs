@@ -151,11 +151,13 @@ impl Signal for ScanAudioLibraryRequest {
         let blocking_record_id = record_id.clone();
         let blocking_run_id = run_id.clone();
         let worker_broadcaster = broadcaster.clone();
+        let scan_guard = library.pool().begin_scan(library.library_id);
         let worker = task::spawn(async move {
             let catalog_committed = Arc::new(AtomicBool::new(false));
             let blocking_catalog_committed = Arc::clone(&catalog_committed);
             let blocking_owner = worker_owner.clone();
             let result = task::spawn(async move {
+                let _scan_guard = scan_guard;
                 let _library = library;
                 let result: Result<usize> = async {
                     let refresh_start = Instant::now();

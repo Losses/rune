@@ -212,8 +212,10 @@ impl ShareStoreFactory for OpenDalShareStoreFactory {
                 }
                 _ => return Err(ShareSyncFailure::ProbeFailed),
             };
-            let store =
-                OpenDalObjectStore::new(config).map_err(|_| ShareSyncFailure::ProbeFailed)?;
+            let store = OpenDalObjectStore::new(config).map_err(|error| {
+                log::warn!("Failed to initialize OpenDAL share store: {error:?}");
+                ShareSyncFailure::ProbeFailed
+            })?;
             // `prefix` is this device's `<stream>.<generation>`; probe in its own folder.
             let probed = store
                 .probe(&format!("devices/{prefix}"))
@@ -323,6 +325,7 @@ fn next_share_backoff(previous: Option<Duration>) -> (Duration, Duration) {
 }
 
 fn classify_share_store_error(error: StoreError) -> ShareSyncFailure {
+    log::warn!("Share store error: {error:?}");
     match error {
         StoreError::PermissionDenied => ShareSyncFailure::ReadOnlyShare,
         StoreError::Unauthorized => ShareSyncFailure::CredentialsRejected,
@@ -756,26 +759,39 @@ async fn share_library_pass(
         Some(registry) => registry
             .catalog(id)
             .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_))),
-        None => global
-            .library_pool
-            .registry()
-            .await
-            .map_err(|_| ShareSyncFailure::StoreUnavailable)?
-            .catalog(id)
-            .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_))),
+        None => {
+            let loaded = match global.library_pool.registry().await {
+                Ok(registry) => registry,
+                Err(error) => {
+                    log::warn!(
+                        "Could not read local library registry for share sync {id}: {error:#}"
+                    );
+                    return Ok(Some(false));
+                }
+            };
+            loaded
+                .catalog(id)
+                .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_)))
+        }
     };
     if !in_share {
         state.forget(id);
         return Ok(None);
     }
-    let Some(library) = global
-        .library_pool
-        .acquire_served_background(id)
-        .await
-        .map_err(|_| ShareSyncFailure::StoreUnavailable)?
-    else {
-        state.forget(id);
-        return Ok(None);
+    if global.library_pool.is_scanning(id) {
+        log::debug!("Deferring share sync for library {id} while scan is active");
+        return Ok(Some(false));
+    }
+    let library = match global.library_pool.acquire_served_background(id).await {
+        Ok(Some(library)) => library,
+        Ok(None) => {
+            state.forget(id);
+            return Ok(None);
+        }
+        Err(error) => {
+            log::warn!("Could not acquire local library {id} for share sync: {error:#}");
+            return Ok(Some(false));
+        }
     };
     let cache_path = PathBuf::from(global.config_path.as_str())
         .join("share-cache")
@@ -784,7 +800,10 @@ async fn share_library_pass(
         .library_sync
         .share_prefix(cache_path.clone())
         .await
-        .map_err(|_| ShareSyncFailure::ProbeFailed)?;
+        .map_err(|error| {
+            log::warn!("Could not resolve share prefix for library {id}: {error:#}");
+            ShareSyncFailure::ProbeFailed
+        })?;
     if let Entry::Vacant(entry) = state.sessions.entry(id) {
         let session = factory
             .open(&library.descriptor, &prefix, &global.credentials)
@@ -796,11 +815,17 @@ async fn share_library_pass(
         .get(&id)
         .cloned()
         .ok_or(ShareSyncFailure::ProbeFailed)?;
-    let pending = library
+    let pending = match library
         .library_sync
         .share_pending_changes(cache_path.clone())
         .await
-        .map_err(|_| ShareSyncFailure::StoreUnavailable)?;
+    {
+        Ok(pending) => pending,
+        Err(error) => {
+            log::warn!("Could not read local pending share changes for library {id}: {error:#}");
+            return Ok(Some(false));
+        }
+    };
     let schedule = state.schedules.entry(id).or_default();
     let now = Instant::now();
     if let Some(pending) = pending {
@@ -875,11 +900,12 @@ async fn run_share_worker(
     factory: Arc<dyn ShareStoreFactory>,
     timers: ShareWorkerTimers,
 ) {
-    let (requests, mut registry_changes, library_opened) = match global.upgrade() {
+    let (requests, mut registry_changes, library_opened, scan_finished) = match global.upgrade() {
         Some(global) => (
             global.share_sync_requests.receiver.clone(),
             global.library_pool.subscribe_registry_changes(),
             global.library_pool.library_opened_notify(),
+            global.library_pool.scan_finished_notify(),
         ),
         None => return,
     };
@@ -930,6 +956,7 @@ async fn run_share_worker(
                     None
                 }
                 _ = library_opened.notified(), if idle => None,
+                _ = scan_finished.notified() => None,
                 _ = tokio_time::sleep(wait) => None,
             }
         };
@@ -1082,6 +1109,7 @@ async fn flush_share_worker(
 }
 
 fn share_pull_failure(error: SharePullError) -> ShareSyncFailure {
+    log::warn!("Share pull failed: {error}");
     match error {
         SharePullError::ShareChanged => ShareSyncFailure::ShareChanged,
         SharePullError::SchemaMismatch { .. } => ShareSyncFailure::SchemaMismatch,
@@ -1096,6 +1124,7 @@ fn share_pull_failure(error: SharePullError) -> ShareSyncFailure {
 }
 
 fn share_push_failure(error: SharePushError) -> ShareSyncFailure {
+    log::warn!("Share push failed: {error}");
     match error {
         SharePushError::ShareChanged => ShareSyncFailure::ShareChanged,
         SharePushError::SchemaMismatch { .. } => ShareSyncFailure::SchemaMismatch,

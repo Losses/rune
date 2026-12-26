@@ -4,19 +4,18 @@ use std::future::Future;
 use std::io::{Error as IoError, ErrorKind as IoErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use opendal::services;
-use opendal::{Buffer, ErrorKind, HttpTransporter, OperationContext, Operator, Reader};
-use opendal_http_transport_reqwest::ReqwestTransport;
+use opendal::{Buffer, ErrorKind, Operator, Reader};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::runtime::Handle;
 use tokio_util::bytes::Buf;
 use tokio_util::sync::CancellationToken;
 
+use crate::opendal_pool::{apply_read_only_pool, shared_endpoint_transport};
 use crate::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
-use reqwest::Client;
 use std::io;
 use tokio::task;
 
@@ -100,17 +99,8 @@ pub(crate) struct OpenDalFsIo {
 
 impl OpenDalFsIo {
     pub(crate) fn new(config: OpenDalConfig, handle: Handle) -> Result<Self, FileIoError> {
-        let http_client = {
-            let _guard = handle.enter();
-            Client::builder()
-                .tls_backend_preconfigured(shared_tls_config())
-                // Per-read inactivity, not a total limit: a large listing may take longer.
-                .connect_timeout(Duration::from_secs(10))
-                .read_timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|_| remote_error("configure"))?
-        };
-        let http_transport = HttpTransporter::new(ReqwestTransport::new(http_client));
+        let transport = shared_endpoint_transport(&config, Some(&handle))
+            .map_err(|_| remote_error("configure"))?;
         let operator = match config {
             OpenDalConfig::WebDav {
                 endpoint,
@@ -124,9 +114,10 @@ impl OpenDalFsIo {
                     .username(&username)
                     .password(&password);
                 let _guard = handle.enter();
-                Operator::new(builder)
-                    .map_err(|_| remote_error("configure"))?
-                    .with_context(OperationContext::new().with_http_transport(http_transport))
+                apply_read_only_pool(
+                    Operator::new(builder).map_err(|_| remote_error("configure"))?,
+                    &transport,
+                )
             }
             OpenDalConfig::S3 {
                 endpoint,
@@ -145,9 +136,10 @@ impl OpenDalFsIo {
                     .secret_access_key(&secret_access_key)
                     .disable_config_load();
                 let _guard = handle.enter();
-                Operator::new(builder)
-                    .map_err(|_| remote_error("configure"))?
-                    .with_context(OperationContext::new().with_http_transport(http_transport))
+                apply_read_only_pool(
+                    Operator::new(builder).map_err(|_| remote_error("configure"))?,
+                    &transport,
+                )
             }
         };
         Ok(Self { operator, handle })

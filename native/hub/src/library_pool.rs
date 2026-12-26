@@ -229,6 +229,39 @@ struct CachedRegistry {
     registry: Arc<LibraryRegistry>,
 }
 
+/// RAII guard tracking an active scan for a library. Dropping the final guard
+/// wakes any share sync worker waiting on [`LibraryPool::scan_finished_notify`].
+pub struct ScanGuard {
+    pool: Arc<LibraryPool>,
+    library_id: Uuid,
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        let finished = {
+            let mut scans = self
+                .pool
+                .active_scans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match scans.get_mut(&self.library_id) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    scans.remove(&self.library_id);
+                    true
+                }
+                None => false,
+            }
+        };
+        if finished {
+            self.pool.scan_finished.notify_waiters();
+        }
+    }
+}
+
 /// One connection manager per node configuration, shared across library switches.
 pub struct LibraryPool {
     config_dir: PathBuf,
@@ -239,6 +272,8 @@ pub struct LibraryPool {
     entries: Mutex<HashMap<Uuid, Entry>>,
     idle_notify: Arc<Notify>,
     library_opened: Arc<Notify>,
+    active_scans: StdMutex<HashMap<Uuid, usize>>,
+    scan_finished: Arc<Notify>,
     registry_cache: Arc<RwLock<Option<CachedRegistry>>>,
     registry_changes_tx: watch::Sender<u64>,
     shutdown: CancellationToken,
@@ -354,6 +389,8 @@ impl LibraryPool {
             entries: Mutex::new(HashMap::new()),
             idle_notify: Arc::new(Notify::new()),
             library_opened: Arc::new(Notify::new()),
+            active_scans: StdMutex::new(HashMap::new()),
+            scan_finished: Arc::new(Notify::new()),
             registry_cache: Arc::new(RwLock::new(None)),
             registry_changes_tx,
             shutdown: CancellationToken::new(),
@@ -459,6 +496,34 @@ impl LibraryPool {
     /// Notifier woken whenever a library connection is opened in this pool.
     pub fn library_opened_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.library_opened)
+    }
+
+    /// Marks `library_id` as actively scanning until the returned guard is dropped.
+    /// Nested calls increment a reference count; dropping the final guard wakes any
+    /// listeners returned by [`Self::scan_finished_notify`].
+    pub fn begin_scan(self: &Arc<Self>, library_id: Uuid) -> ScanGuard {
+        let mut scans = self.active_scans.lock().unwrap_or_else(|e| e.into_inner());
+        *scans.entry(library_id).or_insert(0) += 1;
+        ScanGuard {
+            pool: Arc::clone(self),
+            library_id,
+        }
+    }
+
+    /// Returns whether at least one scan is currently active for `library_id`.
+    pub fn is_scanning(&self, library_id: Uuid) -> bool {
+        self.active_scans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&library_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    /// Notifier woken whenever the final active scan guard for a library is dropped.
+    pub fn scan_finished_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.scan_finished)
     }
 
     /// The libraries this node serves: every catalog in the registry, and any library
@@ -1661,6 +1726,57 @@ mod tests {
 
         let reloaded = f.pool.registry().await?;
         assert!(!Arc::ptr_eq(&first, &reloaded));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_guard_refcounts_nested_scans_and_notifies_on_final_drop() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let notify = f.pool.scan_finished_notify();
+        let first_wait = notify.notified();
+        tokio::pin!(first_wait);
+        first_wait.as_mut().enable();
+
+        assert!(!f.pool.is_scanning(id));
+        let outer = f.pool.begin_scan(id);
+        assert!(f.pool.is_scanning(id));
+        assert!(!f.pool.is_scanning(other));
+
+        let inner = f.pool.begin_scan(id);
+        drop(inner);
+        assert!(f.pool.is_scanning(id));
+        assert!(
+            tokio_time::timeout(Duration::from_millis(20), &mut first_wait)
+                .await
+                .is_err()
+        );
+
+        drop(outer);
+        assert!(!f.pool.is_scanning(id));
+        tokio_time::timeout(TEST_DEADLINE, first_wait).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_guard_releases_on_panic() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = Uuid::new_v4();
+        let notify = f.pool.scan_finished_notify();
+        let wait = notify.notified();
+        tokio::pin!(wait);
+        wait.as_mut().enable();
+
+        let pool = f.pool.clone();
+        let joined = tokio::spawn(async move {
+            let _guard = pool.begin_scan(id);
+            panic!("simulated scan panic");
+        })
+        .await;
+        assert!(joined.is_err());
+        assert!(!f.pool.is_scanning(id));
+        tokio_time::timeout(TEST_DEADLINE, wait).await?;
         Ok(())
     }
 }

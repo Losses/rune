@@ -3664,3 +3664,115 @@ async fn share_sync_pass_notifies_when_earlier_stream_commits_before_later_strea
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn share_library_pass_defers_while_scan_is_active_and_preserves_pending_state() -> Result<()>
+{
+    let share_id = Uuid::new_v4();
+    let share_record = test_record(share_id);
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().to_string_lossy().into_owned();
+    let broadcaster = Arc::new(QuietBroadcaster::default());
+    crate::test_node::disable_media_server(directory.path())?;
+    let node = NodeContext::new(
+        &path,
+        &path,
+        broadcaster,
+        false,
+        RunMode::App,
+        Arc::new(Visualizer::new()),
+    )
+    .await?;
+    stop_own_worker(&node).await?;
+    fs::write(
+        directory.path().join("libraries.json"),
+        serde_json::to_vec(&json!({
+            "version": 3,
+            "libraries": [share_record],
+            "last_open_record": null,
+        }))?,
+    )?;
+    let registry = node.library_pool.registry().await?;
+    let store = Arc::new(MemoryObjectStore::default());
+    let factory = MemoryShareFactory {
+        store: store.clone(),
+    };
+    let mut state = ShareWorkerState::default();
+    state.schedules.insert(
+        share_id,
+        ShareSchedule {
+            pending_change: Some(PendingShareChange::Content),
+            ..ShareSchedule::default()
+        },
+    );
+    let scan_guard = node.library_pool.begin_scan(share_id);
+    let notify: Arc<dyn Fn(Uuid) + Send + Sync> = Arc::new(|_| {});
+
+    let result = share_library_pass(
+        &node,
+        share_id,
+        Some(&registry),
+        &mut state,
+        &factory,
+        &ShareWorkerTimers::default(),
+        &notify,
+        false,
+    )
+    .await;
+
+    assert_eq!(result, Ok(Some(false)));
+    assert!(!state.sessions.contains_key(&share_id));
+    assert!(!state.retry.contains_key(&share_id));
+    assert_eq!(
+        state
+            .schedules
+            .get(&share_id)
+            .and_then(|s| s.pending_change),
+        Some(PendingShareChange::Content)
+    );
+    drop(scan_guard);
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_library_pass_does_not_map_local_registry_error_to_store_unavailable() -> Result<()> {
+    let share_id = Uuid::new_v4();
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().to_string_lossy().into_owned();
+    let broadcaster = Arc::new(QuietBroadcaster::default());
+    crate::test_node::disable_media_server(directory.path())?;
+    let node = NodeContext::new(
+        &path,
+        &path,
+        broadcaster,
+        false,
+        RunMode::App,
+        Arc::new(Visualizer::new()),
+    )
+    .await?;
+    stop_own_worker(&node).await?;
+    // Corrupt the local registry file so library_pool.registry() fails locally.
+    fs::write(directory.path().join("libraries.json"), b"{invalid json")?;
+    let factory = MemoryShareFactory {
+        store: Arc::new(MemoryObjectStore::default()),
+    };
+    let mut state = ShareWorkerState::default();
+    let notify: Arc<dyn Fn(Uuid) + Send + Sync> = Arc::new(|_| {});
+
+    let result = share_library_pass(
+        &node,
+        share_id,
+        None,
+        &mut state,
+        &factory,
+        &ShareWorkerTimers::default(),
+        &notify,
+        false,
+    )
+    .await;
+
+    assert_eq!(result, Ok(Some(false)));
+    assert!(!state.retry.contains_key(&share_id));
+    assert!(!state.sessions.contains_key(&share_id));
+    Ok(())
+}
