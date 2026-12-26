@@ -260,22 +260,27 @@ impl Signal for RemoveLibraryRecordRequest {
             node.stop_library_sync(library_id).await;
             node.library_pool.release_background(library_id).await;
         }
-        if let Some(library_id) = service_library_id {
-            // Cancel any active cover downloads before deleting the cache
-            node.cancel_cover_downloads_for_library(library_id).await;
-        }
+        let _removal_guard = match service_library_id {
+            Some(library_id) => Some(node.begin_removing_service_library(library_id).await),
+            None => None,
+        };
         // A removed service library's binding and sign-in go with it, before what it kept on
         // this device is deleted. What the user made in Rune stays, unless the request asks for
         // it to go too.
         node.services.retire(LibraryRecordId(id)).await;
         // The record is gone, so a folder left behind only takes room: the removal still answers,
         // and the UI hears of it.
-        if let Some(library_id) = service_library_id
-            && let Err(error) =
-                delete_service_library_folder(config, library_id, !request.delete_device_data).await
-        {
-            warn!("Could not delete the folder of service library {library_id}: {error}");
+        if let Some(library_id) = service_library_id {
+            match delete_service_library_folder(config, library_id, !request.delete_device_data)
+                .await
+            {
+                Ok(()) => node.clear_failed_purge_library(library_id),
+                Err(error) => {
+                    warn!("Could not delete the folder of service library {library_id}: {error}");
+                }
+            }
         }
+        drop(_removal_guard);
         // A replica's node-local copy goes only with a reset: its catalog may hold edits of the
         // user not synced yet, and a library added again takes the copy over.
         if request.delete_device_data

@@ -3782,3 +3782,499 @@ async fn clearing_the_playlist_clears_the_hosted_track_before_subsequent_progres
     let _ = std::fs::remove_file(wav_path);
     host.check()
 }
+
+#[tokio::test]
+async fn service_target_local_file_plays_from_disk_and_is_not_hosted() -> Result<()> {
+    struct LocalFileResolver {
+        library: Uuid,
+        path: PathBuf,
+    }
+
+    impl PlaybackSourceResolver for LocalFileResolver {
+        fn resolve_track(
+            &self,
+            _library_id: String,
+            track: String,
+        ) -> BoxFuture<'static, Result<LibraryTrackKey>> {
+            Box::pin(async move { Ok(LibraryTrackKey::Service(track)) })
+        }
+
+        fn resolve(&self, _id: i32) -> BoxFuture<'static, Result<RemoteAudioSource>> {
+            Box::pin(async { anyhow::bail!("unexpected rune stream") })
+        }
+
+        fn resolve_service(&self, item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
+            assert_eq!(item.library_id, self.library);
+            let path = self.path.clone();
+            Box::pin(async move { Ok(ServiceTarget::LocalFile(path)) })
+        }
+    }
+
+    let library_id = Uuid::new_v4();
+    let (_, wav_path) = delayed_resolver_fixture_with_samples(
+        &[Uuid::new_v4()],
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        &[],
+        2,
+    );
+    let resolver: Arc<dyn PlaybackSourceResolver> = Arc::new(LocalFileResolver {
+        library: library_id,
+        path: wav_path.clone(),
+    });
+    let item = PlayingItem::LibraryTrack {
+        library_id,
+        track: "svc:1".to_owned(),
+    };
+    assert!(hosted_by(&resolver, &item, HOST).await.is_none());
+
+    let (commands_sender, commands) = mpsc::unbounded_channel();
+    let (event_sender, mut events) = mpsc::unbounded_channel();
+    let internal = PlayerInternal::new(
+        commands,
+        event_sender,
+        CancellationToken::new(),
+        commands_sender.clone(),
+        Arc::new(FsIo::new()),
+        PcmTap::new(),
+        Arc::new(RwLock::new(Some(resolver))),
+        Arc::new(TestOutputs::default()),
+    );
+    let expected_path = wav_path.clone();
+    let result = LocalSet::new()
+        .run_until(async move {
+            let mut internal = internal;
+            let runner = tokio::task::spawn_local(async move { internal.run().await });
+            let _ = commands_sender.send(PlayerCommand::AddToPlaylist {
+                tracks: vec![(item.clone(), PlaybackSource::LibraryStream)],
+                mode: AddMode::AppendToEnd,
+                revision: None,
+            });
+            let _ = commands_sender.send(PlayerCommand::Switch(0));
+            let playing = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut seen = Vec::new();
+                loop {
+                    match events.recv().await {
+                        Some(PlayerEvent::Playing {
+                            item: playing_item,
+                            path,
+                            ..
+                        }) => break Ok((playing_item, path)),
+                        Some(PlayerEvent::Error { error, .. }) => {
+                            break Err(anyhow::anyhow!("player error: {error}"));
+                        }
+                        Some(PlayerEvent::Unavailable(u_item, reason)) => {
+                            break Err(anyhow::anyhow!("unavailable {u_item:?}: {reason:?}"));
+                        }
+                        Some(other) => seen.push(format!("{other:?}")),
+                        None => {
+                            break Err(anyhow::anyhow!("player events closed after {seen:?}"));
+                        }
+                    }
+                }
+            })
+            .await??;
+            assert_eq!(playing.0, item);
+            assert_eq!(playing.1, expected_path);
+            runner.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+    let _ = std::fs::remove_file(&wav_path);
+    result
+}
+
+#[tokio::test]
+async fn service_target_local_file_falls_back_to_remote_stream_when_missing() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct WavStreamRequest {
+        url: String,
+    }
+
+    impl AudioRequest for WavStreamRequest {
+        fn get(
+            &self,
+            _range: Option<(u64, Option<u64>)>,
+        ) -> BoxFuture<'static, Result<reqwest::Response>> {
+            let url = self.url.clone();
+            Box::pin(async move { Ok(reqwest::Client::new().get(url).send().await?) })
+        }
+    }
+
+    struct FallbackResolver {
+        library: Uuid,
+        missing_path: PathBuf,
+        remote_url: String,
+        remote_called: Arc<AtomicBool>,
+        size: u64,
+    }
+
+    impl PlaybackSourceResolver for FallbackResolver {
+        fn resolve_track(
+            &self,
+            _library_id: String,
+            track: String,
+        ) -> BoxFuture<'static, Result<LibraryTrackKey>> {
+            Box::pin(async move { Ok(LibraryTrackKey::Service(track)) })
+        }
+
+        fn resolve(&self, _id: i32) -> BoxFuture<'static, Result<RemoteAudioSource>> {
+            Box::pin(async { anyhow::bail!("unexpected rune stream") })
+        }
+
+        fn resolve_service(&self, item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
+            assert_eq!(item.library_id, self.library);
+            let path = self.missing_path.clone();
+            Box::pin(async move { Ok(ServiceTarget::LocalFile(path)) })
+        }
+
+        fn resolve_service_remote(
+            &self,
+            item: ServiceItem,
+        ) -> BoxFuture<'static, Result<ServiceTarget>> {
+            assert_eq!(item.library_id, self.library);
+            self.remote_called.store(true, Ordering::Release);
+            let url = self.remote_url.clone();
+            let size = self.size;
+            Box::pin(async move {
+                Ok(ServiceTarget::Stream(RemoteAudioSource {
+                    request: Arc::new(WavStreamRequest { url }),
+                    url: "https://service.invalid/stream".to_owned(),
+                    extension: "wav".to_owned(),
+                    size,
+                    cancellation: CancellationToken::new(),
+                    failure_reason: Arc::new(Mutex::new(None)),
+                }))
+            })
+        }
+    }
+
+    let (_, wav_path) = delayed_resolver_fixture_with_samples(
+        &[Uuid::new_v4()],
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        &[],
+        2,
+    );
+    let wav_bytes = std::fs::read(&wav_path)?;
+    let _ = std::fs::remove_file(&wav_path);
+    let size = wav_bytes.len() as u64;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let body = wav_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let mut req = Vec::new();
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let library_id = Uuid::new_v4();
+    let remote_called = Arc::new(AtomicBool::new(false));
+    let resolver: Arc<dyn PlaybackSourceResolver> = Arc::new(FallbackResolver {
+        library: library_id,
+        missing_path: wav_path.with_file_name("missing-offline-file.wav"),
+        remote_url: format!("http://{addr}/stream.wav"),
+        remote_called: Arc::clone(&remote_called),
+        size,
+    });
+    let item = PlayingItem::LibraryTrack {
+        library_id,
+        track: "svc:fallback".to_owned(),
+    };
+    let (commands_sender, commands) = mpsc::unbounded_channel();
+    let (event_sender, mut events) = mpsc::unbounded_channel();
+    let internal = PlayerInternal::new(
+        commands,
+        event_sender,
+        CancellationToken::new(),
+        commands_sender.clone(),
+        Arc::new(FsIo::new()),
+        PcmTap::new(),
+        Arc::new(RwLock::new(Some(resolver))),
+        Arc::new(TestOutputs::default()),
+    );
+
+    let result = LocalSet::new()
+        .run_until(async move {
+            let mut internal = internal;
+            let runner = tokio::task::spawn_local(async move { internal.run().await });
+            let _ = commands_sender.send(PlayerCommand::AddToPlaylist {
+                tracks: vec![(item.clone(), PlaybackSource::LibraryStream)],
+                mode: AddMode::AppendToEnd,
+                revision: None,
+            });
+            let _ = commands_sender.send(PlayerCommand::Switch(0));
+            let playing_item = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match events.recv().await {
+                        Some(PlayerEvent::Playing {
+                            item: playing_item, ..
+                        }) => break Ok(playing_item),
+                        Some(PlayerEvent::Error { error, .. }) => {
+                            break Err(anyhow::anyhow!("player error: {error}"));
+                        }
+                        Some(PlayerEvent::Unavailable(u_item, reason)) => {
+                            break Err(anyhow::anyhow!("unavailable {u_item:?}: {reason:?}"));
+                        }
+                        Some(_) => {}
+                        None => break Err(anyhow::anyhow!("player events closed")),
+                    }
+                }
+            })
+            .await??;
+            assert_eq!(playing_item, item);
+            assert!(remote_called.load(Ordering::Acquire));
+            runner.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+    server.abort();
+    result
+}
+
+#[tokio::test]
+async fn service_target_local_file_preserves_error_when_remote_fallback_fails() -> Result<()> {
+    struct FailingFallbackResolver {
+        library: Uuid,
+        missing_path: PathBuf,
+    }
+
+    impl PlaybackSourceResolver for FailingFallbackResolver {
+        fn resolve_track(
+            &self,
+            _library_id: String,
+            track: String,
+        ) -> BoxFuture<'static, Result<LibraryTrackKey>> {
+            Box::pin(async move { Ok(LibraryTrackKey::Service(track)) })
+        }
+
+        fn resolve(&self, _id: i32) -> BoxFuture<'static, Result<RemoteAudioSource>> {
+            Box::pin(async { anyhow::bail!("unexpected rune stream") })
+        }
+
+        fn resolve_service(&self, item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
+            assert_eq!(item.library_id, self.library);
+            let path = self.missing_path.clone();
+            Box::pin(async move { Ok(ServiceTarget::LocalFile(path)) })
+        }
+
+        fn resolve_service_remote(
+            &self,
+            _item: ServiceItem,
+        ) -> BoxFuture<'static, Result<ServiceTarget>> {
+            Box::pin(async { anyhow::bail!("remote service offline") })
+        }
+    }
+
+    let library_id = Uuid::new_v4();
+    let missing_path = std::env::temp_dir().join(format!("rune-missing-{}.wav", Uuid::new_v4()));
+    let resolver: Arc<dyn PlaybackSourceResolver> = Arc::new(FailingFallbackResolver {
+        library: library_id,
+        missing_path,
+    });
+    let item = PlayingItem::LibraryTrack {
+        library_id,
+        track: "svc:offline".to_owned(),
+    };
+    let (commands_sender, commands) = mpsc::unbounded_channel();
+    let (event_sender, mut events) = mpsc::unbounded_channel();
+    let internal = PlayerInternal::new(
+        commands,
+        event_sender,
+        CancellationToken::new(),
+        commands_sender.clone(),
+        Arc::new(FsIo::new()),
+        PcmTap::new(),
+        Arc::new(RwLock::new(Some(resolver))),
+        Arc::new(TestOutputs::default()),
+    );
+
+    let expected_item = item.clone();
+    LocalSet::new()
+        .run_until(async move {
+            let mut internal = internal;
+            let runner = tokio::task::spawn_local(async move { internal.run().await });
+            let _ = commands_sender.send(PlayerCommand::AddToPlaylist {
+                tracks: vec![(item, PlaybackSource::LibraryStream)],
+                mode: AddMode::AppendToEnd,
+                revision: None,
+            });
+            let _ = commands_sender.send(PlayerCommand::Switch(0));
+            let (error_msg, unavailable_item) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut log_error = None;
+                    loop {
+                        match events.recv().await {
+                            Some(PlayerEvent::Log(log)) if log.error.contains("failed to load") => {
+                                log_error = Some(log.error);
+                            }
+                            Some(PlayerEvent::Unavailable(u_item, _)) => {
+                                break Ok((log_error.unwrap_or_default(), u_item));
+                            }
+                            Some(PlayerEvent::Playing { .. }) => {
+                                break Err(anyhow::anyhow!("unexpected playback success"));
+                            }
+                            Some(_) => {}
+                            None => break Err(anyhow::anyhow!("player events closed")),
+                        }
+                    }
+                })
+                .await??;
+            assert_eq!(unavailable_item, expected_item);
+            assert!(
+                error_msg.contains("remote playback fallback failed")
+                    && error_msg.contains("remote service offline"),
+                "unexpected error message: {error_msg}"
+            );
+            runner.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn service_target_local_file_preserves_local_error_when_remote_stream_open_fails()
+-> Result<()> {
+    struct FailingStreamRequest;
+
+    impl AudioRequest for FailingStreamRequest {
+        fn get(
+            &self,
+            _range: Option<(u64, Option<u64>)>,
+        ) -> BoxFuture<'static, Result<reqwest::Response>> {
+            Box::pin(async { anyhow::bail!("stream HTTP 502") })
+        }
+    }
+
+    struct StreamFailResolver {
+        missing_path: PathBuf,
+    }
+
+    impl PlaybackSourceResolver for StreamFailResolver {
+        fn resolve_track(
+            &self,
+            _library_id: String,
+            track: String,
+        ) -> BoxFuture<'static, Result<LibraryTrackKey>> {
+            Box::pin(async move { Ok(LibraryTrackKey::Service(track)) })
+        }
+
+        fn resolve(&self, _id: i32) -> BoxFuture<'static, Result<RemoteAudioSource>> {
+            Box::pin(async { anyhow::bail!("unexpected rune stream") })
+        }
+
+        fn resolve_service(&self, _item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
+            let path = self.missing_path.clone();
+            Box::pin(async move { Ok(ServiceTarget::LocalFile(path)) })
+        }
+
+        fn resolve_service_remote(
+            &self,
+            _item: ServiceItem,
+        ) -> BoxFuture<'static, Result<ServiceTarget>> {
+            Box::pin(async move {
+                Ok(ServiceTarget::Stream(RemoteAudioSource {
+                    request: Arc::new(FailingStreamRequest),
+                    url: "https://service.invalid/stream".to_owned(),
+                    extension: "mp3".to_owned(),
+                    size: 0,
+                    cancellation: CancellationToken::new(),
+                    failure_reason: Arc::new(Mutex::new(None)),
+                }))
+            })
+        }
+    }
+
+    let library_id = Uuid::new_v4();
+    let missing_path =
+        std::env::temp_dir().join(format!("rune-missing-stream-{}.wav", Uuid::new_v4()));
+    let resolver: Arc<dyn PlaybackSourceResolver> = Arc::new(StreamFailResolver {
+        missing_path: missing_path.clone(),
+    });
+    let item = PlayingItem::LibraryTrack {
+        library_id,
+        track: "svc:stream-fail".to_owned(),
+    };
+    let expected_item = item.clone();
+    let (commands_sender, commands) = mpsc::unbounded_channel();
+    let (event_sender, mut events) = mpsc::unbounded_channel();
+    let internal = PlayerInternal::new(
+        commands,
+        event_sender,
+        CancellationToken::new(),
+        commands_sender.clone(),
+        Arc::new(FsIo::new()),
+        PcmTap::new(),
+        Arc::new(RwLock::new(Some(resolver))),
+        Arc::new(TestOutputs::default()),
+    );
+
+    LocalSet::new()
+        .run_until(async move {
+            let mut internal = internal;
+            let runner = tokio::task::spawn_local(async move { internal.run().await });
+            let _ = commands_sender.send(PlayerCommand::AddToPlaylist {
+                tracks: vec![(item, PlaybackSource::LibraryStream)],
+                mode: AddMode::AppendToEnd,
+                revision: None,
+            });
+            let _ = commands_sender.send(PlayerCommand::Switch(0));
+            let (error_msg, unavailable_item) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut log_error = None;
+                    loop {
+                        match events.recv().await {
+                            Some(PlayerEvent::Log(log)) if log.error.contains("failed to load") => {
+                                log_error = Some(log.error);
+                            }
+                            Some(PlayerEvent::Unavailable(u_item, _)) => {
+                                break Ok((log_error.unwrap_or_default(), u_item));
+                            }
+                            Some(PlayerEvent::Playing { .. }) => {
+                                break Err(anyhow::anyhow!("unexpected playback success"));
+                            }
+                            Some(_) => {}
+                            None => break Err(anyhow::anyhow!("player events closed")),
+                        }
+                    }
+                })
+                .await??;
+            assert_eq!(unavailable_item, expected_item);
+            let missing_name = missing_path.file_name().unwrap().to_string_lossy();
+            assert!(
+                error_msg.contains("remote playback fallback failed")
+                    && error_msg.contains(missing_name.as_ref())
+                    && error_msg.contains("stream HTTP 502"),
+                "unexpected error message: {error_msg}"
+            );
+            runner.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+}

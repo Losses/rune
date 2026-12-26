@@ -5,6 +5,8 @@
   flutter,
   rustPlatform,
   fetchFromGitHub,
+  fetchurl,
+  python3,
   alsa-lib,
   replaceVars,
   pkg-config,
@@ -66,6 +68,14 @@ let
     hash = "sha256-TEawukG0PrcXjD6sDzTlFJ8rwPiS6sgQqZPrEwSzfzU=";
   };
 
+  # The Japanese dictionary `lindera-ipadic` embeds, which its build script downloads. Match
+  # the version of `lindera` in name-reading/Cargo.toml; the crate checks the same SHA-256.
+  linderaVersion = "7.4.3";
+  linderaDictionary = fetchurl {
+    url = "https://github.com/lindera/lindera/releases/download/v${linderaVersion}/lindera-ipadic-${linderaVersion}.zip";
+    sha256 = "645f711b3e5f17deae814ffe64acbdb333b730122e5c1782d61d9c20eeccbc30";
+  };
+
   src = flutter.buildFlutterApplication {
     inherit version gitHashes;
     autoPubspecLock = pubspecLockFile;
@@ -120,7 +130,28 @@ let
       pkg-config
       # TagLib and the Opus bundled by `opusic-sys` are built with CMake.
       cmake
+      # Serves the Japanese dictionary to its build script.
+      python3
     ];
+
+    # The build script takes a mirror over HTTP only, and the sandbox has a loopback address
+    # but no network.
+    preBuild = ''
+      mirror="$(mktemp -d)"
+      mkdir -p "$mirror/v${linderaVersion}"
+      cp ${linderaDictionary} "$mirror/v${linderaVersion}/lindera-ipadic-${linderaVersion}.zip"
+      python3 -m http.server 18099 --bind 127.0.0.1 --directory "$mirror" &
+      mirrorPid=$!
+      export LINDERA_BUILD_DICTIONARY_PUBLISHED_BASE_URL="http://127.0.0.1:18099"
+      for _ in $(seq 50); do
+        python3 -c 'import socket; socket.create_connection(("127.0.0.1", 18099), 1)' 2>/dev/null && break
+        sleep 0.1
+      done
+    '';
+
+    postBuild = ''
+      kill "$mirrorPid"
+    '';
 
     buildInputs = [
       openssl

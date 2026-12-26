@@ -30,6 +30,7 @@ metadata = { path = "../metadata" }
 analysis = { path = "../analysis" }
 chart_analyzer = { path = "../chart-analyzer" }
 semantic-tone = { path = "../semantic-tone" }
+name-reading = { path = "../name-reading" }
 playback = { path = "../playback" }
 tag-editor = { path = "../tag-editor" }
 sync = { path = "../sync" }

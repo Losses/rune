@@ -18,6 +18,7 @@ pub mod maintenance;
 pub mod metadata;
 pub mod mixes;
 pub mod playlists;
+pub mod readings;
 pub mod recommendation;
 pub mod resolved_metadata;
 pub mod roaming;

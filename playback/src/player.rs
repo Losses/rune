@@ -498,6 +498,8 @@ pub struct LibraryPlaybackSource {
 
 /// How a track of a streaming service plays.
 pub enum ServiceTarget {
+    /// From a file already stored on this device.
+    LocalFile(PathBuf),
     /// From audio that this player decodes.
     Stream(RemoteAudioSource),
     /// By a platform host, which never hands over the audio.
@@ -541,6 +543,15 @@ pub trait PlaybackSourceResolver: Send + Sync {
     /// gave a [`LibraryTrackKey::Service`] key.
     fn resolve_service(&self, _item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
         Box::pin(async { anyhow::bail!("Service playback resolver unavailable") })
+    }
+
+    /// Resolves a streaming service track directly from the remote service, bypassing any
+    /// locally cached offline file. Used as a fallback when opening a cached file fails.
+    fn resolve_service_remote(
+        &self,
+        _item: ServiceItem,
+    ) -> BoxFuture<'static, Result<ServiceTarget>> {
+        Box::pin(async { anyhow::bail!("Remote service playback fallback unavailable") })
     }
 }
 

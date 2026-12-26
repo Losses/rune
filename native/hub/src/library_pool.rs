@@ -36,7 +36,10 @@ use uuid::Uuid;
 use crate::{
     request_error::ExpectedRequestError,
     server::sync::downloads::DownloadRuleState,
-    utils::{initialize_databases, initialize_library_replica, initialize_opendal_databases},
+    utils::{
+        initialize_databases, initialize_library_replica, initialize_opendal_databases,
+        readings::ReadingRefresh,
+    },
 };
 use anyhow::Error;
 use tokio::time as tokio_time;
@@ -124,6 +127,7 @@ struct Entry {
     resources: Arc<LibraryResources>,
     download_rules: Arc<Mutex<DownloadRuleState>>,
     cosmos: Arc<CosmosSnapshot>,
+    readings: Arc<ReadingRefresh>,
     ui_users: usize,
     last_released: Arc<StdMutex<Instant>>,
 }
@@ -152,6 +156,7 @@ pub struct LibraryHandle {
     pooled: Option<Arc<LibraryResources>>,
     pub(crate) download_rules: Arc<Mutex<DownloadRuleState>>,
     pub(crate) cosmos: Arc<CosmosSnapshot>,
+    pub(crate) readings: Arc<ReadingRefresh>,
     last_released: Arc<StdMutex<Instant>>,
     library_use: LibraryUse,
     /// Dropped last so `resources` and `pooled` release their strong counts before waking the
@@ -181,6 +186,7 @@ impl LibraryHandle {
             ),
             download_rules: self.download_rules.clone(),
             cosmos: self.cosmos.clone(),
+            readings: self.readings.clone(),
             last_released: self.last_released.clone(),
             library_use: self.library_use,
             pool: self.pool.clone(),
@@ -262,6 +268,9 @@ impl Drop for ScanGuard {
     }
 }
 
+/// Called with a library that was just opened, which it may keep open for a while.
+pub(crate) type OpenedHook = Arc<dyn Fn(LibraryHandle) + Send + Sync>;
+
 /// One connection manager per node configuration, shared across library switches.
 pub struct LibraryPool {
     config_dir: PathBuf,
@@ -274,6 +283,7 @@ pub struct LibraryPool {
     library_opened: Arc<Notify>,
     active_scans: StdMutex<HashMap<Uuid, usize>>,
     scan_finished: Arc<Notify>,
+    opened_hook: StdMutex<Option<OpenedHook>>,
     registry_cache: Arc<RwLock<Option<CachedRegistry>>>,
     registry_changes_tx: watch::Sender<u64>,
     shutdown: CancellationToken,
@@ -391,6 +401,7 @@ impl LibraryPool {
             library_opened: Arc::new(Notify::new()),
             active_scans: StdMutex::new(HashMap::new()),
             scan_finished: Arc::new(Notify::new()),
+            opened_hook: StdMutex::default(),
             registry_cache: Arc::new(RwLock::new(None)),
             registry_changes_tx,
             shutdown: CancellationToken::new(),
@@ -450,6 +461,7 @@ impl LibraryPool {
             pooled: None,
             download_rules: entry.download_rules.clone(),
             cosmos: entry.cosmos.clone(),
+            readings: entry.readings.clone(),
             last_released: entry.last_released.clone(),
             library_use,
             pool: PoolHandle(self.clone()),
@@ -524,6 +536,12 @@ impl LibraryPool {
     /// Notifier woken whenever the final active scan guard for a library is dropped.
     pub fn scan_finished_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.scan_finished)
+    }
+
+    /// Have `hook` called with every library opened from now on. The handle it gets does not
+    /// count as user activity.
+    pub(crate) fn set_opened_hook(&self, hook: OpenedHook) {
+        *self.opened_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
     /// The libraries this node serves: every catalog in the registry, and any library
@@ -834,12 +852,23 @@ impl LibraryPool {
             }),
             download_rules: Arc::default(),
             cosmos: Arc::default(),
+            readings: Arc::default(),
             ui_users: 0,
             last_released: Arc::new(StdMutex::new(Instant::now())),
         };
         let handle = self.handle_with_use(&entry, library_use);
+        let hook = self
+            .opened_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|hook| (hook, self.handle_with_use(&entry, LibraryUse::Background)));
         entries.insert(library_id, entry);
         self.library_opened.notify_waiters();
+        drop(entries);
+        if let Some((hook, opened)) = hook {
+            hook(opened);
+        }
         Ok(handle)
     }
 
@@ -899,6 +928,7 @@ impl LibraryPool {
             resources: Arc::new(resources),
             download_rules: Arc::default(),
             cosmos: Arc::default(),
+            readings: Arc::default(),
             ui_users: 1,
             last_released: Arc::new(StdMutex::new(Instant::now())),
         };

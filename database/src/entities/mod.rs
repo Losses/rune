@@ -3,6 +3,7 @@
 pub mod prelude;
 
 pub mod audio_artists;
+pub mod collection_readings;
 pub mod genres;
 pub mod history_daily_rollups;
 pub mod history_dirty_dates;

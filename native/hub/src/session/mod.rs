@@ -5,7 +5,7 @@ mod prior_cache;
 pub(crate) mod store;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::{pending, ready},
     path::{Path, PathBuf},
     slice::from_ref,
@@ -902,6 +902,27 @@ impl PlayerSession {
             .iter()
             .filter_map(|uuid| ids.get(uuid).copied())
             .collect())
+    }
+
+    /// Track keys of `library_id` currently in this device's own player queue, for protecting
+    /// queued streaming-service tracks from offline cache cleanup.
+    pub async fn service_queue_for_library(&self, library_id: Uuid) -> Result<HashSet<String>> {
+        let items = self
+            .player
+            .lock()
+            .await
+            .get_status()
+            .playlist
+            .iter()
+            .filter_map(|entry| match &entry.item {
+                PlayingItem::LibraryTrack {
+                    library_id: item_library,
+                    track,
+                } if *item_library == library_id => Some(track.clone()),
+                _ => None,
+            })
+            .collect();
+        Ok(items)
     }
 
     /// The player a session plays through, made of the real one. Production uses the real

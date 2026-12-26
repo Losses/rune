@@ -12,7 +12,7 @@ use sea_orm::{
 };
 
 use crate::entities::{
-    audio_artists,
+    audio_artists, collection_readings,
     music_metadata::{
         albums as editions, artists as catalog_artists, audio, browse_handles, credits, discs,
         release_identity,
@@ -51,7 +51,8 @@ impl Kind {
         }
     }
 
-    fn identities(self) -> SelectStatement {
+    /// The id and the name of every artist or album.
+    pub(super) fn identities(self) -> SelectStatement {
         match self {
             Self::Album => Query::select()
                 .column(Alias::new("id"))
@@ -95,7 +96,27 @@ fn alias_col(table: &str, column: &str) -> Expr {
     Expr::col((Alias::new(table), Alias::new(column)))
 }
 
+/// A value of how the name of `id` is read, or null if this device has not read it yet.
+fn reading(kind: Kind, id: Expr, value: collection_readings::Column) -> Expr {
+    use collection_readings::Column as R;
+    scalar(
+        Query::select()
+            .expr(column(value))
+            .from(collection_readings::Entity)
+            .and_where(R::Kind.eq(kind.label()))
+            .and_where(column(R::SourceUuid).eq(id))
+            .to_owned(),
+    )
+}
+
+/// What the names of a list are ordered by. A name with no reading is its own sort key.
+fn sort_key(kind: Kind, id: Expr, name: Expr) -> Expr {
+    let key = reading(kind, id, collection_readings::Column::SortKey);
+    nocase(Func::coalesce([key, name]).into())
+}
+
 fn browse_group(kind: Kind, id: Expr, name: Expr) -> Expr {
+    let read = reading(kind, id.clone(), collection_readings::Column::Group);
     // Mapped identities retain their saved bucket even when their title changes.
     let mut saved = Query::select();
     match kind {
@@ -107,7 +128,7 @@ fn browse_group(kind: Kind, id: Expr, name: Expr) -> Expr {
             .and_where(column(portable_artists::Column::SourceUuid).eq(id.clone())),
     };
     let saved = saved.from(kind.table()).to_owned();
-    let mut buckets = vec![scalar(saved)];
+    let mut buckets = vec![read, scalar(saved)];
     if matches!(kind, Kind::Artist) {
         let identified = Query::select()
             .column(catalog_artists::Column::Group)
@@ -155,6 +176,12 @@ fn browse_group(kind: Kind, id: Expr, name: Expr) -> Expr {
     .finally("#");
     buckets.push(bucket.into());
     Func::coalesce(buckets).into()
+}
+
+/// The group of a portable row whose saved one is at hand.
+fn saved_group(kind: Kind, id: Expr, saved: Expr) -> Expr {
+    let read = reading(kind, id, collection_readings::Column::Group);
+    Func::coalesce([read, saved]).into()
 }
 
 fn browse_selection(kind: Kind) -> TableRef {
@@ -533,7 +560,14 @@ pub(super) async fn groups<T: FromQueryResult>(
         .columns(["id", "name", "source_uuid", "group"].map(Alias::new))
         .from(Alias::new("items"))
         .and_where(Expr::col(Alias::new("group")).is_in(groups.iter().map(String::as_str)))
-        .order_by_expr(nocase(Expr::col(Alias::new("name"))), Order::Asc)
+        .order_by_expr(
+            sort_key(
+                kind,
+                alias_col("items", "source_uuid"),
+                alias_col("items", "name"),
+            ),
+            Order::Asc,
+        )
         .order_by(Alias::new("id"), Order::Asc);
     collection_models(db, kind, query).await
 }
@@ -558,14 +592,22 @@ pub(super) async fn by_id<T: FromQueryResult>(
                     .expr_as(column(A::Id), "id")
                     .expr_as(field(TITLES, "title"), "name")
                     .expr_as(column(A::SourceUuid), "source_uuid")
-                    .expr_as(column(A::Group), "group")
+                    .expr_as(
+                        saved_group(kind, column(A::SourceUuid), column(A::Group)),
+                        "group",
+                    )
                     .inner_join(titles(), column(A::SourceUuid).eq(field(TITLES, "id")))
                     .and_where(A::Id.is_in(ids.iter().copied()));
             }
             Kind::Artist => {
+                use portable_artists::Column as A;
                 saved
-                    .columns(["id", "name", "source_uuid", "group"].map(Alias::new))
-                    .and_where(portable_artists::Column::Id.is_in(ids.iter().copied()));
+                    .columns(["id", "name", "source_uuid"].map(Alias::new))
+                    .expr_as(
+                        saved_group(kind, column(A::SourceUuid), column(A::Group)),
+                        "group",
+                    )
+                    .and_where(A::Id.is_in(ids.iter().copied()));
             }
         }
         let saved = saved.from(kind.table()).to_owned();
@@ -603,18 +645,28 @@ pub(super) async fn list<T: FromQueryResult>(
         super::resolved_metadata::ensure_tracks_current(db).await?;
     }
     let limit = u64::try_from(i64::try_from(limit)?)?;
-    let order: Vec<(SimpleExpr, Order)> = match mode {
-        CollectionQueryListMode::Forward => {
-            vec![(Func::abs(Expr::col(Alias::new("id"))).into(), Order::Asc)]
+    // The rows are ordered twice, under the name of the table each query takes them from.
+    let order = |table: &str| -> Vec<(SimpleExpr, Order)> {
+        match mode {
+            CollectionQueryListMode::Forward => {
+                vec![(Func::abs(Expr::col(Alias::new("id"))).into(), Order::Asc)]
+            }
+            CollectionQueryListMode::Reverse => {
+                vec![(Func::abs(Expr::col(Alias::new("id"))).into(), Order::Desc)]
+            }
+            CollectionQueryListMode::Random => vec![(Func::random().into(), Order::Asc)],
+            CollectionQueryListMode::Name => vec![
+                (
+                    sort_key(
+                        kind,
+                        alias_col(table, "source_uuid"),
+                        alias_col(table, "name"),
+                    ),
+                    Order::Asc,
+                ),
+                (Expr::col(Alias::new("id")), Order::Asc),
+            ],
         }
-        CollectionQueryListMode::Reverse => {
-            vec![(Func::abs(Expr::col(Alias::new("id"))).into(), Order::Desc)]
-        }
-        CollectionQueryListMode::Random => vec![(Func::random().into(), Order::Asc)],
-        CollectionQueryListMode::Name => vec![
-            (nocase(Expr::col(Alias::new("name"))), Order::Asc),
-            (Expr::col(Alias::new("id")), Order::Asc),
-        ],
     };
     // Sort and limit the lightweight candidate rows first; the correlated
     // browse_group subquery then runs only for the final rows.
@@ -623,8 +675,8 @@ pub(super) async fn list<T: FromQueryResult>(
         .columns(["id", "name", "source_uuid"].map(|c| (Alias::new("browse"), Alias::new(c))))
         .from(browse_selection(kind))
         .limit(limit);
-    for (expr, ord) in &order {
-        candidates.order_by_expr(expr.clone(), ord.clone());
+    for (expr, ord) in order("browse") {
+        candidates.order_by_expr(expr, ord);
     }
 
     let mut query = Query::select();
@@ -640,8 +692,8 @@ pub(super) async fn list<T: FromQueryResult>(
         )
         .from_subquery(candidates, "items");
     // Re-assert the ordering on the (at most `limit`) final rows.
-    for (expr, ord) in &order {
-        query.order_by_expr(expr.clone(), ord.clone());
+    for (expr, ord) in order("items") {
+        query.order_by_expr(expr, ord);
     }
     collection_models(db, kind, query).await
 }
