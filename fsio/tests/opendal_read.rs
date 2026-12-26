@@ -453,3 +453,54 @@ async fn opendal_reports_remote_storage() {
     let fs = FsIo::new_opendal(webdav_config(&server, "pass"), Handle::current()).unwrap();
     assert_eq!(fs.storage(), StorageLocation::Remote);
 }
+
+#[tokio::test]
+async fn webdav_open_with_size_skips_stat_when_size_is_known() {
+    tokio_time::timeout(DEADLINE, async {
+        let server = WebDavFixture::start(vec![("audio.mp3".into(), AUDIO.to_vec())])
+            .await
+            .unwrap();
+        let fs = FsIo::new_opendal(webdav_config(&server, "pass"), Handle::current()).unwrap();
+
+        let blocking_fs = fs.clone();
+        spawn_blocking(move || {
+            let mut stream = blocking_fs
+                .open_with_size(
+                    Path::new("audio.mp3"),
+                    OpenMode::Read,
+                    Some(AUDIO.len() as u64),
+                )
+                .unwrap();
+            assert_eq!(stream.len(), Some(AUDIO.len() as u64));
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, AUDIO);
+        })
+        .await
+        .unwrap();
+        assert!(
+            server.stat_requests().is_empty(),
+            "expected 0 HEAD/PROPFIND requests for open_with_size(Some(len)), got {:?}",
+            server.stat_requests()
+        );
+
+        let blocking_fs = fs.clone();
+        spawn_blocking(move || {
+            let mut stream = blocking_fs
+                .open_with_size(Path::new("audio.mp3"), OpenMode::Read, Some(0))
+                .unwrap();
+            assert_eq!(stream.len(), Some(AUDIO.len() as u64));
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, AUDIO);
+        })
+        .await
+        .unwrap();
+        assert!(
+            !server.stat_requests().is_empty(),
+            "expected HEAD/PROPFIND fallback for open_with_size(Some(0))"
+        );
+    })
+    .await
+    .unwrap();
+}

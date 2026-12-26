@@ -190,6 +190,25 @@ impl OpenDalFsIo {
         }))
     }
 
+    async fn open_key_with_size_async(
+        &self,
+        key: &str,
+        length: u64,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        let reader = self
+            .operator
+            .reader(key)
+            .await
+            .map_err(|error| map_open_error(&error, "open"))?;
+        Ok(Box::new(RemoteFile {
+            reader,
+            handle: self.handle.clone(),
+            position: 0,
+            length,
+            cache: DualWindowCache::default(),
+        }))
+    }
+
     async fn node_async(
         &self,
         key: &str,
@@ -750,6 +769,24 @@ impl FileIo for OpenDalFsIo {
         }
         let key = self.key(path)?;
         self.handle.block_on(self.open_key_async(&key))
+    }
+
+    fn open_with_size(
+        &self,
+        path: &Path,
+        open_mode: OpenMode,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        if open_mode != OpenMode::Read {
+            return Err(FileIoError::NotSupported("remote write access".into()));
+        }
+        let key = self.key(path)?;
+        match known_size.filter(|&size| size > 0) {
+            Some(size) => self
+                .handle
+                .block_on(self.open_key_with_size_async(&key, size)),
+            None => self.handle.block_on(self.open_key_async(&key)),
+        }
     }
 
     async fn open_async(

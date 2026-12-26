@@ -4,8 +4,8 @@ use std::{
     collections::{BTreeSet, HashMap},
     io::{Error, ErrorKind},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -103,6 +103,7 @@ type ReadRanges = Arc<Mutex<Vec<Option<(usize, usize)>>>>;
 pub struct WebDavFixture {
     pub endpoint: String,
     writes: Arc<Mutex<Vec<String>>>,
+    stats: Arc<Mutex<Vec<String>>>,
     ranges: ReadRanges,
     files: FixtureFiles,
     #[allow(dead_code)]
@@ -124,6 +125,7 @@ impl WebDavFixture {
         let files = fixture_files(files);
         let directories = Arc::new(Mutex::new(BTreeSet::new()));
         let writes = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(Mutex::new(Vec::new()));
         let ranges = Arc::new(Mutex::new(Vec::new()));
         let reject_reads = Arc::new(AtomicBool::new(false));
         let reject_writes = Arc::new(AtomicBool::new(false));
@@ -134,6 +136,7 @@ impl WebDavFixture {
             files: files.clone(),
             directories: directories.clone(),
             writes: writes.clone(),
+            stats: stats.clone(),
             ranges: ranges.clone(),
             reject_reads: reject_reads.clone(),
             reject_writes: reject_writes.clone(),
@@ -161,6 +164,7 @@ impl WebDavFixture {
         Ok(Self {
             endpoint: format!("http://{address}"),
             writes,
+            stats,
             ranges,
             files,
             reject_reads,
@@ -174,6 +178,14 @@ impl WebDavFixture {
 
     pub fn write_requests(&self) -> Vec<String> {
         self.writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn stat_requests(&self) -> Vec<String> {
+        self.stats
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
@@ -590,9 +602,9 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
                 .map(|prefix| format!("<CommonPrefixes><Prefix>{prefix}</Prefix></CommonPrefixes>"))
                 .collect::<String>();
             let xml = format!(
-            "<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><Prefix>{prefix}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{max_keys}</MaxKeys><IsTruncated>{truncated}</IsTruncated>{continuation_xml}{common_prefixes}{contents}</ListBucketResult>",
-            key_count
-        );
+                "<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><Prefix>{prefix}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{max_keys}</MaxKeys><IsTruncated>{truncated}</IsTruncated>{continuation_xml}{common_prefixes}{contents}</ListBucketResult>",
+                key_count
+            );
             (200, "application/xml", String::new(), xml.into_bytes())
         } else {
             let name = path.rsplit("/library/").next().unwrap_or_default();
@@ -700,6 +712,7 @@ struct WebDavServerState {
     files: FixtureFiles,
     directories: Arc<Mutex<BTreeSet<String>>>,
     writes: Arc<Mutex<Vec<String>>>,
+    stats: Arc<Mutex<Vec<String>>>,
     ranges: ReadRanges,
     reject_reads: Arc<AtomicBool>,
     reject_writes: Arc<AtomicBool>,
@@ -713,6 +726,7 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
         files,
         directories,
         writes,
+        stats,
         ranges,
         reject_reads,
         reject_writes,
@@ -730,6 +744,12 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        if matches!(method.as_str(), "HEAD" | "PROPFIND") {
+            stats
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(method.clone());
+        }
         if matches!(
             method.as_str(),
             "PUT"

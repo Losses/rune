@@ -483,7 +483,8 @@ fn read_location(
     use_path_evidence: bool,
 ) -> Result<LocalMetadata> {
     let path = node.path.to_string_lossy();
-    let snapshot = taglib::read_file(fsio, &node.path, ReadFields::All)?;
+    let known_size = (node.size > 0).then_some(node.size);
+    let snapshot = taglib::read_file_with_size(fsio, &node.path, ReadFields::All, known_size)?;
     let mut resolved = resolve(&snapshot.tags, node, root, separators, use_path_evidence);
     resolved.diagnostics.raw_tags = snapshot.tags;
     let audio = &mut resolved.audio;

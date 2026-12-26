@@ -79,7 +79,18 @@ fn list_nodes(dir: &Path) -> Result<Vec<FsNode>, FileIoError> {
         let (is_dir, is_file, size, modified_time, change_token) = if file_type.is_dir() {
             (true, false, 0, None, None)
         } else if file_type.is_symlink() {
-            let metadata = entry.metadata()?;
+            let metadata = match std_fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let dir = metadata.is_dir();
             let (modified_time, change_token) = metadata_times(&metadata);
             (
@@ -90,7 +101,18 @@ fn list_nodes(dir: &Path) -> Result<Vec<FsNode>, FileIoError> {
                 change_token,
             )
         } else {
-            let metadata = entry.metadata()?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let (modified_time, change_token) = metadata_times(&metadata);
             (
                 false,
@@ -348,7 +370,23 @@ impl FileIo for StdFsIo {
             {
                 (true, false, 0, None, None)
             } else {
-                let metadata = entry.metadata().map_err(|e| FileIoError::Io(e.into()))?;
+                let metadata = if entry.file_type().is_symlink() {
+                    std_fs::metadata(entry.path())
+                } else {
+                    entry.metadata().map_err(Error::from)
+                };
+                let metadata = match metadata {
+                    Ok(metadata) => metadata,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::NotFound | ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(FileIoError::Io(error)),
+                };
                 let (modified_time, change_token) = metadata_times(&metadata);
                 (
                     metadata.is_dir(),
@@ -534,5 +572,29 @@ mod tests {
         assert!(nodes[1].is_file);
         assert!(!nodes[1].is_dir);
         assert_eq!(nodes[1].size, 5);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_dir_and_walk_dir_skip_broken_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let valid = root.path().join("valid.flac");
+        fs::write(&valid, b"audio").unwrap();
+        let broken = root.path().join("broken.flac");
+        std::os::unix::fs::symlink(root.path().join("missing-target.flac"), &broken).unwrap();
+
+        let io = StdFsIo::new();
+
+        let direct = io.read_dir(root.path()).await.unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].path, valid);
+
+        let walk = io.walk_dir(root.path(), false, None).unwrap();
+        assert!(walk.nodes.iter().any(|node| node.path == valid));
+        assert!(!walk.nodes.iter().any(|node| node.path == broken));
+
+        let walk_follow = io.walk_dir(root.path(), true, None).unwrap();
+        assert!(walk_follow.nodes.iter().any(|node| node.path == valid));
+        assert!(!walk_follow.nodes.iter().any(|node| node.path == broken));
     }
 }

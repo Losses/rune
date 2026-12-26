@@ -284,6 +284,19 @@ pub trait FileIo: Send + Sync {
         Some(root)
     }
     fn open(&self, path: &Path, open_mode: OpenMode) -> Result<Box<dyn FileStream>, FileIoError>;
+    /// Open a file when its byte length is already known from a directory
+    /// listing. Backends that otherwise issue a separate `stat` during open
+    /// (such as OpenDAL) can skip it when `known_size` is `Some(size)` with
+    /// `size > 0`.
+    fn open_with_size(
+        &self,
+        path: &Path,
+        open_mode: OpenMode,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        let _ = known_size;
+        self.open(path, open_mode)
+    }
     async fn open_async(
         &self,
         path: &Path,

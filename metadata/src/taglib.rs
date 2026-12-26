@@ -192,11 +192,25 @@ pub enum ReadFields {
 
 /// Read metadata from a file opened through the filesystem backend.
 pub fn read_file(fsio: &FsIo, path: &Path, fields: ReadFields) -> Result<Snapshot> {
+    read_file_with_size(fsio, path, fields, None)
+}
+
+/// Read metadata from a file opened through the filesystem backend, using
+/// `known_size` when available to avoid a separate stat request on remote storage.
+pub fn read_file_with_size(
+    fsio: &FsIo,
+    path: &Path,
+    fields: ReadFields,
+    known_size: Option<u64>,
+) -> Result<Snapshot> {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
-    let reader = io::BufReader::with_capacity(16 * 1024, fsio.open(path, OpenMode::Read)?);
+    let reader = io::BufReader::with_capacity(
+        16 * 1024,
+        fsio.open_with_size(path, OpenMode::Read, known_size)?,
+    );
     read(reader, &name, fields)
         .with_context(|| format!("reading audio metadata from {}", path.display()))
 }

@@ -165,6 +165,16 @@ impl FileIo for CountingIo {
         Ok(self.wrap(stream, path, open_mode))
     }
 
+    fn open_with_size(
+        &self,
+        path: &Path,
+        open_mode: OpenMode,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        let stream = self.inner.open_with_size(path, open_mode, known_size)?;
+        Ok(self.wrap(stream, path, open_mode))
+    }
+
     async fn open_async(
         &self,
         path: &Path,

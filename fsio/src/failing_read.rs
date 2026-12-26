@@ -3,8 +3,8 @@ use std::{
     io::{Error, ErrorKind, Read, Result as IoResult, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -210,6 +210,17 @@ impl FileIo for FailingReadIo {
     fn open(&self, path: &Path, open_mode: OpenMode) -> Result<Box<dyn FileStream>, FileIoError> {
         self.fault.check(path, DocumentOperation::Open)?;
         let stream = self.inner.open(path, open_mode)?;
+        Ok(self.fault.wrap(stream, open_mode))
+    }
+
+    fn open_with_size(
+        &self,
+        path: &Path,
+        open_mode: OpenMode,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        self.fault.check(path, DocumentOperation::Open)?;
+        let stream = self.inner.open_with_size(path, open_mode, known_size)?;
         Ok(self.fault.wrap(stream, open_mode))
     }
 
