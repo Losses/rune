@@ -61,8 +61,8 @@ uniform vec4 u_params;
 uniform vec2 u_bar_window;
 // x = surfaceHeightPx, y = dpr, z = overflowX, w = parentHeight
 uniform vec4 u_viewport;
-// x = scaleY, y = translateY
-uniform vec2 u_transform;
+// x = scaleY, y = translateY, z = bleedDp
+uniform vec3 u_transform;
 
 float erf_approx(float x) {
   float a = abs(x);
@@ -87,12 +87,13 @@ void main() {
   float parentHeight = u_viewport.w;
 
   // Map bottom-up GL pixel coords to top-down FlutterFragCoord().xy in dp,
-  // inverting the PlaybackController Transform (scaleY, translateY).
+  // subtracting the upward bleed strip and inverting PlaybackController's
+  // Transform (scaleY, translateY).
   float barX = gl_FragCoord.x / dpr;
-  float barY = (surfaceHeightPx - gl_FragCoord.y) / dpr;
+  float barY = (surfaceHeightPx - gl_FragCoord.y) / dpr - u_transform.z;
   vec2 p = vec2(barX + overflowX, barY / u_transform.x - u_transform.y);
 
-  if (p.y < 0.0 || p.y > parentHeight) {
+  if (p.y > parentHeight) {
     fragColor = vec4(0.0);
     return;
   }
@@ -278,7 +279,7 @@ class SpectrumUnderlayRenderer {
   void Configure(int32_t width_px, int32_t height_px, float dpr,
                  uint32_t bg_argb, uint32_t glow_argb, int32_t target_fps,
                  bool active, bool mild, float parent_width_dp,
-                 float parent_height_dp) {
+                 float parent_height_dp, float bleed_dp) {
     EnsureThreadStarted();
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -292,6 +293,7 @@ class SpectrumUnderlayRenderer {
       mild_ = mild;
       if (parent_width_dp > 0.0f) parent_width_dp_ = parent_width_dp;
       if (parent_height_dp > 0.0f) parent_height_dp_ = parent_height_dp;
+      bleed_dp_ = bleed_dp > 0.0f ? bleed_dp : 0.0f;
       dirty_ = true;
     }
     cv_.notify_one();
@@ -527,7 +529,7 @@ class SpectrumUnderlayRenderer {
 
   void RenderFrame(int32_t width_px, int32_t height_px, float dpr,
                    RgbaColor bg, RgbaColor glow, float parent_width_dp,
-                   float parent_height_dp, int32_t count) {
+                   float parent_height_dp, float bleed_dp, int32_t count) {
     if (window_surface_ == EGL_NO_SURFACE || program_ == 0 || width_px <= 0 ||
         height_px <= 0) {
       return;
@@ -583,7 +585,7 @@ class SpectrumUnderlayRenderer {
                     static_cast<float>(max_active));
         glUniform4f(u_viewport_loc_, static_cast<float>(height_px), dpr,
                     overflow_x, parent_height_dp);
-        glUniform2f(u_transform_loc_, kScaleY, kTranslateY);
+        glUniform3f(u_transform_loc_, kScaleY, kTranslateY, bleed_dp);
 
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glDisable(GL_BLEND);
@@ -622,6 +624,7 @@ class SpectrumUnderlayRenderer {
       bool mild = false;
       float parent_width_dp = 0.0f;
       float parent_height_dp = 80.0f;
+      float bleed_dp = 0.0f;
       bool do_render = false;
       bool do_smooth = false;
       int32_t count = 0;
@@ -663,6 +666,7 @@ class SpectrumUnderlayRenderer {
         mild = mild_;
         parent_width_dp = parent_width_dp_;
         parent_height_dp = parent_height_dp_;
+        bleed_dp = bleed_dp_;
         count = target_count_;
 
         if (dirty_) {
@@ -768,7 +772,7 @@ class SpectrumUnderlayRenderer {
                 ? parent_width_dp
                 : (dpr > 0.0f ? static_cast<float>(width_px) / dpr : 0.0f);
         RenderFrame(width_px, height_px, dpr, bg, glow, eff_parent_w,
-                    parent_height_dp, became_flat ? 0 : count);
+                    parent_height_dp, bleed_dp, became_flat ? 0 : count);
         last_render_time = now;
         has_prev_render = true;
         next_tick = now + frame_period;
@@ -821,6 +825,7 @@ class SpectrumUnderlayRenderer {
   float dpr_ = 1.0f;
   float parent_width_dp_ = 0.0f;
   float parent_height_dp_ = 80.0f;
+  float bleed_dp_ = 0.0f;
   RgbaColor bg_color_{};
   RgbaColor glow_color_{};
   int32_t target_fps_ = 60;
@@ -877,9 +882,9 @@ Java_ci_not_rune_SpectrumUnderlayController_nativeConfigure(
     JNIEnv* /*env*/, jclass /*clazz*/, jint width_px, jint height_px,
     jfloat dpr, jint bg_argb, jint glow_argb, jint target_fps,
     jboolean active, jboolean mild, jfloat parent_width_dp,
-    jfloat parent_height_dp) {
+    jfloat parent_height_dp, jfloat bleed_dp) {
   rune_spectrum::GetRenderer().Configure(
       width_px, height_px, dpr, static_cast<uint32_t>(bg_argb),
       static_cast<uint32_t>(glow_argb), target_fps, active == JNI_TRUE,
-      mild == JNI_TRUE, parent_width_dp, parent_height_dp);
+      mild == JNI_TRUE, parent_width_dp, parent_height_dp, bleed_dp);
 }

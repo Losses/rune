@@ -62,15 +62,18 @@ void main() {
       expect(multiCur[0], closeTo(spectrumStep(kSpectrumLerp, 2.5), 1e-6));
     });
 
-    test('computeFFTVisibleBounds clips vertical half and centered horizontal overflow', () {
-      // Normal mode (non-lab, topCenter) on a wide viewport: top half only.
+    test('computeFFTVisibleBounds allows top glow bleed and clips bottom half and horizontal overflow', () {
+      const reach = 3 * SpectrumGlow.blurSigma; // 36.0
+
+      // Normal mode (non-lab, topCenter) on a wide viewport: top bleed unclipped,
+      // bottom half still clipped.
       final desktopTop = computeFFTVisibleBounds(
         parentWidth: 1400,
         parentHeight: 80,
         viewportWidth: 1440,
         alignment: Alignment.topCenter,
       );
-      expect(desktopTop, const Rect.fromLTRB(0, 0, 1400, 80));
+      expect(desktopTop, const Rect.fromLTRB(0, -reach, 1400, 80));
 
       // Lab mode (bottomCenter) on a wide viewport: bottom half only.
       final desktopBottom = computeFFTVisibleBounds(
@@ -97,7 +100,7 @@ void main() {
         viewportWidth: 400,
         alignment: Alignment.topCenter,
       );
-      expect(phoneTop, const Rect.fromLTRB(400, 0, 800, 80));
+      expect(phoneTop, const Rect.fromLTRB(400, -reach, 800, 80));
     });
 
     test('SpectrumGlow clips to visibleBounds, uses 3*sigma reach, and skips offscreen uniforms', () async {
@@ -170,6 +173,23 @@ void main() {
       expect(uploadedIndices.contains(marginBar), isTrue);
       expect(glow.lastActiveRect, isNotNull);
       expect(glow.lastActiveRect!.left, closeTo(400.0, 1e-4));
+
+      // Max-amplitude bar preserves the full 3*sigma upward bleed (-36.0)
+      // while keeping the bottom half clipped at 80.0.
+      final maxValues = Float32List(512);
+      maxValues[256] = 1.0;
+      final rec3 = ui.PictureRecorder();
+      glow.paint(
+        Canvas(rec3),
+        size,
+        maxValues,
+        const Color(0xFFFFFFFF),
+        visibleBounds: visible,
+      );
+      rec3.endRecording().dispose();
+      expect(glow.lastActiveRect, isNotNull);
+      expect(glow.lastActiveRect!.top, closeTo(-reach, 1e-4));
+      expect(glow.lastActiveRect!.bottom, closeTo(80.0, 1e-4));
     });
   });
 

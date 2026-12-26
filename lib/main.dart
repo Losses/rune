@@ -836,6 +836,7 @@ class _RuneState extends State<Rune> {
                   );
                 }
                 final bottomPadding = MediaQuery.viewPaddingOf(context).bottom;
+                final bleedDp = computeSpectrumTopBleedDp();
                 return Stack(
                   fit: StackFit.expand,
                   children: [
@@ -843,7 +844,8 @@ class _RuneState extends State<Rune> {
                       left: 0,
                       right: 0,
                       top: 0,
-                      bottom: playbackControllerHeight + bottomPadding,
+                      bottom:
+                          playbackControllerHeight + bottomPadding + bleedDp,
                       child: ColoredBox(color: theme.micaBackgroundColor),
                     ),
                     if (bottomPadding > 0)

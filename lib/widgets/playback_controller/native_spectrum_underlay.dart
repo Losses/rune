@@ -20,6 +20,59 @@ typedef _PushFftDart = void Function(
   int mild,
 );
 
+/// Transform parameters applied to [FFTVisualize] inside `PlaybackController`
+/// in normal (non-lab) mode.
+const double kSpectrumScaleY = 0.9;
+const double kSpectrumTranslateY = (1.0 - kSpectrumScaleY) * 100.0;
+const double kSpectrumBlurSigma = 12.0;
+
+/// Exact upward bleed in dp above the playback bar top edge for the 3-sigma
+/// Gaussian glow tail at amplitude 1.0 after applying `PlaybackController`'s
+/// `(scaleY, translateY)` transform.
+double computeSpectrumTopBleedDp({
+  double scaleY = kSpectrumScaleY,
+  double translateY = kSpectrumTranslateY,
+  double blurSigma = kSpectrumBlurSigma,
+}) {
+  final reach = 3.0 * blurSigma;
+  final barYMin = scaleY * (-reach + translateY);
+  return barYMin < 0.0 ? -barYMin : 0.0;
+}
+
+/// Computes the Android native `SurfaceView` pixel bounds including the upward
+/// glow bleed strip above the playback bar.
+///
+/// Uses `floor()` for `topPx` so the underlay always meets or sits beneath the
+/// bottom edge of `main.dart`'s opaque background cutout without a rounding gap,
+/// and reports the exact pixel-aligned [bleedDp] so the shader keeps the bars
+/// anchored at the exact same vertical position inside the playback bar.
+({int topPx, int widthPx, int heightPx, double bleedDp})
+computeNativeSpectrumUnderlayBounds({
+  required double viewportWidth,
+  required double viewportHeight,
+  required double bottomPadding,
+  required double barHeightDp,
+  required double dpr,
+  double? topBleedDp,
+}) {
+  final bleedDp = topBleedDp ?? computeSpectrumTopBleedDp();
+  final widthPx = (viewportWidth * dpr).round();
+  final barBottomPx = ((viewportHeight - bottomPadding) * dpr).round();
+  final barTopPx =
+      ((viewportHeight - bottomPadding - barHeightDp) * dpr).round();
+  final rawTopPx =
+      ((viewportHeight - bottomPadding - barHeightDp - bleedDp) * dpr).floor();
+  final topPx = rawTopPx < 0 ? 0 : rawTopPx;
+  final heightPx = barBottomPx - topPx;
+  final actualBleedDp = dpr > 0 ? (barTopPx - topPx) / dpr : bleedDp;
+  return (
+    topPx: topPx,
+    widthPx: widthPx,
+    heightPx: heightPx > 0 ? heightPx : 0,
+    bleedDp: actualBleedDp > 0 ? actualBleedDp : 0.0,
+  );
+}
+
 /// Pure activation gating predicate for the Android native spectrum underlay.
 bool shouldUseNativeSpectrumUnderlay({
   required bool isAndroid,
@@ -100,6 +153,7 @@ class _NativeSpectrumConfig {
     required this.mild,
     required this.parentWidthDp,
     required this.parentHeightDp,
+    required this.bleedDp,
   });
 
   final int leftPx;
@@ -114,6 +168,7 @@ class _NativeSpectrumConfig {
   final bool mild;
   final double parentWidthDp;
   final double parentHeightDp;
+  final double bleedDp;
 
   @override
   bool operator ==(Object other) {
@@ -130,7 +185,8 @@ class _NativeSpectrumConfig {
         other.active == active &&
         other.mild == mild &&
         other.parentWidthDp == parentWidthDp &&
-        other.parentHeightDp == parentHeightDp;
+        other.parentHeightDp == parentHeightDp &&
+        other.bleedDp == bleedDp;
   }
 
   @override
@@ -147,6 +203,7 @@ class _NativeSpectrumConfig {
         mild,
         parentWidthDp,
         parentHeightDp,
+        bleedDp,
       );
 }
 
@@ -258,6 +315,7 @@ class NativeSpectrumUnderlayController {
       mild: prev?.mild ?? false,
       parentWidthDp: prev?.parentWidthDp ?? 0.0,
       parentHeightDp: prev?.parentHeightDp ?? 80.0,
+      bleedDp: prev?.bleedDp ?? 0.0,
     );
     _lastConfig = config;
     if (!_isAndroid) return;
@@ -274,6 +332,7 @@ class NativeSpectrumUnderlayController {
       'mild': config.mild,
       'parentWidthDp': config.parentWidthDp,
       'parentHeightDp': config.parentHeightDp,
+      'bleedDp': config.bleedDp,
     }).catchError((_) => false);
   }
 
@@ -290,6 +349,7 @@ class NativeSpectrumUnderlayController {
     required bool mild,
     required double parentWidthDp,
     required double parentHeightDp,
+    double bleedDp = 0.0,
   }) {
     if (!_isAndroid) return;
     final config = _NativeSpectrumConfig(
@@ -305,6 +365,7 @@ class NativeSpectrumUnderlayController {
       mild: mild,
       parentWidthDp: parentWidthDp,
       parentHeightDp: parentHeightDp,
+      bleedDp: bleedDp,
     );
     if (_lastConfig == config) return;
     _lastConfig = config;
@@ -321,6 +382,7 @@ class NativeSpectrumUnderlayController {
       'mild': config.mild,
       'parentWidthDp': config.parentWidthDp,
       'parentHeightDp': config.parentHeightDp,
+      'bleedDp': config.bleedDp,
     }).catchError((_) => false);
   }
 

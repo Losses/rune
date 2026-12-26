@@ -543,19 +543,21 @@ class FFTVisualizeState extends State<FFTVisualize>
                     parentHeight.isFinite && parentHeight > 0
                         ? parentHeight
                         : playbackControllerHeight;
-                final widthPx = (viewportWidth * dpr).round();
-                final heightPx = (barHeightDp * dpr).round();
-                final topPx =
-                    ((viewportHeight - bottomPadding - barHeightDp) * dpr)
-                        .round();
+                final bounds = computeNativeSpectrumUnderlayBounds(
+                  viewportWidth: viewportWidth,
+                  viewportHeight: viewportHeight,
+                  bottomPadding: bottomPadding,
+                  barHeightDp: barHeightDp,
+                  dpr: dpr,
+                );
                 final targetFps = _cachedTargetFps ?? 60;
                 SchedulerBinding.instance.addPostFrameCallback((_) {
                   if (!mounted) return;
                   NativeSpectrumUnderlayController.instance.configure(
                     leftPx: 0,
-                    topPx: topPx < 0 ? 0 : topPx,
-                    widthPx: widthPx,
-                    heightPx: heightPx,
+                    topPx: bounds.topPx,
+                    widthPx: bounds.widthPx,
+                    heightPx: bounds.heightPx,
                     dpr: dpr,
                     bgArgb: bgColor.toARGB32(),
                     glowArgb: color.toARGB32(),
@@ -569,6 +571,7 @@ class FFTVisualizeState extends State<FFTVisualize>
                         ? parentWidth
                         : viewportWidth,
                     parentHeightDp: barHeightDp,
+                    bleedDp: bounds.bleedDp,
                   );
                 });
                 return const SizedBox.shrink();
@@ -641,9 +644,11 @@ class _WindowVisibilityObserver extends WidgetsBindingObserver {
 }
 
 /// Computes the local visible rectangle inside the double-height [FFTVisualize]
-/// canvas, clipping out both the offscreen vertical half (above or below the
-/// parent bar depending on [alignment]) and any horizontal overflow beyond
-/// [viewportWidth] when centered.
+/// canvas, clipping out horizontal overflow beyond [viewportWidth] when
+/// centered and the offscreen vertical half (below the parent bar when
+/// [alignment] is upward, or above in lab mode). When [alignment] is upward
+/// (`alignment.y < 0`), the top bound expands by `3 * blurSigma` so the full
+/// Gaussian glow tail bleeds smoothly above the playback bar without clipping.
 Rect computeFFTVisibleBounds({
   required double parentWidth,
   required double parentHeight,
@@ -660,11 +665,15 @@ Rect computeFFTVisibleBounds({
       ? parentWidth - overflowX
       : double.infinity;
 
-  final visibleTop = parentHeight.isFinite && parentHeight > 0
+  final hasFiniteHeight = parentHeight.isFinite && parentHeight > 0;
+  final baseTop = hasFiniteHeight
       ? parentHeight * (alignment.y + 1.0) * 0.5
       : 0.0;
-  final visibleBottom = parentHeight.isFinite && parentHeight > 0
-      ? visibleTop + parentHeight
+  final visibleTop = hasFiniteHeight && alignment.y < 0
+      ? baseTop - 3.0 * SpectrumGlow.blurSigma
+      : baseTop;
+  final visibleBottom = hasFiniteHeight
+      ? baseTop + parentHeight
       : double.infinity;
 
   return Rect.fromLTRB(visibleLeft, visibleTop, visibleRight, visibleBottom);

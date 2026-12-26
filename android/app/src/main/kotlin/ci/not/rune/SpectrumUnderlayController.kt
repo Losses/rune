@@ -45,7 +45,8 @@ class SpectrumUnderlayController(
             active: Boolean,
             mild: Boolean,
             parentWidthDp: Float,
-            parentHeightDp: Float
+            parentHeightDp: Float,
+            bleedDp: Float
         )
     }
 
@@ -77,6 +78,7 @@ class SpectrumUnderlayController(
                     val mild = call.argument<Boolean>("mild") ?: false
                     val parentWidthDp = (call.argument<Number>("parentWidthDp")?.toFloat() ?: 0f)
                     val parentHeightDp = (call.argument<Number>("parentHeightDp")?.toFloat() ?: 80f)
+                    val bleedDp = (call.argument<Number>("bleedDp")?.toFloat() ?: 0f)
 
                     activity.runOnUiThread {
                         applyConfig(
@@ -91,7 +93,8 @@ class SpectrumUnderlayController(
                             active = active,
                             mild = mild,
                             parentWidthDp = parentWidthDp,
-                            parentHeightDp = parentHeightDp
+                            parentHeightDp = parentHeightDp,
+                            bleedDp = bleedDp
                         )
                     }
                     result.success(true)
@@ -146,7 +149,8 @@ class SpectrumUnderlayController(
         active: Boolean,
         mild: Boolean,
         parentWidthDp: Float,
-        parentHeightDp: Float
+        parentHeightDp: Float,
+        bleedDp: Float
     ) {
         val sv = installOrAttachSurfaceView() ?: return
 
@@ -161,7 +165,8 @@ class SpectrumUnderlayController(
             active = active,
             mild = mild,
             parentWidthDp = parentWidthDp,
-            parentHeightDp = parentHeightDp
+            parentHeightDp = parentHeightDp,
+            bleedDp = bleedDp
         )
 
         if (active && widthPx > 0 && heightPx > 0) {
