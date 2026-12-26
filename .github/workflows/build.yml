@@ -154,15 +154,47 @@ jobs:
           # C:\'s default DACL (which grants Authenticated Users / S-1-5-11
           # Modify). nova-nix rejects any store whose parent or root is writable
           # by non-trusted principals, so mirror nova-nix's own protected DACL.
-          $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-          if (Test-Path -LiteralPath "C:\nix") {
-            & icacls "C:\nix" /inheritance:r /grant:r "*${userSid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
-            if ($LASTEXITCODE -ne 0) { throw "icacls failed on C:\nix (exit $LASTEXITCODE)" }
+          # Replace the entire DACL via DirectorySecurity instead of
+          # `icacls /inheritance:r /grant:r`, which can leave stale explicit ACEs.
+          $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+          $propagate = [System.Security.AccessControl.PropagationFlags]::None
+          $allow = [System.Security.AccessControl.AccessControlType]::Allow
+
+          function Set-ProtectedDirectoryAcl {
+            param(
+              [string]$Path,
+              [bool]$IncludeUsersReadExecute
+            )
+            if (-not (Test-Path -LiteralPath $Path)) {
+              return
+            }
+            $acl = New-Object System.Security.AccessControl.DirectorySecurity
+            $acl.SetAccessRuleProtection($true, $false)
+            $fullControl = [System.Security.AccessControl.FileSystemRights]::FullControl
+            $readAndExecute = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+
+            foreach ($sid in @(
+              $userSid,
+              [System.Security.Principal.SecurityIdentifier]'S-1-5-18',
+              [System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'
+            )) {
+              $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $fullControl, $inherit, $propagate, $allow)
+              $acl.AddAccessRule($rule)
+            }
+
+            if ($IncludeUsersReadExecute) {
+              $usersSid = [System.Security.Principal.SecurityIdentifier]'S-1-5-32-545'
+              $usersRule = New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, $readAndExecute, $inherit, $propagate, $allow)
+              $acl.AddAccessRule($usersRule)
+            }
+
+            Set-Acl -LiteralPath $Path -AclObject $acl
+            & icacls $Path
           }
-          if (Test-Path -LiteralPath "C:\nix\store") {
-            & icacls "C:\nix\store" /inheritance:r /grant:r "*${userSid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
-            if ($LASTEXITCODE -ne 0) { throw "icacls failed on C:\nix\store (exit $LASTEXITCODE)" }
-          }
+
+          Set-ProtectedDirectoryAcl -Path "C:\nix" -IncludeUsersReadExecute $false
+          Set-ProtectedDirectoryAcl -Path "C:\nix\store" -IncludeUsersReadExecute $true
 
       # 3. Flutter Pub Dependencies Cache
       - name: Cache Flutter Pub dependencies
