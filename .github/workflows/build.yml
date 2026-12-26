@@ -195,6 +195,18 @@ jobs:
 
           Set-ProtectedDirectoryAcl -Path "C:\nix" -IncludeUsersReadExecute $false
           Set-ProtectedDirectoryAcl -Path "C:\nix\store" -IncludeUsersReadExecute $true
+          if (Test-Path -LiteralPath "C:\nix\store\.nova-nix") {
+            Set-ProtectedDirectoryAcl -Path "C:\nix\store\.nova-nix" -IncludeUsersReadExecute $false
+            Get-ChildItem -LiteralPath "C:\nix\store\.nova-nix" -Force | ForEach-Object {
+              & icacls $_.FullName /reset /T /C /Q
+              if ($LASTEXITCODE -ne 0) {
+                throw "icacls /reset failed for $($_.FullName) with exit code $LASTEXITCODE"
+              }
+            }
+          }
+          if (Test-Path -LiteralPath "C:\nix\var") {
+            Set-ProtectedDirectoryAcl -Path "C:\nix\var" -IncludeUsersReadExecute $false
+          }
 
       # 3. Flutter Pub Dependencies Cache
       - name: Cache Flutter Pub dependencies
