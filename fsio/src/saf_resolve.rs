@@ -1,7 +1,115 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 use super::FileIoError;
+
+pub(crate) const PARENT_CHILDREN_CACHE_MAX_ENTRIES: usize = 64;
+pub(crate) const PARENT_CHILDREN_CACHE_TTL: Duration = Duration::from_secs(10);
+
+struct CachedParentChildren {
+    names: HashSet<String>,
+    inserted_at: Instant,
+}
+
+/// Bounded, short-TTL in-memory cache of child filenames per parent directory.
+/// Used to serve negative sibling/sidecar lookups without re-enumerating SAF
+/// directories over Binder IPC.
+pub(crate) struct ParentChildrenCache {
+    entries: HashMap<String, CachedParentChildren>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl ParentChildrenCache {
+    pub fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            ttl,
+        }
+    }
+
+    pub fn default_bounded() -> Self {
+        Self::new(PARENT_CHILDREN_CACHE_MAX_ENTRIES, PARENT_CHILDREN_CACHE_TTL)
+    }
+
+    pub fn get_fresh(&mut self, parent: &str, now: Instant) -> Option<&HashSet<String>> {
+        let is_fresh = self
+            .entries
+            .get(parent)
+            .is_some_and(|entry| now.saturating_duration_since(entry.inserted_at) < self.ttl);
+        if !is_fresh {
+            self.entries.remove(parent);
+            return None;
+        }
+        self.entries.get(parent).map(|entry| &entry.names)
+    }
+
+    /// Returns `true` only when `parent` has a fresh cached listing and none of
+    /// `candidates` are present in it (a guaranteed negative hit).
+    pub fn lookup_missing_all(&mut self, parent: &str, candidates: &[&str], now: Instant) -> bool {
+        let Some(names) = self.get_fresh(parent, now) else {
+            return false;
+        };
+        candidates.iter().all(|name| !names.contains(*name))
+    }
+
+    pub fn insert(&mut self, parent: impl Into<String>, names: HashSet<String>, now: Instant) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let parent = parent.into();
+        if !self.entries.contains_key(&parent) && self.entries.len() >= self.max_entries {
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < self.ttl);
+            if self.entries.len() >= self.max_entries {
+                if let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.inserted_at)
+                    .map(|(key, _)| key.clone())
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+        self.entries.insert(
+            parent,
+            CachedParentChildren {
+                names,
+                inserted_at: now,
+            },
+        );
+    }
+
+    pub fn invalidate(&mut self, parent: &str) {
+        self.entries.remove(parent);
+    }
+
+    pub fn invalidate_subtree(&mut self, path: &str) {
+        if path.is_empty() {
+            self.entries.clear();
+            return;
+        }
+        let prefix = format!("{path}/");
+        self.entries
+            .retain(|key, _| key != path && !key.starts_with(&prefix));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+pub(crate) fn parent_names_from_rows(rows: &[SafRow]) -> HashSet<String> {
+    rows.iter().map(|row| row.filename.clone()).collect()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SafQuery {
@@ -100,17 +208,32 @@ impl<'a, S: SafSource> SafResolver<'a, S> {
 
     /// Resolve every existing sibling `name` inside `parent` using a single
     /// parent listing memoized by this resolver. Preserves input order.
+    #[cfg(test)]
     pub fn resolve_existing_siblings(
         &mut self,
         parent: &Path,
         names: &[&str],
     ) -> Result<Vec<(String, SafDocument)>, FileIoError> {
+        let (found, _) = self.resolve_existing_siblings_with_parent(parent, names)?;
+        Ok(found)
+    }
+
+    /// Resolve every existing sibling `name` inside `parent` using a single
+    /// parent listing memoized by this resolver, and also return the full set
+    /// of child filenames from that listing so callers can populate a short-TTL
+    /// negative lookup cache without issuing another query.
+    #[allow(clippy::type_complexity)]
+    pub fn resolve_existing_siblings_with_parent(
+        &mut self,
+        parent: &Path,
+        names: &[&str],
+    ) -> Result<(Vec<(String, SafDocument)>, Option<HashSet<String>>), FileIoError> {
         if names.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let parent_doc = match self.resolve(parent, false) {
             Ok(doc) => doc,
-            Err(FileIoError::PathNotFound(_)) => return Ok(Vec::new()),
+            Err(FileIoError::PathNotFound(_)) => return Ok((Vec::new(), None)),
             Err(err) => return Err(err),
         };
         let mut found = Vec::new();
@@ -130,7 +253,16 @@ impl<'a, S: SafSource> SafResolver<'a, S> {
                 ));
             }
         }
-        Ok(found)
+        let key = (SafQuery::Children, parent_doc.url);
+        let child_names = self
+            .listings
+            .get(&key)
+            .map(|rows| parent_names_from_rows(rows));
+        Ok((found, child_names))
+    }
+
+    pub fn root_url(&self) -> Option<&str> {
+        self.root.as_ref().map(|root| root.url.as_str())
     }
 
     fn root_document(&mut self) -> Result<SafDocument, FileIoError> {
@@ -194,10 +326,13 @@ impl<'a, S: SafSource> SafResolver<'a, S> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
-    use super::{FileIoError, SafDocument, SafQuery, SafResolver, SafRow, SafSource};
+    use super::{
+        FileIoError, ParentChildrenCache, SafDocument, SafQuery, SafResolver, SafRow, SafSource,
+    };
 
     const ROOT_URI: &str = "content://fake/tree/root";
 
@@ -610,5 +745,81 @@ mod tests {
             source.listing_count(&document_url("root"), SafQuery::Children),
             1
         );
+    }
+
+    #[test]
+    fn resolve_existing_siblings_with_parent_returns_root_url_and_child_names() {
+        let mut source = FakeSource::library(0);
+        let children = source.children.get_mut(&document_url("root")).unwrap();
+        children.push(FakeEntry::file("t1", "01.m4a", 100));
+        children.push(FakeEntry::file("t2", "02.m4a", 100));
+        children.push(FakeEntry::file("l1", "01.lrc", 20));
+
+        let mut resolver = SafResolver::new(&mut source, ROOT_URI);
+        let (found, names_opt) = resolver
+            .resolve_existing_siblings_with_parent(Path::new(""), &["02.lrc", "02.ttml"])
+            .unwrap();
+        assert!(found.is_empty());
+        assert_eq!(resolver.root_url(), Some(document_url("root").as_str()));
+        let names = names_opt.expect("root child names should be populated");
+        assert!(names.contains("01.m4a"));
+        assert!(names.contains("02.m4a"));
+        assert!(names.contains("01.lrc"));
+        assert!(!names.contains("02.lrc"));
+    }
+
+    #[test]
+    fn parent_children_cache_serves_negative_hits_until_ttl_or_invalidation() {
+        let t0 = Instant::now();
+        let mut cache = ParentChildrenCache::new(4, Duration::from_secs(10));
+        let names: HashSet<String> = ["01.m4a", "02.m4a", "01.lrc"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        cache.insert("", names, t0);
+
+        // Fresh negative hit: neither candidate exists in the cached listing.
+        assert!(cache.lookup_missing_all("", &["02.lrc", "02.ttml"], t0 + Duration::from_secs(5)));
+        // Candidate exists in the cached listing -> must NOT report missing-all.
+        assert!(!cache.lookup_missing_all("", &["01.lrc", "01.ttml"], t0 + Duration::from_secs(5)));
+        // Unknown parent -> miss.
+        assert!(!cache.lookup_missing_all("other", &["02.lrc"], t0 + Duration::from_secs(5)));
+        // Expired TTL -> miss and evicted.
+        assert!(!cache.lookup_missing_all("", &["02.lrc"], t0 + Duration::from_secs(10)));
+        assert_eq!(cache.len(), 0);
+
+        // Invalidation clears the affected parent immediately.
+        cache.insert("album/a", HashSet::from(["song.m4a".to_string()]), t0);
+        assert!(cache.lookup_missing_all("album/a", &["song.lrc"], t0));
+        cache.invalidate("album/a");
+        assert!(!cache.lookup_missing_all("album/a", &["song.lrc"], t0));
+    }
+
+    #[test]
+    fn parent_children_cache_bounds_entries_and_invalidates_subtree() {
+        let t0 = Instant::now();
+        let mut cache = ParentChildrenCache::new(2, Duration::from_secs(10));
+        cache.insert("a", HashSet::from(["1.m4a".to_string()]), t0);
+        cache.insert(
+            "a/sub",
+            HashSet::from(["2.m4a".to_string()]),
+            t0 + Duration::from_secs(1),
+        );
+        // Inserting a third entry evicts the oldest ("a").
+        cache.insert(
+            "b",
+            HashSet::from(["3.m4a".to_string()]),
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.lookup_missing_all("a", &["1.lrc"], t0 + Duration::from_secs(2)));
+        assert!(cache.lookup_missing_all("a/sub", &["2.lrc"], t0 + Duration::from_secs(2)));
+        assert!(cache.lookup_missing_all("b", &["3.lrc"], t0 + Duration::from_secs(2)));
+
+        // Subtree invalidation on "a" removes "a/sub" without touching "b".
+        cache.invalidate_subtree("a");
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.lookup_missing_all("a/sub", &["2.lrc"], t0 + Duration::from_secs(2)));
+        assert!(cache.lookup_missing_all("b", &["3.lrc"], t0 + Duration::from_secs(2)));
     }
 }

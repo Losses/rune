@@ -14,7 +14,10 @@ use rusqlite::{Connection, params};
 use tokio_util::sync::CancellationToken;
 
 use super::android_jni::{Operation, checked_result, with_document_cursor, with_document_env};
-use super::saf_resolve::{SafDocument, SafQuery, SafResolver, SafRow, SafSource};
+use super::saf_resolve::{
+    ParentChildrenCache, SafDocument, SafQuery, SafResolver, SafRow, SafSource,
+    parent_names_from_rows,
+};
 use super::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
 use std::time as std_time;
 
@@ -111,7 +114,7 @@ fn uri_string(env: &mut JNIEnv, uri: &JObject, method: &str) -> anyhow::Result<S
     Ok(value)
 }
 
-fn read_rows(env: &mut JNIEnv, cursor: &JObject) -> anyhow::Result<Vec<SafRow>> {
+fn read_rows(env: &mut JNIEnv, cursor: &JObject, sort: bool) -> anyhow::Result<Vec<SafRow>> {
     let cursor_class = env.get_object_class(cursor)?;
     let get_column_index = env.get_method_id(
         &cursor_class,
@@ -178,7 +181,9 @@ fn read_rows(env: &mut JNIEnv, cursor: &JObject) -> anyhow::Result<Vec<SafRow>> 
         })?;
         rows.push(row);
     }
-    rows.sort_by(|left, right| left.filename.cmp(&right.filename));
+    if sort {
+        rows.sort_by(|left, right| left.filename.cmp(&right.filename));
+    }
     Ok(rows)
 }
 
@@ -203,6 +208,7 @@ fn build_document_uri<'local>(
 fn query_with<T>(
     url: &str,
     target: SafQuery,
+    sort_rows: bool,
     read: impl FnOnce(&mut JNIEnv, &JObject, Vec<SafRow>) -> anyhow::Result<T>,
 ) -> Result<T, FileIoError> {
     let (get_id, build_uri, operation) = match target {
@@ -255,7 +261,7 @@ fn query_with<T>(
                     .l()?)
             },
             |env, cursor| {
-                let rows = read_rows(env, cursor)?;
+                let rows = read_rows(env, cursor, sort_rows)?;
                 read(env, &tree, rows)
             },
         )?)
@@ -263,11 +269,15 @@ fn query_with<T>(
 }
 
 fn query_rows(url: &str, target: SafQuery) -> Result<Vec<SafRow>, FileIoError> {
-    query_with(url, target, |_, _, rows| Ok(rows))
+    query_with(url, target, true, |_, _, rows| Ok(rows))
+}
+
+fn query_rows_unsorted(url: &str, target: SafQuery) -> Result<Vec<SafRow>, FileIoError> {
+    query_with(url, target, false, |_, _, rows| Ok(rows))
 }
 
 fn query_documents(url: &str, target: SafQuery) -> Result<Vec<SafDocument>, FileIoError> {
-    query_with(url, target, |env, tree, rows| {
+    query_with(url, target, true, |env, tree, rows| {
         let mut files = Vec::with_capacity(rows.len());
         for row in rows {
             let file = env.with_local_frame(8, move |env| -> anyhow::Result<SafDocument> {
@@ -377,7 +387,7 @@ fn query_document_by_uri(url: &str) -> Result<SafDocument, FileIoError> {
                     .call_method(cursor, "getExtras", "()Landroid/os/Bundle;", &[])?
                     .l()?)
             },
-            read_rows,
+            |env, cursor| read_rows(env, cursor, false),
         )?;
         let row = rows
             .pop()
@@ -494,6 +504,8 @@ fn native_sqlite_path(
 pub(crate) struct AndroidFsIo {
     db: Arc<Mutex<Connection>>,
     root_uri: String,
+    cached_root_url: Arc<Mutex<Option<String>>>,
+    parent_children_cache: Arc<Mutex<ParentChildrenCache>>,
     // Keep the granting SAF handle open for the connection's lifetime so the
     // provider cannot reclaim the cache file while SQLite uses its native path.
     _db_file: Arc<fs::File>,
@@ -566,6 +578,8 @@ impl AndroidFsIo {
         let instance = Self {
             db: Arc::new(Mutex::new(db)),
             root_uri: root_uri.to_string(),
+            cached_root_url: Arc::new(Mutex::new(None)),
+            parent_children_cache: Arc::new(Mutex::new(ParentChildrenCache::default_bounded())),
             _db_file: Arc::new(std_file),
         };
 
@@ -592,6 +606,41 @@ impl AndroidFsIo {
 
     fn path_str(path: &Path) -> Result<&str, FileIoError> {
         path.to_str().ok_or(FileIoError::InvalidPath)
+    }
+
+    fn get_cached_root_url(&self) -> Option<String> {
+        self.cached_root_url
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn store_root_url(&self, url: &str) {
+        if let Ok(mut guard) = self.cached_root_url.lock() {
+            *guard = Some(url.to_string());
+        }
+    }
+
+    fn clear_parent_cache(&self) {
+        if let Ok(mut cache) = self.parent_children_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    fn invalidate_parent_cache(&self, parent: &Path) {
+        if let Ok(parent_str) = Self::path_str(parent) {
+            if let Ok(mut cache) = self.parent_children_cache.lock() {
+                cache.invalidate(parent_str);
+            }
+        }
+    }
+
+    fn invalidate_parent_subtree_cache(&self, path: &Path) {
+        if let Ok(path_str) = Self::path_str(path) {
+            if let Ok(mut cache) = self.parent_children_cache.lock() {
+                cache.invalidate_subtree(path_str);
+            }
+        }
     }
 
     pub fn refresh_cache(&self) -> Result<(), FileIoError> {
@@ -631,6 +680,7 @@ impl AndroidFsIo {
         }
 
         let root_file = root_document(&self.root_uri)?;
+        self.store_root_url(&root_file.url);
         let mut entries = Vec::new();
         if let Err(e) = walk(root_file, Path::new(""), &mut entries) {
             return Err(check_root_after_listing_error(&self.root_uri, e));
@@ -661,7 +711,10 @@ impl AndroidFsIo {
             }
         }
         tx.commit()
-            .map_err(|e| FileIoError::Database(e.to_string()))
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+        drop(conn);
+        self.clear_parent_cache();
+        Ok(())
     }
 
     fn get_uri(&self, path: &Path) -> Result<String, FileIoError> {
@@ -826,6 +879,8 @@ impl AndroidFsIo {
             ],
         )
         .map_err(|e| FileIoError::Database(e.to_string()))?;
+        drop(conn);
+        self.invalidate_parent_cache(parent);
 
         Ok(new_file.url)
     }
@@ -850,6 +905,8 @@ impl AndroidFsIo {
             ],
         )
         .map_err(|e| FileIoError::Database(e.to_string()))?;
+        drop(conn);
+        self.invalidate_parent_cache(parent);
 
         Ok(new_path)
     }
@@ -899,6 +956,8 @@ impl AndroidFsIo {
         let conn = self.lock_db()?;
         conn.execute("DELETE FROM fs_cache WHERE path = ?1", params![path_str])
             .map_err(|e| FileIoError::Database(e.to_string()))?;
+        drop(conn);
+        self.invalidate_parent_cache(path.parent().unwrap_or_else(|| Path::new("")));
         Ok(())
     }
 
@@ -945,6 +1004,8 @@ impl AndroidFsIo {
         .map_err(|e| FileIoError::Database(e.to_string()))?;
         tx.commit()
             .map_err(|e| FileIoError::Database(e.to_string()))?;
+        drop(conn);
+        self.invalidate_parent_cache(from.parent().unwrap_or_else(|| Path::new("")));
         Ok(())
     }
 
@@ -959,6 +1020,9 @@ impl AndroidFsIo {
             params![path_str, format!("{path_str}/"), format!("{path_str}0")],
         )
         .map_err(|e| FileIoError::Database(e.to_string()))?;
+        drop(conn);
+        self.invalidate_parent_cache(path.parent().unwrap_or_else(|| Path::new("")));
+        self.invalidate_parent_subtree_cache(path);
         Ok(())
     }
 
@@ -1238,7 +1302,7 @@ impl FileIo for AndroidFsIo {
                 }
             }
             let parent_url = if parent_str.is_empty() {
-                None
+                self.get_cached_root_url()
             } else {
                 match conn.query_row(
                     "SELECT content_url FROM fs_cache WHERE path = ?1",
@@ -1257,9 +1321,22 @@ impl FileIo for AndroidFsIo {
             return Ok(cached_hits);
         }
 
-        // 2. If parent content_url is cached, issue a single Children query and match all names.
+        // 1b. Check the bounded short-TTL in-memory parent listing cache for guaranteed
+        // negative hits (0 Binder IPC).
+        if let Ok(mut cache) = self.parent_children_cache.lock() {
+            if cache.lookup_missing_all(parent_str, &names, std_time::Instant::now()) {
+                return Ok(Vec::new());
+            }
+        }
+
+        // 2. If parent content_url is cached (including root URI), issue a single
+        // unsorted Children query, populate the negative lookup cache, and match all names.
         if let Some(parent_url) = cached_parent_url {
-            if let Ok(rows) = query_rows(&parent_url, SafQuery::Children) {
+            if let Ok(rows) = query_rows_unsorted(&parent_url, SafQuery::Children) {
+                let child_names = parent_names_from_rows(&rows);
+                if let Ok(mut cache) = self.parent_children_cache.lock() {
+                    cache.insert(parent_str, child_names, std_time::Instant::now());
+                }
                 let mut source = JniSafSource;
                 let mut found = Vec::new();
                 let mut to_cache = Vec::new();
@@ -1304,7 +1381,16 @@ impl FileIo for AndroidFsIo {
         // 3. Parent URL not cached or single enumeration failed: reuse one SafResolver.
         let mut source = JniSafSource;
         let mut resolver = SafResolver::new(&mut source, &self.root_uri);
-        let resolved = resolver.resolve_existing_siblings(parent, &names)?;
+        let (resolved, child_names) =
+            resolver.resolve_existing_siblings_with_parent(parent, &names)?;
+        if let Some(root_url) = resolver.root_url() {
+            self.store_root_url(root_url);
+        }
+        if let Some(child_names) = child_names {
+            if let Ok(mut cache) = self.parent_children_cache.lock() {
+                cache.insert(parent_str, child_names, std_time::Instant::now());
+            }
+        }
         if resolved.is_empty() {
             return Ok(Vec::new());
         }
