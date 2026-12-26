@@ -23,6 +23,7 @@ import '../../widgets/navigation_bar/navigation_bar.dart';
 import '../../widgets/navigation_bar/navigation_back_button.dart';
 import '../../widgets/banding_animation/branding_animation.dart';
 import '../../widgets/playback_controller/cover_art_disk.dart';
+import '../../widgets/playback_controller/native_spectrum_underlay.dart';
 import '../../widgets/playback_controller/playback_controller.dart';
 import '../../widgets/status_bar_style.dart';
 
@@ -220,6 +221,11 @@ class _RuneRouterFrameImplementationState
     final hideOverlayNavigationBar =
         path == '/lyrics' && shouldUseOverlayBackButton(r);
     final labMode = watchVisualizerLabMode(context);
+    NativeSpectrumUnderlayController.instance.updateChromeState(
+      mainContentBehindChrome: mainContentBehindChrome,
+      labMode: labMode,
+      showDisk: showDisk,
+    );
     final keptClear = context.keptClear;
     final appTheme = FluentTheme.of(context);
     final cosmosDarkChrome = isCosmos && !appTheme.brightness.isDark;

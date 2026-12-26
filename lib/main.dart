@@ -58,6 +58,8 @@ import 'utils/start_cafe_playback_after_open.dart';
 import 'utils/recover_failed_startup_open.dart';
 import 'utils/file_storage/mac_secure_manager.dart';
 import 'utils/macos_window_control_button_manager.dart';
+import 'widgets/playback_controller/constants/playback_controller_height.dart';
+import 'widgets/playback_controller/native_spectrum_underlay.dart';
 
 import 'config/theme.dart';
 import 'config/routes.dart';
@@ -798,28 +800,65 @@ class _RuneState extends State<Rune> {
           builder: (context, child) {
             final theme = FluentTheme.of(context);
 
-            Widget content = Container(
-              color: appTheme.windowEffect == WindowEffect.solid
-                  ? theme.micaBackgroundColor
-                  : Colors.transparent,
-              child: Directionality(
-                textDirection: appTheme.textDirection,
-                child: Shortcuts(
-                  shortcuts: shortcuts,
-                  child: DismissKeyboardOnTap(
-                    child: NavigationShortcutManager(
-                      RuneLifecycle(
-                        RevealEffectContext(
-                          child: ModalWindowDragLayer(
-                            hasOpenPopup: _modalRoutes.hasOpenPopup,
-                            child: child!,
-                          ),
+            final innerContent = Directionality(
+              textDirection: appTheme.textDirection,
+              child: Shortcuts(
+                shortcuts: shortcuts,
+                child: DismissKeyboardOnTap(
+                  child: NavigationShortcutManager(
+                    RuneLifecycle(
+                      RevealEffectContext(
+                        child: ModalWindowDragLayer(
+                          hasOpenPopup: _modalRoutes.hasOpenPopup,
+                          child: child!,
                         ),
                       ),
                     ),
                   ),
                 ),
               ),
+            );
+
+            Widget content = ValueListenableBuilder<bool>(
+              valueListenable: NativeSpectrumUnderlayController.instance.active,
+              builder: (context, nativeUnderlayActive, inner) {
+                final solidBg = appTheme.windowEffect == WindowEffect.solid;
+                if (!solidBg) {
+                  return ColoredBox(
+                    color: Colors.transparent,
+                    child: inner!,
+                  );
+                }
+                if (!nativeUnderlayActive) {
+                  return ColoredBox(
+                    color: theme.micaBackgroundColor,
+                    child: inner!,
+                  );
+                }
+                final bottomPadding = MediaQuery.viewPaddingOf(context).bottom;
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      bottom: playbackControllerHeight + bottomPadding,
+                      child: ColoredBox(color: theme.micaBackgroundColor),
+                    ),
+                    if (bottomPadding > 0)
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        height: bottomPadding,
+                        child: ColoredBox(color: theme.micaBackgroundColor),
+                      ),
+                    inner!,
+                  ],
+                );
+              },
+              child: innerContent,
             );
 
             return StatusBarStyle(

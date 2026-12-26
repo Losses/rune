@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.TransparencyMode
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.ExecutorService
@@ -28,6 +29,9 @@ class MainActivity: FlutterActivity() {
     private var documentTreeRecovery: DocumentTreeRecovery? = null
     private var mediaPermissions: MediaPermissions? = null
     private var peerSyncNotification: PeerSyncNotification? = null
+    private var spectrumUnderlay: SpectrumUnderlayController? = null
+
+    override fun getTransparencyMode(): TransparencyMode = TransparencyMode.transparent
 
     companion object {
         init {
@@ -38,6 +42,7 @@ class MainActivity: FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         check(initializeContext(applicationContext)) { "Could not retain the Android application context" }
         super.onCreate(savedInstanceState)
+        spectrumUnderlay?.ensureAttached()
     }
 
     private external fun initializeContext(context: Context): Boolean
@@ -47,6 +52,7 @@ class MainActivity: FlutterActivity() {
         documentTreeRecovery = DocumentTreeRecovery(this, flutterEngine.dartExecutor.binaryMessenger)
         mediaPermissions = MediaPermissions(this, flutterEngine.dartExecutor.binaryMessenger)
         peerSyncNotification = PeerSyncNotification(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        spectrumUnderlay = SpectrumUnderlayController(this, flutterEngine.dartExecutor.binaryMessenger)
         // Apple Music, in a build that includes it.
         appleMusicPlugin()?.let { flutterEngine.plugins.add(it) }
         popChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ci.not.rune/pop")
@@ -188,6 +194,8 @@ class MainActivity: FlutterActivity() {
         gpuInfoExecutor = null
         peerSyncNotification?.detach()
         peerSyncNotification = null
+        spectrumUnderlay?.detach()
+        spectrumUnderlay = null
         mediaPermissions?.detach()
         mediaPermissions = null
         documentTreeRecovery?.detach()

@@ -1,3 +1,4 @@
+import 'dart:ffi' as ffi;
 import 'dart:math';
 import 'dart:async';
 import 'dart:typed_data';
@@ -12,6 +13,8 @@ import '../../bindings/bindings.dart';
 import '../../constants/configurations.dart';
 import '../../providers/visualizer_tier.dart';
 import '../visualizer/engine/tier_frame_pace.dart';
+import 'constants/playback_controller_height.dart';
+import 'native_spectrum_underlay.dart';
 
 class FFTVisualizerRegistry {
   static final FFTVisualizerRegistry _instance =
@@ -324,6 +327,9 @@ class FFTVisualizeState extends State<FFTVisualize>
   VisualizerTierProvider? _tierProvider;
   int? _cachedTargetFps;
   double _cachedRefreshRate = 60;
+  RuneSpectrumUnderlayFfi? _underlayFfi;
+  ffi.Pointer<ffi.Float> _fftNativeBuf = ffi.nullptr;
+  int _fftNativeBufLen = 0;
 
   @override
   void didChangeDependencies() {
@@ -358,11 +364,43 @@ class FFTVisualizeState extends State<FFTVisualize>
         : null;
   }
 
+  void _handleUnderlayActiveChanged() {
+    if (!mounted) return;
+    if (NativeSpectrumUnderlayController.instance.active.value) {
+      _sleep.cancel();
+      _ticker.stop();
+      _hasData = false;
+    }
+  }
+
+  void _pushRawFftToNative(List<double> raw) {
+    final ffiBridge = _underlayFfi;
+    if (ffiBridge == null || raw.isEmpty) return;
+    final len = raw.length <= SpectrumGlow.maxBars
+        ? raw.length
+        : SpectrumGlow.maxBars;
+    if (_fftNativeBufLen < len) {
+      ffiBridge.freeFloats(_fftNativeBuf);
+      _fftNativeBuf = ffiBridge.allocFloats(len);
+      _fftNativeBufLen = _fftNativeBuf == ffi.nullptr ? 0 : len;
+    }
+    if (_fftNativeBuf == ffi.nullptr) return;
+    final dst = _fftNativeBuf.asTypedList(len);
+    for (int i = 0; i < len; i++) {
+      dst[i] = raw[i];
+    }
+    ffiBridge.pushFft(_fftNativeBuf, len, _mildSpectrum);
+  }
+
   @override
   void initState() {
     super.initState();
 
     _registry.register(this);
+    _underlayFfi = RuneSpectrumUnderlayFfi.tryOpen();
+    final underlay = NativeSpectrumUnderlayController.instance;
+    underlay.active.addListener(_handleUnderlayActiveChanged);
+    underlay.setFftMounted(true);
     _loadGlow();
 
     SettingsManager().getValue<String>(kMildSpectrumKey).then((x) {
@@ -382,6 +420,11 @@ class FFTVisualizeState extends State<FFTVisualize>
       if (!mounted) return;
 
       final raw = rustSignal.message.value;
+      if (NativeSpectrumUnderlayController.instance.active.value &&
+          _underlayFfi != null) {
+        _pushRawFftToNative(raw);
+        return;
+      }
       if (_mildSpectrum) {
         if (_mildBuffer.length != raw.length) {
           _mildBuffer = Float32List(raw.length);
@@ -459,6 +502,12 @@ class FFTVisualizeState extends State<FFTVisualize>
 
   @override
   dispose() {
+    final underlay = NativeSpectrumUnderlayController.instance;
+    underlay.active.removeListener(_handleUnderlayActiveChanged);
+    underlay.setFftMounted(false);
+    _underlayFfi?.freeFloats(_fftNativeBuf);
+    _fftNativeBuf = ffi.nullptr;
+    _fftNativeBufLen = 0;
     _tierProvider?.removeListener(_handleTierChanged);
     _glow?.dispose();
     _fftSubscription?.cancel();
@@ -472,40 +521,87 @@ class FFTVisualizeState extends State<FFTVisualize>
 
   @override
   Widget build(BuildContext context) {
-    final color = FluentTheme.of(context).accentColor;
-    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final theme = FluentTheme.of(context);
+    final color = theme.accentColor;
+    final bgColor = theme.micaBackgroundColor;
+    final mediaQuery = MediaQuery.of(context);
+    final viewportWidth = mediaQuery.size.width;
+    final viewportHeight = mediaQuery.size.height;
+    final dpr = mediaQuery.devicePixelRatio;
+    final bottomPadding = mediaQuery.viewPadding.bottom;
 
-    return ExcludeSemantics(
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final parentHeight = constraints.maxHeight;
-          final parentWidth = constraints.maxWidth;
-          final visibleBounds = computeFFTVisibleBounds(
-            parentWidth: parentWidth,
-            parentHeight: parentHeight,
-            viewportWidth: viewportWidth,
-            alignment: widget.alignment,
-          );
+    return ValueListenableBuilder<bool>(
+      valueListenable: NativeSpectrumUnderlayController.instance.active,
+      builder: (context, nativeActive, _) {
+        return ExcludeSemantics(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final parentHeight = constraints.maxHeight;
+              final parentWidth = constraints.maxWidth;
+              if (nativeActive) {
+                final barHeightDp =
+                    parentHeight.isFinite && parentHeight > 0
+                        ? parentHeight
+                        : playbackControllerHeight;
+                final widthPx = (viewportWidth * dpr).round();
+                final heightPx = (barHeightDp * dpr).round();
+                final topPx =
+                    ((viewportHeight - bottomPadding - barHeightDp) * dpr)
+                        .round();
+                final targetFps = _cachedTargetFps ?? 60;
+                SchedulerBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted) return;
+                  NativeSpectrumUnderlayController.instance.configure(
+                    leftPx: 0,
+                    topPx: topPx < 0 ? 0 : topPx,
+                    widthPx: widthPx,
+                    heightPx: heightPx,
+                    dpr: dpr,
+                    bgArgb: bgColor.toARGB32(),
+                    glowArgb: color.toARGB32(),
+                    targetFps: targetFps,
+                    active: NativeSpectrumUnderlayController
+                        .instance
+                        .active
+                        .value,
+                    mild: _mildSpectrum,
+                    parentWidthDp: parentWidth.isFinite && parentWidth > 0
+                        ? parentWidth
+                        : viewportWidth,
+                    parentHeightDp: barHeightDp,
+                  );
+                });
+                return const SizedBox.shrink();
+              }
 
-          return OverflowBox(
-            maxHeight: parentHeight * 2,
-            alignment: widget.alignment,
-            child: SizedBox(
-              height: parentHeight * 2,
-              child: RepaintBoundary(
-                child: CustomPaint(
-                  painter: FFTPainter(
-                    _bars,
-                    color,
-                    _glow,
-                    visibleBounds: visibleBounds,
+              final visibleBounds = computeFFTVisibleBounds(
+                parentWidth: parentWidth,
+                parentHeight: parentHeight,
+                viewportWidth: viewportWidth,
+                alignment: widget.alignment,
+              );
+
+              return OverflowBox(
+                maxHeight: parentHeight * 2,
+                alignment: widget.alignment,
+                child: SizedBox(
+                  height: parentHeight * 2,
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      painter: FFTPainter(
+                        _bars,
+                        color,
+                        _glow,
+                        visibleBounds: visibleBounds,
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ),
-          );
-        },
-      ),
+              );
+            },
+          ),
+        );
+      },
     );
   }
 

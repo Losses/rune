@@ -3,6 +3,7 @@ project(rune_gl_texture_android LANGUAGES CXX)
 
 add_library(rune_gl_texture_android SHARED
     rune_gl_texture_android.cpp
+    spectrum_underlay_android.cpp
 )
 
 target_compile_features(rune_gl_texture_android PRIVATE cxx_std_17)
