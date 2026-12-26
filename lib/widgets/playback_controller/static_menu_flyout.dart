@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart' as m;
 import 'package:flutter/rendering.dart';
@@ -88,17 +87,6 @@ class _AcrylicBackdropPainter extends CustomPainter {
   @override
   bool shouldRepaint(_AcrylicBackdropPainter old) =>
       luminosityColor != old.luminosityColor || tintColor != old.tintColor;
-}
-
-class _MenuScrollBehavior extends FluentScrollBehavior {
-  const _MenuScrollBehavior();
-
-  @override
-  TargetPlatform getPlatform(BuildContext context) => defaultTargetPlatform;
-
-  @override
-  ScrollPhysics getScrollPhysics(BuildContext context) =>
-      const ClampingScrollPhysics();
 }
 
 /// A pixel-exact drop-in replacement for [FlyoutContent] that keeps a single
@@ -854,7 +842,7 @@ class StaticMenuFlyout extends StatelessWidget {
     this.shadowColor = Colors.black,
     this.elevation = 8.0,
     this.constraints,
-    this.padding = const EdgeInsetsDirectional.only(top: 8.0),
+    this.padding = MenuFlyout.defaultPadding,
     this.barrierColor,
     this.settleDelay = kStaticContentSnapshotSettleDelay,
     this.invalidationKey,
@@ -891,40 +879,34 @@ class StaticMenuFlyout extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final menuContent = ScrollConfiguration(
-      behavior: const _MenuScrollBehavior(),
-      child: SingleChildScrollView(
-        padding: padding,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final item in items)
-              KeyedSubtree(key: item.key, child: item.build(context)),
-          ],
-        ),
-      ),
-    );
-
-    return StaticFlyoutContent(
+    return MenuFlyout(
+      items: items,
       color: color,
       shape: shape,
       shadowColor: shadowColor,
       elevation: elevation,
       constraints: constraints,
-      padding: EdgeInsets.zero,
-      barrierColor: barrierColor,
-      settleDelay: settleDelay,
-      invalidationKey: invalidationKey,
-      invalidateOnChildInteraction: invalidateOnChildInteraction,
-      mainContentKey: mainContentKey,
-      navigationBarKey: navigationBarKey,
-      playbackControllerKey: playbackControllerKey,
-      mainContentBehindChromeOverride: mainContentBehindChromeOverride,
-      pathOverride: pathOverride,
-      onCacheStateChanged: onCacheStateChanged,
-      onLayerCaptured: onLayerCaptured,
-      child: menuContent,
+      padding: padding,
+      contentBuilder: (context, menuContent) => StaticFlyoutContent(
+        color: color,
+        shape: shape,
+        shadowColor: shadowColor,
+        elevation: elevation,
+        constraints: constraints,
+        padding: EdgeInsets.zero,
+        barrierColor: barrierColor,
+        settleDelay: settleDelay,
+        invalidationKey: invalidationKey,
+        invalidateOnChildInteraction: invalidateOnChildInteraction,
+        mainContentKey: mainContentKey,
+        navigationBarKey: navigationBarKey,
+        playbackControllerKey: playbackControllerKey,
+        mainContentBehindChromeOverride: mainContentBehindChromeOverride,
+        pathOverride: pathOverride,
+        onCacheStateChanged: onCacheStateChanged,
+        onLayerCaptured: onLayerCaptured,
+        child: menuContent,
+      ),
     );
   }
 }

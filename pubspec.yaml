@@ -37,7 +37,7 @@ dependencies:
   fluent_ui:
     git:
       url: https://github.com/Losses/fluent_ui.git
-      ref: 299898e41588fbf85346eca8a18a3fb84d331465
+      ref: 607b70097db33ec4f0956a175248b628c18f4682
   flutter_acrylic: ^1.1.4
   macos_window_utils: ^1.9.1
   system_theme: 3.3.0

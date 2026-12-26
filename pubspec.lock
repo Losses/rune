@@ -436,8 +436,8 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: "299898e41588fbf85346eca8a18a3fb84d331465"
-      resolved-ref: "299898e41588fbf85346eca8a18a3fb84d331465"
+      ref: "607b70097db33ec4f0956a175248b628c18f4682"
+      resolved-ref: "607b70097db33ec4f0956a175248b628c18f4682"
       url: "https://github.com/Losses/fluent_ui.git"
     source: git
     version: "4.9.1"
