@@ -1,6 +1,7 @@
 use crate::actions::artist_page::{artist_section_files, artist_track_files};
 use crate::actions::resolved_metadata::queries::verified_audio;
 use crate::actions::search::{add_term, remove_term};
+use crate::actions::utils::begin_immediate;
 use crate::error::ExpectedError;
 use crate::mix_operator::{
     ArtistSection, MixOperator, TagKind, ToneAxis, ToneMode, UnknownOperator, is_valid_station_slug,
@@ -871,7 +872,7 @@ pub async fn ensure_builtin_semantic_stations(
 
 /// Initialize built-in clauses only before a replication namespace exists.
 pub async fn initialize_mix_queries_before_replication(db: &DatabaseConnection) -> Result<()> {
-    let tx = db.begin().await?;
+    let tx = begin_immediate(db).await?;
     anyhow::ensure!(
         causal_store::list_namespace_ids_on(&tx, 1)
             .await?

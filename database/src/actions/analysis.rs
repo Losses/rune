@@ -12,7 +12,6 @@ use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Condition, Expr};
 use sea_orm::{
     ActiveValue, ConnectionTrait, ExprTrait, JoinType, QueryOrder, QuerySelect, QueryTrait,
-    TransactionTrait,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use seq_macro::seq;
@@ -25,7 +24,7 @@ use crate::actions::semantic_tone::{
     SinglePassAnalysisOutput, analyze_audio_and_default_semantic_tone_single_pass,
     upsert_semantic_tone_prediction,
 };
-use crate::actions::utils::ParallelMediaFilesResult as BatchResult;
+use crate::actions::utils::{ParallelMediaFilesResult as BatchResult, begin_immediate};
 use crate::entities::{media_analysis, media_files};
 use crate::parallel_media_files_processing;
 use crate::sync::model::BlobRef;
@@ -211,7 +210,9 @@ async fn insert_analysis_result(
     let result = output.normalized;
     let semantic_tone = output.semantic_tone;
     // Only the small replacement is transactional; decoding and DSP happen beforehand.
-    let txn = main_db.begin().await?;
+    // Acquire the SQLite writer reservation up front so a concurrent writer causes
+    // busy_timeout waiting instead of an immediate SQLITE_BUSY snapshot upgrade error.
+    let txn = begin_immediate(main_db).await?;
     let current = media_files::Entity::find_by_id(observed.id)
         .one(&txn)
         .await?;
@@ -1004,6 +1005,127 @@ mod tests {
             "expected deduplicated mean 0.5, got {}",
             result.rms
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn insert_analysis_result_waits_for_concurrent_writer_in_wal_mode() -> Result<()> {
+        use sea_orm::SqlxSqliteConnector;
+        use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::Barrier;
+
+        let _ = migration::initialize_node_id(Uuid::new_v4().to_string());
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("wal_analysis.db");
+
+        let connect_options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(connect_options)
+            .await?;
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+        Migrator::up(&db, None).await?;
+
+        let mut files = Vec::new();
+        for idx in 0..4 {
+            let digest = format!("{idx:064x}");
+            let file = media_files::Entity::insert(media_files::ActiveModel {
+                file_name: Set(format!("track-{idx}.ogg")),
+                directory: Set(String::new()),
+                extension: Set("ogg".into()),
+                file_hash: Set(format!("file-hash-{idx}")),
+                last_modified: Set("2020".into()),
+                sample_rate: Set(44100),
+                duration: Set(1.into()),
+                source_uuid: Set(Uuid::new_v4().to_string()),
+                local_available: Set(true),
+                content_hash: Set(Some(digest.clone())),
+                content_size: Set(Some(100)),
+                ..Default::default()
+            })
+            .exec_with_returning(&db)
+            .await?;
+            files.push((file, digest));
+        }
+
+        // Hold an active WAL writer lock on one connection while multiple
+        // insert_analysis_result calls start concurrently on the other pool
+        // connections. With BEGIN DEFERRED, reading before writing would fail
+        // immediately with SQLITE_BUSY (code 5) once the writer commits; with
+        // BEGIN IMMEDIATE, SQLite honors busy_timeout and all inserts succeed.
+        let writer = begin_immediate(&db).await?;
+        let dummy = media_files::Entity::insert(media_files::ActiveModel {
+            file_name: Set("concurrent.ogg".into()),
+            directory: Set(String::new()),
+            extension: Set("ogg".into()),
+            file_hash: Set("concurrent-hash".into()),
+            last_modified: Set("2020".into()),
+            sample_rate: Set(44100),
+            duration: Set(1.into()),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            local_available: Set(true),
+            content_hash: Set(Some("f".repeat(64))),
+            content_size: Set(Some(100)),
+            ..Default::default()
+        })
+        .exec_with_returning(&writer)
+        .await?;
+
+        let barrier = Arc::new(Barrier::new(files.len() + 1));
+        let writer_releasing = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for (file, digest) in &files {
+            let db_clone = db.clone();
+            let file_clone = file.clone();
+            let digest_clone = digest.clone();
+            let barrier_clone = Arc::clone(&barrier);
+            let writer_releasing_clone = Arc::clone(&writer_releasing);
+            handles.push(tokio::spawn(async move {
+                barrier_clone.wait().await;
+                let res = insert_analysis_result(
+                    &db_clone,
+                    &file_clone,
+                    BlobRef {
+                        digest: digest_clone,
+                        size: 100,
+                    },
+                    SinglePassAnalysisOutput {
+                        normalized: normalized_result(0.5),
+                        semantic_tone: None,
+                    },
+                )
+                .await;
+                assert!(
+                    writer_releasing_clone.load(Ordering::Acquire),
+                    "insert_analysis_result returned before concurrent writer released its lock"
+                );
+                res
+            }));
+        }
+
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        writer_releasing.store(true, Ordering::Release);
+        writer.commit().await?;
+        assert!(dummy.id > 0);
+
+        for handle in handles {
+            handle.await??;
+        }
+
+        assert_eq!(
+            media_analysis::Entity::find().count(&db).await?,
+            files.len() as u64,
+            "all concurrent analysis inserts must succeed without SQLITE_BUSY"
+        );
+        db.close().await?;
         Ok(())
     }
 }

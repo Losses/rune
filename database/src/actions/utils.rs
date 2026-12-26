@@ -3,7 +3,22 @@ use std::sync::OnceLock;
 use async_trait::async_trait;
 use deunicode::deunicode;
 use sea_orm::prelude::*;
-use sea_orm::{DatabaseConnection, DatabaseTransaction, EntityTrait};
+use sea_orm::{
+    DatabaseConnection, DatabaseTransaction, EntityTrait, SqliteTransactionMode,
+    TransactionOptions, TransactionTrait,
+};
+
+/// Open a write transaction using `BEGIN IMMEDIATE` on SQLite so the writer
+/// reservation is acquired before any snapshot read. This lets SQLite honor
+/// `busy_timeout` instead of failing immediately with `SQLITE_BUSY` when a
+/// `DEFERRED` transaction tries to upgrade a stale WAL read snapshot.
+pub(crate) async fn begin_immediate(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
+    db.begin_with_options(TransactionOptions {
+        sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+        ..TransactionOptions::default()
+    })
+    .await
+}
 
 /// Maximum concurrency for background CPU/decode workers so background indexing
 /// and analysis never saturate UI/audio threads.

@@ -14,6 +14,7 @@ use crate::entities::{
 use crate::get_cover_ids;
 
 use super::resolved_metadata::column;
+use super::utils::begin_immediate;
 
 pub async fn get_album_cover_ids(
     db: &DatabaseConnection,
@@ -83,10 +84,8 @@ get_cover_ids!(
 /// Remove bounded batches of local rows whose file was explicitly removed.
 pub async fn clean_local_orphans(db: &DatabaseConnection) -> Result<()> {
     use crate::entities::{media_analysis, media_files};
-    use sea_orm::{
-        ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait, sea_query::Expr,
-    };
-    let tx = db.begin().await?;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, sea_query::Expr};
+    let tx = begin_immediate(db).await?;
     let analysis = media_analysis::Entity::find()
         .select_only()
         .column(media_analysis::Column::Id)

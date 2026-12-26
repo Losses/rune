@@ -3,6 +3,7 @@ use crate::actions::file::{
     MANAGED_AUDIO_DIRECTORY, blob_path_for_track, canonical_download_path, is_managed_directory,
 };
 use crate::actions::mixes::query_mix_media_files;
+use crate::actions::utils::begin_immediate;
 use crate::connection::RecommendationDbConnection;
 use crate::error::ExpectedError;
 use crate::sync::SeaOrmSyncStore;
@@ -519,7 +520,7 @@ pub async fn release_obsolete_reservations(db: &DatabaseConnection) -> Result<()
         }
         after = jobs.last().unwrap().id.clone();
 
-        let tx = db.begin().await?;
+        let tx = begin_immediate(db).await?;
         let file_uuids: Vec<String> = jobs
             .iter()
             .map(|job| job.file_uuid.clone())
@@ -580,7 +581,7 @@ pub async fn release_unselected_reservations(
         return Ok(());
     }
     let ids: Vec<_> = unselected.into_values().collect();
-    let tx = db.begin().await?;
+    let tx = begin_immediate(db).await?;
     if enabled_download_rules(&tx).await?.as_slice() == rules {
         for ids in ids.chunks(128) {
             sync_download_jobs::Entity::delete_many()

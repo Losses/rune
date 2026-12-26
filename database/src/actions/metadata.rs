@@ -4,6 +4,7 @@ use crate::actions::{
         remove_track_without_reconcile,
     },
     logging::{LogLevel, insert_log},
+    utils::begin_immediate,
 };
 use crate::connection::RUNE_INDEX_DIRECTORY;
 use crate::entities::music_metadata::{
@@ -344,7 +345,7 @@ async fn reconcile_recordings_if_needed(
     if !any_committed {
         return Ok(());
     }
-    let txn = main_db.begin().await?;
+    let txn = begin_immediate(main_db).await?;
     resolved_metadata::reconcile_recordings(&txn).await?;
     txn.commit().await?;
     Ok(())
