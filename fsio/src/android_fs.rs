@@ -127,6 +127,8 @@ fn read_rows(env: &mut JNIEnv, cursor: &JObject, sort: bool) -> anyhow::Result<V
         "getColumnIndexOrThrow",
         "(Ljava/lang/String;)I",
     )?;
+    let get_optional_column_index =
+        env.get_method_id(&cursor_class, "getColumnIndex", "(Ljava/lang/String;)I")?;
     let move_to_next = env.get_method_id(&cursor_class, "moveToNext", "()Z")?;
     let get_string = env.get_method_id(&cursor_class, "getString", "(I)Ljava/lang/String;")?;
     let get_long = env.get_method_id(&cursor_class, "getLong", "(I)J")?;
@@ -135,11 +137,17 @@ fn read_rows(env: &mut JNIEnv, cursor: &JObject, sort: bool) -> anyhow::Result<V
     let mut columns = [0; 5];
     for (index, name) in DOCUMENT_COLUMNS.iter().enumerate() {
         let column = env.new_string(name)?;
-        // SAFETY: `get_column_index` was resolved from `cursor`'s class with `(Ljava/lang/String;)I`.
+        // Non-standard DocumentsProviders may omit `last_modified` despite projection.
+        let method = if index == 4 {
+            get_optional_column_index
+        } else {
+            get_column_index
+        };
+        // SAFETY: `method` was resolved from `cursor`'s class with `(Ljava/lang/String;)I`.
         columns[index] = unsafe {
             env.call_method_unchecked(
                 cursor,
-                get_column_index,
+                method,
                 ReturnType::Primitive(Primitive::Int),
                 &[JValue::Object(&column).as_jni()],
             )?
@@ -178,30 +186,34 @@ fn read_rows(env: &mut JNIEnv, cursor: &JObject, sort: bool) -> anyhow::Result<V
             .max(0) as usize;
             let mime = cursor_optional_string_unchecked(env, cursor, get_string, columns[3])?
                 .unwrap_or_default();
-            // SAFETY: `is_null` was resolved from `cursor`'s class with `(I)Z`.
-            let last_modified_is_null = unsafe {
-                env.call_method_unchecked(
-                    cursor,
-                    is_null,
-                    ReturnType::Primitive(Primitive::Boolean),
-                    &[JValue::Int(columns[4]).as_jni()],
-                )?
-            }
-            .z()?;
-            let last_modified = if last_modified_is_null {
+            let last_modified = if columns[4] < 0 {
                 None
             } else {
-                // SAFETY: `get_long` was resolved from `cursor`'s class with `(I)J`.
-                let ms = unsafe {
+                // SAFETY: `is_null` was resolved from `cursor`'s class with `(I)Z`.
+                let last_modified_is_null = unsafe {
                     env.call_method_unchecked(
                         cursor,
-                        get_long,
-                        ReturnType::Primitive(Primitive::Long),
+                        is_null,
+                        ReturnType::Primitive(Primitive::Boolean),
                         &[JValue::Int(columns[4]).as_jni()],
                     )?
                 }
-                .j()?;
-                (ms > 0).then_some((ms / 1000) as u64)
+                .z()?;
+                if last_modified_is_null {
+                    None
+                } else {
+                    // SAFETY: `get_long` was resolved from `cursor`'s class with `(I)J`.
+                    let ms = unsafe {
+                        env.call_method_unchecked(
+                            cursor,
+                            get_long,
+                            ReturnType::Primitive(Primitive::Long),
+                            &[JValue::Int(columns[4]).as_jni()],
+                        )?
+                    }
+                    .j()?;
+                    (ms > 0).then_some((ms / 1000) as u64)
+                }
             };
             let is_dir = mime == DIRECTORY_MIME_TYPE;
             Ok(SafRow {

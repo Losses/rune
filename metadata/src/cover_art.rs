@@ -264,11 +264,11 @@ impl ExternalCoverCache {
             .cloned()
     }
 
-    pub(crate) fn insert_dir_listing(
+    fn insert_dir_listing_inner(
         &self,
         directory: &Path,
         mut entries: Vec<::fsio::FsNode>,
-    ) -> Arc<Vec<::fsio::FsNode>> {
+    ) -> (Arc<Vec<::fsio::FsNode>>, Option<PathBuf>) {
         entries.sort_unstable_by(|a, b| a.filename.cmp(&b.filename));
         let selected = select_external_cover_from_entries(&entries);
         let shared = Arc::new(entries);
@@ -285,9 +285,17 @@ impl ExternalCoverCache {
             if dir_entries.len() >= MAX_DIR_COVER_ENTRIES && !dir_entries.contains_key(directory) {
                 dir_entries.clear();
             }
-            dir_entries.insert(directory.to_path_buf(), selected);
+            dir_entries.insert(directory.to_path_buf(), selected.clone());
         }
-        shared
+        (shared, selected)
+    }
+
+    pub(crate) fn insert_dir_listing(
+        &self,
+        directory: &Path,
+        entries: Vec<::fsio::FsNode>,
+    ) -> Arc<Vec<::fsio::FsNode>> {
+        self.insert_dir_listing_inner(directory, entries).0
     }
 
     pub(crate) fn get_cover_metadata(&self, cover_path: &Path) -> Option<(String, u32, u32)> {
@@ -358,8 +366,7 @@ impl ExternalCoverCache {
             }
             Err(e) => return Err(e.into()),
         };
-        let shared = self.insert_dir_listing(directory, entries);
-        Ok(select_external_cover_from_entries(&shared))
+        Ok(self.insert_dir_listing_inner(directory, entries).1)
     }
 
     pub fn read_cover(&self, fsio: &FsIo, cover_path: &Path) -> Result<Arc<CoverArt>> {
