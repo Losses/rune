@@ -78,24 +78,11 @@ fn estimated_tag_bytes(metadata: &Option<(FileMetadata, LocalMetadata)>) -> usiz
 }
 
 fn scan_worker_concurrency(fsio: &FsIo) -> usize {
-    if cfg!(any(target_os = "ios", target_os = "android"))
-        || fsio.storage() != StorageLocation::Local
-    {
-        return 2;
-    }
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4)
+    fsio.io_profile().scan_worker_concurrency
 }
 
 fn scan_read_batch_size(fsio: &FsIo) -> usize {
-    // Remote backends (e.g. WebDAV/S3) stream full files over the network to hash
-    // and parse metadata. Use small batches so scan progress updates frequently
-    // instead of appearing stuck at 0 while waiting for 64 remote files.
-    if fsio.storage() != StorageLocation::Local {
-        return 4;
-    }
-    64
+    fsio.io_profile().scan_read_batch_size
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +108,7 @@ pub fn read_metadata(fsio: &FsIo, fs_node: &FsNode) -> Result<FileMetadata> {
 pub async fn get_existing_files_modified(
     main_db: &DatabaseConnection,
     file_keys: Vec<(String, String)>, // (directory, file_name)
+    require_content_digest: bool,
 ) -> Result<collections::HashMap<(String, String), Option<String>>> {
     if file_keys.is_empty() {
         return Ok(HashMap::new());
@@ -139,7 +127,7 @@ pub async fn get_existing_files_modified(
     let mut result = HashMap::with_capacity(requested.len());
 
     for dir_chunk in unique_dirs.chunks(chunk_size) {
-        let existing_files = media_files::Entity::find()
+        let mut query = media_files::Entity::find()
             .select_only()
             .columns([
                 media_files::Column::Directory,
@@ -147,8 +135,6 @@ pub async fn get_existing_files_modified(
                 media_files::Column::ChangeToken,
             ])
             .filter(media_files::Column::LocalAvailable.eq(true))
-            .filter(media_files::Column::ContentHash.is_not_null())
-            .filter(media_files::Column::ContentSize.is_not_null())
             .filter(media_files::Column::Directory.is_in(dir_chunk.iter().cloned()))
             .filter(Expr::exists(
                 Query::select()
@@ -159,7 +145,13 @@ pub async fn get_existing_files_modified(
                             .eq(Expr::col(media_files::Column::Id.as_column_ref())),
                     )
                     .to_owned(),
-            ))
+            ));
+        if require_content_digest {
+            query = query
+                .filter(media_files::Column::ContentHash.is_not_null())
+                .filter(media_files::Column::ContentSize.is_not_null());
+        }
+        let existing_files = query
             .into_tuple::<(String, String, Option<String>)>()
             .all(main_db)
             .await
@@ -365,7 +357,8 @@ async fn sync_file_descriptions_inner(
 ) -> Result<ScanOutcome> {
     let force = pass.force;
     let scan = pass.options;
-    let concurrency = scan_worker_concurrency(fsio);
+    let profile = fsio.io_profile();
+    let concurrency = profile.scan_worker_concurrency;
     // Read file contents before taking the write lock. Savepoints isolate bad files.
     let mut outcome = ScanOutcome::default();
     let mut rejected = HashSet::new();
@@ -429,9 +422,10 @@ async fn sync_file_descriptions_inner(
             if !force
                 && resolved
                 && existing.as_ref().is_some_and(|file| {
+                    let has_required_digest = !profile.eager_content_hash
+                        || (file.content_hash.is_some() && file.content_size.is_some());
                     file.local_available
-                        && file.content_hash.is_some()
-                        && file.content_size.is_some()
+                        && has_required_digest
                         && change_token_is_current(
                             file.change_token.as_deref(),
                             description.change_token.as_deref(),
@@ -451,29 +445,31 @@ async fn sync_file_descriptions_inner(
                 let fs_disc = fsio.clone();
                 let resource_cache = Arc::clone(&resource_cache);
                 let old_hash = existing.as_ref().and_then(|file| file.content_hash.clone());
+                let eager_content_hash = profile.eager_content_hash;
                 async move {
                     let result = task::spawn_blocking(move || -> Result<_> {
-                        let mut hasher = Hasher::new();
-                        let size = prepared.compute_crc_streaming(&fs, |chunk| {
-                            hasher.update(chunk);
-                        })?;
-                        let size =
-                            i64::try_from(size).context("File size exceeds supported range")?;
-                        let digest = hasher.finalize().to_hex().to_string();
-                        let (metadata, embedded_cover) = if !force
-                            && resolved
-                            && old_hash.as_ref() == Some(&digest)
-                        {
-                            (None, None)
+                        let (digest, size) = if eager_content_hash {
+                            let mut hasher = Hasher::new();
+                            let size = prepared.compute_crc_streaming(&fs, |chunk| {
+                                hasher.update(chunk);
+                            })?;
+                            let size =
+                                i64::try_from(size).context("File size exceeds supported range")?;
+                            (Some(hasher.finalize().to_hex().to_string()), Some(size))
                         } else {
-                            let root = prepared
-                                .lib_path
-                                .as_deref()
-                                .unwrap_or_else(|| Path::new(""));
-                            let mut resolved = read_local(&fs, &prepared.raw_node, root)?;
-                            let embedded_cover =
-                                resolved.embedded_picture.take().and_then(|bytes| {
-                                    match ::metadata::cover_art::cover_from_bytes(bytes) {
+                            (None, None)
+                        };
+                        let (metadata, embedded_cover) =
+                            if !force && resolved && digest.is_some() && old_hash == digest {
+                                (None, None)
+                            } else {
+                                let root = prepared
+                                    .lib_path
+                                    .as_deref()
+                                    .unwrap_or_else(|| Path::new(""));
+                                let mut resolved = read_local(&fs, &prepared.raw_node, root)?;
+                                let embedded_cover = resolved.embedded_picture.take().and_then(
+                                    |bytes| match ::metadata::cover_art::cover_from_bytes(bytes) {
                                         Ok(art) => {
                                             let digest =
                                                 blake3::hash(&art.data).to_hex().to_string();
@@ -486,31 +482,34 @@ async fn sync_file_descriptions_inner(
                                             );
                                             None
                                         }
-                                    }
-                                });
-                            let mut metadata =
-                                metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
-                            if let Some(title) = filename_title(&resolved) {
-                                insert_filename_title(&mut metadata, title);
-                            }
-                            prepared.set_codec_information(
-                                resolved
-                                    .audio
-                                    .sample_rate
-                                    .context("Audio stream has no sample rate")?,
-                                resolved.audio.base.duration_ms.unwrap_or_default() as f64 / 1000.0,
-                            );
-                            (
-                                Some((
-                                    FileMetadata {
-                                        path: prepared.raw_node.path.clone(),
-                                        metadata,
                                     },
-                                    resolved,
-                                )),
-                                embedded_cover,
-                            )
-                        };
+                                );
+                                let mut metadata = metadata::reader::legacy_tags(
+                                    &resolved.diagnostics.raw_tags,
+                                    None,
+                                );
+                                if let Some(title) = filename_title(&resolved) {
+                                    insert_filename_title(&mut metadata, title);
+                                }
+                                prepared.set_codec_information(
+                                    resolved
+                                        .audio
+                                        .sample_rate
+                                        .context("Audio stream has no sample rate")?,
+                                    resolved.audio.base.duration_ms.unwrap_or_default() as f64
+                                        / 1000.0,
+                                );
+                                (
+                                    Some((
+                                        FileMetadata {
+                                            path: prepared.raw_node.path.clone(),
+                                            metadata,
+                                        },
+                                        resolved,
+                                    )),
+                                    embedded_cover,
+                                )
+                            };
                         Ok((prepared, metadata, embedded_cover, digest, size))
                     })
                     .await
@@ -551,8 +550,11 @@ async fn sync_file_descriptions_inner(
                     continue;
                 }
             };
-            if existing.is_none() && prepared.lib_path.is_some() {
-                new_digests.insert(digest.clone());
+            if existing.is_none()
+                && prepared.lib_path.is_some()
+                && let Some(digest_value) = &digest
+            {
+                new_digests.insert(digest_value.clone());
             }
             unpacked.push((
                 idx,
@@ -586,10 +588,11 @@ async fn sync_file_descriptions_inner(
                 .expect("prepared index points to Some description");
             if existing.as_ref().is_some_and(|file| {
                 !file.local_available
-                    && file
-                        .content_hash
-                        .as_ref()
-                        .is_some_and(|expected| expected != &digest)
+                    && digest.as_deref().is_some_and(|digest_value| {
+                        file.content_hash
+                            .as_deref()
+                            .is_some_and(|expected| expected != digest_value)
+                    })
             }) {
                 error!(
                     "Local content does not match the catalog reference: {}",
@@ -603,11 +606,21 @@ async fn sync_file_descriptions_inner(
             let release_track = metadata.as_ref().and_then(|(_, resolved)| {
                 resolved_metadata::external_uuid(&resolved.audio.base, "musicbrainz:release-track")
             });
+            let has_moved_hash = digest
+                .as_deref()
+                .is_some_and(|digest_value| moved_hashes.contains(digest_value));
             if existing.is_none()
-                && (moved_hashes.contains(&digest) || release_track.is_some())
-                && let Some((moved, previous_album)) =
-                    find_moved_file(pass, fsio, main_db, &prepared, &digest, size, release_track)
-                        .await?
+                && (has_moved_hash || release_track.is_some())
+                && let Some((moved, previous_album)) = find_moved_file(
+                    pass,
+                    fsio,
+                    main_db,
+                    &prepared,
+                    digest.as_deref(),
+                    size,
+                    release_track,
+                )
+                .await?
             {
                 existing = Some(moved);
                 moved_from = previous_album;
@@ -701,12 +714,16 @@ async fn sync_file_descriptions_inner(
                             .expect("ready index points to Some description");
                         let (sample_rate, duration_in_seconds) =
                             description.get_codec_information(fsio)?;
-                        let new_hash = description
-                            .get_crc(fsio)
-                            .with_context(|| {
-                                format!("Failed to get CRC: {}", description.file_name)
-                            })?
-                            .clone();
+                        let new_hash = if profile.eager_content_hash {
+                            description
+                                .get_crc(fsio)
+                                .with_context(|| {
+                                    format!("Failed to get CRC: {}", description.file_name)
+                                })?
+                                .clone()
+                        } else {
+                            String::new()
+                        };
                         let sample_rate: i32 = sample_rate.try_into()?;
                         let duration = Decimal::from_f64(duration_in_seconds)
                             .expect("Unable to convert track duration");
@@ -732,8 +749,8 @@ async fn sync_file_descriptions_inner(
                             cover_art_checked_at: ActiveValue::Set(cover_art_checked_at.clone()),
                             source_uuid: ActiveValue::Set(source_uuid.clone()),
                             local_available: ActiveValue::Set(true),
-                            content_hash: ActiveValue::Set(Some(digest.clone())),
-                            content_size: ActiveValue::Set(Some(*size)),
+                            content_hash: ActiveValue::Set(digest.clone()),
+                            content_size: ActiveValue::Set(*size),
                             ..Default::default()
                         });
                         pending_models.push(media_files::Model {
@@ -750,8 +767,8 @@ async fn sync_file_descriptions_inner(
                             duration,
                             source_uuid,
                             local_available: true,
-                            content_hash: Some(digest.clone()),
-                            content_size: Some(*size),
+                            content_hash: digest.clone(),
+                            content_size: *size,
                         });
                     }
                     for chunk in active_files.chunks(64) {
@@ -922,10 +939,14 @@ async fn sync_file_descriptions_inner(
                     let mut file_authors = Vec::new();
                     let result: Result<()> = async {
                         let content_changed = existing.as_ref().is_some_and(|file| {
-                            file.content_hash
-                                .as_deref()
-                                .is_some_and(|old_hash| old_hash != digest.as_str())
-                                || file.content_size.is_some_and(|old_size| old_size != size)
+                            digest.as_deref().is_some_and(|digest_value| {
+                                file.content_hash
+                                    .as_deref()
+                                    .is_some_and(|old_hash| old_hash != digest_value)
+                            }) || size.is_some_and(|size_value| {
+                                file.content_size
+                                    .is_some_and(|old_size| old_size != size_value)
+                            })
                         });
                         let file = match (&existing, &metadata) {
                             (Some(file), Some((metadata, _))) => {
@@ -935,9 +956,13 @@ async fn sync_file_descriptions_inner(
                                 let sample_rate: i32 = sample_rate
                                     .try_into()
                                     .with_context(|| "Failed to convert sample rate")?;
-                                let crc = description
-                                    .get_crc(fsio)
-                                    .with_context(|| "Failed to get CRC")?;
+                                let crc = if profile.eager_content_hash {
+                                    description
+                                        .get_crc(fsio)
+                                        .with_context(|| "Failed to get CRC")?
+                                } else {
+                                    String::new()
+                                };
                                 let (cover_art_uuid, cover_art_checked_at) = attach_embedded_cover(
                                     &txn,
                                     embedded_cover,
@@ -967,8 +992,8 @@ async fn sync_file_descriptions_inner(
                                 active_model.cover_art_checked_at =
                                     ActiveValue::Set(cover_art_checked_at);
                                 active_model.local_available = ActiveValue::Set(true);
-                                active_model.content_hash = ActiveValue::Set(Some(digest));
-                                active_model.content_size = ActiveValue::Set(Some(size));
+                                active_model.content_hash = ActiveValue::Set(digest);
+                                active_model.content_size = ActiveValue::Set(size);
                                 let updated = active_model
                                     .update(&txn)
                                     .await
@@ -988,8 +1013,8 @@ async fn sync_file_descriptions_inner(
                                 active_model.change_token =
                                     ActiveValue::Set(description.change_token.clone());
                                 active_model.local_available = ActiveValue::Set(true);
-                                active_model.content_hash = ActiveValue::Set(Some(digest));
-                                active_model.content_size = ActiveValue::Set(Some(size));
+                                active_model.content_hash = ActiveValue::Set(digest);
+                                active_model.content_size = ActiveValue::Set(size);
                                 active_model
                                     .update(&txn)
                                     .await
@@ -1003,6 +1028,7 @@ async fn sync_file_descriptions_inner(
                                     description,
                                     digest,
                                     size,
+                                    profile.eager_content_hash,
                                 )
                                 .await?;
                                 let (cover_art_uuid, cover_art_checked_at) = attach_embedded_cover(
@@ -1147,8 +1173,8 @@ async fn find_moved_file(
     fsio: &FsIo,
     db: &DatabaseConnection,
     description: &FileDescription,
-    digest: &str,
-    size: i64,
+    digest: Option<&str>,
+    size: Option<i64>,
     release_track: Option<Uuid>,
 ) -> Result<Option<(media_files::Model, Option<String>)>> {
     use sea_orm::QuerySelect;
@@ -1156,21 +1182,25 @@ async fn find_moved_file(
     let Some(root) = description.lib_path.as_deref() else {
         return Ok(None);
     };
-    let mut candidates = media_files::Entity::find()
-        .filter(media_files::Column::ContentHash.eq(digest))
-        .filter(media_files::Column::ContentSize.eq(size))
-        .filter(
-            Condition::any()
-                .add(media_files::Column::LocalAvailable.eq(true))
-                .add(
-                    Condition::all()
-                        .add(media_files::Column::Directory.eq(""))
-                        .add(media_files::Column::FileName.eq("")),
-                ),
-        )
-        .limit(2)
-        .all(db)
-        .await?;
+    let mut candidates = if let (Some(digest), Some(size)) = (digest, size) {
+        media_files::Entity::find()
+            .filter(media_files::Column::ContentHash.eq(digest))
+            .filter(media_files::Column::ContentSize.eq(size))
+            .filter(
+                Condition::any()
+                    .add(media_files::Column::LocalAvailable.eq(true))
+                    .add(
+                        Condition::all()
+                            .add(media_files::Column::Directory.eq(""))
+                            .add(media_files::Column::FileName.eq("")),
+                    ),
+            )
+            .limit(2)
+            .all(db)
+            .await?
+    } else {
+        Vec::new()
+    };
 
     // An exact edition-track identifier can follow the file through a tag rewrite.
     if candidates.is_empty()
@@ -1260,15 +1290,20 @@ async fn insert_new_file(
     main_db: &sea_orm::DatabaseTransaction,
     metadata: &FileMetadata,
     description: &mut FileDescription,
-    digest: String,
-    size: i64,
+    digest: Option<String>,
+    size: Option<i64>,
+    eager_content_hash: bool,
 ) -> Result<media_files::Model> {
     let (sample_rate, duration_in_seconds) = description.get_codec_information(fsio)?;
 
-    let new_hash = description
-        .get_crc(fsio)
-        .with_context(|| format!("Failed to get CRC: {}", description.file_name))?
-        .clone();
+    let new_hash = if eager_content_hash {
+        description
+            .get_crc(fsio)
+            .with_context(|| format!("Failed to get CRC: {}", description.file_name))?
+            .clone()
+    } else {
+        String::new()
+    };
 
     let sample_rate: i32 = sample_rate.try_into()?;
     let duration =
@@ -1285,8 +1320,8 @@ async fn insert_new_file(
         change_token: ActiveValue::Set(description.change_token.clone()),
         source_uuid: ActiveValue::Set(source_uuid.clone()),
         local_available: ActiveValue::Set(true),
-        content_hash: ActiveValue::Set(Some(digest.clone())),
-        content_size: ActiveValue::Set(Some(size)),
+        content_hash: ActiveValue::Set(digest.clone()),
+        content_size: ActiveValue::Set(size),
         ..Default::default()
     };
     let inserted_file = media_files::Entity::insert(new_file).exec(main_db).await?;
@@ -1310,8 +1345,8 @@ async fn insert_new_file(
         duration,
         source_uuid,
         local_available: true,
-        content_hash: Some(digest),
-        content_size: Some(size),
+        content_hash: digest,
+        content_size: size,
     })
 }
 
@@ -2129,7 +2164,13 @@ where
                 .collect();
 
             // Batch query the stored change tokens of existing files
-            match get_existing_files_modified(main_db, file_keys).await {
+            match get_existing_files_modified(
+                main_db,
+                file_keys,
+                fsio.io_profile().eager_content_hash,
+            )
+            .await
+            {
                 Ok(existing_change_tokens) => {
                     // Filter out unchanged files
                     let (filtered_descriptions, skipped_count) =
@@ -2673,6 +2714,218 @@ mod cleanup_tests {
                 .await?,
             0
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        db.close().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod remote_profile_tests {
+    use super::*;
+    use crate::test_fixtures::fixtures::{memory_database, open_library, write_tagged_flac};
+    use async_trait::async_trait;
+    use fsio::counting_read::counting_reads;
+    use fsio::{DirWalk, FileIo, FileIoError, FileStream, FsIo, FsNode, OpenMode, StorageLocation};
+
+    struct RemoteProfileIo(FsIo);
+
+    #[async_trait]
+    impl FileIo for RemoteProfileIo {
+        fn name(&self) -> &'static str {
+            "remote-profile-wrapper"
+        }
+
+        fn storage(&self) -> StorageLocation {
+            StorageLocation::Remote
+        }
+
+        fn open(
+            &self,
+            path: &Path,
+            open_mode: OpenMode,
+        ) -> Result<Box<dyn FileStream>, FileIoError> {
+            self.0.open(path, open_mode)
+        }
+
+        async fn open_async(
+            &self,
+            path: &Path,
+            open_mode: OpenMode,
+        ) -> Result<Box<dyn FileStream>, FileIoError> {
+            self.0.open_async(path, open_mode).await
+        }
+
+        fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
+            self.0.read(path)
+        }
+
+        fn read_to_string(&self, path: &Path) -> Result<String, FileIoError> {
+            self.0.read_to_string(path)
+        }
+
+        async fn write(&self, path: &Path, contents: &[u8]) -> Result<(), FileIoError> {
+            self.0.write(path, contents).await
+        }
+
+        async fn write_string(&self, path: &Path, contents: &str) -> Result<(), FileIoError> {
+            self.0.write_string(path, contents).await
+        }
+
+        async fn create_dir(&self, parent: &Path, name: &str) -> Result<PathBuf, FileIoError> {
+            self.0.create_dir(parent, name).await
+        }
+
+        fn create_dir_all(&self, path: &Path) -> Result<(), FileIoError> {
+            self.0.create_dir_all(path)
+        }
+
+        async fn read_dir(&self, path: &Path) -> Result<Vec<FsNode>, FileIoError> {
+            self.0.read_dir(path).await
+        }
+
+        async fn remove_file(&self, path: &Path) -> Result<(), FileIoError> {
+            self.0.remove_file(path).await
+        }
+
+        async fn remove_dir_all(&self, path: &Path) -> Result<(), FileIoError> {
+            self.0.remove_dir_all(path).await
+        }
+
+        fn walk_dir(
+            &self,
+            path: &Path,
+            follow_links: bool,
+            cancel: Option<&CancellationToken>,
+        ) -> Result<DirWalk, FileIoError> {
+            let mut walk = self.0.walk_dir(path, follow_links, cancel)?;
+            for node in &mut walk.nodes {
+                // Mirror remote backends that return ETags/change tokens in listing metadata.
+                node.change_token = Some("etag-v1".to_owned());
+            }
+            Ok(walk)
+        }
+
+        fn exists(&self, path: &Path) -> Result<bool, FileIoError> {
+            self.0.exists(path)
+        }
+
+        async fn is_file(&self, path: &Path) -> Result<bool, FileIoError> {
+            self.0.is_file(path).await
+        }
+
+        async fn is_dir(&self, path: &Path) -> Result<bool, FileIoError> {
+            self.0.is_dir(path).await
+        }
+
+        fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, FileIoError> {
+            self.0.canonicalize_path(path)
+        }
+
+        fn canonicalize_path_str(&self, path: &str) -> Result<PathBuf, FileIoError> {
+            self.0.canonicalize_path_str(path)
+        }
+
+        fn canonicalize(&self, path: &Path) -> Result<FsNode, FileIoError> {
+            self.0.canonicalize(path)
+        }
+
+        fn canonicalize_str(&self, path: &str) -> Result<FsNode, FileIoError> {
+            self.0.canonicalize_str(path)
+        }
+
+        fn modified_time(&self, path: &Path) -> Result<u64, FileIoError> {
+            self.0.modified_time(path)
+        }
+
+        fn change_token(&self, path: &Path) -> Result<Option<String>, FileIoError> {
+            // Return a deterministic token so the second scan can exercise the fast path
+            // without waiting for filesystem timestamp granularity.
+            let _ = path;
+            Ok(Some("etag-v1".to_owned()))
+        }
+
+        async fn ensure_file(&self, path: &Path) -> Result<FsNode, FileIoError> {
+            self.0.ensure_file(path).await
+        }
+
+        async fn ensure_directory(&self, path: &Path) -> Result<FsNode, FileIoError> {
+            self.0.ensure_directory(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_profile_defers_full_file_hash_and_skips_unchanged_rescan() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("rune-remote-scan-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir)?;
+        let track_path = temp_dir.join("remote-track.flac");
+        write_tagged_flac(
+            &track_path,
+            2,
+            &[("TITLE", "Remote Track"), ("ARTIST", "Remote Artist")],
+        )?;
+
+        let actor = Uuid::new_v4();
+        let db = memory_database(actor).await?;
+        let library = open_library(db.clone(), actor, None).await?;
+        let store = library.record_store();
+        let (counting_fs, counter) = counting_reads();
+        let remote_fs = FsIo::from_inner(Arc::new(RemoteProfileIo(counting_fs)));
+
+        assert!(!remote_fs.io_profile().eager_content_hash);
+        assert_eq!(remote_fs.io_profile().scan_worker_concurrency, 2);
+        assert_eq!(remote_fs.io_profile().scan_read_batch_size, 4);
+
+        // Initial scan reads metadata with deferred hashing.
+        scan_audio_library(
+            &remote_fs,
+            &db,
+            "node-remote",
+            &temp_dir,
+            ScanOptions {
+                cleanup: false,
+                force: false,
+                missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+                cancel_token: None,
+            },
+            |_, _| {},
+            &store,
+        )
+        .await?;
+
+        let files = media_files::Entity::find().all(&db).await?;
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert!(file.file_hash.is_empty());
+        assert_eq!(file.content_hash, None);
+        assert_eq!(file.content_size, None);
+        assert_eq!(file.change_token.as_deref(), Some("etag-v1"));
+        assert!(
+            resolved_metadata::batch_contains(&db, &[file.id])
+                .await?
+                .contains(&file.id)
+        );
+
+        let bytes_after_first = counter.bytes_read(&track_path);
+
+        // Second scan must hit incremental fast-path skip without re-reading the file.
+        scan_audio_library(
+            &remote_fs,
+            &db,
+            "node-remote",
+            &temp_dir,
+            ScanOptions {
+                cleanup: false,
+                force: false,
+                missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+                cancel_token: None,
+            },
+            |_, _| {},
+            &store,
+        )
+        .await?;
+        assert_eq!(counter.bytes_read(&track_path), bytes_after_first);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
         db.close().await?;

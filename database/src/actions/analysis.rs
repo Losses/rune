@@ -272,7 +272,11 @@ async fn insert_analysis_result(
                 format!(
                     "RUNE_ANALYSIS::v{}::{}",
                     analysis::CURRENT_ANALYSIS_VERSION,
-                    current.file_hash
+                    if current.file_hash.is_empty() {
+                        &current.source_uuid
+                    } else {
+                        &current.file_hash
+                    }
                 )
                 .as_bytes(),
             )

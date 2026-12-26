@@ -157,6 +157,14 @@ pub enum StorageLocation {
     Remote,
 }
 
+/// Backend-specific I/O tuning defaults used by library scanners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoProfile {
+    pub scan_worker_concurrency: usize,
+    pub scan_read_batch_size: usize,
+    pub eager_content_hash: bool,
+}
+
 /// How a file is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
@@ -249,6 +257,27 @@ pub trait FileIo: Send + Sync {
     /// A name for logs and messages, not for deciding anything.
     fn name(&self) -> &'static str;
     fn storage(&self) -> StorageLocation;
+    /// Backend-specific scanning concurrency, batching, and hashing defaults.
+    fn io_profile(&self) -> IoProfile {
+        match self.storage() {
+            StorageLocation::Local => IoProfile {
+                scan_worker_concurrency: if cfg!(any(target_os = "ios", target_os = "android")) {
+                    2
+                } else {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().clamp(2, 8))
+                        .unwrap_or(4)
+                },
+                scan_read_batch_size: 64,
+                eager_content_hash: true,
+            },
+            StorageLocation::Remote => IoProfile {
+                scan_worker_concurrency: 2,
+                scan_read_batch_size: 4,
+                eager_content_hash: false,
+            },
+        }
+    }
     /// The path to prepend to a catalog file in this library. A document
     /// provider already addresses files relative to its granted tree.
     fn library_path_prefix<'a>(&self, root: &'a Path) -> Option<&'a Path> {
@@ -530,5 +559,174 @@ mod tests {
         assert_eq!(found, vec![lrc, srt]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_profile_defaults_match_storage_location() {
+        use super::{NoOpFsIo, StorageLocation};
+
+        let local = StdFsIo::new().io_profile();
+        assert!(local.eager_content_hash);
+        assert_eq!(local.scan_read_batch_size, 64);
+        assert!((2..=8).contains(&local.scan_worker_concurrency));
+
+        let noop = NoOpFsIo::new();
+        assert_eq!(noop.storage(), StorageLocation::Local);
+        assert_eq!(noop.io_profile(), local);
+
+        struct RemoteStub;
+
+        #[async_trait::async_trait]
+        impl FileIo for RemoteStub {
+            fn name(&self) -> &'static str {
+                "remote-stub"
+            }
+
+            fn storage(&self) -> StorageLocation {
+                StorageLocation::Remote
+            }
+
+            fn open(
+                &self,
+                _path: &std::path::Path,
+                _open_mode: super::OpenMode,
+            ) -> Result<Box<dyn super::FileStream>, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            async fn open_async(
+                &self,
+                _path: &std::path::Path,
+                _open_mode: super::OpenMode,
+            ) -> Result<Box<dyn super::FileStream>, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            fn read(&self, _path: &std::path::Path) -> Result<Vec<u8>, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            fn read_to_string(
+                &self,
+                _path: &std::path::Path,
+            ) -> Result<String, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            async fn write(
+                &self,
+                _path: &std::path::Path,
+                _contents: &[u8],
+            ) -> Result<(), super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            async fn write_string(
+                &self,
+                _path: &std::path::Path,
+                _contents: &str,
+            ) -> Result<(), super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            async fn create_dir(
+                &self,
+                _parent: &std::path::Path,
+                _name: &str,
+            ) -> Result<std::path::PathBuf, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            fn create_dir_all(&self, _path: &std::path::Path) -> Result<(), super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            async fn read_dir(
+                &self,
+                _path: &std::path::Path,
+            ) -> Result<Vec<super::FsNode>, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            async fn remove_file(&self, _path: &std::path::Path) -> Result<(), super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            async fn remove_dir_all(
+                &self,
+                _path: &std::path::Path,
+            ) -> Result<(), super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            fn walk_dir(
+                &self,
+                _path: &std::path::Path,
+                _follow_links: bool,
+                _cancel: Option<&tokio_util::sync::CancellationToken>,
+            ) -> Result<super::DirWalk, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            fn exists(&self, _path: &std::path::Path) -> Result<bool, super::FileIoError> {
+                Ok(false)
+            }
+
+            async fn is_file(&self, _path: &std::path::Path) -> Result<bool, super::FileIoError> {
+                Ok(false)
+            }
+
+            async fn is_dir(&self, _path: &std::path::Path) -> Result<bool, super::FileIoError> {
+                Ok(false)
+            }
+
+            fn canonicalize_path(
+                &self,
+                _path: &std::path::Path,
+            ) -> Result<std::path::PathBuf, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            fn canonicalize_path_str(
+                &self,
+                _path: &str,
+            ) -> Result<std::path::PathBuf, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            fn canonicalize(
+                &self,
+                _path: &std::path::Path,
+            ) -> Result<super::FsNode, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            fn canonicalize_str(&self, _path: &str) -> Result<super::FsNode, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            fn modified_time(&self, _path: &std::path::Path) -> Result<u64, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            async fn ensure_file(
+                &self,
+                _path: &std::path::Path,
+            ) -> Result<super::FsNode, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+
+            async fn ensure_directory(
+                &self,
+                _path: &std::path::Path,
+            ) -> Result<super::FsNode, super::FileIoError> {
+                Err(super::FileIoError::NotSupported("stub".into()))
+            }
+        }
+
+        let remote = RemoteStub.io_profile();
+        assert!(!remote.eager_content_hash);
+        assert_eq!(remote.scan_worker_concurrency, 2);
+        assert_eq!(remote.scan_read_batch_size, 4);
     }
 }
