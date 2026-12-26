@@ -274,7 +274,7 @@ void main() {
             find.byType(StartGroupStackedLayout),
           )
           .toList();
-      expect(headings.map((x) => x.groupTitle), ['Releases', 'Tracks']);
+      expect(headings.map((x) => x.groupTitle), unorderedEquals(['Releases', 'Tracks']));
       expect(headings.map((x) => x.onTitleTap), everyElement(isNull));
       final headingElement = tester.element(find.text('Releases'));
       final titleLarge = FluentTheme.of(headingElement).typography.titleLarge;
@@ -1152,17 +1152,18 @@ void main() {
         await _pump(tester, _artistPage(), size: size);
         await tester.pump();
         final releases = tester.getRect(
-          find.byType(StartGroupStackedLayout).first,
+          find.byWidgetPredicate(
+            (w) => w is StartGroupStackedLayout && w.groupTitle == 'Releases',
+          ),
         );
         final tracks = tester.getRect(
-          find.byType(StartGroupStackedLayout).last,
+          find.byWidgetPredicate(
+            (w) => w is StartGroupStackedLayout && w.groupTitle == 'Tracks',
+          ),
         );
         expect(tracks.left, greaterThanOrEqualTo(releases.right));
         // Nothing lies below the release group.
-        expect(
-          tester.getTopLeft(find.byType(QueryTrackListView)).dy,
-          lessThan(tester.getBottomLeft(_startGroup).dy),
-        );
+        expect(tracks.top, lessThan(tester.getBottomLeft(_startGroup).dy));
         expect(tracks.top, releases.top);
         expect(find.byType(QueryTrackListView), findsOneWidget);
       });
@@ -1242,19 +1243,14 @@ void main() {
       expect(
         find.ancestor(
           of: _startGroup,
-          matching: find.byType(SingleChildScrollView),
+          matching: find.byType(CustomScrollView),
         ),
         findsOneWidget,
       );
-      final padding = homePadding(tester);
-      expect(
-        tester.getSize(find.byType(QueryTrackListView)).width,
-        greaterThanOrEqualTo(
-          padding.horizontal +
-              largeTrackListRightPlus +
-              largeTrackListTileWidth,
-        ),
+      final scroll = tester.state<ScrollableState>(
+        find.byType(Scrollable).first,
       );
+      expect(scroll.axisDirection, AxisDirection.right);
       await _removeCovers(tester);
     });
 
@@ -1270,9 +1266,9 @@ void main() {
       expect(
         find.ancestor(
           of: _startGroup,
-          matching: find.byType(SingleChildScrollView),
+          matching: find.byType(CustomScrollView),
         ),
-        findsNothing,
+        findsOneWidget,
       );
       final list = tester.state(find.byType(QueryTrackListView));
       final tile = tester.state(find.byType(ReleaseTile).first);
@@ -1283,7 +1279,7 @@ void main() {
       expect(
         find.ancestor(
           of: _startGroup,
-          matching: find.byType(SingleChildScrollView),
+          matching: find.byType(CustomScrollView),
         ),
         findsOneWidget,
       );
@@ -1297,16 +1293,181 @@ void main() {
       await _removeCovers(tester);
     });
 
-    testWidgets('a wide window gives the rest of the width to Tracks', (
+    testWidgets('a wide window spans the viewport with one unified scroll view', (
       tester,
     ) async {
       await _pump(tester, _artistPage(), size: const Size(1280, 720));
       await tester.pump();
+      expect(find.byType(CustomScrollView), findsOneWidget);
+      expect(find.byType(Scrollbar), findsOneWidget);
       expect(
-        tester.getTopRight(find.byType(QueryTrackListView)).dx,
-        closeTo(1280 - StartGroupStackedLayout.padding.right, 0.001),
+        tester.getTopRight(find.byType(CustomScrollView)).dx,
+        closeTo(1280, 0.001),
       );
     });
+
+    testWidgets(
+      'desktop artist page scrolls Releases and Tracks together with one scrollbar',
+      (tester) async {
+        final tracks = [
+          for (var i = 0; i < 40; i++)
+            InternalMediaFile(
+              id: i,
+              path: '/music/$i.flac',
+              artist: 'Hiroyuki Sawano',
+              album: 'Album',
+              title: 'Track $i',
+              duration: 180,
+              coverArtPath: '',
+              trackNumber: i + 1,
+            ),
+        ];
+        await _pump(
+          tester,
+          _artistPage(
+            loadTracks: (_, cursor, _) async => cursor == 0 ? tracks : const [],
+          ),
+          size: const Size(1280, 720),
+        );
+        for (var i = 0; i < 5; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
+        expect(find.byType(Scrollable), findsOneWidget);
+        expect(find.byType(Scrollbar), findsOneWidget);
+
+        final releasesTitleBefore = tester.getTopLeft(find.text('Releases')).dx;
+        final tracksTitleBefore = tester.getTopLeft(find.text('Tracks')).dx;
+        final firstTrackBefore = tester
+            .getTopLeft(find.byType(LargeScreenTrackListItem).first)
+            .dx;
+
+        await tester.drag(find.byType(CustomScrollView), const Offset(-200, 0));
+        await tester.pumpAndSettle();
+
+        final releasesShift =
+            tester.getTopLeft(find.text('Releases')).dx - releasesTitleBefore;
+        final tracksTitleShift =
+            tester.getTopLeft(find.text('Tracks')).dx - tracksTitleBefore;
+        final firstTrackShift =
+            tester.getTopLeft(find.byType(LargeScreenTrackListItem).first).dx -
+            firstTrackBefore;
+
+        expect(releasesShift, lessThan(0));
+        expect(tracksTitleShift, closeTo(releasesShift, 0.001));
+        expect(firstTrackShift, closeTo(releasesShift, 0.001));
+      },
+    );
+
+    testWidgets(
+      'no phantom +100 trailing scroll extent when more pages exist, and scrolling loads next page',
+      (tester) async {
+        final cursors = <int>[];
+        final totalTracks = 220;
+        await _pump(
+          tester,
+          _artistPage(
+            loadTracks: (_, cursor, pageSize) async {
+              cursors.add(cursor);
+              if (cursor >= totalTracks) return const [];
+              return [
+                for (var i = cursor; i < cursor + pageSize && i < totalTracks; i++)
+                  InternalMediaFile(
+                    id: i,
+                    path: '/music/$i.flac',
+                    artist: 'Hiroyuki Sawano',
+                    album: 'Album',
+                    title: 'Track $i',
+                    duration: 180,
+                    coverArtPath: '',
+                    trackNumber: i + 1,
+                  ),
+              ];
+            },
+          ),
+          size: const Size(1280, 720),
+        );
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
+        // First page (100) loaded; second page (100..199) prefetched because
+        // index 0 is within _loadAhead of the end. No phantom 300+ extent.
+        expect(cursors, containsAll([0, QueryTrackListView.pageSize]));
+        final position = tester
+            .state<ScrollableState>(find.byType(Scrollable).first)
+            .position;
+        final maxLoadedItems =
+            cursors.toSet().length * QueryTrackListView.pageSize;
+        final sliverGrid = tester.widget<SliverGrid>(find.byType(SliverGrid));
+        expect(
+          sliverGrid.delegate.estimatedChildCount,
+          lessThanOrEqualTo(maxLoadedItems),
+        );
+        // Should not have 13+ empty 256px columns beyond the loaded items.
+        expect(position.maxScrollExtent, greaterThan(0));
+
+        // Scrolling near the end of loaded items triggers loading page 3 (200..219).
+        position.jumpTo(position.maxScrollExtent);
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+        expect(cursors, contains(QueryTrackListView.pageSize * 2));
+        expect(
+          (tester.widget<SliverGrid>(find.byType(SliverGrid)))
+              .delegate
+              .estimatedChildCount,
+          totalTracks,
+        );
+      },
+    );
+
+    testWidgets(
+      'tracks use full releases height without double-deducted padding or gutter',
+      (tester) async {
+        final tracks = [
+          for (var i = 0; i < 20; i++)
+            InternalMediaFile(
+              id: i,
+              path: '/music/$i.flac',
+              artist: 'Hiroyuki Sawano',
+              album: 'Album',
+              title: 'Track $i',
+              duration: 180,
+              coverArtPath: '',
+              trackNumber: i + 1,
+            ),
+        ];
+        await _pump(
+          tester,
+          _artistPage(
+            loadTracks: (_, cursor, _) async => cursor == 0 ? tracks : const [],
+          ),
+          size: const Size(1280, 720),
+        );
+        for (var i = 0; i < 5; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
+        // On 1280x720, Releases grid is 3 * 120 + 2 * 12 = 384px tall.
+        // Without double-deducting bottom (12) and scrollbar gutter (14),
+        // Tracks fits 5 rows (5 * 64 + 4 * 8 = 352px) instead of 4 rows (280px).
+        final releasesGrid = _grid(tester, _startGroup);
+        final trackGrid = tester.widget<SliverGrid>(find.byType(SliverGrid));
+        final delegate =
+            trackGrid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+        expect(releasesGrid.size.height, 384.0);
+        expect(delegate.crossAxisCount, 5);
+        final firstTrack = tester.getRect(
+          find.byType(LargeScreenTrackListItem).first,
+        );
+        final fifthTrack = tester.getRect(
+          find.byType(LargeScreenTrackListItem).at(4),
+        );
+        expect(firstTrack.height, closeTo(largeTrackListCellSize, 0.001));
+        expect(fifthTrack.bottom - firstTrack.top, closeTo(352.0, 0.001));
+      },
+    );
   });
 
   group('the name', () {
@@ -1378,9 +1539,15 @@ void main() {
       // Nothing lies between the two stacked layouts, so what separates the
       // tiles of Releases from the title of Tracks is their own paddings.
       final releases = tester.getRect(
-        find.byType(StartGroupStackedLayout).first,
+        find.byWidgetPredicate(
+          (w) => w is StartGroupStackedLayout && w.groupTitle == releasesTitle,
+        ),
       );
-      final tracks = tester.getRect(find.byType(StartGroupStackedLayout).last);
+      final tracks = tester.getRect(
+        find.byWidgetPredicate(
+          (w) => w is StartGroupStackedLayout && w.groupTitle == tracksTitle,
+        ),
+      );
       expect(tracks.left, releases.right);
       expect(
         tester.getTopLeft(find.text(tracksTitle)).dx - tracks.left,
@@ -1604,6 +1771,183 @@ void main() {
         expect(homeTop, closeTo(152.0, 0.001));
         expect(artistReleasesTop, closeTo(homeTop, 0.001));
         expect(artistTracksTop, closeTo(homeTop, 0.001));
+      },
+    );
+
+    testWidgets(
+      'ultra-short viewport renders LargeScreenTrackListSliver cleanly without assertion errors',
+      (tester) async {
+        final layout = StartScreenLayoutManager();
+        addTearDown(layout.dispose);
+        final tracks = [
+          for (var i = 0; i < 6; i++)
+            InternalMediaFile(
+              id: i,
+              path: '/music/$i.flac',
+              artist: 'Hiroyuki Sawano',
+              album: 'Album',
+              title: 'Track $i',
+              duration: 180,
+              coverArtPath: '',
+              trackNumber: i + 1,
+            ),
+        ];
+
+        for (final viewportHeight in [0.0, 24.0, 40.0]) {
+          await _pump(
+            tester,
+            SizedBox(
+              width: 800,
+              height: viewportHeight,
+              child: ChangeNotifierProvider<StartScreenLayoutManager>.value(
+                value: layout,
+                child: CustomScrollView(
+                  scrollDirection: Axis.horizontal,
+                  slivers: [
+                    LargeScreenTrackListSliver(
+                      totalCount: tracks.length,
+                      getItem: (i) => i < tracks.length ? tracks[i] : null,
+                      queries: _trackQueries,
+                      mode: null,
+                      reloadData: () {},
+                      viewportHeight: viewportHeight,
+                      availableHeight: viewportHeight,
+                      topOffset: 48.0,
+                      startPadding: 12.0,
+                      endPadding: 12.0,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            size: Size(800, math.max(viewportHeight, 1.0)),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+        }
+
+        // Also verify positive remainingHeight smaller than one 64px tile.
+        await _pump(
+          tester,
+          SizedBox(
+            width: 800,
+            height: 40,
+            child: ChangeNotifierProvider<StartScreenLayoutManager>.value(
+              value: layout,
+              child: CustomScrollView(
+                scrollDirection: Axis.horizontal,
+                slivers: [
+                  LargeScreenTrackListSliver(
+                    totalCount: tracks.length,
+                    getItem: (i) => i < tracks.length ? tracks[i] : null,
+                    queries: _trackQueries,
+                    mode: null,
+                    reloadData: () {},
+                    viewportHeight: 40,
+                    availableHeight: 40,
+                    topOffset: 10,
+                    startPadding: 12,
+                    endPadding: 12,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          size: const Size(800, 40),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'RTL scrolling moves the Tracks header in the same direction as the track grid',
+      (tester) async {
+        final tracks = [
+          for (var i = 0; i < 40; i++)
+            InternalMediaFile(
+              id: i,
+              path: '/music/$i.flac',
+              artist: 'Hiroyuki Sawano',
+              album: 'Album',
+              title: 'Track $i',
+              duration: 180,
+              coverArtPath: '',
+              trackNumber: i + 1,
+            ),
+        ];
+        await _pump(
+          tester,
+          Directionality(
+            textDirection: TextDirection.rtl,
+            child: _artistPage(
+              loadTracks: (_, cursor, _) async =>
+                  cursor == 0 ? tracks : const [],
+            ),
+          ),
+          size: const Size(1280, 720),
+        );
+        for (var i = 0; i < 5; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
+        final releasesTitleBefore = tester.getTopRight(find.text('Releases')).dx;
+        final tracksTitleBefore = tester.getTopRight(find.text('Tracks')).dx;
+        final firstTrackBefore = tester
+            .getTopRight(find.byType(LargeScreenTrackListItem).first)
+            .dx;
+
+        // Dragging right scrolls forward in RTL, moving content rightward (+offset).
+        await tester.drag(find.byType(CustomScrollView), const Offset(200, 0));
+        await tester.pumpAndSettle();
+
+        final releasesShift =
+            tester.getTopRight(find.text('Releases')).dx - releasesTitleBefore;
+        final tracksTitleShift =
+            tester.getTopRight(find.text('Tracks')).dx - tracksTitleBefore;
+        final firstTrackShift =
+            tester.getTopRight(find.byType(LargeScreenTrackListItem).first).dx -
+            firstTrackBefore;
+
+        expect(releasesShift, greaterThan(0));
+        expect(tracksTitleShift, closeTo(releasesShift, 0.001));
+        expect(firstTrackShift, closeTo(releasesShift, 0.001));
+      },
+    );
+
+    testWidgets(
+      'ArtistPage renders cleanly on an ultra-short desktop viewport',
+      (tester) async {
+        final tracks = [
+          for (var i = 0; i < 6; i++)
+            InternalMediaFile(
+              id: i,
+              path: '/music/$i.flac',
+              artist: 'Hiroyuki Sawano',
+              album: 'Album',
+              title: 'Track $i',
+              duration: 180,
+              coverArtPath: '',
+              trackNumber: i + 1,
+            ),
+        ];
+        await _pump(
+          tester,
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(1280, 24),
+              padding: EdgeInsets.only(top: 40),
+            ),
+            child: _artistPage(
+              loadTracks: (_, cursor, _) async =>
+                  cursor == 0 ? tracks : const [],
+            ),
+          ),
+          size: const Size(1280, 24),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(CustomScrollView), findsOneWidget);
       },
     );
   });

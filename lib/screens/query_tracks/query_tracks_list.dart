@@ -3,7 +3,6 @@ import '../../utils/l10n.dart';
 import '../../utils/logger.dart';
 import '../../utils/dialogs/information/error.dart';
 import 'dart:async';
-import 'dart:math';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/scheduler.dart';
@@ -75,6 +74,26 @@ class QueryTrackListView extends StatefulWidget {
   /// with the failure after it. The large list has no header.
   final Widget? header;
 
+  /// When true, renders the large track list as a sliver suitable for
+  /// embedding inside an outer horizontal [CustomScrollView].
+  final bool asSliver;
+
+  /// Total height of the outer horizontal viewport when [asSliver] is true.
+  final double? sliverViewportHeight;
+
+  /// Height allocated to the track grid when [asSliver] is true.
+  final double? sliverAvailableHeight;
+
+  /// Distance from the top of the viewport to the track grid when [asSliver]
+  /// is true.
+  final double sliverTopOffset;
+
+  /// Leading padding before the first track column when [asSliver] is true.
+  final double sliverStartPadding;
+
+  /// Trailing padding after the last track column when [asSliver] is true.
+  final double sliverEndPadding;
+
   const QueryTrackListView({
     super.key,
     required this.layoutManager,
@@ -86,6 +105,12 @@ class QueryTrackListView extends StatefulWidget {
     this.layout,
     this.underTitle = false,
     this.header,
+    this.asSliver = false,
+    this.sliverViewportHeight,
+    this.sliverAvailableHeight,
+    this.sliverTopOffset = 0,
+    this.sliverStartPadding = 0,
+    this.sliverEndPadding = largeTrackListRightPlus,
   });
 
   @override
@@ -251,14 +276,13 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
           fresh[cursor + i] = newItems[i];
         }
         final loadedCount = cursor + newItems.length;
+        totalCount = loadedCount;
         if (newItems.length < _pageSize ||
             (getPlaylistIdFromQueryList(widget.queries) != null &&
                 !cursors.containsKey(loadedCount))) {
           reachedEnd = true;
-          totalCount = loadedCount;
           break;
         }
-        totalCount = loadedCount + _pageSize;
         cursor = loadedCount;
         if (cursor > furthest) break;
       }
@@ -360,15 +384,15 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
       }
       _loadingIndices.remove(cursor);
 
-      // Check if we've reached the end
+      // Check if we've reached the end. Never inflate _totalCount with a
+      // phantom page; pagination is driven by near-end prefetch and scroll
+      // extent instead.
+      final loadedCount = cursor + newItems.length;
+      _totalCount = loadedCount;
       if (newItems.length < _pageSize ||
           (getPlaylistIdFromQueryList(widget.queries) != null &&
-              !_playlistCursors.containsKey(cursor + newItems.length))) {
+              !_playlistCursors.containsKey(loadedCount))) {
         _reachedEnd = true;
-        _totalCount = cursor + newItems.length;
-      } else {
-        final loadedCount = cursor + newItems.length;
-        _totalCount = loadedCount + _pageSize;
       }
     } catch (error) {
       if (!mounted || generation != _generation) return;
@@ -397,17 +421,15 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
           }
           _loadingIndices.remove(cursor);
 
-          // Check if we've reached the end
+          // Check if we've reached the end. Never inflate _totalCount with a
+          // phantom page; pagination is driven by near-end prefetch and scroll
+          // extent instead.
+          final loadedCount = cursor + newItems.length;
+          _totalCount = loadedCount;
           if (newItems.length < _pageSize ||
               (getPlaylistIdFromQueryList(widget.queries) != null &&
-                  !_playlistCursors.containsKey(cursor + newItems.length))) {
+                  !_playlistCursors.containsKey(loadedCount))) {
             _reachedEnd = true;
-            _totalCount = cursor + newItems.length;
-          } else {
-            // If we haven't reached the end, assume there's at least one more page
-            // This allows the UI to scroll and trigger loading the next page
-            final loadedCount = cursor + newItems.length;
-            _totalCount = loadedCount + _pageSize;
           }
         });
       });
@@ -469,12 +491,41 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
     _loadPage(pageStart);
   }
 
+  /// Requests the next page when the caller's scroll viewport approaches the
+  /// end of the currently loaded items.
+  void maybeLoadMore() {
+    if (_reloading || _reachedEnd || !_isInitialized) return;
+    _checkAndLoadItem(_totalCount);
+  }
+
+  bool _onScrollNotification(
+    ScrollNotification notification,
+    Axis expectedAxis,
+  ) {
+    if (notification.metrics.axis != expectedAxis) return false;
+    if (notification is ScrollUpdateNotification ||
+        notification is ScrollMetricsNotification) {
+      if (!_reloading &&
+          !_reachedEnd &&
+          _isInitialized &&
+          notification.metrics.extentAfter < _scrollPrefetchExtent) {
+        _checkAndLoadItem(_totalCount);
+      }
+    }
+    return false;
+  }
+
+  // Distance in logical pixels before the end of loaded content at which the
+  // next page is requested.
+  static const double _scrollPrefetchExtent = 512.0;
+
   InternalMediaFile? _getItem(int index) {
     _checkAndLoadItem(index);
-    // Pages load one after another, so the one asked for ahead is at most the
-    // first that has not loaded, the last the count reaches.
-    final ahead = min(index + _loadAhead, _totalCount - 1);
-    if (ahead > index) _checkAndLoadItem(ahead);
+    // Prefetch at most the single next page immediately after what is loaded,
+    // without inflating totalCount with phantom placeholder items.
+    if (!_reachedEnd && index + _loadAhead >= _totalCount) {
+      _checkAndLoadItem(_totalCount);
+    }
     return _loadedItems[index];
   }
 
@@ -483,9 +534,12 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
     final failure = _failure == null
         ? null
         : Center(child: Text(requestErrorText(S.of(context), _failure!)));
-    if (failure != null && widget.header == null) return failure;
+    if (failure != null && widget.header == null) {
+      return widget.asSliver ? SliverToBoxAdapter(child: failure) : failure;
+    }
     if (!_isInitialized && widget.header == null) {
-      return const Center(child: ProgressRing());
+      const ring = Center(child: ProgressRing());
+      return widget.asSliver ? const SliverToBoxAdapter(child: ring) : ring;
     }
 
     return DeviceTypeBuilder(
@@ -514,7 +568,28 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
                 children: [widget.header!, ?failure],
               );
         if (activeBreakpoint == DeviceType.belt) {
-          return BeltContainer(
+          return NotificationListener<ScrollNotification>(
+            onNotification: (n) => _onScrollNotification(n, Axis.horizontal),
+            child: BeltContainer(
+              child: BandScreenTrackList(
+                totalCount: _totalCount,
+                getItem: _getItem,
+                queries: widget.queries,
+                mode: widget.mode,
+                reloadData: _restartListing,
+                header: header,
+              ),
+            ),
+          );
+        }
+
+        if (activeBreakpoint == DeviceType.dock ||
+            activeBreakpoint == DeviceType.band) {
+          final axis = activeBreakpoint == DeviceType.dock
+              ? Axis.vertical
+              : Axis.horizontal;
+          return NotificationListener<ScrollNotification>(
+            onNotification: (n) => _onScrollNotification(n, axis),
             child: BandScreenTrackList(
               totalCount: _totalCount,
               getItem: _getItem,
@@ -526,37 +601,48 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
           );
         }
 
-        if (activeBreakpoint == DeviceType.dock ||
-            activeBreakpoint == DeviceType.band) {
-          return BandScreenTrackList(
-            totalCount: _totalCount,
-            getItem: _getItem,
-            queries: widget.queries,
-            mode: widget.mode,
-            reloadData: _restartListing,
-            header: header,
-          );
-        }
-
         if (activeBreakpoint == DeviceType.zune) {
-          return SmallScreenTrackList(
+          return NotificationListener<ScrollNotification>(
+            onNotification: (n) => _onScrollNotification(n, Axis.vertical),
+            child: SmallScreenTrackList(
+              totalCount: _totalCount,
+              getItem: _getItem,
+              queries: widget.queries,
+              mode: widget.mode,
+              reloadData: _restartListing,
+              header: header,
+            ),
+          );
+        }
+
+        if (failure != null) {
+          return widget.asSliver ? SliverToBoxAdapter(child: failure) : failure;
+        }
+        if (widget.asSliver) {
+          return LargeScreenTrackListSliver(
             totalCount: _totalCount,
             getItem: _getItem,
             queries: widget.queries,
             mode: widget.mode,
             reloadData: _restartListing,
-            header: header,
+            underTitle: widget.underTitle,
+            viewportHeight: widget.sliverViewportHeight ?? 0,
+            availableHeight: widget.sliverAvailableHeight ?? 0,
+            topOffset: widget.sliverTopOffset,
+            startPadding: widget.sliverStartPadding,
+            endPadding: widget.sliverEndPadding,
           );
         }
-
-        if (failure != null) return failure;
-        return LargeScreenTrackList(
-          totalCount: _totalCount,
-          getItem: _getItem,
-          queries: widget.queries,
-          mode: widget.mode,
-          reloadData: _restartListing,
-          underTitle: widget.underTitle,
+        return NotificationListener<ScrollNotification>(
+          onNotification: (n) => _onScrollNotification(n, Axis.horizontal),
+          child: LargeScreenTrackList(
+            totalCount: _totalCount,
+            getItem: _getItem,
+            queries: widget.queries,
+            mode: widget.mode,
+            reloadData: _restartListing,
+            underTitle: widget.underTitle,
+          ),
         );
       },
     );

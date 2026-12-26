@@ -155,7 +155,7 @@ class _ArtistPageState extends State<ArtistPage> {
   // The release tiles and the track list keep their state when the window
   // crosses the width at which the large page starts to scroll sideways.
   final _releasesKey = GlobalKey();
-  final _tracksKey = GlobalKey();
+  final _tracksKey = GlobalKey<QueryTrackListViewState>();
   StreamSubscription<void>? _contentSubscription;
   FetchArtistPageResponse? _response;
   Object? _failure;
@@ -417,8 +417,8 @@ class _ArtistPageState extends State<ArtistPage> {
   }
 
   /// The page as the library home's large list has its groups: Releases and
-  /// Tracks side by side. When the window is too narrow for Releases and one
-  /// column of Tracks, the row scrolls sideways.
+  /// Tracks side by side inside one unified horizontal scroll view with a
+  /// single scrollbar.
   Widget _largeContent(BuildContext context) {
     final early = _failureOrRing(context);
     if (early != null) return early;
@@ -429,7 +429,11 @@ class _ArtistPageState extends State<ArtistPage> {
     if (count == 0 && !hasTracks) {
       return Center(child: Text(s.noDataAvailable));
     }
+    final textDirection = Directionality.of(context);
+    final isRtl = textDirection == TextDirection.rtl;
     final padding = getScrollContainerPadding(context);
+    final startEdgePadding = isRtl ? padding.right : padding.left;
+    final endEdgePadding = isRtl ? padding.left : padding.right;
     final tile = _releaseTiles(context, response);
 
     return LayoutBuilder(
@@ -449,6 +453,19 @@ class _ArtistPageState extends State<ArtistPage> {
           StartGroupStackedLayout.childPadding.top +
               TileGrid.extent(maxRows, defaultCellSize, defaultGapSize),
         );
+        final scrollbarGutter = desktopScrollbarGutterFor();
+        final maxTop = math.max(0.0, height - scrollbarGutter - fullGroupHeight);
+        final idealTop = math.max(0.0, (height - fullGroupHeight) / 2);
+        final maxViewportHeight = math.max(0.0, constraints.maxHeight);
+        final topOffset = math.min(
+          math.max(0.0, padding.top + math.min(idealTop, maxTop)),
+          maxViewportHeight,
+        );
+        final bottomPadding = math.max(
+          0.0,
+          maxViewportHeight - topOffset - fullGroupHeight,
+        );
+
         final releaseRows = math.min(maxReleaseShortSide, maxRows);
         final spans = releaseSpans(count, releaseRows, _firstCovers(response));
         final releases = count == 0
@@ -469,84 +486,106 @@ class _ArtistPageState extends State<ArtistPage> {
                 itemBuilder: (context, index) => tile(index, spans[index]),
                 direction: Axis.horizontal,
               );
+        final releasesWidth = releases?.widthIn(context) ?? 0.0;
 
-        // One column of the track list, with the paddings it puts round it.
-        final minTracks = hasTracks
-            ? StartGroupStackedLayout.widthFor(
-                context,
-                s.tracks,
-                padding.horizontal +
-                    largeTrackListRightPlus +
-                    largeTrackListTileWidth,
-              )
-            : 0.0;
-        final fits =
-            (releases?.widthIn(context) ?? 0) + minTracks <=
-            constraints.maxWidth - padding.left;
-
-        final Widget? tracks = hasTracks
-            ? StartGroupStackedLayout(
-                key: _tracksKey,
-                groupTitle: s.tracks,
-                child: QueryTrackListView(
-                  layoutManager: _layoutManager,
-                  queries: QueryList.fromMixQuery(response.tracks),
-                  mode: null,
-                  loadMixPage: widget.loadTracks,
-                  layout: DeviceType.tv,
-                  underTitle: true,
-                ),
-              )
-            : null;
-        final children = [
-          if (releases != null)
-            KeyedSubtree(
-              key: _releasesKey,
-              child: _withReleasesLayout(releases),
-            ),
-          if (tracks != null)
-            fits
-                ? Expanded(
-                    child: SizedBox(height: fullGroupHeight, child: tracks),
-                  )
-                : SizedBox(
-                    width: minTracks,
-                    height: fullGroupHeight,
-                    child: tracks,
+        return SmoothHorizontalScroll(
+          builder: (context, scrollController) => Scrollbar(
+            controller: scrollController,
+            thumbVisibility: true,
+            child: Stack(
+              clipBehavior: Clip.hardEdge,
+              children: [
+                if (hasTracks)
+                  PositionedDirectional(
+                    top: topOffset,
+                    start: startEdgePadding + releasesWidth,
+                    child: IgnorePointer(
+                      child: ListenableBuilder(
+                        listenable: scrollController,
+                        builder: (context, child) {
+                          final offset = scrollController.hasClients
+                              ? scrollController.offset
+                              : 0.0;
+                          return Transform.translate(
+                            offset: Offset(isRtl ? offset : -offset, 0),
+                            child: child,
+                          );
+                        },
+                        child: StartGroupStackedLayout(
+                          groupTitle: s.tracks,
+                          child: const SizedBox.shrink(),
+                        ),
+                      ),
+                    ),
                   ),
-        ];
-
-        final row = SizedBox(
-          height: fullGroupHeight,
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: children,
-          ),
-        );
-
-        if (fits) {
-          return Container(
-            alignment: Alignment.centerLeft,
-            child: Padding(
-              padding: EdgeInsets.only(
-                left: padding.left,
-                bottom: padding.bottom,
-              ),
-              child: row,
-            ),
-          );
-        }
-        return Container(
-          alignment: Alignment.centerLeft,
-          child: SmoothHorizontalScroll(
-            builder: (context, scrollController) => SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              controller: scrollController,
-              padding: EdgeInsets.only(
-                left: padding.left,
-                bottom: padding.bottom,
-              ),
-              child: row,
+                NotificationListener<ScrollNotification>(
+                  onNotification: (notification) {
+                    if ((notification is ScrollUpdateNotification ||
+                            notification is ScrollMetricsNotification) &&
+                        notification.metrics.axis == Axis.horizontal &&
+                        notification.metrics.extentAfter < 512.0) {
+                      _tracksKey.currentState?.maybeLoadMore();
+                    }
+                    return false;
+                  },
+                  child: CustomScrollView(
+                    scrollDirection: Axis.horizontal,
+                    controller: scrollController,
+                    slivers: [
+                      if (releases != null)
+                        SliverPadding(
+                          padding: EdgeInsetsDirectional.only(
+                            start: startEdgePadding,
+                            top: topOffset,
+                            bottom: bottomPadding,
+                          ),
+                          sliver: SliverToBoxAdapter(
+                            child: Align(
+                              alignment: AlignmentDirectional.topStart,
+                              child: KeyedSubtree(
+                                key: _releasesKey,
+                                child: _withReleasesLayout(releases),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (hasTracks)
+                        QueryTrackListView(
+                          key: _tracksKey,
+                          layoutManager: _layoutManager,
+                          queries: QueryList.fromMixQuery(response.tracks),
+                          mode: null,
+                          loadMixPage: widget.loadTracks,
+                          layout: DeviceType.tv,
+                          underTitle: true,
+                          asSliver: true,
+                          sliverViewportHeight: constraints.maxHeight,
+                          sliverAvailableHeight: math.max(
+                            0.0,
+                            fullGroupHeight -
+                                StartGroupStackedLayout.childPadding.top,
+                          ),
+                          sliverTopOffset:
+                              topOffset +
+                              StartGroupStackedLayout.childPadding.top,
+                          sliverStartPadding:
+                              (releases == null ? startEdgePadding : 0.0) +
+                              (isRtl
+                                  ? StartGroupStackedLayout.padding.right +
+                                      StartGroupStackedLayout.childPadding.right
+                                  : StartGroupStackedLayout.padding.left +
+                                      StartGroupStackedLayout.childPadding.left),
+                          sliverEndPadding:
+                              endEdgePadding +
+                              (isRtl
+                                  ? StartGroupStackedLayout.padding.left
+                                  : StartGroupStackedLayout.padding.right) +
+                              largeTrackListRightPlus,
+                        ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
         );
