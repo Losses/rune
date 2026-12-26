@@ -227,6 +227,22 @@ fn fract32(x: f32) -> f32 {
     x - x.floor()
 }
 
+#[inline]
+fn fade_scalar(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[inline]
+fn time_z_uniform(shader_time: f32) -> [f32; 3] {
+    let t_frac = fract32(shader_time);
+    [t_frac, t_frac - 1.0, fade_scalar(t_frac)]
+}
+
+#[inline]
+fn scrim_inv_half_radius(scrim_radius: f32) -> f32 {
+    1.0 / (scrim_radius.max(0.05) * 0.5)
+}
+
 /// Exact normalized Perlin gradient at lattice point `(x, y, z)` matching
 /// `gradientAt` in `lib/widgets/cover_wall_background/gradient_noise.dart`.
 pub fn gradient_at(x: i32, y: i32, z: i32) -> [f32; 3] {
@@ -334,6 +350,7 @@ out vec4 fragColor;
 
 uniform float uFlipY;
 uniform float uTime;
+uniform vec3 uTimeZ; // (fract(uTime), fract(uTime) - 1.0, fade(fract(uTime)))
 uniform vec2 uMouseScaled;
 uniform vec4 uParams;   // (multX, multY, hueDeg, effectiveBrightness)
 uniform vec4 uParams2;  // (effectiveMouseInfluence, scale, noiseFactor, bw)
@@ -341,7 +358,7 @@ uniform vec3 uColor;
 uniform vec3 uColor2;
 uniform vec3 uShadowColor;
 uniform vec3 uBgColor;
-uniform vec3 uScrimParams; // (fromAlpha, toAlpha, radius)
+uniform vec3 uScrimParams; // (fromAlpha, toAlpha, invHalfRadius)
 uniform float uIsDark;
 uniform float uHasCoverTex;
 
@@ -369,9 +386,9 @@ uniform vec3 uLattice1Pp;
 
 uniform sampler2D uCoverTex;
 
-// cos mix
-vec3 palette(in float t, in vec3 a, in vec3 b, in vec3 c, in vec3 d, in float e) {
-    return a + b * cos(6.28318 * (c * t + d)) * e;
+// Scalar cosine palette offset matching identical RGB amplitude/frequency/phase.
+float paletteOffset(in float t) {
+    return cos(6.28318 * (0.5 * t + 0.2)) * 0.3;
 }
 
 // hue shift using precomputed 3x3 YIQ rotation matrix
@@ -380,14 +397,16 @@ vec3 hueShift(vec3 color, mat3 matrix) {
 }
 
 // noise
-vec3 fade(vec3 t) {
+vec2 fade(vec2 t) {
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
-// Classic Perlin noise at (P, t) matching lib/shaders/gradient.frag 1:1.
-float cnoise(vec2 P, float t) {
-    vec3 Pf0 = vec3(fract(P), fract(t));
-    vec3 Pf1 = Pf0 - vec3(1.0);
+// Classic Perlin noise at (P, uTimeZ) matching lib/shaders/gradient.frag 1:1.
+float cnoise(vec2 P) {
+    vec2 pf0Xy = fract(P);
+    vec2 pf1Xy = pf0Xy - vec2(1.0);
+    vec3 Pf0 = vec3(pf0Xy, uTimeZ.x);
+    vec3 Pf1 = vec3(pf1Xy, uTimeZ.y);
     vec2 cell = floor(P) + vec2(1.0);
 
     bool cx = cell.x > 0.5;
@@ -433,34 +452,30 @@ float cnoise(vec2 P, float t) {
         dot(g111, Pf1)
     );
 
-    vec3 fadeXyz = fade(Pf0);
-    vec4 nZ = mix(n0, n1, fadeXyz.z);
-    vec2 nYz = mix(nZ.xy, nZ.zw, fadeXyz.y);
-    float nXyz = mix(nYz.x, nYz.y, fadeXyz.x);
+    vec2 fadeXy = fade(pf0Xy);
+    vec4 nZ = mix(n0, n1, uTimeZ.z);
+    vec2 nYz = mix(nZ.xy, nZ.zw, fadeXy.y);
+    float nXyz = mix(nYz.x, nYz.y, fadeXy.x);
     return 2.2 * nXyz;
 }
 
-// Exact 13-stop eased opacity ramp from lib/utils/gradient.dart.
+// Exact 13-stop eased opacity ramp from lib/utils/gradient.dart with precomputed reciprocals.
 float evalFadeLevel(float t) {
     if (t <= 0.0) return 0.0;
     if (t >= 1.0) return 1.0;
-    if (t <= 0.1047) return mix(0.0,    0.0101, (t - 0.0)    / (0.1047 - 0.0));
-    if (t <= 0.1956) return mix(0.0101, 0.0394, (t - 0.1047) / (0.1956 - 0.1047));
-    if (t <= 0.2758) return mix(0.0394, 0.0859, (t - 0.1956) / (0.2758 - 0.1956));
-    if (t <= 0.3481) return mix(0.0859, 0.1481, (t - 0.2758) / (0.3481 - 0.2758));
-    if (t <= 0.4157) return mix(0.1481, 0.2242, (t - 0.3481) / (0.4157 - 0.3481));
-    if (t <= 0.4813) return mix(0.2242, 0.3125, (t - 0.4157) / (0.4813 - 0.4157));
-    if (t <= 0.5479) return mix(0.3125, 0.4112, (t - 0.4813) / (0.5479 - 0.4813));
-    if (t <= 0.6185) return mix(0.4112, 0.5185, (t - 0.5479) / (0.6185 - 0.5479));
-    if (t <= 0.6961) return mix(0.5185, 0.6328, (t - 0.6185) / (0.6961 - 0.6185));
-    if (t <= 0.7836) return mix(0.6328, 0.7523, (t - 0.6961) / (0.7836 - 0.6961));
-    if (t <= 0.8839) return mix(0.7523, 0.8753, (t - 0.7836) / (0.8839 - 0.7836));
-    return mix(0.8753, 1.0, (t - 0.8839) / (1.0 - 0.8839));
+    if (t <= 0.1047) return mix(0.0,    0.0101, (t - 0.0)    * 9.5510984);
+    if (t <= 0.1956) return mix(0.0101, 0.0394, (t - 0.1047) * 11.001100);
+    if (t <= 0.2758) return mix(0.0394, 0.0859, (t - 0.1956) * 12.468828);
+    if (t <= 0.3481) return mix(0.0859, 0.1481, (t - 0.2758) * 13.831259);
+    if (t <= 0.4157) return mix(0.1481, 0.2242, (t - 0.3481) * 14.792899);
+    if (t <= 0.4813) return mix(0.2242, 0.3125, (t - 0.4157) * 15.243902);
+    if (t <= 0.5479) return mix(0.3125, 0.4112, (t - 0.4813) * 15.015015);
+    if (t <= 0.6185) return mix(0.4112, 0.5185, (t - 0.5479) * 14.164306);
+    if (t <= 0.6961) return mix(0.5185, 0.6328, (t - 0.6185) * 12.886598);
+    if (t <= 0.7836) return mix(0.6328, 0.7523, (t - 0.6961) * 11.428571);
+    if (t <= 0.8839) return mix(0.7523, 0.8753, (t - 0.7836) * 9.9700897);
+    return mix(0.8753, 1.0, (t - 0.8839) * 8.6132644);
 }
-
-const vec3 kAmplitude = vec3(0.3, 0.3, 0.3);
-const vec3 kFrequency = vec3(0.5, 0.5, 0.5);
-const vec3 kPhaseShift = vec3(0.2, 0.2, 0.2);
 
 void main() {
     float multX = uParams.x;
@@ -472,9 +487,10 @@ void main() {
     float bw = uParams2.w;
 
     vec2 uv = (uFlipY > 0.5) ? vec2(vUv.x, 1.0 - vUv.y) : vUv;
-    vec2 scaleUv = (uv - vec2(0.5)) * scale;
+    vec2 centeredUv = uv - vec2(0.5);
+    vec2 scaleUv = centeredUv * scale;
 
-    float noise = cnoise(scaleUv, uTime) * noiseFactor;
+    float noise = cnoise(scaleUv) * noiseFactor;
 
     float cD = smoothstep(0.0, 0.6, distance(scaleUv.x, 0.5));
     vec2 mUv = scaleUv * (cD + cos(scaleUv.x * multX) * noise - sin(scaleUv.y * multY) * noise);
@@ -483,10 +499,7 @@ void main() {
 
     vec3 col;
     if (uIsDark > 0.5) {
-        col = palette(
-            uTime + cos(mUv.x + mUv.y),
-            uColor, kAmplitude, kFrequency, kPhaseShift, 1.0
-        );
+        col = uColor + vec3(paletteOffset(uTime + cos(mUv.x + mUv.y)));
         vec3 shiftCol = hueShift(col, uHueSway);
         col = mix(col, shiftCol * col + (dist * mouseBrightness), dist);
         col = hueShift(col, uHueTurn);
@@ -514,8 +527,7 @@ void main() {
     }
 
     // Fuse fadeRadialGradient directly in this single pass (zero extra overdraw).
-    float radialRadius = max(uScrimParams.z, 0.05);
-    float radialT = clamp(length(uv - vec2(0.5)) / (radialRadius * 0.5), 0.0, 1.0);
+    float radialT = clamp(length(centeredUv) * uScrimParams.z, 0.0, 1.0);
     float scrimAlpha = mix(uScrimParams.x, uScrimParams.y, evalFadeLevel(radialT));
     vec3 finalColor = mix(baseColor, uShadowColor, clamp(scrimAlpha, 0.0, 1.0));
 
@@ -536,6 +548,7 @@ pub fn cover_wall_fragment_shader(dialect: GlslDialect) -> String {
 struct CoverWallUniforms {
     flip_y: Option<glow::UniformLocation>,
     time: Option<glow::UniformLocation>,
+    time_z: Option<glow::UniformLocation>,
     mouse_scaled: Option<glow::UniformLocation>,
     params: Option<glow::UniformLocation>,
     params2: Option<glow::UniformLocation>,
@@ -825,6 +838,7 @@ impl CoverWallGlRenderer {
             CoverWallUniforms {
                 flip_y: gl.get_uniform_location(program, "uFlipY"),
                 time: gl.get_uniform_location(program, "uTime"),
+                time_z: gl.get_uniform_location(program, "uTimeZ"),
                 mouse_scaled: gl.get_uniform_location(program, "uMouseScaled"),
                 params: gl.get_uniform_location(program, "uParams"),
                 params2: gl.get_uniform_location(program, "uParams2"),
@@ -1208,6 +1222,10 @@ impl CoverWallGlRenderer {
             if let Some(loc) = u.time.as_ref() {
                 gl.uniform_1_f32(Some(loc), shader_time);
             }
+            if let Some(loc) = u.time_z.as_ref() {
+                let time_z = time_z_uniform(shader_time);
+                gl.uniform_3_f32(Some(loc), time_z[0], time_z[1], time_z[2]);
+            }
             if let Some(loc) = u.mouse_scaled.as_ref() {
                 gl.uniform_2_f32(Some(loc), mouse_scaled[0], mouse_scaled[1]);
             }
@@ -1247,7 +1265,12 @@ impl CoverWallGlRenderer {
                 gl.uniform_3_f32(Some(loc), p.bg_color[0], p.bg_color[1], p.bg_color[2]);
             }
             if let Some(loc) = u.scrim_params.as_ref() {
-                gl.uniform_3_f32(Some(loc), p.scrim_from, p.scrim_to, p.scrim_radius);
+                gl.uniform_3_f32(
+                    Some(loc),
+                    p.scrim_from,
+                    p.scrim_to,
+                    scrim_inv_half_radius(p.scrim_radius),
+                );
             }
             if let Some(loc) = u.is_dark.as_ref() {
                 gl.uniform_1_f32(Some(loc), if p.is_dark { 1.0 } else { 0.0 });
@@ -1579,8 +1602,105 @@ mod tests {
             }
             assert!(fs.contains("cnoise("));
             assert!(fs.contains("evalFadeLevel("));
+            assert!(fs.contains("paletteOffset("));
+            assert!(fs.contains("uTimeZ"));
             assert!(fs.contains("uCoverTex"));
             assert!(fs.contains("uScrimParams"));
+        }
+    }
+
+    #[test]
+    fn scalar_palette_matches_vector_palette() {
+        let base = [0.28_f32, 0.52, 0.90];
+        let amp = [0.3_f32; 3];
+        let freq = [0.5_f32; 3];
+        let phase = [0.2_f32; 3];
+        for i in 0..=2000 {
+            let t = -5.0 + (i as f32) * 0.01;
+            let scalar = (6.283_18_f32 * (0.5 * t + 0.2)).cos() * 0.3;
+            for c in 0..3 {
+                let vec_val = base[c] + amp[c] * (6.283_18_f32 * (freq[c] * t + phase[c])).cos();
+                let scalar_val = base[c] + scalar;
+                assert!(
+                    (vec_val - scalar_val).abs() <= 1e-6,
+                    "palette mismatch at t={t} c={c}: vec={vec_val} scalar={scalar_val}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn time_z_uniform_matches_glsl_z_axis_math() {
+        for i in 0..=1000 {
+            let t = (i as f32) * 0.037;
+            let u = time_z_uniform(t);
+            let f = t - t.floor();
+            let pf1_z = f - 1.0;
+            let fade_z = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+            assert!((u[0] - f).abs() <= 1e-7);
+            assert!((u[1] - pf1_z).abs() <= 1e-7);
+            assert!((u[2] - fade_z).abs() <= 1e-7);
+        }
+    }
+
+    #[test]
+    fn scrim_inv_half_radius_matches_division() {
+        let radii = [0.0_f32, 0.01, 0.05, 0.5, 1.0, 1.5, 2.5, 8.0];
+        let lengths = [0.0_f32, 0.1, 0.25, 0.5, 0.7071];
+        for r in radii {
+            let inv = scrim_inv_half_radius(r);
+            let denom = r.max(0.05) * 0.5;
+            for len in lengths {
+                let orig = (len / denom).clamp(0.0, 1.0);
+                let opt = (len * inv).clamp(0.0, 1.0);
+                assert!(
+                    (orig - opt).abs() <= 1e-6,
+                    "scrim mismatch at r={r} len={len}: orig={orig} opt={opt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_fade_level_reciprocals_match_cpu_reference() {
+        let inv_deltas: [f32; 12] = [
+            9.551_098_4,
+            11.001_100,
+            12.468_828,
+            13.831_259,
+            14.792_899,
+            15.243_902,
+            15.015_015,
+            14.164_306,
+            12.886_598,
+            11.428_571,
+            9.970_089_7,
+            8.613_264_4,
+        ];
+        for i in 0..=2000 {
+            let t = (i as f32) / 2000.0;
+            let expected = eval_fade_level_cpu(t);
+            let got = if t <= 0.0 {
+                0.0
+            } else if t >= 1.0 {
+                1.0
+            } else {
+                let mut val = 1.0;
+                for seg in 0..12 {
+                    let s0 = FADE_STOPS[seg];
+                    let s1 = FADE_STOPS[seg + 1];
+                    if t <= s1 {
+                        let frac = (t - s0) * inv_deltas[seg];
+                        val = FADE_LEVELS[seg] + (FADE_LEVELS[seg + 1] - FADE_LEVELS[seg]) * frac;
+                        break;
+                    }
+                }
+                val
+            };
+            assert!(
+                (got - expected).abs() <= 1e-6,
+                "evalFadeLevel mismatch at t={t}: got={got} expected={expected}"
+            );
         }
     }
 
