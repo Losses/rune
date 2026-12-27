@@ -57,6 +57,29 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.30" date="2026-12-26">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add offline downloads for Subsonic and Rune Peer libraries by @XMLHexagram in https://github.com/Losses/rune/pull/1097.</li>
+          <li>Support Japanese reading-based sorting for artists and albums by @NovaDNG in https://github.com/Losses/rune/pull/1101.</li>
+          <li>Refine visualizer pacing and scene transitions across song sections by @XMLHexagram in https://github.com/Losses/rune/pull/1098.</li>
+          <li>Update Japanese translations for the History view by @NovaDNG in https://github.com/Losses/rune/pull/1093.</li>
+          <li>Reduce CPU usage during playback across the Cover Wall, Lyrics, and library views.</li>
+          <li>Speed up library scanning and track loading for remote and Android storage libraries.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fix dialogs extending outside the safe area on folded phones by @XMLHexagram in https://github.com/Losses/rune/pull/1094.</li>
+          <li>Fix playback handoff leaving a remote renderer attached when pausing local playback fails by @FFDVDGD in https://github.com/Losses/rune/pull/1092.</li>
+          <li>Fix duplicate tile entrance animations on startup and refresh.</li>
+          <li>Fix desktop artist list scrolling and scrollbar alignment.</li>
+          <li>Fix context menu submenu handling, item spacing, and open menus lingering behind dialogs.</li>
+          <li>Fix top-edge clipping on the spectrum glow effect.</li>
+          <li>Fix manual local sync error reporting, corrupt cover art fallbacks, and file resolution for Android storage and symlinks.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.29" date="2026-12-20">
       <description>
         <p>Features</p>
