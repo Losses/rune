@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart' hide Page;
 
 import '../../utils/router/router_transition_parameter.dart';
+import 'scale_fade_container.dart';
 import 'utils/transition_calculatior.dart';
 
 /// Tells the pages of the library navigator when a page above them is popped.
@@ -128,7 +129,13 @@ class _RouterAnimationState extends State<RouterAnimation>
         to = transition.to;
       }
       relation = $transition.compareRoute(from, to);
-      _playEntranceAnimation();
+      if (!MainContentRevealScope.isRevealed(context)) {
+        // ScaleFadeContainer owns the cold-start reveal; avoid stacking a
+        // hidden route entrance animation underneath it.
+        _animationController.value = 1.0;
+      } else {
+        _playEntranceAnimation();
+      }
     }
   }
 

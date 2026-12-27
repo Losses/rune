@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
@@ -115,6 +117,37 @@ void main() {
         manager.registerItem(0, 0, 0, () => afterResetStarted++);
         await _pumpTicks(tester, 4);
         expect(afterResetStarted, 0);
+      },
+    );
+
+    testWidgets(
+      'stale overlapping replayAfter does not reset or replay a newer wave',
+      (tester) async {
+        final manager = StartScreenLayoutManager();
+        addTearDown(manager.dispose);
+
+        var started = 0;
+        manager.registerItem(0, 0, 0, () => started++);
+
+        final firstReload = Completer<void>();
+        final secondReload = Completer<void>();
+
+        final firstReplay = manager.replayAfter(firstReload.future);
+        final secondReplay = manager.replayAfter(secondReload.future);
+
+        // Newer reload completes first and plays the wave once.
+        secondReload.complete();
+        await secondReplay;
+        await tester.pump(const Duration(milliseconds: 60));
+        await _pumpTicks(tester, 4);
+        expect(started, 1);
+
+        // Stale earlier reload completes later and must NOT reset or replay.
+        firstReload.complete();
+        await firstReplay;
+        await tester.pump(const Duration(milliseconds: 60));
+        await _pumpTicks(tester, 4);
+        expect(started, 1);
       },
     );
   });

@@ -1,5 +1,30 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+/// Broadcasts whether the main application content has been revealed past the
+/// startup branding transition. Descendant route transitions use this to avoid
+/// running a second hidden entrance animation underneath [ScaleFadeContainer].
+class MainContentRevealScope extends InheritedWidget {
+  final bool revealed;
+
+  const MainContentRevealScope({
+    super.key,
+    required this.revealed,
+    required super.child,
+  });
+
+  static bool isRevealed(BuildContext context) {
+    return context
+            .dependOnInheritedWidgetOfExactType<MainContentRevealScope>()
+            ?.revealed ??
+        true;
+  }
+
+  @override
+  bool updateShouldNotify(MainContentRevealScope oldWidget) {
+    return revealed != oldWidget.revealed;
+  }
+}
+
 /// Reveals [child] by scaling and fading it in once [revealed] becomes true
 /// (when externally synchronized) or once [delay] has passed.
 ///
@@ -98,11 +123,18 @@ class ScaleFadeContainerState extends State<ScaleFadeContainer>
 
   @override
   Widget build(BuildContext context) {
-    return ScaleTransition(
-      scale: _scaleAnimation,
-      child: FadeTransition(
-        opacity: _fadeAnimation,
-        child: IgnorePointer(ignoring: _ignoringPointers, child: widget.child),
+    final isRevealed = widget.revealed ?? !_ignoringPointers;
+    return MainContentRevealScope(
+      revealed: isRevealed,
+      child: ScaleTransition(
+        scale: _scaleAnimation,
+        child: FadeTransition(
+          opacity: _fadeAnimation,
+          child: IgnorePointer(
+            ignoring: _ignoringPointers,
+            child: widget.child,
+          ),
+        ),
       ),
     );
   }

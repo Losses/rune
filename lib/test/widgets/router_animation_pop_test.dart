@@ -8,6 +8,7 @@ import '../../utils/router/navigation.dart';
 import '../../utils/router/route_entry.dart';
 import '../../utils/router/router_transition_parameter.dart';
 import '../../widgets/router/router_animation.dart';
+import '../../widgets/router/scale_fade_container.dart';
 import '../../widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
 
 class _Counter extends StatefulWidget {
@@ -158,4 +159,43 @@ void main() {
     expect(tester.state<_CounterState>(find.byType(_Counter)), same(state));
     expect(state.count, 7);
   });
+
+  testWidgets(
+    'RouterAnimation inside an unrevealed ScaleFadeContainer skips its hidden entrance animation',
+    (tester) async {
+      await tester.pumpWidget(
+        const FluentApp(
+          home: ScaleFadeContainer(
+            revealed: false,
+            child: RouterAnimation(Text('home')),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final fade = tester.widget<FadeTransition>(
+        find.descendant(
+          of: find.byType(RouterAnimation),
+          matching: find.byType(FadeTransition),
+        ),
+      );
+      final scale = tester.widget<ScaleTransition>(
+        find.descendant(
+          of: find.byType(RouterAnimation),
+          matching: find.byType(ScaleTransition),
+        ),
+      );
+      final slide = tester.widget<SlideTransition>(
+        find.descendant(
+          of: find.byType(RouterAnimation),
+          matching: find.byType(SlideTransition),
+        ),
+      );
+
+      expect(fade.opacity.value, 1.0);
+      expect(scale.scale.value, 1.0);
+      expect(slide.position.value, Offset.zero);
+    },
+  );
 }

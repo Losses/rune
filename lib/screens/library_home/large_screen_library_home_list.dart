@@ -59,6 +59,7 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
 
   late LibraryHomeProvider libraryHome;
   bool _offersSummary = true;
+  bool _hasCompletedInitialLoad = false;
   String? _lastSignature;
   bool? _lastOffersSummary;
   Timer? _contentDebounce;
@@ -142,7 +143,7 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
               leading: const Icon(Symbols.refresh),
               text: Text(S.of(flyoutContext).refresh),
               onPressed: () async {
-                updateLibrary(libraryHome);
+                updateLibrary(libraryHome, replay: true);
               },
             ),
             MenuFlyoutItem(
@@ -159,36 +160,40 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
     );
   }
 
-  void updateLibrary(LibraryHomeProvider libraryHome) {
+  void updateLibrary(LibraryHomeProvider libraryHome, {bool replay = false}) {
     // Until the home's entries are read there is nothing to ask for, and an empty answer
     // would read as no data.
     if (!libraryHome.loaded) return;
     setState(() {
-      summary = fetchSummary(libraryHome);
+      summary = fetchSummary(libraryHome, replay: replay);
     });
   }
 
   Future<List<Group<InternalCollection>>> fetchSummary(
-    LibraryHomeProvider libraryHome,
-  ) async {
+    LibraryHomeProvider libraryHome, {
+    bool replay = false,
+  }) async {
     var groups = <Group<InternalCollection>>[];
+    final shouldReplay = replay || !_hasCompletedInitialLoad;
     if (_offersSummary) {
-      final librarySummary = await widget.layoutManager.replayAfter(
-        widget.loadSummary(
-          libraryHome.entries
-              .where((x) => x.setting is LibraryHomeSettingQuery)
-              .map((x) {
-                final setting = x.setting as LibraryHomeSettingQuery;
-                return ComplexQuery(
-                  title: x.definition.titleBuilder(context),
-                  query: setting.query,
-                );
-              })
-              .toList(),
-        ),
+      final queryFuture = widget.loadSummary(
+        libraryHome.entries
+            .where((x) => x.setting is LibraryHomeSettingQuery)
+            .map((x) {
+              final setting = x.setting as LibraryHomeSettingQuery;
+              return ComplexQuery(
+                title: x.definition.titleBuilder(context),
+                query: setting.query,
+              );
+            })
+            .toList(),
       );
+      final librarySummary = shouldReplay
+          ? await widget.layoutManager.replayAfter(queryFuture)
+          : await queryFuture;
 
       if (!mounted) return [];
+      _hasCompletedInitialLoad = true;
       if (librarySummary == null) return [];
 
       groups = librarySummary.result
@@ -205,7 +210,10 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
     } else {
       // The Start group's tiles appear only once the animations play, so a
       // library without summaries plays them too.
-      await widget.layoutManager.replayAfter(Future<void>.value());
+      if (shouldReplay) {
+        await widget.layoutManager.replayAfter(Future<void>.value());
+      }
+      _hasCompletedInitialLoad = true;
     }
 
     return groups;

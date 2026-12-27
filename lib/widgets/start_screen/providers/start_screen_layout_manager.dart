@@ -53,6 +53,7 @@ class StartScreenLayoutManager with ChangeNotifier {
   int? _frameCallbackId;
   Duration? _lastFrameTimestamp;
   Timer? _replayTimer;
+  int _replayGeneration = 0;
 
   StartItemRegisterResult registerItem(
       int groupId, int row, int column, VoidCallback startAnimation,
@@ -205,12 +206,14 @@ class StartScreenLayoutManager with ChangeNotifier {
   /// items, and those built meanwhile by scrolling, stay visible. A failed
   /// reload replays nothing.
   Future<T> replayAfter<T>(Future<T> reload) async {
+    final generation = ++_replayGeneration;
     final result = await reload;
-    if (_disposed) return result;
+    if (_disposed || generation != _replayGeneration) return result;
     resetAnimations();
+    final afterResetGeneration = _replayGeneration;
     _replayTimer = Timer(Duration(milliseconds: gridAnimationDelay), () {
       _replayTimer = null;
-      if (!_disposed) {
+      if (!_disposed && afterResetGeneration == _replayGeneration) {
         playAnimations();
       }
     });
@@ -218,6 +221,7 @@ class StartScreenLayoutManager with ChangeNotifier {
   }
 
   void resetAnimations() {
+    _replayGeneration++;
     _currentAnimationDistance = 0;
     _animationFinished = false;
     _playRequested = false;
@@ -276,6 +280,7 @@ class StartScreenLayoutManager with ChangeNotifier {
   }
 
   void cleanup() {
+    _replayGeneration++;
     _replayTimer?.cancel();
     _replayTimer = null;
     _cancelAnimationFrame();

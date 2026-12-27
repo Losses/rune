@@ -155,7 +155,7 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
   }
 
   void _handleContentReadyChanged() {
-    if (!mounted) return;
+    if (!mounted || _animationFinished) return;
 
     if (!_revealController.isReady) {
       // Keep the tile transparent and hold off any 3D flip-in until front-face
@@ -177,26 +177,11 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
           _controller.value = 0.0;
         }
       }
-      if (_animationFinished) {
-        _animationFinished = false;
-        _requestRebuildSafely();
-      }
       return;
     }
 
-    if (_entranceTriggered && !_animationFinished) {
+    if (_entranceTriggered) {
       _startRevealAnimation();
-    }
-  }
-
-  void _requestRebuildSafely() {
-    if (SchedulerBinding.instance.schedulerPhase ==
-        SchedulerPhase.persistentCallbacks) {
-      SchedulerBinding.instance.addPostFrameCallback((_) {
-        if (mounted) setState(() {});
-      });
-    } else {
-      setState(() {});
     }
   }
 
@@ -225,6 +210,12 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
 
   void startAnimation() {
     if (!mounted) return;
+
+    final alreadyVisibleAndReady =
+        _entranceTriggered &&
+        _revealController.isReady &&
+        (_animationFinished || _controller.isAnimating);
+    if (alreadyVisibleAndReady) return;
 
     setState(() {
       _entranceTriggered = true;

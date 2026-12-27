@@ -45,6 +45,8 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
   bool _skipEntranceAnimation = false;
   bool _animationFinished = false;
   bool _waitedForContent = false;
+  bool _pendingStart = false;
+  int _startGeneration = 0;
   StartGroupItemData? _data;
 
   AnimationController _ensureController() {
@@ -111,6 +113,8 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
     _data = registerResult?.data;
 
     if (shouldShow) {
+      _pendingStart = false;
+      _startGeneration++;
       _entranceTriggered = true;
       _skipEntranceAnimation = true;
       if (_revealController.isReady) {
@@ -123,6 +127,8 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
         _controller?.value = 0.0;
       }
     } else {
+      _pendingStart = false;
+      _startGeneration++;
       _entranceTriggered = false;
       _skipEntranceAnimation = false;
       _animationFinished = false;
@@ -145,6 +151,12 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
     });
   }
 
+  void _beginForwardAnimation({required Duration duration}) {
+    final controller = _ensureController();
+    controller.duration = duration;
+    controller.forward(from: 0.0);
+  }
+
   void _handleContentReadyChanged() {
     if (!mounted || _animationFinished) return;
 
@@ -152,6 +164,7 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
       // Synchronously clamp opacity to 0 before the first frame paints so
       // partially decoded covers never flash.
       _waitedForContent = true;
+      _pendingStart = false;
       final controller = _controller;
       if (controller != null) {
         if (controller.isAnimating) {
@@ -165,11 +178,10 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
     }
 
     if (_entranceTriggered) {
-      final controller = _ensureController();
-      controller.duration = Duration(
-        milliseconds: _skipEntranceAnimation ? 200 : 300,
+      _pendingStart = false;
+      _beginForwardAnimation(
+        duration: Duration(milliseconds: _skipEntranceAnimation ? 200 : 300),
       );
-      controller.forward(from: 0.0);
     }
   }
 
@@ -188,17 +200,43 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
   void startAnimation() {
     if (!mounted) return;
 
+    final alreadyVisibleAndReady =
+        _entranceTriggered &&
+        _revealController.isReady &&
+        (_animationFinished ||
+            _pendingStart ||
+            (_controller?.isAnimating ?? false));
+    if (alreadyVisibleAndReady) return;
+
+    final generation = ++_startGeneration;
     setState(() {
       _entranceTriggered = true;
       _skipEntranceAnimation = false;
       _animationFinished = false;
+      _waitedForContent = false;
     });
 
-    if (_revealController.isReady) {
-      final controller = _ensureController();
-      controller.duration = const Duration(milliseconds: 300);
-      controller.forward(from: 0.0);
+    if (_revealController.hasRegisteredContent) {
+      _pendingStart = false;
+      if (_revealController.isReady) {
+        _beginForwardAnimation(duration: const Duration(milliseconds: 300));
+      }
+      return;
     }
+
+    // While !_entranceTriggered the child subtree is not mounted, so wait one
+    // frame for a descendant cover grid to register its readiness gate in
+    // didChangeDependencies before starting the fade-in.
+    _pendingStart = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _startGeneration || !_pendingStart) return;
+      _pendingStart = false;
+      if (_entranceTriggered &&
+          !_animationFinished &&
+          _revealController.isReady) {
+        _beginForwardAnimation(duration: const Duration(milliseconds: 300));
+      }
+    });
   }
 
   @override
