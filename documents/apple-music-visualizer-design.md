@@ -61,7 +61,7 @@ Capture runs only while all of these hold:
 3. The current track is hosted by `appleMusic`, and its host reported that it plays since Rune last told it to start.
 4. Something wants samples: `PcmTap` is enabled or the realtime FFT is on.
 
-The player checks this after every command, host event and progress update, and stops capturing as soon as one no longer holds. It closes a gate itself, so no sample arrives after that even while the worker thread is still stopping the tap. Pausing therefore also stops capture. A stop destroys the callback, the aggregate device and the tap, in that order.
+The player checks this after every command, host event and progress update, and stops capturing as soon as one no longer holds. It closes a gate itself, so no sample arrives after that even while the worker thread is still stopping the tap. Each time the gate opens it lets only a tap through that was started for it, so one that still ends cannot reach the next track. Pausing therefore also stops capture. A stop destroys the callback, the aggregate device and the tap, in that order.
 
 Creating and starting a tap runs on a worker thread, never in the player loop: in the probe, no audio arrived until the permission prompt was answered.
 
@@ -72,7 +72,7 @@ Another MusicKit app can have a `RemotePlayerService` of its own. macOS knows wh
 Rune decides once its host reports that the track plays:
 
 1. List the audio processes whose bundle ID is `com.apple.MediaPlayer.RemotePlayerService` and that are running output.
-2. Leave out those known to be other apps': the ones that ran output just before Rune's hand-over, and the ones that ran beside Rune's own service while it was captured. They are never used, however long the search takes.
+2. Leave out those known to be other apps': the ones that ran output just before Rune's hand-over, and the ones that ran beside Rune's own service while it was captured. They are never used, however long the search takes. Those that ran beside Rune's own stay left out until the setting is turned off, also when they pause in between. The note from before a hand-over is replaced at the next one, because Rune's own service can be in it by mistake.
 3. **None left:** look again every 250 ms for up to 5 s, then fall back. This is expected if the audio goes to another device.
 4. **Exactly one left:** tap it.
 5. **More than one left:** fall back. Never guess, and never tap several at once.
@@ -226,7 +226,7 @@ A release build with the hardened runtime, the app sandbox and a development sig
 **Known and left as it is**
 
 - A start that takes longer than 5 s can show that the music plays elsewhere, as the host does not report that it buffers.
-- After the system refused a capture, the same track is not tried again until it is played anew.
+- After the system refused a capture, the same track is not tried again until it is played anew. The next track is a new try.
 - The still cover wall starts the capture although it does not need the sound.
 - Silence at the very start of a track hides a scene that is shown without the spectrum.
 - The capture stops while Rune's window has no focus and no scene is shown, as Rune then asks for no spectrum. That is how Rune treats every source.

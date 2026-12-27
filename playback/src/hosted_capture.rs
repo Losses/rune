@@ -75,7 +75,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the player lets through, and what came.
 struct Gate {
-    open: bool,
+    /// The stretch of capturing whose samples are let through, if any are. Each time the gate opens
+    /// is a stretch of its own, so that a capture that still ends does not reach the next one.
+    open: Option<u64>,
     /// The volume that the samples were scaled by.
     gain: f32,
     /// Counts the tracks, so that each starts anew for the visualizer and the spectrum.
@@ -87,7 +89,7 @@ struct Gate {
 impl Default for Gate {
     fn default() -> Self {
         Self {
-            open: false,
+            open: None,
             gain: 1.0,
             track: 0,
             sounded: false,
@@ -98,6 +100,8 @@ impl Default for Gate {
 /// Where the samples of a capture go.
 pub(crate) struct CaptureSink {
     gate: Arc<Mutex<Gate>>,
+    /// The stretch that the capture was started for.
+    stretch: u64,
     pcm_tap: Arc<PcmTap>,
     fft: FftFeed,
     channels: ChannelCount,
@@ -122,7 +126,7 @@ impl CaptureSink {
     /// its own right after.
     pub fn write(&mut self, samples: &[f32]) {
         let mut gate = lock(&self.gate);
-        if !gate.open {
+        if gate.open != Some(self.stretch) {
             return;
         }
         gate.sounded |= samples.iter().any(|&sample| sample != 0.0);
@@ -175,6 +179,7 @@ enum Demand {
     /// The host plays and something wants its sound. Without `audible` it plays at volume 0.
     Capture {
         audible: bool,
+        stretch: u64,
     },
 }
 
@@ -182,6 +187,8 @@ enum Message {
     Demand(Demand),
     /// The host is about to start: note which processes play already.
     Starting(Instant),
+    /// The host plays another track, which is a new try for what failed before.
+    Track,
 }
 
 type Report = Arc<dyn Fn(HostedCaptureState) + Send + Sync>;
@@ -197,6 +204,8 @@ pub(crate) struct HostedCapture {
     /// The host whose tracks are captured, while the capture is switched on.
     host: Option<String>,
     demand: Demand,
+    /// Counts the times the gate opened.
+    stretch: u64,
     track: Option<(String, u32, u64)>,
     last_played: Option<Instant>,
     /// What the gate was last told.
@@ -217,6 +226,7 @@ impl HostedCapture {
             gate: Arc::default(),
             host: None,
             demand: Demand::Off,
+            stretch: 0,
             track: None,
             last_played: None,
             gain: 1.0,
@@ -298,19 +308,24 @@ impl HostedCapture {
             if !same {
                 self.track = Some((sound.key.to_owned(), sound.index, sound.revision));
                 lock(&self.gate).track += 1;
+                self.send(Message::Track);
             }
         }
         let capture = sound.is_some() && wanted;
         let open = matches!(self.demand, Demand::Capture { .. });
+        if capture && !open {
+            self.stretch += 1;
+        }
         if capture != open || gain != self.gain {
             self.gain = gain;
             let mut gate = lock(&self.gate);
-            gate.open = capture;
+            gate.open = capture.then_some(self.stretch);
             gate.gain = gain;
         }
         self.demand(if capture {
             Demand::Capture {
                 audible: gain > 0.0,
+                stretch: self.stretch,
             }
         } else {
             Demand::Idle
@@ -319,7 +334,7 @@ impl HostedCapture {
 
     /// Lets no more samples through. Once this returns, a source of the player's own can start.
     pub fn close(&mut self) {
-        lock(&self.gate).open = false;
+        lock(&self.gate).open = None;
         if matches!(self.demand, Demand::Capture { .. }) {
             self.demand(Demand::Idle);
         }
@@ -343,7 +358,7 @@ impl HostedCapture {
 
 impl Drop for HostedCapture {
     fn drop(&mut self) {
-        lock(&self.gate).open = false;
+        lock(&self.gate).open = None;
     }
 }
 
@@ -359,8 +374,12 @@ enum Found {
 struct Finder {
     /// The process it was the last time. It stays this app's for as long as it exists.
     known: Option<PlayerProcess>,
-    /// Those that played before the host started or beside its own, which are other apps'.
-    others: Vec<PlayerProcess>,
+    /// Those that played before the host last started, which are taken for other apps'. The host's
+    /// own can be among them when it still ran from before, so the next start replaces them.
+    before: Vec<PlayerProcess>,
+    /// Those that played beside the host's own, which are other apps' for certain. One that only
+    /// paused must not be taken for the host's later, so they are kept.
+    beside: Vec<PlayerProcess>,
 }
 
 impl Finder {
@@ -374,7 +393,7 @@ impl Finder {
         }
         let mut fresh = playing
             .iter()
-            .filter(|process| !self.others.contains(process));
+            .filter(|process| !self.before.contains(process) && !self.beside.contains(process));
         match (fresh.next(), fresh.next()) {
             (None, _) => Found::None,
             (Some(_), Some(_)) => Found::Unclear,
@@ -389,9 +408,11 @@ impl Finder {
 
     /// `process` is the host's, so all others that play now are not.
     fn note_beside(&mut self, process: PlayerProcess, playing: &[PlayerProcess]) {
-        self.others.clear();
-        self.others
-            .extend(playing.iter().filter(|other| **other != process));
+        for other in playing {
+            if *other != process && !self.beside.contains(other) {
+                self.beside.push(*other);
+            }
+        }
     }
 }
 
@@ -440,7 +461,7 @@ struct Worker {
     since: Option<Instant>,
     running: Option<(PlayerProcess, Box<dyn Any + Send>)>,
     /// The process whose capture the system refused, and why. It is not tried again until the
-    /// host plays anew.
+    /// host plays anew or plays another track.
     failed: Option<(PlayerProcess, String)>,
     sound: Sound,
     state: HostedCaptureState,
@@ -467,10 +488,25 @@ impl Worker {
                 match message {
                     Message::Demand(demand) => self.follow(demand),
                     Message::Starting(at) => self.note_before(at),
+                    Message::Track => self.try_anew(),
                 }
             }
             let state = match self.demand {
-                Demand::Capture { audible } => self.capture(audible, Instant::now()),
+                Demand::Capture { audible, stretch } => {
+                    let track = lock(&self.gate).track;
+                    let state = self.capture(audible, stretch, Instant::now());
+                    // The system may have taken long, and the next track, whose message is on the
+                    // way, must not get the blame. That sound came is true for both.
+                    let outdated = {
+                        let gate = lock(&self.gate);
+                        gate.open != Some(stretch)
+                            || (gate.track != track && state != HostedCaptureState::Capturing)
+                    };
+                    if outdated {
+                        continue;
+                    }
+                    state
+                }
                 Demand::Idle => HostedCaptureState::Waiting,
                 Demand::Off => HostedCaptureState::Off,
             };
@@ -487,8 +523,24 @@ impl Worker {
         self.running = None;
         self.failed = None;
         self.sound = Sound::default();
+        // Told even if capturing goes on at once, so that a problem that comes again is told again.
         if demand == Demand::Off {
             self.finder = Finder::default();
+            self.enter(HostedCaptureState::Off);
+        } else {
+            self.enter(HostedCaptureState::Waiting);
+        }
+    }
+
+    /// Forgets what stood in the way of the track before. A capture that runs goes on.
+    fn try_anew(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        self.failed = None;
+        self.since = None;
+        if matches!(self.state, HostedCaptureState::Unavailable(_)) {
+            self.enter(HostedCaptureState::TryingAgain);
         }
     }
 
@@ -496,13 +548,13 @@ impl Worker {
     /// the host's own could be among them, and what was known before stays.
     fn note_before(&mut self, at: Instant) {
         match self.platform.playing() {
-            Ok(playing) if at.elapsed() <= NOTE_LIMIT => self.finder.others = playing,
+            Ok(playing) if at.elapsed() <= NOTE_LIMIT => self.finder.before = playing,
             Ok(_) => {}
             Err(error) => warn!("Failed to list the playing processes: {error:#}"),
         }
     }
 
-    fn capture(&mut self, audible: bool, now: Instant) -> HostedCaptureState {
+    fn capture(&mut self, audible: bool, stretch: u64, now: Instant) -> HostedCaptureState {
         let unavailable = HostedCaptureState::Unavailable;
         let playing = match self.platform.playing() {
             Ok(playing) => playing,
@@ -528,6 +580,8 @@ impl Worker {
                 Found::None => return unavailable(CaptureProblem::NoProcess),
                 Found::Unclear => return unavailable(CaptureProblem::UnclearProcess),
             };
+            // Another app's may be gone by the next look, and back later.
+            self.finder.note_beside(process, &playing);
             if let Some((failed, reason)) = &self.failed
                 && *failed == process
             {
@@ -536,6 +590,7 @@ impl Worker {
             lock(&self.gate).sounded = false;
             let sink = CaptureSink {
                 gate: Arc::clone(&self.gate),
+                stretch,
                 pcm_tap: Arc::clone(&self.pcm_tap),
                 fft: self.fft.clone(),
                 channels: ChannelCount::MIN,
@@ -668,11 +723,15 @@ mod tests {
     use crate::realtime_fft::RealTimeFFT;
 
     const NOW: Duration = Duration::ZERO;
+    const CAPTURE: Demand = Demand::Capture {
+        audible: true,
+        stretch: 1,
+    };
 
     fn finder(others: &[PlayerProcess]) -> Finder {
         Finder {
-            known: None,
-            others: others.to_vec(),
+            before: others.to_vec(),
+            ..Finder::default()
         }
     }
 
@@ -774,7 +833,7 @@ mod tests {
             pcm_tap: PcmTap::new(),
             fft: RealTimeFFT::new().feed(),
             finder: Finder::default(),
-            demand: Demand::Capture { audible: true },
+            demand: CAPTURE,
             since: None,
             running: None,
             failed: None,
@@ -788,14 +847,14 @@ mod tests {
         let platform = FakePlatform::default();
         let mut worker = worker(&platform);
         let now = Instant::now();
-        assert_eq!(worker.capture(true, now), HostedCaptureState::Waiting);
+        assert_eq!(worker.capture(true, 1, now), HostedCaptureState::Waiting);
         assert_eq!(
-            worker.capture(true, now + FIND_LIMIT),
+            worker.capture(true, 1, now + FIND_LIMIT),
             HostedCaptureState::Unavailable(CaptureProblem::NoProcess)
         );
         platform.play(&[process(1)]);
         assert_eq!(
-            worker.capture(true, now + FIND_LIMIT),
+            worker.capture(true, 1, now + FIND_LIMIT),
             HostedCaptureState::Waiting
         );
         assert_eq!(lock(&platform.0).started, [process(1)]);
@@ -806,7 +865,7 @@ mod tests {
         let platform = FakePlatform::default();
         platform.play(&[process(1), process(2)]);
         assert_eq!(
-            worker(&platform).capture(true, Instant::now()),
+            worker(&platform).capture(true, 1, Instant::now()),
             HostedCaptureState::Unavailable(CaptureProblem::UnclearProcess)
         );
         assert!(lock(&platform.0).started.is_empty());
@@ -820,16 +879,16 @@ mod tests {
         let mut worker = worker(&platform);
         let now = Instant::now();
         let refused = HostedCaptureState::Unavailable(CaptureProblem::Failed("refused".to_owned()));
-        assert_eq!(worker.capture(true, now), refused);
-        assert_eq!(worker.capture(true, now), refused);
+        assert_eq!(worker.capture(true, 1, now), refused);
+        assert_eq!(worker.capture(true, 1, now), refused);
         assert_eq!(lock(&platform.0).started, [process(1)]);
 
         // The next one, and the same one once the host plays anew.
         platform.play(&[process(2)]);
-        assert_eq!(worker.capture(true, now + RETURN_LIMIT), refused);
+        assert_eq!(worker.capture(true, 1, now + RETURN_LIMIT), refused);
         worker.follow(Demand::Idle);
-        worker.follow(Demand::Capture { audible: true });
-        assert_eq!(worker.capture(true, now), refused);
+        worker.follow(CAPTURE);
+        assert_eq!(worker.capture(true, 1, now), refused);
         assert_eq!(
             lock(&platform.0).started,
             [process(1), process(2), process(2)]
@@ -842,13 +901,13 @@ mod tests {
         platform.play(&[process(1)]);
         let mut worker = worker(&platform);
         let now = Instant::now();
-        worker.capture(true, now);
+        worker.capture(true, 1, now);
         platform.play(&[process(2)]);
         // It played for long, but the wait starts when it ends.
         let ended = now + FIND_LIMIT * 2;
-        assert_eq!(worker.capture(true, ended), HostedCaptureState::Waiting);
+        assert_eq!(worker.capture(true, 1, ended), HostedCaptureState::Waiting);
         assert_eq!(lock(&platform.0).started, [process(1)]);
-        worker.capture(true, ended + RETURN_LIMIT);
+        worker.capture(true, 1, ended + RETURN_LIMIT);
         let system = lock(&platform.0);
         assert_eq!(system.started, [process(1), process(2)]);
         assert_eq!(system.ended, [process(1)]);
@@ -860,17 +919,67 @@ mod tests {
         platform.play(&[process(1)]);
         let mut worker = worker(&platform);
         let now = Instant::now();
-        worker.capture(true, now);
+        worker.capture(true, 1, now);
         platform.play(&[process(1), process(2)]);
-        worker.capture(true, now);
+        worker.capture(true, 1, now);
         platform.play(&[process(2)]);
-        worker.capture(true, now);
+        worker.capture(true, 1, now);
         assert_eq!(
-            worker.capture(true, now + FIND_LIMIT),
+            worker.capture(true, 1, now + FIND_LIMIT),
             HostedCaptureState::Unavailable(CaptureProblem::NoProcess)
         );
         platform.play(&[process(1), process(2)]);
-        worker.capture(true, now + FIND_LIMIT);
+        worker.capture(true, 1, now + FIND_LIMIT);
+        assert_eq!(lock(&platform.0).started, [process(1), process(1)]);
+    }
+
+    #[test]
+    fn another_app_that_paused_while_the_host_played_never_takes_over() {
+        let platform = FakePlatform::default();
+        platform.play(&[process(1)]);
+        let mut worker = worker(&platform);
+        let now = Instant::now();
+        for playing in [
+            &[process(1)][..],
+            &[process(1), process(2)],
+            &[process(1)],
+            &[process(2)],
+        ] {
+            platform.play(playing);
+            worker.capture(true, 1, now);
+        }
+        assert_eq!(
+            worker.capture(true, 1, now + FIND_LIMIT),
+            HostedCaptureState::Unavailable(CaptureProblem::NoProcess)
+        );
+        // Nor once the host starts anew while the other app is quiet.
+        platform.play(&[]);
+        worker.note_before(Instant::now());
+        platform.play(&[process(2)]);
+        assert_eq!(
+            worker.capture(true, 1, now + FIND_LIMIT),
+            HostedCaptureState::Unavailable(CaptureProblem::NoProcess)
+        );
+        assert_eq!(lock(&platform.0).started, [process(1)]);
+    }
+
+    #[test]
+    fn another_app_that_plays_when_the_capture_resumes_never_takes_over() {
+        let platform = FakePlatform::default();
+        platform.play(&[process(1)]);
+        let mut worker = worker(&platform);
+        let now = Instant::now();
+        worker.capture(true, 1, now);
+        worker.follow(Demand::Idle);
+        worker.follow(CAPTURE);
+        platform.play(&[process(1), process(2)]);
+        worker.capture(true, 1, now);
+        platform.play(&[process(2)]);
+        worker.capture(true, 1, now);
+        assert_eq!(
+            worker.capture(true, 1, now + FIND_LIMIT),
+            HostedCaptureState::Unavailable(CaptureProblem::NoProcess)
+        );
         assert_eq!(lock(&platform.0).started, [process(1), process(1)]);
     }
 
@@ -880,10 +989,10 @@ mod tests {
         platform.play(&[process(1)]);
         let mut worker = worker(&platform);
         worker.note_before(Instant::now());
-        assert_eq!(worker.finder.others, [process(1)]);
+        assert_eq!(worker.finder.before, [process(1)]);
         platform.play(&[process(2)]);
         worker.note_before(Instant::now() - NOTE_LIMIT * 2);
-        assert_eq!(worker.finder.others, [process(1)]);
+        assert_eq!(worker.finder.before, [process(1)]);
     }
 
     /// The player's side with its thread, and everything around it.
@@ -1005,6 +1114,99 @@ mod tests {
         answer.send(()).unwrap();
         s.platform
             .wait_until(|system| system.started.len() == 2 && system.ended.len() == 1);
+    }
+
+    #[test]
+    fn a_capture_that_still_ends_does_not_reach_the_next_one() {
+        let mut s = setup();
+        let consumer = s.pcm_tap.take_consumer().unwrap();
+        s.platform.play(&[process(1)]);
+        s.switch(Some("host"));
+        s.capture.update(sound("a"), true, 1.0);
+        s.platform.wait_until(|system| system.sink.is_some());
+        let mut old = lock(&s.platform.0).sink.take().unwrap();
+
+        let (answer, waiting) = mpsc::channel();
+        lock(&s.platform.0).answer = Some(waiting);
+        s.capture.close();
+        s.capture.update(sound("b"), true, 1.0);
+        old.write(&[0.5; 4]);
+        assert_eq!(consumer.slots(), 0);
+        assert!(!lock(&s.capture.gate).sounded);
+
+        answer.send(()).unwrap();
+        s.platform.wait_until(|system| system.sink.is_some());
+        s.platform.write(&[0.5; 4]);
+        assert_eq!(consumer.slots(), 4);
+    }
+
+    #[test]
+    fn a_refusal_that_comes_late_is_not_the_next_tracks() {
+        let mut s = setup();
+        let (first, waiting) = mpsc::channel();
+        {
+            let mut system = lock(&s.platform.0);
+            system.answer = Some(waiting);
+            system.refusal = Some("refused".to_owned());
+        }
+        s.platform.play(&[process(1)]);
+        s.switch(Some("host"));
+        s.capture.update(sound("a"), true, 1.0);
+        s.platform.wait_until(|system| system.started.len() == 1);
+        let (second, waiting) = mpsc::channel();
+        lock(&s.platform.0).answer = Some(waiting);
+        s.capture.update(sound("b"), true, 1.0);
+        first.send(()).unwrap();
+        s.platform.wait_until(|system| system.started.len() == 2);
+        assert!(
+            s.states
+                .try_iter()
+                .all(|state| state == HostedCaptureState::Waiting)
+        );
+        second.send(()).unwrap();
+        assert_eq!(
+            s.state(),
+            HostedCaptureState::Unavailable(CaptureProblem::Failed("refused".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_next_track_is_a_new_try_without_a_pause_in_between() {
+        let mut s = setup();
+        let refused = HostedCaptureState::Unavailable(CaptureProblem::Failed("refused".to_owned()));
+        lock(&s.platform.0).refusal = Some("refused".to_owned());
+        s.platform.play(&[process(1)]);
+        s.switch(Some("host"));
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        s.capture.update(sound("a"), true, 1.0);
+        assert_eq!(s.state(), refused);
+        s.capture.update(sound("b"), true, 1.0);
+        assert_eq!(s.state(), HostedCaptureState::TryingAgain);
+        assert_eq!(s.state(), refused);
+        lock(&s.platform.0).refusal = None;
+        s.capture.update(sound("c"), true, 1.0);
+        assert_eq!(s.state(), HostedCaptureState::TryingAgain);
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        assert_eq!(lock(&s.platform.0).started, [process(1); 3]);
+    }
+
+    #[test]
+    fn a_problem_that_comes_again_is_told_again() {
+        let mut s = setup();
+        let refused = HostedCaptureState::Unavailable(CaptureProblem::Failed("refused".to_owned()));
+        lock(&s.platform.0).refusal = Some("refused".to_owned());
+        s.platform.play(&[process(1)]);
+        s.switch(Some("host"));
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        s.capture.update(sound("a"), true, 1.0);
+        assert_eq!(s.state(), refused);
+        // So fast that the thread mostly finds the end and the new start together.
+        for _ in 0..50 {
+            s.capture.close();
+            s.capture.update(sound("a"), true, 1.0);
+            assert_eq!(s.state(), HostedCaptureState::Waiting);
+            assert_eq!(s.state(), refused);
+        }
     }
 
     #[test]

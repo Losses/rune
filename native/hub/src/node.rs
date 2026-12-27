@@ -39,7 +39,7 @@ use rinf::DartSignal;
 #[cfg(target_os = "linux")]
 use tokio::sync::watch;
 use tokio::{
-    sync::{Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast},
+    sync::{Mutex, Notify, OnceCell, RwLock, RwLockReadGuard, broadcast},
     task::JoinHandle,
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -2001,24 +2001,29 @@ impl NodeContext {
             .current_player
             .lock()
             .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
+        self.change_hosted_visuals(change)?;
+        // Without a hosted track they change nothing for the visualizer.
+        if self.local_visualizer_host()?.is_some() {
+            self.publish_visualizer_inputs(&current)?;
+        }
+        Ok(())
+    }
+
+    /// Changes them and tells the UI, but not the visualizer. Call it under the `current_player`
+    /// lock.
+    fn change_hosted_visuals(&self, change: impl FnOnce(&mut HostedVisuals)) -> Result<()> {
         let report = {
             let mut visuals = self.hosted_visuals()?;
             change(&mut visuals);
             visuals.report()
         };
-        {
-            let mut reported = self
-                .reported_hosted_visuals
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Reported hosted visuals lock poisoned"))?;
-            if reported.as_ref() != Some(&report) {
-                self.gui_broadcaster.broadcast(&report);
-                *reported = Some(report);
-            }
-        }
-        // Without a hosted track they change nothing for the visualizer.
-        if self.local_visualizer_host()?.is_some() {
-            self.publish_visualizer_inputs(&current)?;
+        let mut reported = self
+            .reported_hosted_visuals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Reported hosted visuals lock poisoned"))?;
+        if reported.as_ref() != Some(&report) {
+            self.gui_broadcaster.broadcast(&report);
+            *reported = Some(report);
         }
         Ok(())
     }
@@ -2043,16 +2048,13 @@ impl NodeContext {
     /// because the next play goes to the host.
     pub(crate) fn note_local_track(&self, path: Option<&Path>, has_track: bool) -> Result<()> {
         let host = path.and_then(host_of_path).map(str::to_owned);
-        if let Some(path) = path
-            && host.is_some()
-            && !self.hosted_visuals()?.knows(path)
-        {
-            self.update_hosted_visuals(|visuals| visuals.plays(path))?;
-        }
+        let hosted = path.filter(|_| host.as_deref() == Some(APPLE_MUSIC_HOST));
+        let track_changes = path.is_some() && !self.hosted_visuals()?.knows(hosted);
         let host_changes = *self.local_track_host()? != host;
         let visualizer_changes = path.is_some() && *self.local_visualizer_host()? != host;
         if !host_changes
             && !visualizer_changes
+            && !track_changes
             && has_track == self.local_track_loaded.load(Ordering::Acquire)
         {
             return Ok(());
@@ -2061,8 +2063,14 @@ impl NodeContext {
             .current_player
             .lock()
             .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
+        // Both before the visualizer hears of it, or it would get what one of them no longer says.
         if visualizer_changes {
             self.local_visualizer_host()?.clone_from(&host);
+        }
+        if track_changes {
+            self.change_hosted_visuals(|visuals| visuals.plays(hosted))?;
+        }
+        if visualizer_changes || track_changes {
             self.publish_visualizer_inputs(&current)?;
         }
         *self.local_track_host()? = host;
@@ -3257,6 +3265,7 @@ struct NodeSlotEntry {
 pub(crate) struct NodeSlot {
     generation: AtomicU64,
     entry: Mutex<Option<NodeSlotEntry>>,
+    filled: Notify,
 }
 impl Default for NodeSlot {
     fn default() -> Self {
@@ -3268,6 +3277,7 @@ impl NodeSlot {
         Self {
             generation: AtomicU64::new(0),
             entry: Mutex::const_new(None),
+            filled: Notify::const_new(),
         }
     }
     pub fn begin_generation(&self) -> u64 {
@@ -3280,6 +3290,17 @@ impl NodeSlot {
             .as_ref()
             .map(|entry| entry.node.clone())
             .context("Node is not initialized")
+    }
+    /// The node, once there is one. The first attempts to initialize it can fail.
+    pub async fn initialized(&self) -> Arc<NodeContext> {
+        loop {
+            let mut filled = std::pin::pin!(self.filled.notified());
+            filled.as_mut().enable();
+            if let Ok(node) = self.current().await {
+                return node;
+            }
+            filled.await;
+        }
     }
     pub async fn handle(
         &self,
@@ -3329,6 +3350,7 @@ impl NodeSlot {
             generation: current_generation,
             node: node.clone(),
         });
+        self.filled.notify_waiters();
         Ok(node)
     }
     pub async fn shutdown_for_generation(&self, generation: u64) -> Result<()> {
@@ -3502,6 +3524,36 @@ mod tests {
         assert!(received.try_recv().is_err());
         broadcaster.broadcast(&LibraryContentChanged { path: "a".into() });
         assert!(received.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn what_waits_for_the_node_gets_it_after_a_failed_initialization() -> anyhow::Result<()> {
+        use super::NodeSlot;
+        use crate::messages::InitializeNodeRequest;
+
+        let root = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(root.path())?;
+        let slot = Arc::new(NodeSlot::new());
+        let waiting = tokio::spawn({
+            let slot = Arc::clone(&slot);
+            async move { slot.initialized().await }
+        });
+        // On this test's one thread the task now runs until it waits.
+        tokio::task::yield_now().await;
+        let request = |path: &std_path::Path| InitializeNodeRequest {
+            config_path: path.to_string_lossy().into_owned(),
+            call_id: None,
+        };
+        let file = root.path().join("file");
+        std::fs::write(&file, "")?;
+        let broadcaster = || Arc::new(Quiet(None));
+        assert!(slot.handle(&request(&file), broadcaster()).await.is_err());
+        assert!(!waiting.is_finished());
+
+        slot.handle(&request(root.path()), broadcaster()).await?;
+        let node = timeout(Duration::from_secs(10), waiting).await??;
+        assert!(Arc::ptr_eq(&node, &slot.current().await?));
+        node.shutdown().await
     }
 
     #[tokio::test]

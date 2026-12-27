@@ -333,6 +333,9 @@ pub enum HostedCaptureState {
     Off,
     /// Nothing is to be captured, or no sound has arrived yet.
     Waiting,
+    /// Another track plays, so that what was [`Self::Unavailable`] is tried again. It follows
+    /// everything that was said of the tracks before.
+    TryingAgain,
     /// Sound arrives.
     Capturing,
     /// Only zeros arrive though the host plays. The user may have denied the permission, which

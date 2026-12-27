@@ -26,61 +26,83 @@ class _Paths extends PathProviderPlatform {
 }
 
 void main() {
-  testWidgets('turning it off reaches Rust even when it cannot be saved', (
-    tester,
-  ) async {
-    final applied = <bool?>[];
-    await tester.runAsync(() async {
-      final root = await Directory.systemTemp.createTemp('rune-visuals-save');
-      addTearDown(() => root.delete(recursive: true));
-      final folder = await Directory('${root.path}/settings').create();
-      PathProviderPlatform.instance = _Paths(folder.path);
-      await SettingsManager().setValue(kAppleMusicVisualsKey, true);
-      // Nothing can be written where a file stands in for the folder.
-      await folder.delete(recursive: true);
-      await File(folder.path).create();
-    });
-    AppleMusicVisualsChanged.latestRustSignal = RustSignalPack(
-      const AppleMusicVisualsChanged(
-        available: true,
-        state: AppleMusicVisualsState.following,
-      ),
-      Uint8List(0),
-    );
-    addTearDown(() => AppleMusicVisualsChanged.latestRustSignal = null);
-    final sizes = ScreenSizeProvider.withWriter(null, (_) async {});
-    await tester.pumpWidget(
-      MultiProvider(
-        providers: [
-          ChangeNotifierProvider<ScreenSizeProvider>.value(value: sizes),
-          ChangeNotifierProvider<ResponsiveProvider>(
-            create: (_) => ResponsiveProvider(sizes, () async => null),
-          ),
-        ],
-        child: FluentApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: ScaffoldPage(
-            content: AppleMusicVisualsSetting(
-              applySaved: () async => applied.add(
-                await SettingsManager().getValue<bool>(kAppleMusicVisualsKey),
+  testWidgets(
+    'turning it off reaches Rust when it cannot be saved, and says so',
+    (tester) async {
+      final applied = <bool>[];
+      var onPage = true;
+      late void Function() leavePage;
+      await tester.runAsync(() async {
+        final root = await Directory.systemTemp.createTemp('rune-visuals-save');
+        addTearDown(() => root.delete(recursive: true));
+        final folder = await Directory('${root.path}/settings').create();
+        PathProviderPlatform.instance = _Paths(folder.path);
+        await SettingsManager().setValue(kAppleMusicVisualsKey, true);
+        // Nothing can be written where a file stands in for the folder.
+        await folder.delete(recursive: true);
+        await File(folder.path).create();
+      });
+      AppleMusicVisualsChanged.latestRustSignal = RustSignalPack(
+        const AppleMusicVisualsChanged(
+          available: true,
+          state: AppleMusicVisualsState.following,
+        ),
+        Uint8List(0),
+      );
+      addTearDown(() => AppleMusicVisualsChanged.latestRustSignal = null);
+      final sizes = ScreenSizeProvider.withWriter(null, (_) async {});
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<ScreenSizeProvider>.value(value: sizes),
+            ChangeNotifierProvider<ResponsiveProvider>(
+              create: (_) => ResponsiveProvider(sizes, () async => null),
+            ),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: ScaffoldPage(
+              content: StatefulBuilder(
+                builder: (context, setState) {
+                  leavePage = () => setState(() => onPage = false);
+                  return onPage
+                      ? AppleMusicVisualsSetting(apply: applied.add)
+                      : const SizedBox();
+                },
               ),
             ),
           ),
         ),
-      ),
-    );
-    await tester.pump(const Duration(seconds: 2));
+      );
+      await tester.pump(const Duration(seconds: 2));
 
-    final toggle = tester.widget<SettingsBoxToggle>(
-      find.byType(SettingsBoxToggle),
-    );
-    await tester.runAsync(
-      () => expectLater(
-        toggle.onChanged!(false) as Future<void>,
-        throwsA(isA<FileSystemException>()),
-      ),
-    );
-    expect(applied, [false]);
-  });
+      final toggle = tester.widget<SettingsBoxToggle>(
+        find.byType(SettingsBoxToggle),
+      );
+      // Again and again, as someone does who sees no effect, and off the page.
+      final updates = [
+        for (final enabled in [false, true, false])
+          toggle.onChanged!(enabled) as Future<void>,
+      ];
+      expect(applied, [false, true, false]);
+      leavePage();
+      await tester.pump();
+      expect(find.byType(AppleMusicVisualsSetting), findsNothing);
+
+      final message = find.textContaining('may change back');
+      for (var i = 0; i < 500 && message.evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(message, findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      expect(message, findsNothing);
+      await tester.runAsync(() => Future.wait(updates));
+    },
+  );
 }

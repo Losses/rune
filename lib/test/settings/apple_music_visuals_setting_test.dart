@@ -13,7 +13,7 @@ import 'package:rune/utils/settings_manager.dart';
 import 'package:rune/widgets/settings/settings_action_block.dart';
 import 'package:rune/widgets/settings/settings_box_toggle.dart';
 
-Widget _app(Future<void> Function() applySaved) {
+Widget _app(void Function(bool) apply) {
   final sizes = ScreenSizeProvider.withWriter(null, (_) async {});
   return MultiProvider(
     providers: [
@@ -25,9 +25,7 @@ Widget _app(Future<void> Function() applySaved) {
     child: FluentApp(
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
-      home: ScaffoldPage(
-        content: AppleMusicVisualsSetting(applySaved: applySaved),
-      ),
+      home: ScaffoldPage(content: AppleMusicVisualsSetting(apply: apply)),
     ),
   );
 }
@@ -45,7 +43,7 @@ Future<void> _show(
   required bool enabled,
   bool available = true,
   AppleMusicVisualsState? state,
-  Future<void> Function()? applySaved,
+  void Function(bool)? apply,
 }) async {
   await tester.runAsync(
     () => SettingsManager().setValue(kAppleMusicVisualsKey, enabled),
@@ -57,7 +55,7 @@ Future<void> _show(
     );
     addTearDown(() => AppleMusicVisualsChanged.latestRustSignal = null);
   }
-  await tester.pumpWidget(_app(applySaved ?? () async {}));
+  await tester.pumpWidget(_app(apply ?? (_) {}));
   await _settle(tester);
   // Lets the screen size provider save the window size it read.
   await tester.pump(const Duration(seconds: 2));
@@ -106,20 +104,40 @@ void main() {
     expect(tester.widget<SettingsBoxToggle>(toggle).value, isTrue);
   });
 
-  testWidgets('turning it on is saved before Rust hears of it', (tester) async {
-    final applied = <bool?>[];
+  testWidgets('turning it on reaches Rust and is saved', (tester) async {
+    final applied = <bool>[];
     await _show(
       tester,
       enabled: false,
       state: AppleMusicVisualsState.off,
-      applySaved: () async => applied.add(
-        await SettingsManager().getValue<bool>(kAppleMusicVisualsKey),
-      ),
+      apply: applied.add,
     );
     tester.widget<SettingsBoxToggle>(toggle).onChanged!(true);
     await _settle(tester);
     expect(tester.widget<SettingsBoxToggle>(toggle).value, isTrue);
     expect(applied, [true]);
+    final saved = await tester.runAsync(
+      () => SettingsManager().getValue<bool>(kAppleMusicVisualsKey),
+    );
+    expect(saved, isTrue);
+  });
+
+  testWidgets('off and on again at once reach Rust as two choices', (
+    tester,
+  ) async {
+    final applied = <bool>[];
+    await _show(
+      tester,
+      enabled: true,
+      state: AppleMusicVisualsState.noSound,
+      apply: applied.add,
+    );
+    final onChanged = tester.widget<SettingsBoxToggle>(toggle).onChanged!;
+    onChanged(false);
+    onChanged(true);
+    await _settle(tester);
+    expect(applied, [false, true]);
+    expect(tester.widget<SettingsBoxToggle>(toggle).value, isTrue);
   });
 
   testWidgets('it follows what Rust reports', (tester) async {

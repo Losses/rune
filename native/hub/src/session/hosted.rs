@@ -112,13 +112,8 @@ pub async fn receive_hosted_player_events(node: &'static NodeSlot) {
                 continue;
             }
         };
-        let current_node = match node.current().await {
-            Ok(current_node) => current_node,
-            Err(error) => {
-                debug!("Dropping a host event before the node is ready: {error:#}");
-                continue;
-            }
-        };
+        // A host says only once that it can play, and plays nothing before there is a node.
+        let current_node = node.initialized().await;
         match value.get("type").and_then(serde_json::Value::as_str) {
             Some("networkState") => {
                 if let Ok(ReachabilityEvent::NetworkState {
@@ -175,16 +170,13 @@ pub async fn receive_hosted_player_events(node: &'static NodeSlot) {
 }
 
 /// Passes the setting for the visuals of Apple Music's tracks to the node and to the local
-/// session's player. A session that starts later takes it from the node.
+/// session's player. A session that starts later takes it from the node. The UI sends what was
+/// saved only once, so it waits here for a node that could not be initialized at first.
 pub async fn receive_apple_music_visuals(node: &'static NodeSlot) {
     let receiver = SetAppleMusicVisuals::get_dart_signal_receiver();
     while let Some(signal) = receiver.recv().await {
-        let enabled = signal.message.enabled;
-        let result = match node.current().await {
-            Ok(node) => set_apple_music_visuals(&node, enabled).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
+        let node = node.initialized().await;
+        if let Err(error) = set_apple_music_visuals(&node, signal.message.enabled).await {
             warn!("Could not set the visuals for Apple Music: {error:#}");
         }
     }

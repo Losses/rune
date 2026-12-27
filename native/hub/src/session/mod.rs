@@ -1087,10 +1087,9 @@ impl PlayerSession {
         let fft = player.subscribe_realtime_fft();
         let crash = player.subscribe_crash();
         let logs = player.subscribe_log();
-        let hosted_capture = player.subscribe_hosted_capture();
+        let can_capture_hosted = player.can_capture_hosted();
         drop(player);
-        self.start_hosted_visuals(node, hosted_capture.is_some())
-            .await;
+        self.start_hosted_visuals(node, can_capture_hosted).await;
         let scrobbler = self.scrobbler.lock().await;
         let errors = scrobbler.subscribe_error();
         let login = scrobbler.subscribe_login_status();
@@ -1230,6 +1229,11 @@ impl PlayerSession {
                             playback::player::PlaybackEvent::TrackEnded(ended) => {
                                 handle_track_ended_event(&node, ended, &recording_policy).await;
                             }
+                            playback::player::PlaybackEvent::HostedCapture(state) => {
+                                if let Err(error) = node.update_hosted_visuals(|visuals| visuals.captured(&state)) {
+                                    log::warn!("Could not follow the capture of hosted tracks: {error:#}");
+                                }
+                            }
                             playback::player::PlaybackEvent::Status(value) => {
                                 let cursor = StatusCursor::from(&value);
                                 if persist_throttle.should_send(cursor, Instant::now())
@@ -1326,12 +1330,6 @@ impl PlayerSession {
                         if !value.is_empty() {
                             *fft_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
                             fft_notify.notify_one();
-                        }
-                    }
-                    Ok(state) = async { match &hosted_capture { Some(states) => states.recv().await, None => pending().await } } => {
-                        let Some(node) = weak.upgrade() else { return };
-                        if let Err(error) = node.update_hosted_visuals(|visuals| visuals.captured(&state)) {
-                            log::warn!("Could not follow the capture of hosted tracks: {error:#}");
                         }
                     }
                     Ok(detail) = crash.recv() => broadcaster.broadcast(&CrashResponse { detail }),

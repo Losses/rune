@@ -412,7 +412,7 @@ void main(List<String> arguments) async {
     );
     setAdaptiveSwitchingEnabled();
     setMixWithOthers();
-    unawaited(setAppleMusicVisuals());
+    unawaited(applySavedAppleMusicVisuals());
     unawaited(setRoamingConfig());
     unawaited(setMixVisibilityConfig());
   });

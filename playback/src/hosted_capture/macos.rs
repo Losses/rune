@@ -465,7 +465,7 @@ mod tests {
             .expect("the process plays nothing");
 
         let gate = Arc::new(Mutex::new(Gate {
-            open: true,
+            open: Some(1),
             ..Gate::default()
         }));
         let pcm_tap = PcmTap::new();
@@ -473,6 +473,7 @@ mod tests {
         let mut consumer = pcm_tap.take_consumer().unwrap();
         let sink = CaptureSink {
             gate: Arc::clone(&gate),
+            stretch: 1,
             pcm_tap: Arc::clone(&pcm_tap),
             fft: RealTimeFFT::new().feed(),
             channels: rodio::ChannelCount::MIN,

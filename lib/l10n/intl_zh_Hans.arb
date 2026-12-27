@@ -1433,9 +1433,13 @@
   "@appleMusicVisualsAnotherAppPlays": {
     "description": "Rune 无法分辨自己与其他应用的声音时，在设置项中显示。不要翻译：Apple Music、Rune。"
   },
-  "appleMusicVisualsFailed": "macOS 不允许 Rune 收听 Apple Music。详情请查看日志。",
+  "appleMusicVisualsFailed": "Rune 无法收听 Apple Music。详情请查看日志。",
   "@appleMusicVisualsFailed": {
-    "description": "macOS 不允许 Rune 收听时，在设置项中显示。不要翻译：Rune、Apple Music、macOS。"
+    "description": "Rune 无法收听时，在设置项中显示。不要翻译：Rune、Apple Music。"
+  },
+  "appleMusicVisualsNotSaved": "无法保存此设置。重新启动 Rune 后可能会恢复原状。",
+  "@appleMusicVisualsNotSaved": {
+    "description": "设置无法写入磁盘时，在对话框中显示。不要翻译：Rune。"
   },
   "visualizer": "可视化",
   "@visualizer": {

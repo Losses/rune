@@ -5599,8 +5599,28 @@ async fn the_visualizer_gets_the_tracks_of_apple_music_while_their_sound_can_be_
     node.note_local_track(Some(Path::new("hosted://appleMusic/i.s2")), true)?;
     assert_eq!(inputs(), Some(VisualizerInputs::Full));
 
-    // Only Apple Music's tracks are captured.
+    // A file in between makes the same track a new try.
+    node.update_hosted_visuals(|visuals| {
+        visuals.captured(&HostedCaptureState::Unavailable(CaptureProblem::NoProcess));
+    })?;
+    assert_eq!(inputs(), Some(VisualizerInputs::None));
+    node.note_local_track(Some(Path::new("/music/file.flac")), true)?;
+    node.note_local_track(Some(Path::new("hosted://appleMusic/i.s2")), true)?;
+    assert_eq!(inputs(), Some(VisualizerInputs::Full));
+    assert!(told().is_some_and(|told| told.state == AppleMusicVisualsState::Waiting));
+
+    // Only Apple Music's tracks are captured, also right after one that could not be.
+    node.update_hosted_visuals(|visuals| {
+        visuals.captured(&HostedCaptureState::Unavailable(CaptureProblem::NoProcess));
+    })?;
+    let changes = || {
+        heard
+            .placed::<VisualizerInputsChanged>("VisualizerInputsChanged")
+            .len()
+    };
+    let before = changes();
     node.note_local_track(Some(Path::new("hosted://otherHost/1")), true)?;
+    assert_eq!(changes(), before);
     assert_eq!(inputs(), Some(VisualizerInputs::None));
     node.note_local_track(Some(Path::new("hosted://appleMusic/i.s1")), true)?;
     assert_eq!(inputs(), Some(VisualizerInputs::Full));

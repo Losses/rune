@@ -1449,9 +1449,13 @@
   "@appleMusicVisualsAnotherAppPlays": {
     "description": "Shown in the setting when Rune cannot tell its own sound from that of another app. DNT: Apple Music, Rune."
   },
-  "appleMusicVisualsFailed": "macOS が Rune による Apple Music の音の取得を許可しませんでした。詳細は記録を確認してください。",
+  "appleMusicVisualsFailed": "Rune は Apple Music の音を取得できませんでした。詳細は記録を確認してください。",
   "@appleMusicVisualsFailed": {
-    "description": "Shown in the setting when macOS refused to let Rune listen. DNT: Rune, Apple Music, macOS."
+    "description": "Shown in the setting when Rune could not listen. DNT: Rune, Apple Music."
+  },
+  "appleMusicVisualsNotSaved": "この設定を保存できませんでした。Rune を再起動すると元に戻る場合があります。",
+  "@appleMusicVisualsNotSaved": {
+    "description": "Shown in a dialog when the setting could not be written to disk. DNT: Rune."
   },
   "visualizer": "視覚化",
   "@visualizer": {

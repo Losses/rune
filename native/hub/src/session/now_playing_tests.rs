@@ -1469,3 +1469,49 @@ async fn pausing_and_resuming_does_not_start_the_track_again() -> Result<()> {
 
     playback.stop().await
 }
+
+/// The capture can fail for a track that has just ended. What it says then must not stand for the
+/// next one, whose status the session may find waiting right behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capture_that_failed_for_one_track_does_not_count_for_the_next() -> Result<()> {
+    use crate::messages::AppleMusicVisualsState;
+    use playback::hosted::{CaptureProblem, HostedCaptureState};
+
+    let session = ScriptedSession::start().await?;
+    session.node.update_hosted_visuals(|visuals| {
+        visuals.can_capture(true);
+        visuals.enable(true);
+    })?;
+    let state = || -> Result<AppleMusicVisualsState> {
+        let mut state = AppleMusicVisualsState::Off;
+        session
+            .node
+            .update_hosted_visuals(|visuals| state = visuals.report().state)?;
+        Ok(state)
+    };
+    let first = session.track("first");
+    let second = session.track("second");
+    let hosted = |item: &PlayingItem, path: &str| PlayerStatus {
+        path: Some(path.into()),
+        ..ScriptedSession::playing(item, Duration::from_secs(1))
+    };
+    let failed =
+        || PlaybackEvent::HostedCapture(HostedCaptureState::Unavailable(CaptureProblem::NoProcess));
+    {
+        // Held, so that the session finds all of it at once.
+        let player = session.player.lock().await;
+        player.report(hosted(&first, "hosted://appleMusic/1"));
+        player.events.send(failed());
+        player.report(hosted(&second, "hosted://appleMusic/2"));
+    }
+    session.until_told("second", "Late Name").await?;
+    assert_eq!(state()?, AppleMusicVisualsState::Waiting);
+
+    session.player.lock().await.events.send(failed());
+    wait_until("the failure of the second track", || {
+        let state = state();
+        async move { Ok((state? == AppleMusicVisualsState::PlaysElsewhere).then_some(())) }
+    })
+    .await?;
+    session.stop().await
+}

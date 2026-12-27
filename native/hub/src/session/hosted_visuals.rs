@@ -16,7 +16,7 @@ pub(crate) struct HostedVisuals {
     /// Whether Apple Music last said that it can play here.
     host_ready: bool,
     capture: Capture,
-    /// The hosted track that played last.
+    /// The track of Apple Music that plays, or that played last if nothing did since.
     track: Option<PathBuf>,
     /// Whether any sound came since the setting was turned on.
     heard: bool,
@@ -53,18 +53,23 @@ impl HostedVisuals {
         self.host_ready = can_play;
     }
 
-    /// Whether `path` is the hosted track that played last.
-    pub fn knows(&self, path: &Path) -> bool {
-        self.track.as_deref() == Some(path)
+    /// Whether `track` is what [`Self::plays`] was last told.
+    pub fn knows(&self, track: Option<&Path>) -> bool {
+        self.track.as_deref() == track
     }
 
-    /// The hosted track at `path` plays. What stood in the way of another one may be gone, but not
-    /// a denied permission, which is what silence from the start most likely is.
-    pub fn plays(&mut self, path: &Path) {
-        if self.knows(path) {
+    /// The track of Apple Music at this path plays, or one from elsewhere. What stood in the way
+    /// of the one before may be gone, but not a denied permission, which is what silence from the
+    /// start most likely is.
+    pub fn plays(&mut self, track: Option<&Path>) {
+        if self.knows(track) {
             return;
         }
-        self.track = Some(path.to_owned());
+        self.track = track.map(Path::to_owned);
+        self.try_again();
+    }
+
+    fn try_again(&mut self) {
         if self.gave_up != Some(AppleMusicVisualsState::NoSound) {
             self.gave_up = None;
         }
@@ -75,6 +80,7 @@ impl HostedVisuals {
         match state {
             HostedCaptureState::Off => self.forget(),
             HostedCaptureState::Waiting => {}
+            HostedCaptureState::TryingAgain => self.try_again(),
             HostedCaptureState::Capturing => {
                 self.capture = Capture::Capturing;
                 self.heard = true;
@@ -175,17 +181,29 @@ mod tests {
             ),
         ] {
             let mut visuals = on();
-            visuals.plays(Path::new("hosted://appleMusic/1"));
+            visuals.plays(Some(Path::new("hosted://appleMusic/1")));
             visuals.captured(&HostedCaptureState::Unavailable(problem.clone()));
             // The capture waits as soon as the visualizer is gone and nothing else wants it.
             visuals.captured(&HostedCaptureState::Waiting);
             assert!(!visuals.feeds_the_visualizer());
             assert_eq!(visuals.report().state, state);
             // Each report of the player names the track again.
-            visuals.plays(Path::new("hosted://appleMusic/1"));
+            visuals.plays(Some(Path::new("hosted://appleMusic/1")));
             assert!(!visuals.feeds_the_visualizer());
-            visuals.plays(Path::new("hosted://appleMusic/2"));
+            visuals.plays(Some(Path::new("hosted://appleMusic/2")));
             assert!(visuals.feeds_the_visualizer());
+
+            // It came late, and belongs to the track before.
+            visuals.captured(&HostedCaptureState::Unavailable(problem.clone()));
+            visuals.captured(&HostedCaptureState::TryingAgain);
+            assert!(visuals.feeds_the_visualizer());
+
+            // The same track again, after one from elsewhere.
+            visuals.captured(&HostedCaptureState::Unavailable(problem.clone()));
+            visuals.plays(None);
+            visuals.plays(Some(Path::new("hosted://appleMusic/2")));
+            assert!(visuals.feeds_the_visualizer());
+            assert_eq!(visuals.report().state, AppleMusicVisualsState::Waiting);
 
             visuals.captured(&HostedCaptureState::Unavailable(problem));
             visuals.captured(&HostedCaptureState::Capturing);
@@ -197,8 +215,9 @@ mod tests {
     fn silence_counts_only_when_nothing_was_heard_and_lasts_over_tracks() {
         let mut visuals = on();
         visuals.captured(&HostedCaptureState::Silent);
+        visuals.captured(&HostedCaptureState::TryingAgain);
         visuals.captured(&HostedCaptureState::Waiting);
-        visuals.plays(Path::new("hosted://appleMusic/2"));
+        visuals.plays(Some(Path::new("hosted://appleMusic/2")));
         assert!(!visuals.feeds_the_visualizer());
         assert_eq!(visuals.report().state, AppleMusicVisualsState::NoSound);
         // The user allowed it.

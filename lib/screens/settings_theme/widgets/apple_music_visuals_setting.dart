@@ -7,6 +7,7 @@ import '../../../bindings/bindings.dart';
 import '../../../constants/configurations.dart';
 import '../../../constants/settings_manager.dart';
 import '../../../utils/api/set_apple_music_visuals.dart';
+import '../../../utils/dialogs/information/error.dart';
 import '../../../utils/l10n.dart';
 import '../../../widgets/settings/settings_action_block.dart';
 import '../../../widgets/settings/settings_box_toggle.dart';
@@ -22,11 +23,11 @@ final _systemAudioPermissionPage = Uri.parse(
 class AppleMusicVisualsSetting extends StatefulWidget {
   const AppleMusicVisualsSetting({
     super.key,
-    this.applySaved = setAppleMusicVisuals,
+    this.apply = setAppleMusicVisuals,
   });
 
-  /// Tells Rust what was saved.
-  final Future<void> Function() applySaved;
+  /// Tells Rust what the user chose.
+  final void Function(bool enabled) apply;
 
   @override
   State<AppleMusicVisualsSetting> createState() =>
@@ -35,6 +36,10 @@ class AppleMusicVisualsSetting extends StatefulWidget {
 
 class _AppleMusicVisualsSettingState extends State<AppleMusicVisualsSetting> {
   bool _enabled = false;
+
+  /// Counts what the user chose, also on earlier visits to the page, as only
+  /// the latest choice matters.
+  static int _choices = 0;
   AppleMusicVisualsChanged? _report =
       AppleMusicVisualsChanged.latestRustSignal?.message;
   late final StreamSubscription<void> _reports;
@@ -55,19 +60,31 @@ class _AppleMusicVisualsSettingState extends State<AppleMusicVisualsSetting> {
   }
 
   Future<void> _load() async {
+    final choices = _choices;
     final stored = await $settingsManager.getValue<bool>(kAppleMusicVisualsKey);
-    if (!mounted) return;
+    if (!mounted || choices != _choices) return;
     setState(() => _enabled = stored ?? false);
   }
 
   Future<void> _update(bool enabled) async {
+    final choice = ++_choices;
+    // The user may leave this page before the disk answers.
+    final navigator = Navigator.of(context, rootNavigator: true);
     setState(() => _enabled = enabled);
+    // Turned off means that nothing listens, also when the disk is full. Each
+    // choice reaches Rust, as turning it off and on is how the user tries again.
+    widget.apply(enabled);
     try {
       await $settingsManager.setValue(kAppleMusicVisualsKey, enabled);
-    } finally {
-      // Turned off means that nothing listens, also when the disk is full. The
-      // value holds until Rune closes even if it could not be written.
-      await widget.applySaved();
+    } on Object catch (error) {
+      if (choice != _choices || !navigator.mounted) return;
+      final s = S.of(navigator.context);
+      await showErrorDialog(
+        context: navigator.context,
+        title: s.appleMusicVisuals,
+        errorMessage: s.appleMusicVisualsNotSaved,
+        technicalDetails: '$error',
+      );
     }
   }
 

@@ -9,9 +9,7 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/constants/configurations.dart';
 import 'package:rune/main.dart' as app;
-import 'package:rune/utils/api/fetch_media_file_by_ids.dart';
 import 'package:rune/utils/api/request_failure.dart';
-import 'package:rune/utils/api/search_for.dart';
 import 'package:rune/utils/api/set_apple_music_visuals.dart';
 import 'package:rune/utils/router/navigation.dart';
 import 'package:rune/utils/settings_manager.dart';
@@ -29,8 +27,9 @@ import 'package:rune/utils/storage_key_manager.dart';
 // RUNE_VISUALS_MINUTES:   how long `hold` plays
 // RUNE_VISUALS_SCENE:     the name of the scene that `compare` and `lag` show
 //
-// `compare` plays one song from Apple Music and then from its file, which stands in the app's
-// resources as `compare.m4a`, and writes down what each frame of the visualizer was given. `lag` does so for the first track.
+// `compare` plays the first of the tracks from Apple Music and then from a file of the same song,
+// which stands in the app's resources as `compare.m4a`, and writes down what each frame of the
+// visualizer was given. `lag` does so for the first track alone.
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -90,7 +89,10 @@ class _Observer {
       final frame = signal.message;
       final moved = !frame.isCoverWall && frame.energy != _energy;
       _energy = frame.energy;
-      if (moved && frame.energy > 0.001) sceneFrames++;
+      if (moved && frame.energy > 0.001) {
+        sceneFrames++;
+        if (writesFrames && frame.sceneName == wantedScene) soundingFrames++;
+      }
       scene = frame.sceneName;
       if (writesFrames) {
         stdout.writeln(
@@ -118,6 +120,11 @@ class _Observer {
   int movingFrames = 0;
   double _energy = 0;
   bool writesFrames = false;
+
+  /// Those among the written frames that show this scene and followed some
+  /// sound.
+  String? wantedScene;
+  int soundingFrames = 0;
 
   /// The scene that Rust drew last.
   String? scene;
@@ -207,7 +214,7 @@ class _Driver {
 
   Future<void> visuals(bool enabled) async {
     await SettingsManager().setValue(kAppleMusicVisualsKey, enabled);
-    await setAppleMusicVisuals();
+    setAppleMusicVisuals(enabled);
   }
 
   /// Rune asks for no spectrum while its window has no focus, so this asks again and again.
@@ -468,10 +475,21 @@ Future<void> _comparePart(
     'state': seen.state?.name,
   };
   seen.log('begin', mark());
+  seen.wantedScene = scene.name;
+  final sounding = seen.soundingFrames;
+  final start = seen.seconds;
   seen.writesFrames = true;
   await run.wait(const Duration(seconds: 45));
   seen.writesFrames = false;
   seen.log('end', mark());
+  await run.check(
+    '$name: wrote frames of the scene that follow the sound',
+    () =>
+        seen.soundingFrames - sounding > 20 &&
+        seen.status?.itemRequest == item &&
+        seen.seconds > start + 30,
+    Duration.zero,
+  );
   const PauseRequest().sendSignalToRust();
   await run.wait(const Duration(seconds: 2));
 }
@@ -507,28 +525,12 @@ Future<void> _lag(_Driver run, PlayingItemRef track) async {
   await _comparePart(run, 'apple', track, scene);
 }
 
-Future<void> _compare(_Driver run, String folder) async {
-  final seen = run.seen;
+Future<void> _compare(_Driver run, PlayingItemRef track, String folder) async {
   final scene = await _onlyScene(run);
   await run.visuals(true);
-  final found = await searchFor('炉心融解', fields: [SearchField.track]);
-  final songs = await fetchMediaFileByIds(found.tracks, false);
-  for (final song in songs) {
-    seen.log('song', {
-      'title': song.title,
-      'artist': song.artist,
-      'duration': song.duration,
-    });
-  }
-  final song = songs.firstWhere((song) => song.artist.contains('ヰ世界情緒'));
 
   $$replace('/cover_wall');
-  await _comparePart(
-    run,
-    'apple',
-    PlayingItemRefLibraryTrack(libraryId: song.libraryId, track: song.track),
-    scene,
-  );
+  await _comparePart(run, 'apple', track, scene);
 
   final files = await Directory('$folder/compare').create();
   final resources = File(Platform.resolvedExecutable).parent.parent.path;
@@ -610,9 +612,18 @@ Future<void> main() async {
       () => seen.visuals?.available ?? false,
       const Duration(seconds: 90),
     );
-    run.volume(0.3);
-    run.spectrum(true);
-    if (phase != 'compare' && phase != 'lag') {
+    if (run.failures.isEmpty) {
+      await run.check(
+        'the library is open',
+        () => app.libraryRegistry.openRecordId == library,
+        const Duration(seconds: 90),
+      );
+    }
+    if (run.failures.isEmpty) {
+      run.volume(0.3);
+      run.spectrum(true);
+    }
+    if (run.failures.isEmpty && phase != 'compare' && phase != 'lag') {
       run.load(
         tracks,
         phase == 'playback' ? PlaybackMode.sequential : PlaybackMode.repeatAll,
@@ -628,7 +639,7 @@ Future<void> main() async {
         'playback' => _playback(run, tracks, root.path),
         'hold' => _hold(run),
         'denied' => _denied(run),
-        'compare' => _compare(run, root.path),
+        'compare' => _compare(run, tracks[0], root.path),
         'lag' => _lag(run, tracks[0]),
         _ => throw StateError('Unknown phase $phase'),
       };

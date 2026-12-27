@@ -216,6 +216,9 @@ pub enum PlaybackEvent {
     Played(PlayedThrough),
     /// A track finished playing naturally or was abandoned mid-track.
     TrackEnded(TrackEndedEvent),
+    /// The capture of hosted tracks entered another state. In order with the statuses, so that
+    /// what became of one track is not taken for the next one's.
+    HostedCapture(HostedCaptureState),
 }
 
 /// Returns whether `incoming` is a progress-only `Status` update that can safely replace
@@ -743,10 +746,10 @@ pub trait Playable: Send {
     /// does nothing on a system that cannot capture. The first capture may ask the user for a
     /// permission.
     fn set_hosted_capture(&mut self, _host: Option<String>) {}
-    /// Each state that the capture of hosted tracks enters. None when this player, on this system,
-    /// cannot capture them.
-    fn subscribe_hosted_capture(&self) -> Option<SimpleReceiver<HostedCaptureState>> {
-        None
+    /// Whether this player, on this system, can capture hosted tracks. If so, each state that the
+    /// capture enters is a [`PlaybackEvent::HostedCapture`].
+    fn can_capture_hosted(&self) -> bool {
+        false
     }
     fn terminate(&self);
     fn get_status(&self) -> PlayerStatus;
@@ -848,8 +851,6 @@ pub struct Player {
     /// The statuses and completions of playback in the order the player produced them.
     playback_events_sender: SimpleSender<PlaybackEvent>,
     log_sender: SimpleSender<InternalLog>,
-    #[cfg(any(test, target_os = "macos"))]
-    hosted_capture_sender: SimpleSender<HostedCaptureState>,
     realtime_fft_sender: SimpleSender<Vec<f32>>,
     pcm_tap: Arc<PcmTap>,
     stream_audios: Arc<StreamAudios>,
@@ -899,8 +900,6 @@ impl Player {
         // Keep the receiver alive: startup can fail before the session subscribes.
         let (crash_sender, crash_receiver) = SimpleChannel::channel(16);
         let (log_sender, _) = SimpleChannel::channel(16);
-        #[cfg(any(test, target_os = "macos"))]
-        let (hosted_capture_sender, _) = SimpleChannel::channel(16);
 
         // Create a child cancellation token so dropping or terminating this Player does not
         // cancel the caller's parent token.
@@ -951,8 +950,6 @@ impl Player {
             stream_audios: Arc::clone(&stream_audios),
             crash_receiver,
             log_sender: log_sender.clone(),
-            #[cfg(any(test, target_os = "macos"))]
-            hosted_capture_sender: hosted_capture_sender.clone(),
             cancellation_token: cancellation_token.clone(),
             edit_revision: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "ios")]
@@ -1019,7 +1016,7 @@ impl Player {
                     }
                     #[cfg(any(test, target_os = "macos"))]
                     PlayerEvent::HostedCaptureChanged(state) => {
-                        hosted_capture_sender.send(state);
+                        playback_events_sender_clone.send(PlaybackEvent::HostedCapture(state));
                         continue;
                     }
                     PlayerEvent::Error {
@@ -1631,10 +1628,8 @@ impl Playable for Player {
     }
 
     #[cfg(any(test, target_os = "macos"))]
-    fn subscribe_hosted_capture(&self) -> Option<SimpleReceiver<HostedCaptureState>> {
-        hosted_capture::platform()
-            .is_some()
-            .then(|| self.hosted_capture_sender.subscribe())
+    fn can_capture_hosted(&self) -> bool {
+        hosted_capture::platform().is_some()
     }
 
     fn set_low_power_progress(&mut self, enabled: bool) {
