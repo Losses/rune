@@ -1405,6 +1405,38 @@
   "@visualizerScenesSubtitle": {
     "description": "可视化场景设置项的副标题。"
   },
+  "appleMusicVisuals": "随 Apple Music 变化",
+  "@appleMusicVisuals": {
+    "description": "macOS 上的设置项标题。开启后，画面会随 Rune 播放的 Apple Music 曲目变化。不要翻译：Apple Music。"
+  },
+  "appleMusicVisualsSubtitle": "画面会随 Rune 播放的 Apple Music 曲目变化。播放第一首时，macOS 会请求录制系统音频的权限。Rune 不会保存任何音频。",
+  "@appleMusicVisualsSubtitle": {
+    "description": "让画面随 Apple Music 变化的设置项的副标题。不要翻译：Rune、Apple Music、macOS。"
+  },
+  "appleMusicVisualsNoSound": "没有收到声音",
+  "@appleMusicVisualsNoSound": {
+    "description": "Apple Music 只传来静音时显示的标题，多半是因为用户拒绝了权限。"
+  },
+  "appleMusicVisualsNoSoundSubtitle": "请在系统设置的“隐私与安全性”中允许 Rune 录制系统音频，然后关闭并重新打开此设置。",
+  "@appleMusicVisualsNoSoundSubtitle": {
+    "description": "说明如何在 macOS 系统设置中允许 Rune 录制系统音频。不要翻译：Rune。"
+  },
+  "openSystemSettings": "打开系统设置",
+  "@openSystemSettings": {
+    "description": "打开 macOS 系统设置的按钮。"
+  },
+  "appleMusicVisualsPlaysElsewhere": "Apple Music 似乎正在其他设备上播放，画面无法随之变化。",
+  "@appleMusicVisualsPlaysElsewhere": {
+    "description": "Apple Music 不在本机播放时，在设置项中显示。不要翻译：Apple Music。"
+  },
+  "appleMusicVisualsAnotherAppPlays": "其他应用也在播放 Apple Music，无法分辨哪个声音来自 Rune。",
+  "@appleMusicVisualsAnotherAppPlays": {
+    "description": "Rune 无法分辨自己与其他应用的声音时，在设置项中显示。不要翻译：Apple Music、Rune。"
+  },
+  "appleMusicVisualsFailed": "macOS 不允许 Rune 收听 Apple Music。详情请查看日志。",
+  "@appleMusicVisualsFailed": {
+    "description": "macOS 不允许 Rune 收听时，在设置项中显示。不要翻译：Rune、Apple Music、macOS。"
+  },
   "visualizer": "可视化",
   "@visualizer": {
     "description": "可视化设置页与打开它的导航项的标题，也是可视化可用时封面墙按钮的名称。"

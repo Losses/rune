@@ -1614,6 +1614,38 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "appleMusicVisuals": "React to Apple Music",
+  "@appleMusicVisuals": {
+    "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."
+  },
+  "appleMusicVisualsSubtitle": "Visuals follow the Apple Music tracks that Rune plays. macOS asks for permission to record system audio when the first one plays. Rune saves no audio.",
+  "@appleMusicVisualsSubtitle": {
+    "description": "Subtitle of the setting that lets visuals follow Apple Music. DNT: Rune, Apple Music, macOS."
+  },
+  "appleMusicVisualsNoSound": "No sound is coming through",
+  "@appleMusicVisualsNoSound": {
+    "description": "Title shown when only silence comes from Apple Music, most likely because the user denied the permission."
+  },
+  "appleMusicVisualsNoSoundSubtitle": "Allow Rune to record system audio in System Settings, under Privacy & Security. Then turn this setting off and on again.",
+  "@appleMusicVisualsNoSoundSubtitle": {
+    "description": "Tells how to allow Rune to record system audio in macOS System Settings. DNT: Rune."
+  },
+  "openSystemSettings": "Open System Settings",
+  "@openSystemSettings": {
+    "description": "Button that opens the macOS System Settings."
+  },
+  "appleMusicVisualsPlaysElsewhere": "Apple Music seems to be playing on another device, so visuals can't follow it.",
+  "@appleMusicVisualsPlaysElsewhere": {
+    "description": "Shown in the setting when Apple Music does not play on this device. DNT: Apple Music."
+  },
+  "appleMusicVisualsAnotherAppPlays": "Another app is playing Apple Music too, so visuals can't tell which sound is Rune's.",
+  "@appleMusicVisualsAnotherAppPlays": {
+    "description": "Shown in the setting when Rune cannot tell its own sound from that of another app. DNT: Apple Music, Rune."
+  },
+  "appleMusicVisualsFailed": "macOS didn't let Rune listen to Apple Music. See the log for details.",
+  "@appleMusicVisualsFailed": {
+    "description": "Shown in the setting when macOS refused to let Rune listen. DNT: Rune, Apple Music, macOS."
+  },
   "visualizer": "Visualizer",
   "@visualizer": {
     "description": "Title of the visualizer settings page, navigation entries that open it, and the cover wall button when the visualizer is available."

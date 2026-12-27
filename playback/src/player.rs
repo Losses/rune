@@ -15,7 +15,9 @@ use simple_channel::{SimpleChannel, SimpleReceiver, SimpleSender};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::hosted::{HostBridge, HostEvent, HostedTrack};
+use crate::hosted::{HostBridge, HostEvent, HostedCaptureState, HostedTrack};
+#[cfg(any(test, target_os = "macos"))]
+use crate::hosted_capture;
 use crate::internal::{InternalLog, PlaybackMode, PlayerCommand, PlayerEvent, PlayerInternal};
 use crate::pcm_tap::PcmTap;
 use crate::strategies::AddMode;
@@ -736,6 +738,16 @@ pub trait Playable: Send {
     /// Relaxes progress reporting from 100ms to 1s when true (used while UI is hidden
     /// and no remote controllers are attached).
     fn set_low_power_progress(&mut self, _enabled: bool) {}
+    /// Captures the sound of the tracks that `host` plays (see [`crate::hosted`]) for the
+    /// visualizer and the realtime spectrum, or of no host. It is off until this is called, and
+    /// does nothing on a system that cannot capture. The first capture may ask the user for a
+    /// permission.
+    fn set_hosted_capture(&mut self, _host: Option<String>) {}
+    /// Each state that the capture of hosted tracks enters. None when this player, on this system,
+    /// cannot capture them.
+    fn subscribe_hosted_capture(&self) -> Option<SimpleReceiver<HostedCaptureState>> {
+        None
+    }
     fn terminate(&self);
     fn get_status(&self) -> PlayerStatus;
     /// Return status after the player has applied commands already in its queue.
@@ -836,6 +848,8 @@ pub struct Player {
     /// The statuses and completions of playback in the order the player produced them.
     playback_events_sender: SimpleSender<PlaybackEvent>,
     log_sender: SimpleSender<InternalLog>,
+    #[cfg(any(test, target_os = "macos"))]
+    hosted_capture_sender: SimpleSender<HostedCaptureState>,
     realtime_fft_sender: SimpleSender<Vec<f32>>,
     pcm_tap: Arc<PcmTap>,
     stream_audios: Arc<StreamAudios>,
@@ -885,6 +899,8 @@ impl Player {
         // Keep the receiver alive: startup can fail before the session subscribes.
         let (crash_sender, crash_receiver) = SimpleChannel::channel(16);
         let (log_sender, _) = SimpleChannel::channel(16);
+        #[cfg(any(test, target_os = "macos"))]
+        let (hosted_capture_sender, _) = SimpleChannel::channel(16);
 
         // Create a child cancellation token so dropping or terminating this Player does not
         // cancel the caller's parent token.
@@ -935,6 +951,8 @@ impl Player {
             stream_audios: Arc::clone(&stream_audios),
             crash_receiver,
             log_sender: log_sender.clone(),
+            #[cfg(any(test, target_os = "macos"))]
+            hosted_capture_sender: hosted_capture_sender.clone(),
             cancellation_token: cancellation_token.clone(),
             edit_revision: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "ios")]
@@ -997,6 +1015,11 @@ impl Player {
                     }
                     PlayerEvent::Log(log) => {
                         log_sender.send(log);
+                        continue;
+                    }
+                    #[cfg(any(test, target_os = "macos"))]
+                    PlayerEvent::HostedCaptureChanged(state) => {
+                        hosted_capture_sender.send(state);
                         continue;
                     }
                     PlayerEvent::Error {
@@ -1240,6 +1263,8 @@ impl Player {
                             PlayerEvent::RealtimeFFT(_)
                             | PlayerEvent::Log(_)
                             | PlayerEvent::Error { .. } => unreachable!(),
+                            #[cfg(any(test, target_os = "macos"))]
+                            PlayerEvent::HostedCaptureChanged(_) => unreachable!(),
                         }
                         let send_status = status_sender_clone.has_receivers();
                         let send_event = playback_events_sender_clone.has_receivers();
@@ -1598,6 +1623,18 @@ impl Playable for Player {
 
     fn set_mix_with_others(&mut self, enabled: bool) {
         self.command(PlayerCommand::SetMixWithOthers(enabled));
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn set_hosted_capture(&mut self, host: Option<String>) {
+        self.command(PlayerCommand::SetHostedCapture(host));
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn subscribe_hosted_capture(&self) -> Option<SimpleReceiver<HostedCaptureState>> {
+        hosted_capture::platform()
+            .is_some()
+            .then(|| self.hosted_capture_sender.subscribe())
     }
 
     fn set_low_power_progress(&mut self, enabled: bool) {

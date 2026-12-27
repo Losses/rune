@@ -1421,6 +1421,38 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "appleMusicVisuals": "Apple Music 反応",
+  "@appleMusicVisuals": {
+    "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."
+  },
+  "appleMusicVisualsSubtitle": "Rune 再生中 Apple Music 楽曲映像追従。初回再生時 macOS 系統音声録音許可要求。Rune 音声保存無。",
+  "@appleMusicVisualsSubtitle": {
+    "description": "Subtitle of the setting that lets visuals follow Apple Music. DNT: Rune, Apple Music, macOS."
+  },
+  "appleMusicVisualsNoSound": "音声未到達",
+  "@appleMusicVisualsNoSound": {
+    "description": "Title shown when only silence comes from Apple Music, most likely because the user denied the permission."
+  },
+  "appleMusicVisualsNoSoundSubtitle": "系統設定内個人情報保護及安全項目、Rune 系統音声録音許可。其後本設定切、再度入。",
+  "@appleMusicVisualsNoSoundSubtitle": {
+    "description": "Tells how to allow Rune to record system audio in macOS System Settings. DNT: Rune."
+  },
+  "openSystemSettings": "系統設定開",
+  "@openSystemSettings": {
+    "description": "Button that opens the macOS System Settings."
+  },
+  "appleMusicVisualsPlaysElsewhere": "Apple Music 別機器再生中推定。映像追従不可。",
+  "@appleMusicVisualsPlaysElsewhere": {
+    "description": "Shown in the setting when Apple Music does not play on this device. DNT: Apple Music."
+  },
+  "appleMusicVisualsAnotherAppPlays": "別応用同時 Apple Music 再生中。Rune 音声判別不可。",
+  "@appleMusicVisualsAnotherAppPlays": {
+    "description": "Shown in the setting when Rune cannot tell its own sound from that of another app. DNT: Apple Music, Rune."
+  },
+  "appleMusicVisualsFailed": "macOS、Rune Apple Music 音声取得拒否。詳細日誌参照。",
+  "@appleMusicVisualsFailed": {
+    "description": "Shown in the setting when macOS refused to let Rune listen. DNT: Rune, Apple Music, macOS."
+  },
   "visualizer": "視覚化",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."

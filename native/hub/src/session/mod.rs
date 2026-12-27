@@ -1,5 +1,6 @@
 //! Node-owned render state. Catalog resources are leased only while resolving an item.
 pub(crate) mod hosted;
+pub(crate) mod hosted_visuals;
 mod item_capabilities;
 mod prior_cache;
 pub(crate) mod store;
@@ -1057,6 +1058,21 @@ impl PlayerSession {
         result
     }
 
+    /// Brings the setting for the visuals of Apple Music's tracks to this session's player.
+    async fn start_hosted_visuals(&self, node: &NodeContext, can_capture: bool) {
+        let mut enabled = false;
+        if let Err(error) = node.update_hosted_visuals(|visuals| {
+            visuals.can_capture(can_capture);
+            enabled = visuals.enabled();
+        }) {
+            log::warn!("Could not note whether hosted tracks can be captured: {error:#}");
+        }
+        self.player
+            .lock()
+            .await
+            .set_hosted_capture(hosted::captured_host(enabled));
+    }
+
     async fn start_events(
         &self,
         node: &Arc<NodeContext>,
@@ -1071,7 +1087,10 @@ impl PlayerSession {
         let fft = player.subscribe_realtime_fft();
         let crash = player.subscribe_crash();
         let logs = player.subscribe_log();
+        let hosted_capture = player.subscribe_hosted_capture();
         drop(player);
+        self.start_hosted_visuals(node, hosted_capture.is_some())
+            .await;
         let scrobbler = self.scrobbler.lock().await;
         let errors = scrobbler.subscribe_error();
         let login = scrobbler.subscribe_login_status();
@@ -1307,6 +1326,12 @@ impl PlayerSession {
                         if !value.is_empty() {
                             *fft_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
                             fft_notify.notify_one();
+                        }
+                    }
+                    Ok(state) = async { match &hosted_capture { Some(states) => states.recv().await, None => pending().await } } => {
+                        let Some(node) = weak.upgrade() else { return };
+                        if let Err(error) = node.update_hosted_visuals(|visuals| visuals.captured(&state)) {
+                            log::warn!("Could not follow the capture of hosted tracks: {error:#}");
                         }
                     }
                     Ok(detail) = crash.recv() => broadcaster.broadcast(&CrashResponse { detail }),

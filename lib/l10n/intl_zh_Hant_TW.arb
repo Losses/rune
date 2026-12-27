@@ -1370,6 +1370,38 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "appleMusicVisuals": "隨 Apple Music 律動",
+  "@appleMusicVisuals": {
+    "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."
+  },
+  "appleMusicVisualsSubtitle": "畫面會隨 Rune 播放的 Apple Music 歌曲律動。播放第一首時，macOS 會要求錄製系統音訊的權限。Rune 不會儲存任何音訊。",
+  "@appleMusicVisualsSubtitle": {
+    "description": "Subtitle of the setting that lets visuals follow Apple Music. DNT: Rune, Apple Music, macOS."
+  },
+  "appleMusicVisualsNoSound": "沒有收到聲音",
+  "@appleMusicVisualsNoSound": {
+    "description": "Title shown when only silence comes from Apple Music, most likely because the user denied the permission."
+  },
+  "appleMusicVisualsNoSoundSubtitle": "請在「系統設定」的「隱私權與安全性」中允許 Rune 錄製系統音訊，然後關閉再重新開啟此設定。",
+  "@appleMusicVisualsNoSoundSubtitle": {
+    "description": "Tells how to allow Rune to record system audio in macOS System Settings. DNT: Rune."
+  },
+  "openSystemSettings": "開啟系統設定",
+  "@openSystemSettings": {
+    "description": "Button that opens the macOS System Settings."
+  },
+  "appleMusicVisualsPlaysElsewhere": "Apple Music 似乎正在其他裝置上播放，因此畫面無法隨之律動。",
+  "@appleMusicVisualsPlaysElsewhere": {
+    "description": "Shown in the setting when Apple Music does not play on this device. DNT: Apple Music."
+  },
+  "appleMusicVisualsAnotherAppPlays": "其他 App 也在播放 Apple Music，因此無法分辨哪個聲音來自 Rune。",
+  "@appleMusicVisualsAnotherAppPlays": {
+    "description": "Shown in the setting when Rune cannot tell its own sound from that of another app. DNT: Apple Music, Rune."
+  },
+  "appleMusicVisualsFailed": "macOS 不允許 Rune 聆聽 Apple Music。詳情請查看記錄。",
+  "@appleMusicVisualsFailed": {
+    "description": "Shown in the setting when macOS refused to let Rune listen. DNT: Rune, Apple Music, macOS."
+  },
   "visualizer": "視覺化",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."

@@ -201,7 +201,10 @@ impl AppleFake {
             .iter()
             .filter(|(target, _)| {
                 target.starts_with(prefix)
-                    && includes(target.split_once('?').map_or("", |(_, query)| query), relationship)
+                    && includes(
+                        target.split_once('?').map_or("", |(_, query)| query),
+                        relationship,
+                    )
             })
             .count()
     }
@@ -544,7 +547,11 @@ impl AppleFake {
             "2012" => json!(false),
             _ => Value::Null,
         };
-        let compilation = if id == "4005" { json!(true) } else { Value::Null };
+        let compilation = if id == "4005" {
+            json!(true)
+        } else {
+            Value::Null
+        };
         // The albums of "Viewed Artist" came out in these years; the others have no date.
         let released = match id {
             "2001" => json!("2019-03-01"),
@@ -631,8 +638,9 @@ impl AppleFake {
             .collect();
         let mut page = json!({"data": data});
         if let Some(offset) = next {
-            page["next"] =
-                json!(format!("/v1/catalog/it/artists/{artist}/view/{view}?offset={offset}"));
+            page["next"] = json!(format!(
+                "/v1/catalog/it/artists/{artist}/view/{view}?offset={offset}"
+            ));
         }
         page
     }
@@ -710,12 +718,9 @@ impl AppleFake {
                     "top-songs": page("top-songs", &["ci.s1", "3001"], true, Some(2)),
                 },
             }]})),
-            "310/view/full-albums" if offset == Some(2) => Some(page(
-                "full-albums",
-                &["2003"],
-                false,
-                looping.then_some(2),
-            )),
+            "310/view/full-albums" if offset == Some(2) => {
+                Some(page("full-albums", &["2003"], false, looping.then_some(2)))
+            }
             "310/view/top-songs" if offset == Some(2) => {
                 Some(page("top-songs", &["3002", "3003"], true, Some(4)))
             }
@@ -783,7 +788,14 @@ impl AppleFake {
             ),
         ];
         if self.lost_tape {
-            albums.push(release("l.lost", "Lost Tape", artist, "2019", "4999", &["i.l1"]));
+            albums.push(release(
+                "l.lost",
+                "Lost Tape",
+                artist,
+                "2019",
+                "4999",
+                &["i.l1"],
+            ));
         }
         albums
     }
@@ -1241,9 +1253,7 @@ impl AppleFake {
                 Self::without(&mut songs, "albums");
                 Self::without(&mut songs, "artists");
                 let album = |id| self.catalog_album(id).map(|(album, _)| album);
-                let artist = |id: &str, name: &str| {
-                    json!({"id": id, "type": "artists", "attributes": {"name": name}})
-                };
+                let artist = |id: &str, name: &str| json!({"id": id, "type": "artists", "attributes": {"name": name}});
                 json!({"results": {
                     "songs": songs,
                     "albums": {"data": [album("1500"), album("1600")]},
@@ -1936,7 +1946,10 @@ async fn apple_music_collection_export_answers_the_gui_with_ordered_m3u8() -> Re
 
     // Each page is below the HTTP timeout, but together they exceed the old GUI deadline.
     // Let real I/O reach each held response before advancing the clock so only that page waits.
-    let paths = ["/v1/catalog/it/playlists/pl.cat1/tracks", "/v1/catalog/it/songs"];
+    let paths = [
+        "/v1/catalog/it/playlists/pl.cat1/tracks",
+        "/v1/catalog/it/songs",
+    ];
     let releases = [Arc::new(Notify::new()), Arc::new(Notify::new())];
     *apple.fake.hold_once.lock().unwrap() = Some((paths[0].into(), releases[0].clone()));
     let started = time::Instant::now();
@@ -3916,8 +3929,7 @@ async fn a_song_list_read_begun_before_a_sign_out_is_not_known_after_it() -> Res
     let dir = tempfile::tempdir()?;
     let apple = open_apple(dir.path()).await?;
     let release = Arc::new(tokio::sync::Notify::new());
-    *apple.fake.hold_once.lock().unwrap() =
-        Some(("/v1/me/library/songs".into(), release.clone()));
+    *apple.fake.hold_once.lock().unwrap() = Some(("/v1/me/library/songs".into(), release.clone()));
     let reads = apple.fake.count("/v1/me/library/songs");
     let read = apple.binding.current_songs();
     let switch = async {
@@ -5523,6 +5535,77 @@ async fn the_ui_hears_each_change_of_the_visualizer_inputs_once() -> Result<()> 
         told()[before.len()..],
         [VisualizerInputs::None, VisualizerInputs::Full]
     );
+    apple.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_visualizer_gets_the_tracks_of_apple_music_while_their_sound_can_be_captured()
+-> Result<()> {
+    use playback::hosted::{CaptureProblem, HostedCaptureState};
+
+    use crate::messages::{
+        AppleMusicVisualsChanged, AppleMusicVisualsState, VisualizerInputs, VisualizerInputsChanged,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let heard = Arc::new(Heard::default());
+    let apple = open_apple_with(
+        dir.path(),
+        AppleOptions {
+            heard: Some(heard.clone()),
+            ..AppleOptions::default()
+        },
+    )
+    .await?;
+    let inputs = || {
+        heard
+            .placed::<VisualizerInputsChanged>("VisualizerInputsChanged")
+            .last()
+            .map(|(_, changed)| changed.inputs)
+    };
+    let told = || {
+        heard
+            .placed::<AppleMusicVisualsChanged>("AppleMusicVisualsChanged")
+            .last()
+            .map(|(_, changed)| changed.clone())
+    };
+    let node = &apple.node;
+    // Whatever this system can do.
+    node.update_hosted_visuals(|visuals| visuals.can_capture(true))?;
+    node.note_local_track(Some(Path::new("hosted://appleMusic/i.s1")), true)?;
+    assert_eq!(inputs(), Some(VisualizerInputs::None));
+
+    crate::session::hosted::set_apple_music_visuals(node, true).await?;
+    assert_eq!(inputs(), Some(VisualizerInputs::Full));
+    assert_eq!(
+        told(),
+        Some(AppleMusicVisualsChanged {
+            available: false,
+            state: AppleMusicVisualsState::Waiting,
+        })
+    );
+    node.update_hosted_visuals(|visuals| visuals.host_ready(true))?;
+    assert!(told().is_some_and(|told| told.available));
+
+    // The visualizer goes without a track that cannot be captured, and gets the next one.
+    node.update_hosted_visuals(|visuals| {
+        visuals.captured(&HostedCaptureState::Unavailable(CaptureProblem::NoProcess));
+    })?;
+    assert_eq!(inputs(), Some(VisualizerInputs::None));
+    assert!(told().is_some_and(|told| told.state == AppleMusicVisualsState::PlaysElsewhere));
+    // The player reports the same track again and again.
+    node.note_local_track(Some(Path::new("hosted://appleMusic/i.s1")), true)?;
+    assert_eq!(inputs(), Some(VisualizerInputs::None));
+    node.note_local_track(Some(Path::new("hosted://appleMusic/i.s2")), true)?;
+    assert_eq!(inputs(), Some(VisualizerInputs::Full));
+
+    // Only Apple Music's tracks are captured.
+    node.note_local_track(Some(Path::new("hosted://otherHost/1")), true)?;
+    assert_eq!(inputs(), Some(VisualizerInputs::None));
+    node.note_local_track(Some(Path::new("hosted://appleMusic/i.s1")), true)?;
+    assert_eq!(inputs(), Some(VisualizerInputs::Full));
+    crate::session::hosted::set_apple_music_visuals(node, false).await?;
+    assert_eq!(inputs(), Some(VisualizerInputs::None));
     apple.finish().await
 }
 
@@ -7151,10 +7234,11 @@ async fn no_playlist_of_apples_is_listed_or_written_to() -> Result<()> {
     .await?;
     // Apple's own playlists are listed only as the Rune playlists the sign-in imported them
     // into, in Apple's order, in the group the library fills itself.
-    let imported: Vec<(String, String)> = ["Road Trip", "Sunday", "Favourite Songs", "Evening Jazz"]
-        .iter()
-        .map(|name| ((*name).to_owned(), "Apple Music".to_owned()))
-        .collect();
+    let imported: Vec<(String, String)> =
+        ["Road Trip", "Sunday", "Favourite Songs", "Evening Jazz"]
+            .iter()
+            .map(|name| ((*name).to_owned(), "Apple Music".to_owned()))
+            .collect();
     assert_eq!(offered_playlists(&apple).await?, imported);
     let summary = apple
         .run(&FetchCollectionGroupSummaryRequest {
@@ -7171,7 +7255,12 @@ async fn no_playlist_of_apples_is_listed_or_written_to() -> Result<()> {
         [("Apple Music", 4)]
     );
     assert_eq!(summary.reserved_groups, ["Apple Music"]);
-    assert!(home_playlists(&apple).await?.iter().all(|entry| !entry.readonly));
+    assert!(
+        home_playlists(&apple)
+            .await?
+            .iter()
+            .all(|entry| !entry.readonly)
+    );
 
     // No id names one of Apple's, and a request that names an id nothing was given for is
     // refused.
@@ -7846,7 +7935,10 @@ async fn a_song_taken_for_missing_is_found_again_once_it_is_listed() -> Result<(
     add_song(&apple, night.id, "i.s9", None).await?;
     assert_eq!(
         titles().await?,
-        [Some("First Light".to_owned()), Some("Ninth Moon".to_owned())]
+        [
+            Some("First Light".to_owned()),
+            Some("Ninth Moon".to_owned())
+        ]
     );
     apple.finish().await
 }
@@ -8439,9 +8531,18 @@ async fn recommendation_groups_are_listed_as_locked_mixes_with_lasting_ids() -> 
             (UNTITLED_GROUP.to_owned(), 1),
         ]
     );
-    let titles = ["Made for You", RECENTLY_PLAYED_GROUP, UNTITLED_GROUP, "Unknown"];
+    let titles = [
+        "Made for You",
+        RECENTLY_PLAYED_GROUP,
+        UNTITLED_GROUP,
+        "Unknown",
+    ];
     let groups = mix_groups(&apple, &titles).await?;
-    assert!(mix_groups(&apple, &["Gone"]).await?[0].collections.is_empty());
+    assert!(
+        mix_groups(&apple, &["Gone"]).await?[0]
+            .collections
+            .is_empty()
+    );
     assert_eq!(
         mix_names(&groups[0]),
         ["Morning Picks", "Dawn Remixes", "Dawn Album"]
@@ -8836,13 +8937,17 @@ async fn rune_mixes_show_the_covers_of_what_they_play_from_what_is_kept() -> Res
 
     // The home shows the same covers, Rune's mixes in the order they were made.
     wait_until("the covers of the home's mixes", || async {
-        let home = apple
-            .run(&home_mixes(LibraryHomeListMode::Forward))
-            .await?;
+        let home = apple.run(&home_mixes(LibraryHomeListMode::Forward)).await?;
         let covers: Vec<(String, usize, bool)> = home.result[0]
             .entries
             .iter()
-            .map(|entry| (entry.name.clone(), entry.cover_art_map.len(), entry.readonly))
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    entry.cover_art_map.len(),
+                    entry.readonly,
+                )
+            })
             .collect();
         let wanted = [
             ("One".to_owned(), 1, false),
@@ -8921,8 +9026,8 @@ async fn a_rune_mix_lasts_through_a_new_binding_by_apples_keys() -> Result<()> {
 
     let dir = tempfile::tempdir()?;
     let apple = open_apple(dir.path()).await?;
-    let file = device_records_folder(Path::new(&*apple.node.config_path), apple.record.0)
-        .join(MIXES_FILE);
+    let file =
+        device_records_folder(Path::new(&*apple.node.config_path), apple.record.0).join(MIXES_FILE);
     // The track menu's New Mix makes the mix, then adds the track to it.
     let made = create_mix(&apple, "Night", Vec::new()).await?;
     for track in ["i.s1", "catalog:900"] {
@@ -9236,11 +9341,7 @@ async fn an_album_and_tracks_together_list_the_tracks_first_each_song_once() -> 
     let track = |key: &str| -> Result<MixQuery> {
         Ok(query("lib::track", apple.binding.intern_track(key)?))
     };
-    let queries = vec![
-        query("lib::album", night),
-        track("i.s3")?,
-        track("i.s1")?,
-    ];
+    let queries = vec![query("lib::album", night), track("i.s3")?, track("i.s1")?];
     // "Third Road" is the album's song as well, and comes once, as a track.
     assert_eq!(
         mix_titles(&apple, queries.clone()).await?,
@@ -9519,9 +9620,8 @@ async fn bind_again(
     apple: &OpenApple,
 ) -> Result<(Arc<crate::utils::GlobalParams>, Arc<AppleMusicBinding>)> {
     apple.node.services.retire(apple.record).await;
-    let ui =
-        super::open_registered_library_record(apple.node.clone(), apple.record.0.to_string())
-            .await?;
+    let ui = super::open_registered_library_record(apple.node.clone(), apple.record.0.to_string())
+        .await?;
     let binding = apple
         .node
         .services
@@ -9620,8 +9720,8 @@ async fn a_like_belongs_to_the_song_not_to_its_library_or_catalog_copy() -> Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn likes_stored_under_either_key_count_and_the_home_shows_the_library_copy_once()
--> Result<()> {
+async fn likes_stored_under_either_key_count_and_the_home_shows_the_library_copy_once() -> Result<()>
+{
     let dir = tempfile::tempdir()?;
     let apple = open_apple(dir.path()).await?;
     // Entries made under each key of a song, as before the other key was known.
@@ -9704,8 +9804,8 @@ async fn the_home_lists_the_likes_kept_in_rune_newest_first_without_asking_for_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_likes_are_imported_from_the_songs_apple_lists_now_not_a_list_kept_before()
--> Result<()> {
+async fn the_likes_are_imported_from_the_songs_apple_lists_now_not_a_list_kept_before() -> Result<()>
+{
     let dir = tempfile::tempdir()?;
     // The library's song list was read and kept while the library was empty.
     let apple = open_apple_with(
@@ -9900,9 +10000,7 @@ fn imported_playlists() -> Vec<(String, Vec<String>)> {
 /// How often the songs of the subscribed playlist were read, which only an import reads: the
 /// song list joins the user's own playlists only.
 fn import_reads(apple: &OpenApple) -> usize {
-    apple
-        .fake
-        .count("/v1/me/library/playlists/p.sub1/tracks")
+    apple.fake.count("/v1/me/library/playlists/p.sub1/tracks")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -10251,7 +10349,12 @@ async fn a_removed_library_comes_back_for_its_own_account_only() -> Result<()> {
     assert_eq!(import_reads(&apple), reads);
     assert_eq!(apple.fake.rating_reads.load(Ordering::SeqCst), ratings);
     assert!(is_liked(&apple, "i.s2").await?);
-    assert!(!records_of(&apple, first).parent().context("folder")?.exists());
+    assert!(
+        !records_of(&apple, first)
+            .parent()
+            .context("folder")?
+            .exists()
+    );
     assert_eq!(rune_file_bytes(&apple, second), kept);
     // It lists the playlists and mixes, which play what they did.
     assert_eq!(rune_playlist_songs(&apple).await?, playlists);
@@ -10438,9 +10541,10 @@ async fn the_wait_for_records_left_goes_on_once_another_signs_in() -> Result<()>
         .services
         .apple_music_binding(record)
         .context("the binding of the library added again")?;
-    wait_until("the wait for the records left to be about to end", || async {
-        Ok(signed_in.load(Ordering::SeqCst).then_some(()))
-    })
+    wait_until(
+        "the wait for the records left to be about to end",
+        || async { Ok(signed_in.load(Ordering::SeqCst).then_some(())) },
+    )
     .await?;
     // What ending the wait would have done by now.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -10487,7 +10591,12 @@ async fn a_reset_deletes_them_and_stores_without_account_ids_go_by_the_ids_they_
 
     // A reset deletes them with the record.
     remove_apple(&apple, first, true).await?;
-    assert!(!records_of(&apple, first).parent().context("folder")?.exists());
+    assert!(
+        !records_of(&apple, first)
+            .parent()
+            .context("folder")?
+            .exists()
+    );
 
     // Records of removed libraries without the ids of their account: one whose songs the
     // library holds, and one, written later, that names no song of a library at all.
@@ -10523,7 +10632,12 @@ async fn a_reset_deletes_them_and_stores_without_account_ids_go_by_the_ids_they_
         rune_playlist_songs(&apple).await?,
         named_songs(&[("Kept i.s3", &["i.s3"])])
     );
-    assert!(!records_of(&apple, holds).parent().context("folder")?.exists());
+    assert!(
+        !records_of(&apple, holds)
+            .parent()
+            .context("folder")?
+            .exists()
+    );
     assert_eq!(rune_file_bytes(&apple, names_none), untouched);
     // Its account's ids are kept beside them from then on.
     let account = std::fs::read_to_string(&rune_files(&apple, apple.record)[2])?;
@@ -10546,7 +10660,12 @@ async fn a_reset_deletes_the_records_a_library_removed_before_left() -> Result<(
     assert!(records_of(&apple, first).is_dir());
     remove_apple(&apple, other, true).await?;
     for record in [first, other] {
-        assert!(!records_of(&apple, record).parent().context("folder")?.exists());
+        assert!(
+            !records_of(&apple, record)
+                .parent()
+                .context("folder")?
+                .exists()
+        );
     }
     apple.finish().await
 }
@@ -10629,7 +10748,10 @@ async fn album_titles(apple: &OpenApple, album: i32) -> Result<Vec<String>> {
 }
 
 fn titled(titles: &[&str], count: i32) -> (Vec<String>, i32) {
-    (titles.iter().map(|title| (*title).to_owned()).collect(), count)
+    (
+        titles.iter().map(|title| (*title).to_owned()).collect(),
+        count,
+    )
 }
 
 /// What the library keeps of the catalog for Rune's records, as written beside its lists.
@@ -10674,11 +10796,20 @@ async fn a_catalog_album_in_a_rune_mix_is_in_the_library_until_no_mix_names_it()
     assert_eq!(
         all_tracks(&apple).await?,
         titled(
-            &["First Light", "Second Wind", "Third Road", "Remix One", "Remix Two"],
+            &[
+                "First Light",
+                "Second Wind",
+                "Third Road",
+                "Remix One",
+                "Remix Two"
+            ],
             5
         )
     );
-    assert_eq!(album_titles(&apple, album).await?, ["Remix One", "Remix Two"]);
+    assert_eq!(
+        album_titles(&apple, album).await?,
+        ["Remix One", "Remix Two"]
+    );
     // A song of it is on that album.
     let remix = apple.binding.intern_track("catalog:1601")?;
     let parsed = apple
@@ -10718,7 +10849,10 @@ async fn a_catalog_album_in_a_rune_mix_is_in_the_library_until_no_mix_names_it()
             call_id: None,
         })
         .await?;
-    assert_eq!(names(&all_albums(&apple).await?), ["Dawn Album", "Night Album"]);
+    assert_eq!(
+        names(&all_albums(&apple).await?),
+        ["Dawn Album", "Night Album"]
+    );
     assert_eq!(all_tracks(&apple).await?.1, 3);
     assert!(!names(&all_artists(&apple).await?).contains(&"Dawn Singer"));
     // Its page lists nothing, and reads nothing from Apple.
@@ -10780,7 +10914,10 @@ async fn a_catalog_song_in_a_rune_playlist_brings_its_album_holding_only_it() ->
     );
     assert_eq!(
         all_tracks(&apple).await?,
-        titled(&["First Light", "Second Wind", "Third Road", "Remix One"], 4)
+        titled(
+            &["First Light", "Second Wind", "Third Road", "Remix One"],
+            4
+        )
     );
     assert!(apple.fake.writes.lock().unwrap().is_empty());
 
@@ -10792,7 +10929,10 @@ async fn a_catalog_song_in_a_rune_playlist_brings_its_album_holding_only_it() ->
             call_id: None,
         })
         .await?;
-    assert_eq!(names(&all_albums(&apple).await?), ["Dawn Album", "Night Album"]);
+    assert_eq!(
+        names(&all_albums(&apple).await?),
+        ["Dawn Album", "Night Album"]
+    );
     assert_eq!(all_tracks(&apple).await?.1, 3);
     apple.finish().await
 }
@@ -10811,7 +10951,10 @@ async fn what_the_library_holds_already_is_not_listed_again_for_a_mix_or_a_playl
     all_tracks(&apple).await?;
     held_on_disk(&apple, &["1500", "catalog:ci.s1"]).await?;
 
-    assert_eq!(names(&all_albums(&apple).await?), ["Dawn Album", "Night Album"]);
+    assert_eq!(
+        names(&all_albums(&apple).await?),
+        ["Dawn Album", "Night Album"]
+    );
     assert_eq!(
         all_tracks(&apple).await?,
         titled(&["First Light", "Second Wind", "Third Road"], 3)
@@ -10833,13 +10976,19 @@ async fn a_catalog_song_liked_in_rune_is_in_the_library_until_it_is_unliked() ->
     assert_eq!(album_titles(&apple, album).await?, ["Remix One"]);
     assert_eq!(
         all_tracks(&apple).await?,
-        titled(&["First Light", "Second Wind", "Third Road", "Remix One"], 4)
+        titled(
+            &["First Light", "Second Wind", "Third Road", "Remix One"],
+            4
+        )
     );
     assert!(apple.fake.writes.lock().unwrap().is_empty());
 
     // Unliked, it leaves the library with its album.
     apple.run(&like(&apple, "catalog:1601", false)).await?;
-    assert_eq!(names(&all_albums(&apple).await?), ["Dawn Album", "Night Album"]);
+    assert_eq!(
+        names(&all_albums(&apple).await?),
+        ["Dawn Album", "Night Album"]
+    );
     assert_eq!(all_tracks(&apple).await?.1, 3);
     apple.finish().await
 }
@@ -10865,7 +11014,10 @@ async fn a_song_liked_and_in_a_playlist_stays_until_neither_holds_it() -> Result
     assert_eq!(all_tracks(&apple).await?.1, 4);
 
     apple.run(&like(&apple, "catalog:1601", false)).await?;
-    assert_eq!(names(&all_albums(&apple).await?), ["Dawn Album", "Night Album"]);
+    assert_eq!(
+        names(&all_albums(&apple).await?),
+        ["Dawn Album", "Night Album"]
+    );
     assert_eq!(all_tracks(&apple).await?.1, 3);
     apple.finish().await
 }
@@ -10923,7 +11075,12 @@ async fn the_catalog_songs_of_an_imported_playlist_are_read_together_and_kept_on
     // lists it before its sign-in without asking Apple.
     held_on_disk(
         &apple,
-        &["catalog:1601", "catalog:1602", "catalog:8001", "catalog:777"],
+        &[
+            "catalog:1601",
+            "catalog:1602",
+            "catalog:8001",
+            "catalog:777",
+        ],
     )
     .await?;
     let restarted = restart_apple(apple).await?;
@@ -11020,7 +11177,10 @@ async fn a_catalog_playlist_a_mix_names_holds_its_songs_as_apple_changes_them() 
         })
         .await?;
     assert_eq!(all_tracks(&apple).await?.1, 3);
-    assert_eq!(names(&all_albums(&apple).await?), ["Dawn Album", "Night Album"]);
+    assert_eq!(
+        names(&all_albums(&apple).await?),
+        ["Dawn Album", "Night Album"]
+    );
     apple.finish().await
 }
 
@@ -11175,7 +11335,10 @@ async fn a_library_artist_a_mix_names_brings_only_the_librarys_songs() -> Result
         all_tracks(&apple).await?,
         titled(&["First Light", "Second Wind", "Third Road"], 3)
     );
-    assert_eq!(names(&all_albums(&apple).await?), ["Dawn Album", "Night Album"]);
+    assert_eq!(
+        names(&all_albums(&apple).await?),
+        ["Dawn Album", "Night Album"]
+    );
     tokio::time::sleep(CONTENT_CHANGED_DELAY).await;
     let read_for_it = |(target, _): &(String, bool)| {
         (target.starts_with("/v1/catalog/it/songs") && target.contains("include=albums"))
@@ -11230,10 +11393,7 @@ async fn a_sync_of_an_apple_music_library_is_asked_by_its_record() -> Result<()>
     };
     let (not_a_record, detail) = failure("not a record".into()).await;
     assert_eq!(not_a_record, Some(AppleMusicSyncFailure::NotFound));
-    assert_eq!(
-        detail.as_deref(),
-        Some("the library id is not a record id")
-    );
+    assert_eq!(detail.as_deref(), Some("the library id is not a record id"));
     let (unknown, detail) = failure(Uuid::new_v4().to_string()).await;
     assert_eq!(unknown, Some(AppleMusicSyncFailure::NotFound));
     assert_eq!(detail.as_deref(), Some("the library is not registered"));
