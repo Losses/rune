@@ -324,4 +324,145 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'explicit replayAfter resets retained ManagedStartScreenItem during delay then replays 0.0 -> 1.0 once',
+    (tester) async {
+      final layout = StartScreenLayoutManager();
+      addTearDown(layout.dispose);
+
+      Widget buildTile(String label) => ChangeNotifierProvider.value(
+        value: layout,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: ManagedStartScreenItem(
+            key: const ValueKey('retained_start_tile'),
+            groupId: 0,
+            row: 0,
+            column: 0,
+            width: 100,
+            height: 100,
+            child: Text(label),
+          ),
+        ),
+      );
+
+      final itemFinder = find.byType(ManagedStartScreenItem);
+
+      await tester.pumpWidget(buildTile('old data'));
+      layout.playAnimations(1.0);
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(find.text('old data'), findsOneWidget);
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+
+      // Start explicit reload: retained tile must remain visible while loading.
+      final reload = Completer<void>();
+      final replay = layout.replayAfter(reload.future);
+      await tester.pumpWidget(buildTile('old data'));
+      expect(find.text('old data'), findsOneWidget);
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+
+      // Complete reload with new data: before gridAnimationDelay expires,
+      // the retained tile must be reset/hidden instead of snapping new data at 1.0.
+      reload.complete();
+      await replay;
+      await tester.pumpWidget(buildTile('new data'));
+      expect(find.text('new data'), findsNothing);
+
+      // Wait for gridAnimationDelay (50ms) and wave sweep to trigger replay.
+      await tester.pump(const Duration(milliseconds: 60));
+      var sawFadeIn = false;
+      var previous = 0.0;
+      for (var i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        if (find.text('new data').evaluate().isNotEmpty) {
+          final current = _currentTileOpacity(tester, itemFinder)!;
+          if (current > 0.0 && current < 1.0) {
+            sawFadeIn = true;
+          }
+          expect(current, greaterThanOrEqualTo(previous));
+          previous = current;
+        }
+      }
+      expect(sawFadeIn, isTrue);
+      expect(find.text('new data'), findsOneWidget);
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+
+      // Duplicate startAnimation without resetAnimations must still be ignored.
+      tester.state<ManagedStartScreenItemState>(itemFinder).startAnimation();
+      await tester.pump();
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+    },
+  );
+
+  testWidgets(
+    'explicit replayAfter resets retained ManagedTurntileScreenItem to 0.0 during delay then replays 0.0 -> 1.0 once',
+    (tester) async {
+      final layout = StartScreenLayoutManager();
+      addTearDown(layout.dispose);
+
+      Widget buildTile(String label) => ChangeNotifierProvider.value(
+        value: layout,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: ManagedTurntileScreenItem(
+            key: const ValueKey('retained_turntile'),
+            groupId: 0,
+            row: 0,
+            column: 0,
+            child: Text(label),
+          ),
+        ),
+      );
+
+      final itemFinder = find.byType(ManagedTurntileScreenItem);
+
+      await tester.pumpWidget(buildTile('old turntile'));
+      layout.playAnimations(1.0);
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(find.text('old turntile'), findsOneWidget);
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+
+      // Start explicit reload: retained tile must remain visible while loading.
+      final reload = Completer<void>();
+      final replay = layout.replayAfter(reload.future);
+      await tester.pumpWidget(buildTile('old turntile'));
+      expect(find.text('old turntile'), findsOneWidget);
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+
+      // Complete reload with new data: before gridAnimationDelay expires,
+      // the retained turntile must be reset to opacity 0.0.
+      reload.complete();
+      await replay;
+      await tester.pumpWidget(buildTile('new turntile'));
+      expect(_currentTileOpacity(tester, itemFinder), 0.0);
+
+      // Wait for gridAnimationDelay (50ms) and wave sweep to trigger replay.
+      await tester.pump(const Duration(milliseconds: 60));
+      var sawFadeIn = false;
+      var previous = _currentTileOpacity(tester, itemFinder)!;
+      expect(previous, 0.0);
+      for (var i = 0; i < 70; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        final current = _currentTileOpacity(tester, itemFinder)!;
+        if (current > 0.0 && current < 1.0) {
+          sawFadeIn = true;
+        }
+        expect(current, greaterThanOrEqualTo(previous));
+        previous = current;
+      }
+      expect(sawFadeIn, isTrue);
+      expect(find.text('new turntile'), findsOneWidget);
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+
+      // Duplicate startAnimation without resetAnimations must still be ignored.
+      tester.state<ManagedTurntileScreenItemState>(itemFinder).startAnimation();
+      await tester.pump();
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+    },
+  );
 }

@@ -150,5 +150,39 @@ void main() {
         expect(started, 1);
       },
     );
+
+    testWidgets(
+      'resetAnimations invokes registered item resetAnimation callbacks',
+      (tester) async {
+        final manager = StartScreenLayoutManager();
+        addTearDown(manager.dispose);
+
+        var started = 0;
+        var resets = 0;
+        manager.registerItem(
+          0,
+          0,
+          0,
+          () => started++,
+          null,
+          1,
+          1,
+          () => resets++,
+        );
+
+        manager.playAnimations(1.0);
+        await _pumpTicks(tester, 4);
+        expect(started, 1);
+        expect(resets, 0);
+
+        manager.resetAnimations();
+        expect(resets, 1);
+
+        manager.playAnimations(1.0);
+        await _pumpTicks(tester, 4);
+        expect(started, 2);
+        expect(resets, 1);
+      },
+    );
   });
 }

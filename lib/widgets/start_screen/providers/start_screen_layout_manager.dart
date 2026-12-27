@@ -13,6 +13,7 @@ class StartGroupItemData {
   final int column;
   final double distance;
   final VoidCallback startAnimation;
+  final VoidCallback? resetAnimation;
   bool played;
   final int columns;
   final int rows;
@@ -24,6 +25,7 @@ class StartGroupItemData {
     required this.column,
     required this.distance,
     required this.startAnimation,
+    this.resetAnimation,
     this.played = false,
     this.columns = 1,
     this.rows = 1,
@@ -57,7 +59,10 @@ class StartScreenLayoutManager with ChangeNotifier {
 
   StartItemRegisterResult registerItem(
       int groupId, int row, int column, VoidCallback startAnimation,
-      [String? prefix, int columns = 1, int rows = 1]) {
+      [String? prefix,
+      int columns = 1,
+      int rows = 1,
+      VoidCallback? resetAnimation]) {
     if (_animationFinished) {
       return StartItemRegisterResult(skipAnimation: true, data: null);
     }
@@ -84,6 +89,7 @@ class StartScreenLayoutManager with ChangeNotifier {
         column: column,
         distance: distance,
         startAnimation: startAnimation,
+        resetAnimation: resetAnimation,
         played: skipAnimation,
         columns: columns,
         rows: rows);
@@ -231,6 +237,7 @@ class StartScreenLayoutManager with ChangeNotifier {
     _cancelAnimationFrame();
     _items.forEach((_, item) {
       item.played = false;
+      item.resetAnimation?.call();
     });
   }
 

@@ -105,6 +105,7 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
       widget.prefix,
       widget.columns,
       widget.rows,
+      resetAnimation,
     );
     // A tile that is already visible does not hide again for its new place.
     final shouldShow =
@@ -194,6 +195,46 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
       setState(() {
         _animationFinished = true;
       });
+    }
+  }
+
+  void resetAnimation() {
+    if (!mounted) return;
+    _pendingStart = false;
+    _startGeneration++;
+    final controller = _controller;
+    if (controller != null) {
+      if (controller.isAnimating) {
+        controller.stop();
+      }
+      if (controller.value != 0.0) {
+        controller.value = 0.0;
+      }
+    }
+    if (!_entranceTriggered &&
+        !_skipEntranceAnimation &&
+        !_animationFinished &&
+        !_waitedForContent) {
+      return;
+    }
+    _entranceTriggered = false;
+    _skipEntranceAnimation = false;
+    _animationFinished = false;
+    _waitedForContent = false;
+    _safeSetState();
+  }
+
+  void _safeSetState() {
+    if (!mounted) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          setState(() {});
+        }
+      });
+    } else {
+      setState(() {});
     }
   }
 

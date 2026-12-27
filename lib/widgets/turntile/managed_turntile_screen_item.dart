@@ -111,6 +111,7 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
       widget.prefix,
       widget.columns,
       widget.rows,
+      resetAnimation,
     );
     _data = registerResult?.data;
     return registerResult?.skipAnimation ?? true;
@@ -205,6 +206,53 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
       setState(() {
         _animationFinished = true;
       });
+    }
+  }
+
+  void resetAnimation() {
+    if (!mounted) return;
+    if (_controller.isAnimating) {
+      _controller.stop();
+    }
+    if (_controller.value != 0.0) {
+      if (_useTurnAnimation &&
+          SchedulerBinding.instance.schedulerPhase ==
+              SchedulerPhase.persistentCallbacks) {
+        SchedulerBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_entranceTriggered) {
+            _controller.value = 0.0;
+          }
+        });
+      } else {
+        _controller.value = 0.0;
+      }
+    }
+    if (!_entranceTriggered &&
+        !_skipEntranceAnimation &&
+        !_animationFinished &&
+        !_waitedForContent &&
+        _useTurnAnimation) {
+      return;
+    }
+    _entranceTriggered = false;
+    _skipEntranceAnimation = false;
+    _animationFinished = false;
+    _waitedForContent = false;
+    _useTurnAnimation = true;
+    _safeSetState();
+  }
+
+  void _safeSetState() {
+    if (!mounted) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          setState(() {});
+        }
+      });
+    } else {
+      setState(() {});
     }
   }
 
