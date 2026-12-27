@@ -36,6 +36,28 @@ class _DelayedImageProxy extends ImageProxy {
   void dispose() {}
 }
 
+class _CachedImageProxy extends ImageProxy {
+  _CachedImageProxy(this.image) : super(manager: ImageMemoryManager());
+  final ui.Image image;
+
+  @override
+  ui.Image? getCachedImage(String path, int size) => image;
+
+  @override
+  Future<ui.Image> requestImage(String path, int size) async => image;
+
+  @override
+  Future<ui.Image> requestImageWithPriority(
+    String path,
+    int size,
+    ImageDecodePriority priority,
+  ) async =>
+      image;
+
+  @override
+  void dispose() {}
+}
+
 Future<ui.Image> _solidImage() async {
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder);
@@ -233,22 +255,35 @@ void main() {
       await tester.pump(const Duration(milliseconds: 16));
       expect(_currentTileOpacity(tester, itemFinder), 0.0);
 
-      // Finish cover decode and verify exactly one monotonic 0.0 -> 1.0 fade.
+      // Finish cover decode and verify exactly one monotonic 0.0 -> 1.0 fade
+      // rendered through an attached FadeTransition widget.
       final img = await _solidImage();
       addTearDown(img.dispose);
       proxy.requests['cover_a']!.complete(img);
       await tester.pump();
 
-      var previous = _currentTileOpacity(tester, itemFinder)!;
+      final fadeFinder = find.descendant(
+        of: itemFinder,
+        matching: find.byType(FadeTransition),
+      );
+      expect(fadeFinder, findsOneWidget);
+      var previous = tester.widget<FadeTransition>(fadeFinder).opacity.value;
       expect(previous, 0.0);
 
+      var sawFadeIn = false;
       for (var i = 0; i < 25; i++) {
         await tester.pump(const Duration(milliseconds: 16));
         final current = _currentTileOpacity(tester, itemFinder)!;
+        if (fadeFinder.evaluate().isNotEmpty &&
+            current > 0.0 &&
+            current < 1.0) {
+          sawFadeIn = true;
+        }
         expect(current, greaterThanOrEqualTo(previous));
         previous = current;
       }
 
+      expect(sawFadeIn, isTrue);
       expect(previous, 1.0);
 
       // Calling startAnimation again on an already-revealed tile must not
@@ -462,6 +497,119 @@ void main() {
       // Duplicate startAnimation without resetAnimations must still be ignored.
       tester.state<ManagedTurntileScreenItemState>(itemFinder).startAnimation();
       await tester.pump();
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+    },
+  );
+
+  testWidgets(
+    'plain ManagedStartScreenItem attaches FadeTransition at 0.0 on first frame and fades smoothly to 1.0',
+    (tester) async {
+      final layout = StartScreenLayoutManager();
+      addTearDown(layout.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: layout,
+          child: const Directionality(
+            textDirection: TextDirection.ltr,
+            child: ManagedStartScreenItem(
+              groupId: 0,
+              row: 0,
+              column: 0,
+              width: 100,
+              height: 100,
+              child: Text('plain link tile'),
+            ),
+          ),
+        ),
+      );
+
+      final itemFinder = find.byType(ManagedStartScreenItem);
+      final fadeFinder = find.descendant(
+        of: itemFinder,
+        matching: find.byType(FadeTransition),
+      );
+
+      expect(find.text('plain link tile'), findsNothing);
+
+      tester.state<ManagedStartScreenItemState>(itemFinder).startAnimation();
+      await tester.pump();
+
+      expect(find.text('plain link tile'), findsOneWidget);
+      expect(fadeFinder, findsOneWidget);
+      expect(tester.widget<FadeTransition>(fadeFinder).opacity.value, 0.0);
+
+      // First tick anchors the AnimationController ticker clock at t=0.
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(fadeFinder, findsOneWidget);
+      final midOpacity =
+          tester.widget<FadeTransition>(fadeFinder).opacity.value;
+      expect(midOpacity, greaterThan(0.0));
+      expect(midOpacity, lessThan(1.0));
+
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(_currentTileOpacity(tester, itemFinder), 1.0);
+    },
+  );
+
+  testWidgets(
+    'ManagedStartScreenItem with cached FastFlipCoverGrid attaches FadeTransition at 0.0 and fades smoothly to 1.0',
+    (tester) async {
+      final layout = StartScreenLayoutManager();
+      final img = await _solidImage();
+      addTearDown(img.dispose);
+      final proxy = _CachedImageProxy(img);
+      addTearDown(layout.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: layout,
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: ManagedStartScreenItem(
+              groupId: 0,
+              row: 0,
+              column: 0,
+              width: 120,
+              height: 120,
+              child: FastFlipCoverGrid(
+                paths: const ['cached_cover'],
+                size: 120,
+                name: 'warm_tile',
+                colors: [Colors.blue],
+                imageProxy: proxy,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final itemFinder = find.byType(ManagedStartScreenItem);
+      final fadeFinder = find.descendant(
+        of: itemFinder,
+        matching: find.byType(FadeTransition),
+      );
+
+      expect(find.byType(FastFlipCoverGrid), findsNothing);
+
+      tester.state<ManagedStartScreenItemState>(itemFinder).startAnimation();
+      await tester.pump();
+
+      expect(find.byType(FastFlipCoverGrid), findsOneWidget);
+      expect(fadeFinder, findsOneWidget);
+      expect(tester.widget<FadeTransition>(fadeFinder).opacity.value, 0.0);
+
+      // First tick anchors the AnimationController ticker clock at t=0.
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(fadeFinder, findsOneWidget);
+      final midOpacity =
+          tester.widget<FadeTransition>(fadeFinder).opacity.value;
+      expect(midOpacity, greaterThan(0.0));
+      expect(midOpacity, lessThan(1.0));
+
+      await tester.pump(const Duration(milliseconds: 200));
       expect(_currentTileOpacity(tester, itemFinder), 1.0);
     },
   );

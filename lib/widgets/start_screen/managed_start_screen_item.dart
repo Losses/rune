@@ -153,9 +153,13 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
   }
 
   void _beginForwardAnimation({required Duration duration}) {
+    final createdController = _controller == null;
     final controller = _ensureController();
     controller.duration = duration;
     controller.forward(from: 0.0);
+    if (createdController) {
+      _safeSetState();
+    }
   }
 
   void _handleContentReadyChanged() {
@@ -255,6 +259,11 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
       _skipEntranceAnimation = false;
       _animationFinished = false;
       _waitedForContent = false;
+      final controller = _ensureController();
+      if (controller.isAnimating) {
+        controller.stop();
+      }
+      controller.value = 0.0;
     });
 
     if (_revealController.hasRegisteredContent) {
