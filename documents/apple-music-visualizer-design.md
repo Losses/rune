@@ -115,7 +115,7 @@ The capture therefore divides the samples by that volume while the host reports 
 
 The hub tells the visualizer that a hosted track has no inputs, which hides the scenes. While the setting is on, it reports full inputs for tracks of Apple Music instead. It does not report "spectrum only", although there is no chart: every built-in scene asks for a chart and would be hidden, yet runs without one, as it does while a local track is still being analysed.
 
-The inputs are withdrawn when the capture is `Unavailable`, or `Silent` with nothing heard since the setting was turned on. As the capture runs only while something wants samples, hiding the scenes can stop it, so its next state must not bring them straight back. They return when sound arrives or the setting is turned on again, and, unless the reason was silence, with the next track.
+The inputs are withdrawn when the capture is `Unavailable`, or `Silent` with nothing heard since the setting was turned on. As the capture runs only while something wants samples, hiding the scenes can stop it, so its next state must not bring them straight back. They return when sound arrives or the setting is turned on again, and, unless the reason was silence, with the next track or when playing goes on after a pause.
 
 ## Permission
 
@@ -226,7 +226,7 @@ A release build with the hardened runtime, the app sandbox and a development sig
 **Known and left as it is**
 
 - A start that takes longer than 5 s can show that the music plays elsewhere, as the host does not report that it buffers.
-- After the system refused a capture, the same track is not tried again until it is played anew. The next track is a new try.
+- After the system refused a capture, the same track is not tried again until it is played anew or goes on after a pause. The next track is a new try.
 - The still cover wall starts the capture although it does not need the sound.
 - Silence at the very start of a track hides a scene that is shown without the spectrum.
 - The capture stops while Rune's window has no focus and no scene is shown, as Rune then asks for no spectrum. That is how Rune treats every source.

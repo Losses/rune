@@ -855,6 +855,10 @@ struct HostedPlayback {
     // The batch that gave the host the current track: the `set`, or the `add` that queued it as
     // the next one. An end or a failure counts from it on, up to the latest batch.
     since_revision: u64,
+    // The latest batch that told the host to play the track it has. One that hands the tracks over
+    // again counts as `since_revision`.
+    #[cfg(any(test, target_os = "macos"))]
+    start_revision: u64,
     // The latest batch that moved the host: one that changed which entry is current, where it
     // stands or whether it plays. A status from before it may undo what it did, so a status
     // counts from it on. Batches that only add or remove the next entry or set the gain move
@@ -1311,6 +1315,7 @@ impl PlayerInternal {
                 key: &hosted.track.key,
                 index: hosted.index,
                 revision: hosted.since_revision,
+                start: hosted.start_revision,
             });
         let wanted = self.pcm_tap.is_enabled() || self.realtime_fft.is_enabled();
         // Without a volume of its own the host plays at the system's, which is not in its sound.
@@ -4100,6 +4105,10 @@ impl PlayerInternal {
             }
             if starts {
                 hosted.started = false;
+                #[cfg(any(test, target_os = "macos"))]
+                {
+                    hosted.start_revision = revision;
+                }
             }
         }
         Some(revision)
@@ -4242,6 +4251,8 @@ impl PlayerInternal {
             track,
             index: 0,
             since_revision: revision,
+            #[cfg(any(test, target_os = "macos"))]
+            start_revision: revision,
             status_revision: revision,
             latest_revision: revision,
             run: HostRun::default(),

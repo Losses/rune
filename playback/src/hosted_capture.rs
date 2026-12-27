@@ -169,6 +169,8 @@ pub(crate) struct HostedSound<'a> {
     /// Where the track stands in the host's queue, and the batch that put it there.
     pub index: u32,
     pub revision: u64,
+    /// The batch that last told the host to play the track it has.
+    pub start: u64,
 }
 
 /// What the thread is to do.
@@ -187,7 +189,8 @@ enum Message {
     Demand(Demand),
     /// The host is about to start: note which processes play already.
     Starting(Instant),
-    /// The host plays another track, which is a new try for what failed before.
+    /// The host plays another track, or was told to play again, which is a new try for what failed
+    /// before.
     Track,
 }
 
@@ -206,7 +209,8 @@ pub(crate) struct HostedCapture {
     demand: Demand,
     /// Counts the times the gate opened.
     stretch: u64,
-    track: Option<(String, u32, u64)>,
+    /// The key, index, revision and start of the last sound.
+    track: Option<(String, u32, u64, u64)>,
     last_played: Option<Instant>,
     /// What the gate was last told.
     gain: f32,
@@ -257,6 +261,7 @@ impl HostedCapture {
                 failed: None,
                 sound: Sound::default(),
                 state: HostedCaptureState::Off,
+                problem_told: false,
             };
             // Not joined: it may be waiting for the user, and it ends once the sender is gone.
             if let Err(error) = thread::Builder::new()
@@ -302,11 +307,22 @@ impl HostedCapture {
         let sound = sound.filter(|sound| sound.host == host);
         if let Some(sound) = sound {
             self.last_played = Some(Instant::now());
-            let same = self.track.as_ref().is_some_and(|(key, index, revision)| {
-                key == sound.key && *index == sound.index && *revision == sound.revision
-            });
+            let same = self
+                .track
+                .as_ref()
+                .is_some_and(|(key, index, revision, start)| {
+                    key == sound.key
+                        && *index == sound.index
+                        && *revision == sound.revision
+                        && *start == sound.start
+                });
             if !same {
-                self.track = Some((sound.key.to_owned(), sound.index, sound.revision));
+                self.track = Some((
+                    sound.key.to_owned(),
+                    sound.index,
+                    sound.revision,
+                    sound.start,
+                ));
                 lock(&self.gate).track += 1;
                 self.send(Message::Track);
             }
@@ -465,6 +481,8 @@ struct Worker {
     failed: Option<(PlayerProcess, String)>,
     sound: Sound,
     state: HostedCaptureState,
+    /// Whether a problem was told that nothing said since has taken back. Waiting and silence do not.
+    problem_told: bool,
 }
 
 impl Worker {
@@ -534,12 +552,11 @@ impl Worker {
 
     /// Forgets what stood in the way of the track before. A capture that runs goes on.
     fn try_anew(&mut self) {
-        if self.running.is_some() {
-            return;
+        if self.running.is_none() {
+            self.failed = None;
+            self.since = None;
         }
-        self.failed = None;
-        self.since = None;
-        if matches!(self.state, HostedCaptureState::Unavailable(_)) {
+        if self.problem_told {
             self.enter(HostedCaptureState::TryingAgain);
         }
     }
@@ -622,6 +639,13 @@ impl Worker {
                 warn!("Hosted tracks cannot be captured: {problem:?}");
             }
             state => info!("Capture of hosted tracks: {state:?}"),
+        }
+        match &state {
+            HostedCaptureState::Unavailable(_) => self.problem_told = true,
+            HostedCaptureState::Waiting | HostedCaptureState::Silent => {}
+            HostedCaptureState::Off
+            | HostedCaptureState::TryingAgain
+            | HostedCaptureState::Capturing => self.problem_told = false,
         }
         self.state = state.clone();
         (self.report)(state);
@@ -839,6 +863,7 @@ mod tests {
             failed: None,
             sound: Sound::default(),
             state: HostedCaptureState::Waiting,
+            problem_told: false,
         }
     }
 
@@ -1040,6 +1065,7 @@ mod tests {
             key,
             index: 0,
             revision: 1,
+            start: 1,
         })
     }
 
@@ -1188,6 +1214,25 @@ mod tests {
         assert_eq!(s.state(), HostedCaptureState::TryingAgain);
         assert_eq!(s.state(), HostedCaptureState::Waiting);
         assert_eq!(lock(&s.platform.0).started, [process(1); 3]);
+    }
+
+    #[test]
+    fn a_track_that_failed_is_a_new_try_when_it_plays_anew_after_a_pause() {
+        let mut s = setup();
+        let refused = HostedCaptureState::Unavailable(CaptureProblem::Failed("refused".to_owned()));
+        lock(&s.platform.0).refusal = Some("refused".to_owned());
+        s.platform.play(&[process(1)]);
+        s.switch(Some("host"));
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        s.capture.update(sound("a"), true, 1.0);
+        assert_eq!(s.state(), refused);
+        s.capture.close();
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        lock(&s.platform.0).refusal = None;
+        let anew = sound("a").map(|sound| HostedSound { start: 2, ..sound });
+        s.capture.update(anew, true, 1.0);
+        assert_eq!(s.state(), HostedCaptureState::TryingAgain);
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
     }
 
     #[test]

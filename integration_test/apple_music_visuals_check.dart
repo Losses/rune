@@ -28,8 +28,8 @@ import 'package:rune/utils/storage_key_manager.dart';
 // RUNE_VISUALS_SCENE:     the name of the scene that `compare` and `lag` show
 //
 // `compare` plays the first of the tracks from Apple Music and then from a file of the same song,
-// which stands in the app's resources as `compare.m4a`, and writes down what each frame of the
-// visualizer was given. `lag` does so for the first track alone.
+// which stands in the app's resources as `compare.m4a` and must be as long, and writes down what
+// each frame of the visualizer was given. `lag` does so for the first track alone.
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -531,6 +531,7 @@ Future<void> _compare(_Driver run, PlayingItemRef track, String folder) async {
 
   $$replace('/cover_wall');
   await _comparePart(run, 'apple', track, scene);
+  final appleLength = run.seen.status?.duration;
 
   final files = await Directory('$folder/compare').create();
   final resources = File(Platform.resolvedExecutable).parent.parent.path;
@@ -550,6 +551,17 @@ Future<void> _compare(_Driver run, PlayingItemRef track, String folder) async {
     'file',
     PlayingItemRefIndependentFile(path: file.path),
     scene,
+  );
+  final fileLength = run.seen.status?.duration;
+  run.seen.log('lengths', {'apple': appleLength, 'file': fileLength});
+  await run.check(
+    'compare.m4a is as long as the first track',
+    () =>
+        appleLength != null &&
+        fileLength != null &&
+        appleLength > 0 &&
+        (appleLength - fileLength).abs() < 2,
+    Duration.zero,
   );
 }
 

@@ -948,6 +948,45 @@ async fn a_refused_capture_leaves_the_playback_alone() -> Result<()> {
 }
 
 #[tokio::test]
+async fn playing_again_after_a_pause_is_a_new_try_even_if_nothing_wants_the_sound() -> Result<()> {
+    let (internal, fixture, platform) = capturing_engine();
+    let pcm_tap = Arc::clone(&internal.pcm_tap);
+    with_engine(internal, fixture, async move |f| {
+        let trying_again = |event: &PlayerEvent| {
+            matches!(
+                event,
+                PlayerEvent::HostedCaptureChanged(HostedCaptureState::TryingAgain)
+            )
+        };
+        platform.0.lock().unwrap().refusal = Some("refused".to_owned());
+        platform.play(&[process(1)]);
+        f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
+        start_first(f, &[f.hosted("1440")], None).await?;
+        f.report(status(1, true, 0))?;
+        until(&mut f.events, |event| {
+            matches!(
+                event,
+                PlayerEvent::HostedCaptureChanged(HostedCaptureState::Unavailable(_))
+            )
+        })
+        .await?;
+
+        // The scenes that wanted the sound are hidden now.
+        pcm_tap.set_enabled(false);
+        f.report(status(1, true, 500))?;
+        assert!(!any(&f.settle().await?, trying_again));
+        f.send(PlayerCommand::Pause)?;
+        f.report(status(2, false, 600))?;
+        f.send(PlayerCommand::Play)?;
+        assert!(!any(&f.settle().await?, trying_again));
+        f.report(status(3, true, 600))?;
+        until(&mut f.events, trying_again).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn the_sound_of_a_hosted_track_is_captured_until_a_local_one_takes_over() -> Result<()> {
     let (internal, fixture, platform) = capturing_engine();
     let mut consumer = internal.pcm_tap.take_consumer().unwrap();
