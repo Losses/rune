@@ -582,6 +582,9 @@ class _Status extends ChangeNotifier implements PlaybackStatusProvider {
 
 class _Scenes extends ChangeNotifier implements VisualizerScenesProvider {
   @override
+  bool get sceneShowing => false;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 

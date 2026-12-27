@@ -3,16 +3,20 @@ import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../providers/visualizer_scenes.dart';
 
+final _darkVariants = Expando<FluentThemeData>();
+
 /// The dark variant of [theme], with its accent, density, font and cursor.
-FluentThemeData darkVariantOf(FluentThemeData theme) {
-  return FluentThemeData(
-    brightness: Brightness.dark,
-    accentColor: theme.accentColor,
-    visualDensity: theme.visualDensity,
-    fontFamily: theme.typography.body?.fontFamily,
-    cursorOpacityAnimates: theme.cursorOpacityAnimates,
-  );
-}
+///
+/// A theme always gets the same variant: theme data has no equality of its own,
+/// so a new one would rebuild everything under it that reads the theme.
+FluentThemeData darkVariantOf(FluentThemeData theme) =>
+    _darkVariants[theme] ??= FluentThemeData(
+      brightness: Brightness.dark,
+      accentColor: theme.accentColor,
+      visualDensity: theme.visualDensity,
+      fontFamily: theme.typography.body?.fontFamily,
+      cursorOpacityAnimates: theme.cursorOpacityAnimates,
+    );
 
 /// Scenes draw on black, so while the cover wall shows one, [child] uses the
 /// dark variant of the app theme even in light mode: dark overlays and light

@@ -230,20 +230,25 @@ class _RuneRouterFrameImplementationState
     final appTheme = FluentTheme.of(context);
     final cosmosDarkChrome = isCosmos && !appTheme.brightness.isDark;
 
+    // The page behind the chrome is dark on the Cosmos, and on the cover wall
+    // while it shows a scene; the chrome over it is dark as well. The scene's
+    // theme is the inner one: a theme between it and the chrome would hide it.
+    Widget chromeTheme({required Widget child}) => FluentTheme(
+      data: cosmosDarkChrome ? darkVariantOf(appTheme) : appTheme,
+      child: VisualizerDarkTheme(
+        enabled: path == '/cover_wall',
+        child: child,
+      ),
+    );
     // Create the PlaybackController with a key once
     final playbackController = KeyedSubtree(
       key: _playbackControllerKey,
-      // Over the visualizer the cover wall is dark, so is the controller.
       child: RepaintBoundary(
         key: playbackControllerRepaintKey,
-        child: VisualizerDarkTheme(
-          enabled: path == '/cover_wall',
-          child: FluentTheme(
-            data: cosmosDarkChrome ? darkVariantOf(appTheme) : appTheme,
-            child: const FocusTraversalOrder(
-              order: NumericFocusOrder(3),
-              child: PlaybackController(),
-            ),
+        child: chromeTheme(
+          child: const FocusTraversalOrder(
+            order: NumericFocusOrder(3),
+            child: PlaybackController(),
           ),
         ),
       ),
@@ -352,10 +357,7 @@ class _RuneRouterFrameImplementationState
                                         child: child,
                                       ),
                                     ),
-                                child: FluentTheme(
-                                  data: cosmosDarkChrome
-                                      ? darkVariantOf(appTheme)
-                                      : appTheme,
+                                child: chromeTheme(
                                   child: RepaintBoundary(
                                     key: navigationBarRepaintKey,
                                     child: StaticContentSnapshot(
@@ -372,10 +374,7 @@ class _RuneRouterFrameImplementationState
                             return Positioned(
                               top: -12 + keptClear.top,
                               left: -12 + keptClear.left,
-                              child: FluentTheme(
-                                data: cosmosDarkChrome
-                                    ? darkVariantOf(appTheme)
-                                    : appTheme,
+                              child: chromeTheme(
                                 child: const NavigationBackButton(),
                               ),
                             );
