@@ -2321,6 +2321,165 @@ void main() {
         await tester.pump(const Duration(seconds: 2));
       });
     }
+
+    testWidgets(
+      'a remoteNotAuthorized registration notifies ManagedSignInHost',
+      (tester) async {
+        final steps = <String>[];
+        final host = _FakeManagedHost(
+          const HostAuthorization(
+            token: 'user-token',
+            developerToken: 'developer-token',
+          ),
+          steps,
+        );
+        await openGuide(
+          tester,
+          registry: registryWith(
+            steps,
+            failure: const RequestFailure(
+              'RegisterServiceLibraryRequest',
+              RequestErrorKind.permissionDenied,
+              'Library registration failed',
+              RequestFailureCauseLibraryRegistrationFailed(
+                kind: RegisterLibraryFailureKind.remoteNotAuthorized,
+              ),
+            ),
+          ),
+          dependencies: AddLibraryGuideDependencies(
+            hosts: {AppleMusicHost.family: host},
+          ),
+        );
+        await addAppleMusic(tester);
+
+        expect(host.rejected, ['']);
+        expect(find.text(strings.appleMusicSignInFailed), findsOneWidget);
+        await tester.pump(const Duration(seconds: 2));
+      },
+    );
+
+    testWidgets(
+      'a remoteNotAuthorized registration retries once after developer token refresh',
+      (tester) async {
+        final steps = <String>[];
+        var attempts = 0;
+        final registry = LibraryRegistryProvider(
+          loadRecords: () async => const ListLibraryRecordsResponse(
+            records: [],
+            invalidRecords: [],
+            lastOpenRecord: null,
+          ),
+          registerService: (service, alias, signIn) async {
+            final platform = signIn as ServiceSignInPlatform;
+            attempts++;
+            steps.add(
+              'register ${service.name} $alias '
+              '${platform.userToken} ${platform.developerToken}',
+            );
+            if (attempts == 1) {
+              throw const RequestFailure(
+                'RegisterServiceLibraryRequest',
+                RequestErrorKind.permissionDenied,
+                'Library registration failed',
+                RequestFailureCauseLibraryRegistrationFailed(
+                  kind: RegisterLibraryFailureKind.remoteNotAuthorized,
+                ),
+              );
+            }
+            return const RegisterLibraryResponse(
+              record: appleRecord,
+              outcome: RegisterLibraryOutcomeRegistered(),
+            );
+          },
+        );
+        addTearDown(registry.dispose);
+        final host = _FakeManagedHost(
+          const HostAuthorization(
+            token: 'user-token',
+            developerToken: 'developer-token',
+          ),
+          steps,
+          refreshDeveloperToken: true,
+          silentAuthorization: const HostAuthorization(
+            token: 'user-token',
+            developerToken: 'refreshed-developer-token',
+          ),
+        );
+        await openGuide(
+          tester,
+          registry: registry,
+          dependencies: AddLibraryGuideDependencies(
+            hosts: {AppleMusicHost.family: host},
+            openRecord: (recordId) async => steps.add('open $recordId'),
+          ),
+        );
+        await addAppleMusic(tester);
+
+        expect(host.rejected, ['']);
+        expect(steps, [
+          'authorize interactive',
+          'register appleMusic Apple Music user-token developer-token',
+          'credentialRejected ',
+          'authorize',
+          'register appleMusic Apple Music user-token refreshed-developer-token',
+          'open apple-record',
+        ]);
+        expect(registry.records.map((r) => r.recordId), ['apple-record']);
+        expect(find.byType(ContentDialog), findsNothing);
+        await tester.pump(const Duration(seconds: 2));
+      },
+    );
+
+    testWidgets(
+      'a remoteNotAuthorized registration shows error without looping when retry fails',
+      (tester) async {
+        final steps = <String>[];
+        final registry = registryWith(
+          steps,
+          failure: const RequestFailure(
+            'RegisterServiceLibraryRequest',
+            RequestErrorKind.permissionDenied,
+            'Library registration failed',
+            RequestFailureCauseLibraryRegistrationFailed(
+              kind: RegisterLibraryFailureKind.remoteNotAuthorized,
+            ),
+          ),
+        );
+        final host = _FakeManagedHost(
+          const HostAuthorization(
+            token: 'user-token',
+            developerToken: 'developer-token',
+          ),
+          steps,
+          refreshDeveloperToken: true,
+          silentAuthorization: const HostAuthorization(
+            token: 'user-token',
+            developerToken: 'refreshed-developer-token',
+          ),
+        );
+        await openGuide(
+          tester,
+          registry: registry,
+          dependencies: AddLibraryGuideDependencies(
+            hosts: {AppleMusicHost.family: host},
+            openRecord: (recordId) async => steps.add('open $recordId'),
+          ),
+        );
+        await addAppleMusic(tester);
+
+        expect(host.rejected, ['']);
+        expect(steps, [
+          'authorize interactive',
+          'register appleMusic Apple Music user-token developer-token',
+          'credentialRejected ',
+          'authorize',
+          'register appleMusic Apple Music user-token refreshed-developer-token',
+        ]);
+        expect(registry.records, isEmpty);
+        expect(find.text(strings.appleMusicSignInFailed), findsOneWidget);
+        await tester.pump(const Duration(seconds: 2));
+      },
+    );
   });
 }
 
@@ -2348,4 +2507,42 @@ class _FakeHost implements AuthorizingHost {
     Map<String, dynamic> command,
     void Function(Map<String, dynamic>) emit,
   ) {}
+}
+
+class _FakeManagedHost extends _FakeHost implements ManagedSignInHost {
+  _FakeManagedHost(
+    super.authorization,
+    super.steps, {
+    this.silentAuthorization,
+    this.refreshDeveloperToken = false,
+  });
+
+  final HostAuthorizationResult? silentAuthorization;
+  final bool refreshDeveloperToken;
+  final rejected = <String>[];
+
+  @override
+  Future<HostAuthorizationResult> authorize({bool interactive = false}) async {
+    steps.add(interactive ? 'authorize interactive' : 'authorize');
+    await gate;
+    return !interactive && silentAuthorization != null
+        ? silentAuthorization!
+        : authorization;
+  }
+
+  @override
+  bool get allowInteractiveStartupPrompt => false;
+
+  @override
+  bool get canAuthorize => true;
+
+  @override
+  bool get canPlayHere => true;
+
+  @override
+  Future<bool> credentialRejected(String recordId) async {
+    rejected.add(recordId);
+    steps.add('credentialRejected $recordId');
+    return refreshDeveloperToken;
+  }
 }

@@ -829,6 +829,14 @@ impl Tokens {
         })
     }
 
+    /// Returns a copy with `developer` replaced, keeping the same user token, or None if empty.
+    pub(crate) fn with_developer(&self, developer: &str) -> Option<Self> {
+        (!developer.is_empty()).then(|| Self {
+            developer: developer.to_owned(),
+            user: self.user.clone(),
+        })
+    }
+
     /// The SHA-256 of the Music User Token, in hex: the same for one sign-in, and kept on disk
     /// to tell a library is still of the account it was signed in to, in place of the token
     /// itself, which is never kept. Like the token, it is never logged.
@@ -862,6 +870,26 @@ impl SessionTokens {
         let changed = *held != tokens;
         *held = tokens;
         changed
+    }
+
+    /// Replaces the developer token in place while preserving the user token, and increments
+    /// `token_changes` before releasing the token mutex so no pinned writer can observe the new
+    /// token ahead of the epoch bump. Returns `true` when signed in and the token changed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn update_developer(&self, new_developer_token: &str, token_changes: &AtomicU64) -> bool {
+        if new_developer_token.is_empty() {
+            return false;
+        }
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tokens) = held.as_mut() else {
+            return false;
+        };
+        if tokens.developer == new_developer_token {
+            return false;
+        }
+        tokens.developer = new_developer_token.to_owned();
+        token_changes.fetch_add(1, Ordering::SeqCst);
+        true
     }
 
     fn signed_in(&self) -> bool {
@@ -1503,6 +1531,24 @@ impl AppleMusicBinding {
             self.client.forget_storefront();
             self.read_again(owed, epoch);
         }
+    }
+
+    /// Updates the developer token of a signed-in binding in place without signing out or
+    /// discarding cached lists. Increments `token_changes` while holding the token mutex so any
+    /// overlapping pinned sync stops as `Interrupted` rather than `SignInRequired`, and schedules
+    /// another import pass if a background import was active when the epoch changed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn update_developer_token(&self, new_developer_token: &str) -> bool {
+        let gate = hold_gate(&self.sign_in_gate);
+        let was_importing = self.importing.load(Ordering::SeqCst);
+        let changed = self
+            .tokens
+            .update_developer(new_developer_token, &self.token_changes);
+        drop(gate);
+        if changed && was_importing {
+            self.import_in_background();
+        }
+        changed
     }
 
     /// Starts importing Apple's playlists and likes into Rune's, as each sign-in does, which does

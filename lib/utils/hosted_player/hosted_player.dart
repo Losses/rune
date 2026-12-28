@@ -74,6 +74,28 @@ abstract class AuthorizingHost implements HostedPlayerHost {
   Stream<void> get accessLost;
 }
 
+/// An [AuthorizingHost] that manages its own interactive sign-in flow (such as
+/// a desktop browser window) and inspects rejected credentials before clearing
+/// cached user tokens.
+abstract class ManagedSignInHost implements AuthorizingHost {
+  /// Whether background flows such as startup sign-in or automatic recovery may
+  /// open an interactive sign-in prompt.
+  bool get allowInteractiveStartupPrompt;
+
+  /// Whether this host can authorize the user's account on this device.
+  bool get canAuthorize;
+
+  /// Whether this host can currently play tracks on this device.
+  bool get canPlayHere;
+
+  /// Notifies the host that the hub rejected the credentials for [recordId] so
+  /// it can check or refresh the developer token before clearing the user
+  /// token. Returns `true` when the developer token was refreshed and the user
+  /// token was kept; returns `false` when the user token was cleared or refresh
+  /// failed.
+  Future<bool> credentialRejected(String recordId);
+}
+
 /// A host that knows whether the device has a network.
 abstract class NetworkReportingHost implements HostedPlayerHost {
   /// Whether the host last reported a network. Null until it reports.

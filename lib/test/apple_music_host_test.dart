@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/utils/hosted_player/apple_music_host.dart';
+import 'package:rune/utils/hosted_player/desktop_apple_music_host.dart';
 import 'package:rune/utils/hosted_player/hosted_player.dart';
 
 final _ready = jsonEncode({
@@ -100,15 +101,44 @@ void main() {
       },
     );
 
-    for (final platform in [TargetPlatform.windows, TargetPlatform.linux]) {
-      test('registers no host on ${platform.name}', () async {
-        debugDefaultTargetPlatformOverride = platform;
+    test('registers no host on windows', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      runnerWithHost();
+      await AppleMusicHost.registerOnPlatform();
+      expect(platformHosts.containsKey('appleMusic'), isFalse);
+      expect(asked, isEmpty);
+    });
+
+    test(
+      'registers the desktop host on linux when available without MethodChannel',
+      () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
         runnerWithHost();
-        await AppleMusicHost.registerOnPlatform();
+        final desktopHost = DesktopAppleMusicHost(
+          canAuthorize: true,
+          canPlayHere: true,
+          authorized: false,
+          online: true,
+        );
+        addTearDown(desktopHost.dispose);
+        await AppleMusicHost.registerOnPlatform(
+          desktopHost: () async => desktopHost,
+        );
+        expect(platformHosts['appleMusic'], same(desktopHost));
+        expect(asked, isEmpty);
+      },
+    );
+
+    test(
+      'registers no host on linux when desktop host is unavailable without MethodChannel',
+      () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        runnerWithHost();
+        await AppleMusicHost.registerOnPlatform(desktopHost: () async => null);
         expect(platformHosts.containsKey('appleMusic'), isFalse);
         expect(asked, isEmpty);
-      });
-    }
+      },
+    );
   });
 
   late MethodChannel channel;

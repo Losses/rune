@@ -597,6 +597,84 @@ async fn new_tokens_keep_the_lists_and_read_them_again_under_the_new_sign_in() {
     assert_eq!(last.user_token.as_deref(), Some("another-user-token"));
 }
 
+#[tokio::test]
+async fn updating_developer_token_preserves_sign_in_and_cache() {
+    let fixtures = FixtureServer::start().await;
+    fixtures
+        .on_target(
+            "GET",
+            LIBRARY_PAGE_1,
+            Reply::fixture("union_library_songs_page2.json"),
+        )
+        .on(
+            "GET",
+            "/v1/me/library/playlists",
+            Reply::json(json!({"data": []})),
+        )
+        .on(
+            "GET",
+            "/v1/me/library/artists",
+            Reply::fixture("browse_artists_page2.json"),
+        );
+    let (_dir, Bound { binding, .. }) = signed_in(&fixtures);
+    assert_eq!(binding.songs().await.unwrap().len(), 1);
+    assert!(!binding.update_developer_token(DEVELOPER_TOKEN));
+    assert!(!binding.update_developer_token(""));
+    assert!(binding.update_developer_token("rotated-developer-token"));
+    assert!(binding.is_signed_in());
+    assert!(binding.known_songs().is_some());
+
+    binding.artists().await.unwrap();
+    let last = fixtures
+        .seen_for("GET", "/v1/me/library/artists")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        last.authorization.as_deref(),
+        Some("Bearer rotated-developer-token")
+    );
+    assert_eq!(last.user_token.as_deref(), Some(USER_TOKEN));
+    assert_eq!(library_page_reads(&fixtures), 1);
+
+    // Developer-token rotation invalidates pinned writers via `token_changes` so an overlapping
+    // sync reports `Interrupted` instead of `SignInRequired`, while preserving cached lists and
+    // letting a fresh writer immediately use the rotated developer token.
+    fixtures.on(
+        "PUT",
+        "/v1/me/ratings/library-songs/i.1",
+        Reply::status(204),
+    );
+    let before_rotation = binding.tokens_now().unwrap();
+    let before_changes = binding.token_changes();
+    let stale_writer = binding.writer(&before_rotation);
+    assert!(binding.update_developer_token("rotated-developer-token-2"));
+    assert_eq!(binding.token_changes(), before_changes + 1);
+    let err = stale_writer
+        .like(&TrackRef::library("i.1"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, (AppleError::SignedOut, false));
+    assert!(
+        fixtures
+            .seen_for("PUT", "/v1/me/ratings/library-songs/i.1")
+            .is_empty()
+    );
+
+    let after_rotation = binding.tokens_now().unwrap();
+    let fresh_writer = binding.writer(&after_rotation);
+    fresh_writer.like(&TrackRef::library("i.1")).await.unwrap();
+    let put = fixtures
+        .seen_for("PUT", "/v1/me/ratings/library-songs/i.1")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        put.authorization.as_deref(),
+        Some("Bearer rotated-developer-token-2")
+    );
+    assert_eq!(put.user_token.as_deref(), Some(USER_TOKEN));
+    assert_eq!(library_page_reads(&fixtures), 1);
+}
+
 // Songs ------------------------------------------------------------------
 
 #[tokio::test]

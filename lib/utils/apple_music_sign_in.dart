@@ -26,10 +26,14 @@ bool get _onIOS =>
 
 bool get _onAndroid => defaultTargetPlatform == TargetPlatform.android;
 
+bool get _onLinux => defaultTargetPlatform == TargetPlatform.linux;
+
 /// What the Apple Music library says about where it plays: this Mac, this
-/// iPhone or iPad, or this Android device.
+/// iPhone or iPad, this Android device, or this computer on Linux.
 String appleMusicSubtitleText(AppLocalizations s) => _onAndroid
     ? s.appleMusicSubtitleAndroid
+    : _onLinux
+    ? s.appleMusicSubtitleLinux
     : _onIOS
     ? s.appleMusicSubtitleIOS
     : s.appleMusicSubtitle;
@@ -42,6 +46,8 @@ String appleMusicAuthorizationMessage(
   HostAuthorizationFailure.refused =>
     _onAndroid
         ? s.appleMusicAccessDeniedAndroid
+        : _onLinux
+        ? s.appleMusicAccessDeniedLinux
         : _onIOS
         ? s.appleMusicAccessDeniedIOS
         : s.appleMusicAccessDenied,
@@ -50,15 +56,20 @@ String appleMusicAuthorizationMessage(
   HostAuthorizationFailure.account =>
     _onAndroid
         ? s.appleMusicAccountUnavailableAndroid
+        : _onLinux
+        ? s.appleMusicAccountUnavailableLinux
         : _onIOS
         ? s.appleMusicAccountUnavailableIOS
         : s.appleMusicAccountUnavailable,
   HostAuthorizationFailure.privacy => s.appleMusicPrivacyNotice,
   // The system an iOS build needs is that of iOS, on a Mac too. Android has no
-  // system version to ask for: it lacks the Apple Music app.
+  // system version to ask for: it lacks the Apple Music app. Linux needs a
+  // supported browser installed on the system.
   HostAuthorizationFailure.unsupported =>
     _onAndroid
         ? s.appleMusicNeedsAppAndroid
+        : _onLinux
+        ? s.appleMusicNeedsBrowserLinux
         : defaultTargetPlatform == TargetPlatform.iOS
         ? s.appleMusicNeedsNewerIOS
         : s.appleMusicNeedsNewerMacOS,

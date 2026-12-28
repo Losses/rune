@@ -25,6 +25,7 @@ fn main() -> Result<()> {
         .emit()?;
     emit_git_commit();
     emit_app_version()?;
+    emit_apple_music_developer_token()?;
 
     let target = env::var("TARGET").unwrap();
 
@@ -50,6 +51,85 @@ fn emit_app_version() -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("pubspec.yaml has no version"))?;
     println!("cargo:rustc-env=RUNE_APP_VERSION={version}");
     Ok(())
+}
+
+/// Optionally embeds the Apple Music developer token (JWT) and its refresh URL, matching
+/// `android/apple_music/build.gradle`. Missing default JWT files yield an empty token so offline
+/// and Nix builds succeed unchanged. Never prints the JWT text.
+fn emit_apple_music_developer_token() -> Result<()> {
+    const DEFAULT_TOKEN_URL: &str = "https://raw.githubusercontent.com/Losses/rune/master/android/apple_music/developer-token.jwt";
+
+    println!("cargo:rerun-if-env-changed=RUNE_APPLE_MUSIC_TOKEN_FILE");
+    println!("cargo:rerun-if-env-changed=RUNE_APPLE_MUSIC_TOKEN_URL");
+
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR")?;
+    let token_path = match env::var("RUNE_APPLE_MUSIC_TOKEN_FILE") {
+        Ok(explicit) if !explicit.is_empty() => {
+            let path = Path::new(&explicit).to_path_buf();
+            if !path.is_file() {
+                anyhow::bail!("RUNE_APPLE_MUSIC_TOKEN_FILE names no file");
+            }
+            println!("cargo:rerun-if-changed={}", path.display());
+            Some(path)
+        }
+        _ => {
+            let fallback =
+                Path::new(&manifest_dir).join("../../android/apple_music/developer-token.jwt");
+            if fallback.is_file() {
+                println!("cargo:rerun-if-changed={}", fallback.display());
+                Some(fallback)
+            } else {
+                if let Some(ancestor) = fallback.ancestors().find(|path| path.exists()) {
+                    println!("cargo:rerun-if-changed={}", ancestor.display());
+                }
+                None
+            }
+        }
+    };
+
+    let developer_token = match token_path {
+        Some(path) => {
+            let text = fs::read_to_string(&path)?;
+            let trimmed = text.trim();
+            if !is_valid_jwt_shape(trimmed) {
+                anyhow::bail!("The Apple Music developer token file does not hold a valid JWT");
+            }
+            trimmed.to_owned()
+        }
+        None => String::new(),
+    };
+
+    let token_url =
+        env::var("RUNE_APPLE_MUSIC_TOKEN_URL").unwrap_or_else(|_| DEFAULT_TOKEN_URL.to_owned());
+    if !token_url.is_empty()
+        && (!token_url.starts_with("https://")
+            || token_url.contains('"')
+            || token_url.contains('\\'))
+    {
+        anyhow::bail!(
+            "RUNE_APPLE_MUSIC_TOKEN_URL must be an https URL without quotes or backslashes"
+        );
+    }
+
+    println!("cargo:rustc-env=RUNE_APPLE_MUSIC_DEVELOPER_TOKEN={developer_token}");
+    println!("cargo:rustc-env=RUNE_APPLE_MUSIC_DEVELOPER_TOKEN_URL={token_url}");
+    Ok(())
+}
+
+fn is_valid_jwt_shape(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let (Some(h), Some(p), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !h.is_empty()
+        && !p.is_empty()
+        && !s.is_empty()
+        && [h, p, s].iter().all(|part| {
+            part.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 /// Hands the About page the commit the build is made from, in the variables vergen's git feature
