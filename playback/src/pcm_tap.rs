@@ -267,10 +267,10 @@ impl PcmTap {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Wrap `source` so that its samples are copied into the ring while the tap is enabled.
-    pub fn wrap<S: Source>(self: &Arc<Self>, source: S) -> PcmTapSource<S> {
-        let new_channels = u32::from(source.channels().get());
-        let new_sample_rate = source.sample_rate().get();
+    /// Take on the format of a new source, and return the generation its samples belong to.
+    fn begin_format(&self, channels: ChannelCount, sample_rate: SampleRate) -> u64 {
+        let new_channels = u32::from(channels.get());
+        let new_sample_rate = sample_rate.get();
         let old_channels = self.channels.load(Ordering::Acquire);
         let old_sample_rate = self.sample_rate.load(Ordering::Acquire);
 
@@ -294,6 +294,12 @@ impl PcmTap {
             self.sample_rate.store(new_sample_rate, Ordering::Release);
         }
 
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Wrap `source` so that its samples are copied into the ring while the tap is enabled.
+    pub fn wrap<S: Source>(self: &Arc<Self>, source: S) -> PcmTapSource<S> {
+        let source_generation = self.begin_format(source.channels(), source.sample_rate());
         let cached_channels = source.channels().get().max(1);
         let cached_sample_rate = source.sample_rate().get();
         let remaining_in_span = source.current_span_len();
@@ -307,8 +313,26 @@ impl PcmTap {
             sample_rate: cached_sample_rate,
             remaining_in_span,
             active: false,
-            source_generation: self.generation.load(Ordering::Acquire),
+            source_generation,
             source_id: self.next_source.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Start a source whose samples do not come through the player, such as audio captured from
+    /// another process, and return the writer that copies them into the ring.
+    ///
+    /// The ring takes one source at a time: stop the previous one first. Only a change of format
+    /// shuts out a source that still writes.
+    pub fn begin(
+        self: &Arc<Self>,
+        channels: ChannelCount,
+        sample_rate: SampleRate,
+    ) -> PcmTapWriter {
+        PcmTapWriter {
+            source_generation: self.begin_format(channels, sample_rate),
+            source_id: self.next_source.fetch_add(1, Ordering::Relaxed),
+            tap: Arc::clone(self),
+            channels: usize::from(channels.get()),
         }
     }
 
@@ -352,6 +376,31 @@ impl PcmTap {
                 );
                 chunk.commit_all();
             }
+        }
+    }
+}
+
+/// Copies interleaved samples into the ring of a [`PcmTap`]. Made by [`PcmTap::begin`].
+pub struct PcmTapWriter {
+    tap: Arc<PcmTap>,
+    channels: usize,
+    /// The generation when this writer was made; it writes nothing once the ring was replaced.
+    source_generation: u64,
+    /// Which source this is, for [`PcmMarks`] (never 0).
+    source_id: u64,
+}
+
+impl PcmTapWriter {
+    /// Copy `samples` into the ring while the tap is enabled. They start at a frame boundary, and
+    /// a frame that is cut off at their end is dropped. Never blocks and never allocates. As with
+    /// [`PcmTap::wrap`], frames wider than a batch are not copied.
+    pub fn write(&self, samples: &[f32]) {
+        if !self.tap.is_enabled() || self.channels > BATCH {
+            return;
+        }
+        let whole_frames = samples.len() - samples.len() % self.channels;
+        for batch in samples[..whole_frames].chunks(BATCH - BATCH % self.channels) {
+            self.tap.push(batch, self.source_generation, self.source_id);
         }
     }
 }
@@ -548,6 +597,170 @@ mod tests {
 
     fn source(samples: Vec<i16>) -> SamplesBuffer {
         buffer(2, 48_000, &samples)
+    }
+
+    fn begin(tap: &Arc<PcmTap>, channels: u16, sample_rate: u32) -> PcmTapWriter {
+        tap.begin(
+            NonZero::new(channels).unwrap(),
+            NonZero::new(sample_rate).unwrap(),
+        )
+    }
+
+    fn take_all(consumer: &mut Consumer<f32>) -> Vec<f32> {
+        iter::from_fn(|| consumer.pop().ok()).collect()
+    }
+
+    #[test]
+    fn written_samples_arrive_in_order_with_their_format() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let mut consumer = tap.take_consumer().unwrap();
+        let writer = begin(&tap, 2, 44_100);
+        assert_eq!(tap.channels().load(Ordering::Relaxed), 2);
+        assert_eq!(tap.sample_rate().load(Ordering::Relaxed), 44_100);
+
+        // More than one batch, over several writes.
+        let input: Vec<f32> = (0..6000u16).map(|i| f32::from(i) / 6000.0).collect();
+        for samples in input.chunks(2500) {
+            writer.write(samples);
+        }
+        assert_eq!(take_all(&mut consumer), input);
+    }
+
+    #[test]
+    fn a_writer_copies_only_while_the_tap_is_enabled() {
+        let tap = PcmTap::new();
+        let mut consumer = tap.take_consumer().unwrap();
+        let writer = begin(&tap, 2, 48_000);
+        writer.write(&[0.1; 4]);
+        tap.set_enabled(true);
+        writer.write(&[0.2; 4]);
+        tap.set_enabled(false);
+        writer.write(&[0.3; 4]);
+        assert_eq!(take_all(&mut consumer), [0.2; 4]);
+    }
+
+    #[test]
+    fn a_writer_drops_a_frame_that_is_cut_off() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let mut consumer = tap.take_consumer().unwrap();
+        let writer = begin(&tap, 2, 48_000);
+        writer.write(&[0.5, -0.5, 0.5]);
+        writer.write(&[0.5]);
+        writer.write(&[]);
+        writer.write(&[0.5, -0.5]);
+        assert_eq!(take_all(&mut consumer), [0.5, -0.5, 0.5, -0.5]);
+    }
+
+    #[test]
+    fn a_writer_keeps_whole_frames_when_the_ring_is_full() {
+        // Neither the batch size nor the ring is a multiple of 3.
+        let tap = PcmTap::with_capacity(1500);
+        tap.set_enabled(true);
+        let mut consumer = tap.take_consumer().unwrap();
+        let writer = begin(&tap, 3, 48_000);
+        let input: Vec<f32> = [0.1, 0.2, 0.3].repeat(1000);
+        writer.write(&input);
+        let got = take_all(&mut consumer);
+        // One batch fits, and the next is dropped whole.
+        assert_eq!(got, input[..1023]);
+        writer.write(&input[..3]);
+        assert_eq!(take_all(&mut consumer), input[..3]);
+    }
+
+    #[test]
+    fn a_writer_skips_frames_wider_than_a_batch() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let consumer = tap.take_consumer().unwrap();
+        let channels = u16::try_from(BATCH + 1).unwrap();
+        begin(&tap, channels, 48_000).write(&vec![0.5; usize::from(channels) * 2]);
+        assert_eq!(consumer.slots(), 0);
+    }
+
+    #[test]
+    fn a_writer_drops_instead_of_blocking_while_the_producer_is_busy() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let consumer = tap.take_consumer().unwrap();
+        let writer = begin(&tap, 2, 48_000);
+        let _held = tap.producer.lock().unwrap();
+        writer.write(&[0.5; 5000]);
+        assert_eq!(consumer.slots(), 0);
+    }
+
+    #[test]
+    fn a_source_of_another_format_shuts_out_the_writer() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let consumer = tap.take_consumer().unwrap();
+        let writer = begin(&tap, 2, 48_000);
+        writer.write(&[0.5; 100]);
+
+        let played: Vec<f32> = tap.wrap(buffer(1, 44_100, &[2000; 300])).collect();
+        writer.write(&[0.5; 100]);
+
+        assert!(consumer.is_abandoned());
+        assert_eq!(take_all(&mut tap.take_consumer().unwrap()), played);
+    }
+
+    #[test]
+    fn a_writer_of_another_format_shuts_out_the_source() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let consumer = tap.take_consumer().unwrap();
+        let mut playing = tap.wrap(buffer(1, 44_100, &[2000; 5000]));
+        assert_eq!(playing.by_ref().take(2000).count(), 2000);
+
+        let writer = begin(&tap, 2, 48_000);
+        writer.write(&[0.5; 100]);
+        assert_eq!(playing.count(), 3000);
+
+        assert!(consumer.is_abandoned());
+        assert_eq!(take_all(&mut tap.take_consumer().unwrap()), [0.5; 100]);
+    }
+
+    #[test]
+    fn a_writer_of_the_same_format_keeps_the_ring() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let mut consumer = tap.take_consumer().unwrap();
+        let played: Vec<f32> = tap.wrap(source(vec![2000; 100])).collect();
+        begin(&tap, 2, 48_000).write(&[0.5; 100]);
+        assert!(!consumer.is_abandoned());
+        let got = take_all(&mut consumer);
+        assert_eq!(got[..100], played);
+        assert_eq!(got[100..], [0.5; 100]);
+    }
+
+    #[test]
+    fn a_writer_marks_where_its_samples_start() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let (mut consumer, marks) = tap.take_consumer_with_marks().unwrap();
+        tap.wrap(source(vec![2000; 100])).for_each(drop);
+        let writer = begin(&tap, 2, 48_000);
+        writer.write(&[0.5; 40]);
+        writer.write(&[0.5; 40]);
+
+        let taken = take_all(&mut consumer).len();
+        let mut starts = Vec::new();
+        marks.consume(taken, &mut starts);
+        let places: Vec<usize> = starts.iter().map(|&(at, _)| at).collect();
+        assert_eq!(places, [0, 100]);
+        assert_ne!(starts[0].1, starts[1].1);
+    }
+
+    #[test]
+    fn a_writer_waits_for_the_ring_to_be_allocated() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let writer = begin(&tap, 2, 48_000);
+        writer.write(&[0.1; 4]);
+        let mut consumer = tap.take_consumer().unwrap();
+        writer.write(&[0.2; 4]);
+        assert_eq!(take_all(&mut consumer), [0.2; 4]);
     }
 
     #[test]

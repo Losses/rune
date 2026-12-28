@@ -1421,6 +1421,42 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "appleMusicVisuals": "Apple Music に反応",
+  "@appleMusicVisuals": {
+    "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."
+  },
+  "appleMusicVisualsSubtitle": "Rune で再生する Apple Music の曲に映像が合わせて動きます。最初の曲の再生時に、macOS が系統音声の録音許可を求めます。Rune は音声を保存しません。",
+  "@appleMusicVisualsSubtitle": {
+    "description": "Subtitle of the setting that lets visuals follow Apple Music. DNT: Rune, Apple Music, macOS."
+  },
+  "appleMusicVisualsNoSound": "音が届いていません",
+  "@appleMusicVisualsNoSound": {
+    "description": "Title shown when only silence comes from Apple Music, most likely because the user denied the permission."
+  },
+  "appleMusicVisualsNoSoundSubtitle": "系統設定の「プライバシーとセキュリティ」で、Rune に系統音声の録音を許可してください。その後、この設定を一度切ってから入れ直してください。",
+  "@appleMusicVisualsNoSoundSubtitle": {
+    "description": "Tells how to allow Rune to record system audio in macOS System Settings. DNT: Rune."
+  },
+  "openSystemSettings": "系統設定を開く",
+  "@openSystemSettings": {
+    "description": "Button that opens the macOS System Settings."
+  },
+  "appleMusicVisualsPlaysElsewhere": "Apple Music は別の機器で再生されているようです。そのため映像を合わせられません。",
+  "@appleMusicVisualsPlaysElsewhere": {
+    "description": "Shown in the setting when Apple Music does not play on this device. DNT: Apple Music."
+  },
+  "appleMusicVisualsAnotherAppPlays": "別の App も Apple Music を再生しているため、どの音が Rune のものか判別できません。",
+  "@appleMusicVisualsAnotherAppPlays": {
+    "description": "Shown in the setting when Rune cannot tell its own sound from that of another app. DNT: Apple Music, Rune."
+  },
+  "appleMusicVisualsFailed": "Rune は Apple Music の音を取得できませんでした。詳細は記録を確認してください。",
+  "@appleMusicVisualsFailed": {
+    "description": "Shown in the setting when Rune could not listen. DNT: Rune, Apple Music."
+  },
+  "appleMusicVisualsNotSaved": "この設定を保存できませんでした。Rune を再起動すると元に戻る場合があります。",
+  "@appleMusicVisualsNotSaved": {
+    "description": "Shown in a dialog when the setting could not be written to disk. DNT: Rune."
+  },
   "visualizer": "視覚化",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."

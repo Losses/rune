@@ -180,6 +180,9 @@ async fn main() {
     tokio::spawn(session::hosted::receive_hosted_player_events(
         node::node_slot(),
     ));
+    tokio::spawn(session::hosted::receive_apple_music_visuals(
+        node::node_slot(),
+    ));
     tokio::spawn(receive_node_requests(
         node::node_slot(),
         utils::ProductionNodeRequestHandlers::new(Arc::clone(&scrobbler)),

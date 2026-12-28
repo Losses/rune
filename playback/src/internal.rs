@@ -21,9 +21,13 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::decoder::{OggLayoutMode, RuneDecoder};
+#[cfg(any(test, target_os = "macos"))]
+use crate::hosted::HostedCaptureState;
 use crate::hosted::{
     FROZEN_GAP, HostAction, HostBridge, HostCommand, HostEvent, HostedTrack, RUN_LIMIT,
 };
+#[cfg(any(test, target_os = "macos"))]
+use crate::hosted_capture::{self, CapturePlatform, HostedCapture, HostedSound};
 use crate::listen::ListenProgress;
 use crate::output_stream::{Outputs, RuneOutputStream, RuneOutputStreamHandle, ends_the_output};
 use crate::pcm_tap::PcmTap;
@@ -595,6 +599,9 @@ pub enum PlayerCommand {
     SetPlaybackMode(PlaybackMode),
     SetVolume(f32),
     SetRealtimeFFTEnabled(bool),
+    // The host whose tracks are captured for the visualizer and the spectrum, or none.
+    #[cfg(any(test, target_os = "macos"))]
+    SetHostedCapture(Option<String>),
     SetAdaptiveSwitchingEnabled(bool),
     SetMixWithOthers(bool),
     SetLowPowerProgress(bool),
@@ -725,6 +732,9 @@ pub enum PlayerEvent {
         host: String,
         shows_in_media_controls: bool,
     },
+    // What the capture of hosted tracks does, each time that changes.
+    #[cfg(any(test, target_os = "macos"))]
+    HostedCaptureChanged(HostedCaptureState),
     PlaylistUpdated(Vec<PlaylistItem>, u64),
     RealtimeFFT(Vec<f32>),
     Log(InternalLog),
@@ -845,6 +855,10 @@ struct HostedPlayback {
     // The batch that gave the host the current track: the `set`, or the `add` that queued it as
     // the next one. An end or a failure counts from it on, up to the latest batch.
     since_revision: u64,
+    // The latest batch that told the host to play the track it has. One that hands the tracks over
+    // again counts as `since_revision`.
+    #[cfg(any(test, target_os = "macos"))]
+    start_revision: u64,
     // The latest batch that moved the host: one that changed which entry is current, where it
     // stands or whether it plays. A status from before it may undo what it did, so a status
     // counts from it on. Batches that only add or remove the next entry or set the gain move
@@ -863,6 +877,8 @@ struct HostedPlayback {
     // was handed over.
     started_at: Instant,
     heard_at: Option<Instant>,
+    // The host reported on the track since it was last told to start it.
+    started: bool,
     // The host lost the track once and was given it again.
     recovered: bool,
     ended: bool,
@@ -1126,6 +1142,8 @@ pub(crate) struct PlayerInternal {
     outputs: Arc<dyn Outputs>,
     host_bridge: Arc<RwLock<Option<Arc<dyn HostBridge>>>>,
     hosted: Option<HostedPlayback>,
+    #[cfg(any(test, target_os = "macos"))]
+    hosted_capture: HostedCapture,
     // The revision of the last batch sent to a host.
     host_revision: u64,
     // Hosts that said they cannot play, and why, until they say they can.
@@ -1133,6 +1151,9 @@ pub(crate) struct PlayerInternal {
     // Hosts that said their platform player does not show itself in the system's media controls,
     // until they say otherwise.
     hosts_unshown: HashSet<String>,
+    // Hosts whose volume the player's volume sets.
+    #[cfg(any(test, target_os = "macos"))]
+    hosts_own_volume: HashSet<String>,
     // The tracks marked unavailable because their host said it cannot play, with that host, so
     // that they become available again once it can. A track leaves it once its mark goes, or
     // once another cause marks it.
@@ -1167,6 +1188,9 @@ impl PlayerInternal {
         let (stream_error_sender, stream_error_receiver) = mpsc::unbounded_channel();
         let realtime_fft = RealTimeFFT::new();
         realtime_fft.set_playback_active(false);
+        #[cfg(any(test, target_os = "macos"))]
+        let hosted_capture =
+            Self::capture_with(hosted_capture::platform(), &pcm_tap, &event_sender);
         Self {
             commands,
             commands_sender,
@@ -1219,9 +1243,13 @@ impl PlayerInternal {
             outputs,
             host_bridge: Arc::new(RwLock::new(None)),
             hosted: None,
+            #[cfg(any(test, target_os = "macos"))]
+            hosted_capture,
             host_revision: 0,
             hosts_unable: HashMap::new(),
             hosts_unshown: HashSet::new(),
+            #[cfg(any(test, target_os = "macos"))]
+            hosts_own_volume: HashSet::new(),
             host_refused: HashMap::new(),
             host_run_request: 0,
             host_run_limit: RUN_LIMIT,
@@ -1256,6 +1284,49 @@ impl PlayerInternal {
         self
     }
 
+    #[cfg(any(test, target_os = "macos"))]
+    fn capture_with(
+        platform: Option<Box<dyn CapturePlatform>>,
+        pcm_tap: &Arc<PcmTap>,
+        event_sender: &mpsc::UnboundedSender<PlayerEvent>,
+    ) -> HostedCapture {
+        let event_sender = event_sender.clone();
+        HostedCapture::new(
+            platform,
+            Arc::clone(pcm_tap),
+            Arc::new(move |state| {
+                // Nobody is left to tell once the player has ended.
+                let _ = event_sender.send(PlayerEvent::HostedCaptureChanged(state));
+            }),
+        )
+    }
+
+    // Tells the capture what the current hosted track does. A track counts once its host reported
+    // that it plays since it was told to: before that, the platform player may not have started,
+    // and another app's may be the only one that plays.
+    #[cfg(any(test, target_os = "macos"))]
+    fn sync_hosted_capture(&mut self) {
+        let sound = self
+            .hosted
+            .as_ref()
+            .filter(|hosted| hosted.playing && !hosted.buffering && !hosted.ended && hosted.started)
+            .map(|hosted| HostedSound {
+                host: &hosted.track.host,
+                key: &hosted.track.key,
+                index: hosted.index,
+                revision: hosted.since_revision,
+                start: hosted.start_revision,
+            });
+        let wanted = self.pcm_tap.is_enabled() || self.realtime_fft.is_enabled();
+        // Without a volume of its own the host plays at the system's, which is not in its sound.
+        let gain = if sound.is_some_and(|sound| self.hosts_own_volume.contains(sound.host)) {
+            self.volume
+        } else {
+            1.0
+        };
+        self.hosted_capture.update(sound, wanted, gain);
+    }
+
     fn should_poll_progress(&self) -> bool {
         self.state == InternalPlaybackState::Playing
             || (self.state == InternalPlaybackState::Loading
@@ -1288,6 +1359,8 @@ impl PlayerInternal {
                 progress_interval.reset();
             }
             was_polling = polling;
+            #[cfg(any(test, target_os = "macos"))]
+            self.sync_hosted_capture();
             tokio::select! {
                 Some(cmd) = async {
                     if let Some(cmd) = buffered_command.take() {
@@ -1889,6 +1962,10 @@ impl PlayerInternal {
                             Self::complete_completions(extra_completions, Ok(()));
                         },
                         PlayerCommand::SetRealtimeFFTEnabled(enabled) => self.set_realtime_fft_enabled(enabled)?,
+                        #[cfg(any(test, target_os = "macos"))]
+                        PlayerCommand::SetHostedCapture(host) => {
+                            self.hosted_capture.set_host(host, || self.realtime_fft.feed());
+                        }
                         PlayerCommand::SetAdaptiveSwitchingEnabled(enabled) => self.set_adaptive_switching(enabled)?,
                         PlayerCommand::SetMixWithOthers(enabled) => self.set_mix_with_others(enabled)?,
                         PlayerCommand::SetLowPowerProgress(enabled) => {
@@ -2485,6 +2562,9 @@ impl PlayerInternal {
         } else {
             crate::buffered_source::BufferedDecoderSource::new(source)
         };
+        // The visualizer's ring takes one source at a time.
+        #[cfg(any(test, target_os = "macos"))]
+        self.hosted_capture.close();
         sink.append(self.pcm_tap.wrap(self.realtime_fft.wrap_source(buffered)));
         if let Some(start) = start
             && let Err(e) = sink.try_seek(start)
@@ -3996,6 +4076,10 @@ impl PlayerInternal {
     fn send_to_host(&mut self, host: &str, actions: Vec<HostAction>) -> u64 {
         self.host_revision += 1;
         let revision = self.host_revision;
+        #[cfg(any(test, target_os = "macos"))]
+        if actions.contains(&HostAction::Start) {
+            self.hosted_capture.host_starts(host);
+        }
         match self.host_bridge() {
             Some(bridge) => bridge.send(HostCommand {
                 host: host.to_owned(),
@@ -4012,11 +4096,19 @@ impl PlayerInternal {
     fn command_host(&mut self, actions: Vec<HostAction>) -> Option<u64> {
         let host = self.hosted.as_ref()?.track.host.clone();
         let moves = HostedPlayback::moves(&actions);
+        let starts = actions.contains(&HostAction::Start);
         let revision = self.send_to_host(&host, actions);
         if let Some(hosted) = &mut self.hosted {
             hosted.latest_revision = revision;
             if moves {
                 hosted.status_revision = revision;
+            }
+            if starts {
+                hosted.started = false;
+                #[cfg(any(test, target_os = "macos"))]
+                {
+                    hosted.start_revision = revision;
+                }
             }
         }
         Some(revision)
@@ -4159,6 +4251,8 @@ impl PlayerInternal {
             track,
             index: 0,
             since_revision: revision,
+            #[cfg(any(test, target_os = "macos"))]
+            start_revision: revision,
             status_revision: revision,
             latest_revision: revision,
             run: HostRun::default(),
@@ -4168,6 +4262,7 @@ impl PlayerInternal {
             buffering: false,
             started_at: now,
             heard_at: None,
+            started: false,
             recovered: false,
             ended: false,
         });
@@ -4246,6 +4341,7 @@ impl PlayerInternal {
             hosted.report(position, playing);
             hosted.started_at = Instant::now();
             hosted.heard_at = None;
+            hosted.started = false;
         }
     }
 
@@ -4614,6 +4710,7 @@ impl PlayerInternal {
             if let Some(hosted) = &mut self.hosted {
                 hosted.buffering = buffering;
                 hosted.heard_at = Some(Instant::now());
+                hosted.started = true;
             }
             return Ok(());
         }
@@ -4810,7 +4907,16 @@ impl PlayerInternal {
                 authorized,
                 can_play,
                 shows_in_media_controls,
+                #[cfg(any(test, target_os = "macos"))]
+                own_volume,
+                ..
             } => {
+                #[cfg(any(test, target_os = "macos"))]
+                if own_volume {
+                    self.hosts_own_volume.insert(host.clone());
+                } else {
+                    self.hosts_own_volume.remove(&host);
+                }
                 let changed = if shows_in_media_controls {
                     self.hosts_unshown.remove(&host)
                 } else {
@@ -4878,6 +4984,7 @@ impl PlayerInternal {
                         hosted.report(position, playing);
                         hosted.buffering = buffering;
                         hosted.heard_at = Some(Instant::now());
+                        hosted.started = true;
                         if changed {
                             self.send_track_state(playing, position)?;
                             if !loading {

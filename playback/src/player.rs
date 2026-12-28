@@ -15,7 +15,9 @@ use simple_channel::{SimpleChannel, SimpleReceiver, SimpleSender};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::hosted::{HostBridge, HostEvent, HostedTrack};
+use crate::hosted::{HostBridge, HostEvent, HostedCaptureState, HostedTrack};
+#[cfg(any(test, target_os = "macos"))]
+use crate::hosted_capture;
 use crate::internal::{InternalLog, PlaybackMode, PlayerCommand, PlayerEvent, PlayerInternal};
 use crate::pcm_tap::PcmTap;
 use crate::strategies::AddMode;
@@ -214,6 +216,9 @@ pub enum PlaybackEvent {
     Played(PlayedThrough),
     /// A track finished playing naturally or was abandoned mid-track.
     TrackEnded(TrackEndedEvent),
+    /// The capture of hosted tracks entered another state. In order with the statuses, so that
+    /// what became of one track is not taken for the next one's.
+    HostedCapture(HostedCaptureState),
 }
 
 /// Returns whether `incoming` is a progress-only `Status` update that can safely replace
@@ -736,6 +741,16 @@ pub trait Playable: Send {
     /// Relaxes progress reporting from 100ms to 1s when true (used while UI is hidden
     /// and no remote controllers are attached).
     fn set_low_power_progress(&mut self, _enabled: bool) {}
+    /// Captures the sound of the tracks that `host` plays (see [`crate::hosted`]) for the
+    /// visualizer and the realtime spectrum, or of no host. It is off until this is called, and
+    /// does nothing on a system that cannot capture. The first capture may ask the user for a
+    /// permission.
+    fn set_hosted_capture(&mut self, _host: Option<String>) {}
+    /// Whether this player, on this system, can capture hosted tracks. If so, each state that the
+    /// capture enters is a [`PlaybackEvent::HostedCapture`].
+    fn can_capture_hosted(&self) -> bool {
+        false
+    }
     fn terminate(&self);
     fn get_status(&self) -> PlayerStatus;
     /// Return status after the player has applied commands already in its queue.
@@ -999,6 +1014,11 @@ impl Player {
                         log_sender.send(log);
                         continue;
                     }
+                    #[cfg(any(test, target_os = "macos"))]
+                    PlayerEvent::HostedCaptureChanged(state) => {
+                        playback_events_sender_clone.send(PlaybackEvent::HostedCapture(state));
+                        continue;
+                    }
                     PlayerEvent::Error {
                         item,
                         index,
@@ -1240,6 +1260,8 @@ impl Player {
                             PlayerEvent::RealtimeFFT(_)
                             | PlayerEvent::Log(_)
                             | PlayerEvent::Error { .. } => unreachable!(),
+                            #[cfg(any(test, target_os = "macos"))]
+                            PlayerEvent::HostedCaptureChanged(_) => unreachable!(),
                         }
                         let send_status = status_sender_clone.has_receivers();
                         let send_event = playback_events_sender_clone.has_receivers();
@@ -1598,6 +1620,16 @@ impl Playable for Player {
 
     fn set_mix_with_others(&mut self, enabled: bool) {
         self.command(PlayerCommand::SetMixWithOthers(enabled));
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn set_hosted_capture(&mut self, host: Option<String>) {
+        self.command(PlayerCommand::SetHostedCapture(host));
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn can_capture_hosted(&self) -> bool {
+        hosted_capture::platform().is_some()
     }
 
     fn set_low_power_progress(&mut self, enabled: bool) {

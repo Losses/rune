@@ -39,12 +39,13 @@ use rinf::DartSignal;
 #[cfg(target_os = "linux")]
 use tokio::sync::watch;
 use tokio::{
-    sync::{Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast},
+    sync::{Mutex, Notify, OnceCell, RwLock, RwLockReadGuard, broadcast},
     task::JoinHandle,
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::access_policy::{Action, Denial, RuneAccessPolicy};
+use crate::apple_music_binding::APPLE_MUSIC_HOST;
 use crate::backends::remote::{RemoteConnectError, RendererLink, RendererLinkUse};
 use crate::macros::{
     RequestAccess, RequestScope, RequestSlots, StandaloneRequestReceiver, answer_node_request,
@@ -66,12 +67,13 @@ use crate::service::{
     station_covers::StationCoverCache,
 };
 use crate::session::PlayerWrap;
+use crate::session::hosted_visuals::HostedVisuals;
 use crate::visualizer::NodeVisualizer;
 use crate::{Session, session::PlayerSession};
 use crate::{
     library_pool::{LibraryHandle, LibraryPool},
     messages::{
-        AttachedRenderer, CapabilityReason, ClientStatus, ClientSummary,
+        AppleMusicVisualsChanged, AttachedRenderer, CapabilityReason, ClientStatus, ClientSummary,
         IncommingClientPermissionNotification, InitializeNodeRequest, InitializeNodeResponse,
         LibraryTaskKind, LibraryTaskStateChanged, PauseReport, PauseReportingRequest, PauseRequest,
         PlaybackStatus, PlayerHostChanged, PlaylistItem, ProtocolUpdateSide, RefreshSessionRequest,
@@ -322,10 +324,15 @@ pub struct NodeContext {
     /// Cleared whenever the reported path is `None` or a local file, so a stale host never
     /// lingers for the volume control. Changed only under the `current_player` lock, taken first.
     local_track_host: StdMutex<Option<String>>,
-    /// Whether the visualizer last saw a hosted track on this device's own player. A report
-    /// without a path leaves this as it is so the visualizer inputs do not flap between two
-    /// hosted tracks. Changed only under the `current_player` lock.
-    local_visualizer_hosted: AtomicBool,
+    /// The host of the track that the visualizer last saw on this device's own player, if one
+    /// played it. A report without a path leaves this as it is so the visualizer inputs do not
+    /// flap between two hosted tracks. Changed only under the `current_player` lock.
+    local_visualizer_host: StdMutex<Option<String>>,
+    /// Whether the visuals follow what Apple Music plays here. Changed only under the
+    /// `current_player` lock, taken first.
+    hosted_visuals: StdMutex<HostedVisuals>,
+    /// What the UI here was last told about them.
+    reported_hosted_visuals: StdMutex<Option<AppleMusicVisualsChanged>>,
     /// Whether this device's own player has a track at all. The volume control goes back to
     /// Rune's own volume without one.
     local_track_loaded: AtomicBool,
@@ -826,7 +833,9 @@ impl NodeContext {
             local_player_tenure: Arc::default(),
             local_session_hidden,
             local_track_host: StdMutex::new(None),
-            local_visualizer_hosted: AtomicBool::new(false),
+            local_visualizer_host: StdMutex::new(None),
+            hosted_visuals: StdMutex::default(),
+            reported_hosted_visuals: StdMutex::new(None),
             local_track_loaded: AtomicBool::new(false),
             own_volume_hosts: StdMutex::new(HashSet::new()),
             reported_hosted: AtomicBool::new(false),
@@ -1939,7 +1948,7 @@ impl NodeContext {
     /// under the `current_player` lock, which orders what is published. The message goes
     /// through the UI's own broadcaster, as the node's would take that lock again.
     fn publish_visualizer_inputs(&self, current: &CurrentPlayer) -> Result<()> {
-        let inputs = self.visualizer_inputs(current);
+        let inputs = self.visualizer_inputs(current)?;
         self.visualizer().set_inputs(inputs);
         let mut published = self
             .published_visualizer_inputs
@@ -1955,14 +1964,68 @@ impl NodeContext {
     }
 
     /// What `current` gives the visualizer. This device's own player gives nothing while a
-    /// platform host plays its track.
-    fn visualizer_inputs(&self, current: &CurrentPlayer) -> VisualizerInputs {
-        match current {
-            CurrentPlayer::Local if self.local_visualizer_hosted.load(Ordering::Acquire) => {
-                VisualizerInputs::None
+    /// platform host plays its track, unless the player captures that host's sound.
+    fn visualizer_inputs(&self, current: &CurrentPlayer) -> Result<VisualizerInputs> {
+        if matches!(current, CurrentPlayer::Local) {
+            let captured = match self.local_visualizer_host()?.as_deref() {
+                None => true,
+                Some(APPLE_MUSIC_HOST) => self.hosted_visuals()?.feeds_the_visualizer(),
+                Some(_) => false,
+            };
+            if !captured {
+                return Ok(VisualizerInputs::None);
             }
-            current => current.visualizer_inputs(),
         }
+        Ok(current.visualizer_inputs())
+    }
+
+    fn local_visualizer_host(&self) -> Result<StdMutexGuard<'_, Option<String>>> {
+        self.local_visualizer_host
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Local visualizer host lock poisoned"))
+    }
+
+    fn hosted_visuals(&self) -> Result<StdMutexGuard<'_, HostedVisuals>> {
+        self.hosted_visuals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Hosted visuals lock poisoned"))
+    }
+
+    /// Changes how the visuals follow what Apple Music plays here, and brings the visualizer and
+    /// the UI up to date with it.
+    pub(crate) fn update_hosted_visuals(
+        &self,
+        change: impl FnOnce(&mut HostedVisuals),
+    ) -> Result<()> {
+        let current = self
+            .current_player
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
+        self.change_hosted_visuals(change)?;
+        // Without a hosted track they change nothing for the visualizer.
+        if self.local_visualizer_host()?.is_some() {
+            self.publish_visualizer_inputs(&current)?;
+        }
+        Ok(())
+    }
+
+    /// Changes them and tells the UI, but not the visualizer. Call it under the `current_player`
+    /// lock.
+    fn change_hosted_visuals(&self, change: impl FnOnce(&mut HostedVisuals)) -> Result<()> {
+        let report = {
+            let mut visuals = self.hosted_visuals()?;
+            change(&mut visuals);
+            visuals.report()
+        };
+        let mut reported = self
+            .reported_hosted_visuals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Reported hosted visuals lock poisoned"))?;
+        if reported.as_ref() != Some(&report) {
+            self.gui_broadcaster.broadcast(&report);
+            *reported = Some(report);
+        }
+        Ok(())
     }
 
     fn local_track_host(&self) -> Result<StdMutexGuard<'_, Option<String>>> {
@@ -1985,12 +2048,13 @@ impl NodeContext {
     /// because the next play goes to the host.
     pub(crate) fn note_local_track(&self, path: Option<&Path>, has_track: bool) -> Result<()> {
         let host = path.and_then(host_of_path).map(str::to_owned);
-        let visualizer_hosted = path.map(|_| host.is_some());
+        let hosted = path.filter(|_| host.as_deref() == Some(APPLE_MUSIC_HOST));
+        let track_changes = path.is_some() && !self.hosted_visuals()?.knows(hosted);
         let host_changes = *self.local_track_host()? != host;
-        let visualizer_changes = visualizer_hosted
-            .is_some_and(|hosted| hosted != self.local_visualizer_hosted.load(Ordering::Acquire));
+        let visualizer_changes = path.is_some() && *self.local_visualizer_host()? != host;
         if !host_changes
             && !visualizer_changes
+            && !track_changes
             && has_track == self.local_track_loaded.load(Ordering::Acquire)
         {
             return Ok(());
@@ -1999,9 +2063,14 @@ impl NodeContext {
             .current_player
             .lock()
             .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
-        if let Some(hosted) = visualizer_hosted
-            && self.local_visualizer_hosted.swap(hosted, Ordering::AcqRel) != hosted
-        {
+        // Both before the visualizer hears of it, or it would get what one of them no longer says.
+        if visualizer_changes {
+            self.local_visualizer_host()?.clone_from(&host);
+        }
+        if track_changes {
+            self.change_hosted_visuals(|visuals| visuals.plays(hosted))?;
+        }
+        if visualizer_changes || track_changes {
             self.publish_visualizer_inputs(&current)?;
         }
         *self.local_track_host()? = host;
@@ -3196,6 +3265,7 @@ struct NodeSlotEntry {
 pub(crate) struct NodeSlot {
     generation: AtomicU64,
     entry: Mutex<Option<NodeSlotEntry>>,
+    filled: Notify,
 }
 impl Default for NodeSlot {
     fn default() -> Self {
@@ -3207,6 +3277,7 @@ impl NodeSlot {
         Self {
             generation: AtomicU64::new(0),
             entry: Mutex::const_new(None),
+            filled: Notify::const_new(),
         }
     }
     pub fn begin_generation(&self) -> u64 {
@@ -3219,6 +3290,17 @@ impl NodeSlot {
             .as_ref()
             .map(|entry| entry.node.clone())
             .context("Node is not initialized")
+    }
+    /// The node, once there is one. The first attempts to initialize it can fail.
+    pub async fn initialized(&self) -> Arc<NodeContext> {
+        loop {
+            let mut filled = std::pin::pin!(self.filled.notified());
+            filled.as_mut().enable();
+            if let Ok(node) = self.current().await {
+                return node;
+            }
+            filled.await;
+        }
     }
     pub async fn handle(
         &self,
@@ -3268,6 +3350,7 @@ impl NodeSlot {
             generation: current_generation,
             node: node.clone(),
         });
+        self.filled.notify_waiters();
         Ok(node)
     }
     pub async fn shutdown_for_generation(&self, generation: u64) -> Result<()> {
@@ -3441,6 +3524,36 @@ mod tests {
         assert!(received.try_recv().is_err());
         broadcaster.broadcast(&LibraryContentChanged { path: "a".into() });
         assert!(received.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn what_waits_for_the_node_gets_it_after_a_failed_initialization() -> anyhow::Result<()> {
+        use super::NodeSlot;
+        use crate::messages::InitializeNodeRequest;
+
+        let root = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(root.path())?;
+        let slot = Arc::new(NodeSlot::new());
+        let waiting = tokio::spawn({
+            let slot = Arc::clone(&slot);
+            async move { slot.initialized().await }
+        });
+        // On this test's one thread the task now runs until it waits.
+        tokio::task::yield_now().await;
+        let request = |path: &std_path::Path| InitializeNodeRequest {
+            config_path: path.to_string_lossy().into_owned(),
+            call_id: None,
+        };
+        let file = root.path().join("file");
+        std::fs::write(&file, "")?;
+        let broadcaster = || Arc::new(Quiet(None));
+        assert!(slot.handle(&request(&file), broadcaster()).await.is_err());
+        assert!(!waiting.is_finished());
+
+        slot.handle(&request(root.path()), broadcaster()).await?;
+        let node = timeout(Duration::from_secs(10), waiting).await??;
+        assert!(Arc::ptr_eq(&node, &slot.current().await?));
+        node.shutdown().await
     }
 
     #[tokio::test]

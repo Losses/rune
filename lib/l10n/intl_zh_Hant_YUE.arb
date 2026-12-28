@@ -1553,6 +1553,42 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "appleMusicVisuals": "跟住 Apple Music 郁動",
+  "@appleMusicVisuals": {
+    "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."
+  },
+  "appleMusicVisualsSubtitle": "畫面會跟住 Rune 播放嘅 Apple Music 歌曲郁動。播第一首嗰陣，macOS 會要求錄製系統音訊嘅權限。Rune 唔會儲存任何音訊。",
+  "@appleMusicVisualsSubtitle": {
+    "description": "Subtitle of the setting that lets visuals follow Apple Music. DNT: Rune, Apple Music, macOS."
+  },
+  "appleMusicVisualsNoSound": "收唔到聲",
+  "@appleMusicVisualsNoSound": {
+    "description": "Title shown when only silence comes from Apple Music, most likely because the user denied the permission."
+  },
+  "appleMusicVisualsNoSoundSubtitle": "請喺系統設定嘅「私隱與保安」入面允許 Rune 錄製系統音訊，然後熄咗呢個設定再開返。",
+  "@appleMusicVisualsNoSoundSubtitle": {
+    "description": "Tells how to allow Rune to record system audio in macOS System Settings. DNT: Rune."
+  },
+  "openSystemSettings": "開啟系統設定",
+  "@openSystemSettings": {
+    "description": "Button that opens the macOS System Settings."
+  },
+  "appleMusicVisualsPlaysElsewhere": "Apple Music 似乎喺第二部裝置度播緊，所以畫面跟唔到。",
+  "@appleMusicVisualsPlaysElsewhere": {
+    "description": "Shown in the setting when Apple Music does not play on this device. DNT: Apple Music."
+  },
+  "appleMusicVisualsAnotherAppPlays": "有第二個 App 都播緊 Apple Music，所以分唔到邊個聲係 Rune 嘅。",
+  "@appleMusicVisualsAnotherAppPlays": {
+    "description": "Shown in the setting when Rune cannot tell its own sound from that of another app. DNT: Apple Music, Rune."
+  },
+  "appleMusicVisualsFailed": "Rune 聽唔到 Apple Music。詳情請睇日誌。",
+  "@appleMusicVisualsFailed": {
+    "description": "Shown in the setting when Rune could not listen. DNT: Rune, Apple Music."
+  },
+  "appleMusicVisualsNotSaved": "儲存唔到呢個設定。重新開 Rune 之後可能會變返原本咁。",
+  "@appleMusicVisualsNotSaved": {
+    "description": "Shown in a dialog when the setting could not be written to disk. DNT: Rune."
+  },
   "visualizer": "可视化效果",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."

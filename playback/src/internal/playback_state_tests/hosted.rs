@@ -1,5 +1,6 @@
 use super::*;
 use crate::hosted::HostFailure;
+use crate::hosted_capture::fake::{FakePlatform, process};
 use crate::player::{
     AudioRequest, LibraryPlaybackSource, Playable, PlaybackState, Player, RemoteAudioSource,
 };
@@ -705,6 +706,7 @@ fn ready(host: &str, authorized: bool, can_play: bool) -> HostEvent {
         authorized,
         can_play,
         shows_in_media_controls: true,
+        own_volume: false,
     }
 }
 
@@ -869,6 +871,184 @@ async fn pause_play_seek_volume_and_stop_of_a_hosted_track_go_to_its_host() -> R
         wait_for(&mut f.events, |event| matches!(event, PlayerEvent::Stopped)).await?;
         assert_eq!(f.host.take(1).await?, vec![released(6)]);
         assert_eq!(opens.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+    .await
+}
+
+// An engine as `hosted_engine` makes, which captures from the returned system.
+fn capturing_engine() -> (PlayerInternal, Fixture, FakePlatform) {
+    let (mut internal, fixture) = hosted_engine(2, &[]);
+    let platform = FakePlatform::default();
+    internal.hosted_capture = PlayerInternal::capture_with(
+        Some(Box::new(platform.clone())),
+        &internal.pcm_tap,
+        &internal.event_sender,
+    );
+    internal.pcm_tap.set_enabled(true);
+    (internal, fixture, platform)
+}
+
+#[tokio::test]
+async fn the_own_volume_of_a_host_is_undone_in_what_is_captured() -> Result<()> {
+    let (internal, fixture, platform) = capturing_engine();
+    let mut consumer = internal.pcm_tap.take_consumer().unwrap();
+    with_engine(internal, fixture, async move |f| {
+        f.report(HostEvent::HostReady {
+            host: HOST.to_owned(),
+            authorized: true,
+            can_play: true,
+            shows_in_media_controls: true,
+            own_volume: true,
+        })?;
+        f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
+        start_first(f, &[f.hosted("1440")], None).await?;
+        platform.play(&[process(1)]);
+        f.send(PlayerCommand::SetVolume(0.5))?;
+        f.report(status(1, true, 0))?;
+        f.settle().await?;
+        platform.wait_until(|system| system.sink.is_some());
+        platform.write(&[0.25; 2]);
+        assert_eq!((consumer.pop(), consumer.pop()), (Ok(0.5), Ok(0.5)));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_refused_capture_leaves_the_playback_alone() -> Result<()> {
+    let (internal, fixture, platform) = capturing_engine();
+    with_engine(internal, fixture, async move |f| {
+        platform.0.lock().unwrap().refusal = Some("refused".to_owned());
+        platform.play(&[process(1)]);
+        f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
+        start_first(f, &[f.hosted("1440")], None).await?;
+        f.report(status(1, true, 0))?;
+        let mut seen = until(&mut f.events, |event| {
+            matches!(
+                event,
+                PlayerEvent::HostedCaptureChanged(HostedCaptureState::Unavailable(_))
+            )
+        })
+        .await?;
+        f.report(status(1, true, 500))?;
+        seen.extend(f.settle().await?);
+        assert!(!any(&seen, |event| matches!(
+            event,
+            PlayerEvent::Paused { .. }
+                | PlayerEvent::Stopped
+                | PlayerEvent::Unavailable(..)
+                | PlayerEvent::Error { .. }
+                | PlayerEvent::Log(_)
+        )));
+        assert!(f.host.take(0).await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn playing_again_after_a_pause_is_a_new_try_even_if_nothing_wants_the_sound() -> Result<()> {
+    let (internal, fixture, platform) = capturing_engine();
+    let pcm_tap = Arc::clone(&internal.pcm_tap);
+    with_engine(internal, fixture, async move |f| {
+        let trying_again = |event: &PlayerEvent| {
+            matches!(
+                event,
+                PlayerEvent::HostedCaptureChanged(HostedCaptureState::TryingAgain)
+            )
+        };
+        platform.0.lock().unwrap().refusal = Some("refused".to_owned());
+        platform.play(&[process(1)]);
+        f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
+        start_first(f, &[f.hosted("1440")], None).await?;
+        f.report(status(1, true, 0))?;
+        until(&mut f.events, |event| {
+            matches!(
+                event,
+                PlayerEvent::HostedCaptureChanged(HostedCaptureState::Unavailable(_))
+            )
+        })
+        .await?;
+
+        // The scenes that wanted the sound are hidden now.
+        pcm_tap.set_enabled(false);
+        f.report(status(1, true, 500))?;
+        assert!(!any(&f.settle().await?, trying_again));
+        f.send(PlayerCommand::Pause)?;
+        f.report(status(2, false, 600))?;
+        f.send(PlayerCommand::Play)?;
+        assert!(!any(&f.settle().await?, trying_again));
+        f.report(status(3, true, 600))?;
+        until(&mut f.events, trying_again).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_sound_of_a_hosted_track_is_captured_until_a_local_one_takes_over() -> Result<()> {
+    let (internal, fixture, platform) = capturing_engine();
+    let mut consumer = internal.pcm_tap.take_consumer().unwrap();
+    with_engine(internal, fixture, async move |f| {
+        let state = |event: &PlayerEvent, wanted: HostedCaptureState| {
+            matches!(event, PlayerEvent::HostedCaptureChanged(state) if *state == wanted)
+        };
+        f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
+        start_first(f, &[f.hosted("1440"), f.local(0)], None).await?;
+        platform.play(&[process(1)]);
+        f.settle().await?;
+        assert!(
+            platform.0.lock().unwrap().started.is_empty(),
+            "the host has not reported that it plays"
+        );
+
+        f.report(status(1, true, 0))?;
+        f.settle().await?;
+        platform.wait_until(|system| system.sink.is_some());
+        platform.write(&[0.5; 4]);
+        assert_eq!(consumer.slots(), 4);
+        while consumer.pop().is_ok() {}
+        // The volume is undone only for a host that has one of its own.
+        f.send(PlayerCommand::SetVolume(0.5))?;
+        f.settle().await?;
+        platform.write(&[0.25; 2]);
+        assert_eq!((consumer.pop(), consumer.pop()), (Ok(0.25), Ok(0.25)));
+        until(&mut f.events, |event| {
+            state(event, HostedCaptureState::Capturing)
+        })
+        .await?;
+
+        f.send(PlayerCommand::Pause)?;
+        f.settle().await?;
+        platform.write(&[0.5; 4]);
+        assert_eq!(consumer.slots(), 0, "a paused track is not captured");
+        platform.wait_until(|system| system.ended.len() == 1);
+
+        // The volume was the second batch, and the pause the third.
+        f.report(status(3, false, 100))?;
+        f.send(PlayerCommand::Play)?;
+        f.settle().await?;
+        platform.write(&[0.5; 4]);
+        assert_eq!(
+            consumer.slots(),
+            0,
+            "the host has not reported that it plays again"
+        );
+        f.report(status(4, true, 100))?;
+        f.settle().await?;
+        platform.wait_until(|system| system.started.len() == 2);
+
+        f.send(PlayerCommand::Next)?;
+        let local = f.local(0);
+        until(
+            &mut f.events,
+            |event| matches!(event, PlayerEvent::Playing { item, .. } if *item == local),
+        )
+        .await?;
+        while consumer.pop().is_ok() {}
+        platform.write(&[0.5; 4]);
+        assert_eq!(consumer.slots(), 0, "the local track has the ring");
         Ok(())
     })
     .await
@@ -3523,6 +3703,7 @@ async fn the_status_says_whether_the_host_shows_itself_in_the_media_controls() -
         authorized: true,
         can_play: true,
         shows_in_media_controls: false,
+        own_volume: false,
     });
     player.add_to_playlist_with_sources(
         vec![

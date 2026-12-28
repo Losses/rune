@@ -1,5 +1,6 @@
 //! Node-owned render state. Catalog resources are leased only while resolving an item.
 pub(crate) mod hosted;
+pub(crate) mod hosted_visuals;
 mod item_capabilities;
 mod prior_cache;
 pub(crate) mod store;
@@ -1057,6 +1058,21 @@ impl PlayerSession {
         result
     }
 
+    /// Brings the setting for the visuals of Apple Music's tracks to this session's player.
+    async fn start_hosted_visuals(&self, node: &NodeContext, can_capture: bool) {
+        let mut enabled = false;
+        if let Err(error) = node.update_hosted_visuals(|visuals| {
+            visuals.can_capture(can_capture);
+            enabled = visuals.enabled();
+        }) {
+            log::warn!("Could not note whether hosted tracks can be captured: {error:#}");
+        }
+        self.player
+            .lock()
+            .await
+            .set_hosted_capture(hosted::captured_host(enabled));
+    }
+
     async fn start_events(
         &self,
         node: &Arc<NodeContext>,
@@ -1071,7 +1087,9 @@ impl PlayerSession {
         let fft = player.subscribe_realtime_fft();
         let crash = player.subscribe_crash();
         let logs = player.subscribe_log();
+        let can_capture_hosted = player.can_capture_hosted();
         drop(player);
+        self.start_hosted_visuals(node, can_capture_hosted).await;
         let scrobbler = self.scrobbler.lock().await;
         let errors = scrobbler.subscribe_error();
         let login = scrobbler.subscribe_login_status();
@@ -1210,6 +1228,11 @@ impl PlayerSession {
                             }
                             playback::player::PlaybackEvent::TrackEnded(ended) => {
                                 handle_track_ended_event(&node, ended, &recording_policy).await;
+                            }
+                            playback::player::PlaybackEvent::HostedCapture(state) => {
+                                if let Err(error) = node.update_hosted_visuals(|visuals| visuals.captured(&state)) {
+                                    log::warn!("Could not follow the capture of hosted tracks: {error:#}");
+                                }
                             }
                             playback::player::PlaybackEvent::Status(value) => {
                                 let cursor = StatusCursor::from(&value);

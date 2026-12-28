@@ -28,6 +28,8 @@
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSAppleMusicUsageDescription</key>
 	<string>Rune uses your Apple Music access to play songs from your Apple Music library and the Apple Music catalog.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Rune listens to the Apple Music track it is playing so that visuals can follow the music. No audio is saved.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSMainNibFile</key>

@@ -1,4 +1,4 @@
-use rinf::{DartSignal, RustSignal};
+use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
 /// A command for the platform host on this device, as the JSON of a `HostCommand`. Never sent to
@@ -30,3 +30,39 @@ pub struct PlayerHostChanged {
 }
 
 crate::implement_rinf_rust_signal_trait!(PlayerHostChanged);
+
+/// Whether the visuals follow the tracks that Apple Music plays on this device. It is about this
+/// device only, so it is no request that another device could make.
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct SetAppleMusicVisuals {
+    pub enabled: bool,
+}
+
+/// How the visuals follow what Apple Music plays on this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
+pub enum AppleMusicVisualsState {
+    /// The setting is off, or this device cannot do it.
+    Off,
+    /// No track of Apple Music plays, or its sound has not arrived yet.
+    Waiting,
+    Following,
+    /// Nothing but silence came. The user may have denied the permission, which the system does
+    /// not tell.
+    NoSound,
+    /// Apple Music plays, but not on this device.
+    PlaysElsewhere,
+    /// Another app plays Apple Music too, and nothing tells which sound is Rune's.
+    AnotherAppPlays,
+    /// The system refused. The log says why.
+    Failed,
+}
+
+/// What became of [`SetAppleMusicVisuals`], for the settings here. Sent when it changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, RustSignal)]
+pub struct AppleMusicVisualsChanged {
+    /// Whether the setting has a use here: this system can do it, and Apple Music can play.
+    pub available: bool,
+    pub state: AppleMusicVisualsState,
+}
+
+crate::implement_rinf_rust_signal_trait!(AppleMusicVisualsChanged);

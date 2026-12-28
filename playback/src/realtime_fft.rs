@@ -94,7 +94,7 @@ impl PcmChunk {
     #[inline]
     fn initialized_samples(&self) -> &[f32] {
         let len = usize::from(self.len).min(CHUNK_SAMPLES);
-        // SAFETY: `FftTapSource::flush` initializes `self.samples[..len]` before committing.
+        // SAFETY: `FftTap::push` initializes `self.samples[..len]` before committing.
         unsafe { std::slice::from_raw_parts(self.samples.as_ptr() as *const f32, len) }
     }
 }
@@ -191,9 +191,56 @@ impl FftTap {
             .take()
     }
 
-    fn wrap<S: Source>(self: &Arc<Self>, source: S) -> FftTapSource<S> {
+    /// Moves up to [`CHUNK_SAMPLES`] samples of whole frames to the ring. Drops them when they are
+    /// of an earlier epoch or a superseded source, or when the ring is full or busy.
+    fn push(&self, samples: &[f32], channels: u16, sample_rate: u32, epoch: u64, source_id: u64) {
+        debug_assert!(samples.len() <= CHUNK_SAMPLES);
+        let len = samples.len().min(CHUNK_SAMPLES);
+        if len > 0
+            && self.is_enabled()
+            && source_id == self.current_source_id()
+            && epoch == self.current_epoch()
+            && let Ok(mut producer_guard) = self.producer.try_lock()
+            && let Some(producer) = producer_guard.as_mut()
+            && source_id == self.current_source_id()
+            && epoch == self.current_epoch()
+            && let Ok(mut chunk) = producer.write_chunk_uninit(1)
+        {
+            let (first, second) = chunk.as_mut_slices();
+            let slot = if let Some(slot) = first.first_mut() {
+                slot
+            } else {
+                &mut second[0]
+            };
+            let ptr = slot.as_mut_ptr();
+            // SAFETY: `len` is at most `CHUNK_SAMPLES` and `samples.len()`. The slot's `samples` is
+            // `[MaybeUninit<f32>; CHUNK_SAMPLES]`, so only its first `len` elements need
+            // initialization before committing; the remaining fields are initialized in place.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    samples.as_ptr(),
+                    std::ptr::addr_of_mut!((*ptr).samples) as *mut f32,
+                    len,
+                );
+                std::ptr::addr_of_mut!((*ptr).len).write(len as u16);
+                std::ptr::addr_of_mut!((*ptr).channels).write(channels);
+                std::ptr::addr_of_mut!((*ptr).sample_rate).write(sample_rate);
+                std::ptr::addr_of_mut!((*ptr).epoch).write(epoch);
+                chunk.commit_all();
+            }
+            drop(producer_guard);
+            self.wake_if_idle();
+        }
+    }
+
+    /// Supersedes the source before, and returns the id of the new one and the epoch it starts.
+    fn begin_source(&self) -> (u64, u64) {
         let source_id = self.source_id.fetch_add(1, Ordering::AcqRel) + 1;
-        let epoch = self.advance_epoch();
+        (source_id, self.advance_epoch())
+    }
+
+    fn wrap<S: Source>(self: &Arc<Self>, source: S) -> FftTapSource<S> {
+        let (source_id, epoch) = self.begin_source();
         let channels = source.channels().get().max(1);
         let sample_rate = source.sample_rate().get();
         let remaining_in_span = source.current_span_len();
@@ -211,6 +258,60 @@ impl FftTap {
             position: 0,
             active: false,
             source_id,
+        }
+    }
+}
+
+/// Starts sources of a [`RealTimeFFT`] whose samples do not come through the player.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone)]
+pub struct FftFeed {
+    tap: Arc<FftTap>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl FftFeed {
+    /// Starts a source, which supersedes the one before as [`RealTimeFFT::wrap_source`] does, and
+    /// returns the writer that copies its samples to the analyzer.
+    pub fn begin(&self, channels: ChannelCount, sample_rate: SampleRate) -> FftWriter {
+        FftWriter {
+            source_id: self.tap.begin_source().0,
+            tap: Arc::clone(&self.tap),
+            channels: channels.get(),
+            sample_rate: sample_rate.get(),
+        }
+    }
+}
+
+/// Copies interleaved samples to a [`RealTimeFFT`]. Made by [`FftFeed::begin`].
+#[cfg(any(test, target_os = "macos"))]
+pub struct FftWriter {
+    tap: Arc<FftTap>,
+    channels: u16,
+    sample_rate: u32,
+    source_id: u64,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl FftWriter {
+    /// Copies `samples` while capture is enabled. They start at a frame boundary, and a frame that
+    /// is cut off at their end is dropped. Never blocks and never allocates. As with
+    /// [`RealTimeFFT::wrap_source`], frames wider than a chunk are not copied.
+    pub fn write(&self, samples: &[f32]) {
+        let channels = usize::from(self.channels);
+        if !self.tap.is_enabled() || channels > CHUNK_SAMPLES {
+            return;
+        }
+        let epoch = self.tap.current_epoch();
+        let whole_frames = samples.len() - samples.len() % channels;
+        for chunk in samples[..whole_frames].chunks(CHUNK_SAMPLES - CHUNK_SAMPLES % channels) {
+            self.tap.push(
+                chunk,
+                self.channels,
+                self.sample_rate,
+                epoch,
+                self.source_id,
+            );
         }
     }
 }
@@ -274,41 +375,13 @@ impl<S: Source> FftTapSource<S> {
         let channels = usize::from(self.staged_channels.max(1));
         let whole_len = self.len - (self.len % channels);
         let current_epoch = self.tap.current_epoch();
-        if whole_len > 0
-            && self.tap.is_enabled()
-            && self.source_id == self.tap.current_source_id()
-            && self.staged_epoch == current_epoch
-            && let Ok(mut producer_guard) = self.tap.producer.try_lock()
-            && let Some(producer) = producer_guard.as_mut()
-            && self.source_id == self.tap.current_source_id()
-            && self.staged_epoch == self.tap.current_epoch()
-            && let Ok(mut chunk) = producer.write_chunk_uninit(1)
-        {
-            let (first, second) = chunk.as_mut_slices();
-            let slot = if let Some(slot) = first.first_mut() {
-                slot
-            } else {
-                &mut second[0]
-            };
-            let ptr = slot.as_mut_ptr();
-            // SAFETY: `samples` is `[MaybeUninit<f32>; CHUNK_SAMPLES]`, so only the first
-            // `whole_len` elements need initialization before committing; the remaining fields are
-            // initialized in place.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.staged.as_ptr(),
-                    std::ptr::addr_of_mut!((*ptr).samples) as *mut f32,
-                    whole_len,
-                );
-                std::ptr::addr_of_mut!((*ptr).len).write(whole_len as u16);
-                std::ptr::addr_of_mut!((*ptr).channels).write(self.staged_channels);
-                std::ptr::addr_of_mut!((*ptr).sample_rate).write(self.staged_sample_rate);
-                std::ptr::addr_of_mut!((*ptr).epoch).write(self.staged_epoch);
-                chunk.commit_all();
-            }
-            drop(producer_guard);
-            self.tap.wake_if_idle();
-        }
+        self.tap.push(
+            &self.staged[..whole_len],
+            self.staged_channels,
+            self.staged_sample_rate,
+            self.staged_epoch,
+            self.source_id,
+        );
         self.staged_epoch = current_epoch;
         self.len = 0;
     }
@@ -670,6 +743,15 @@ impl RealTimeFFT {
         self.tap.wrap(source)
     }
 
+    /// The way in for samples that do not come through the player, such as audio captured from
+    /// another process.
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn feed(&self) -> FftFeed {
+        FftFeed {
+            tap: Arc::clone(&self.tap),
+        }
+    }
+
     /// Enables or disables realtime FFT capture and computation.
     ///
     /// Returns an error if the OS refuses to spawn the persistent worker thread, leaving capture
@@ -714,7 +796,7 @@ impl RealTimeFFT {
     }
 
     /// Returns whether realtime FFT capture is currently enabled.
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "macos"))]
     pub fn is_enabled(&self) -> bool {
         self.tap.is_enabled()
     }
@@ -1291,6 +1373,77 @@ mod tests {
             "stale audio leaked across disable/re-enable: {:?}",
             after_reenable.values
         );
+    }
+
+    fn feed_writer(fft: &RealTimeFFT, channels: u16, sample_rate: u32) -> FftWriter {
+        fft.feed().begin(
+            NonZero::new(channels).unwrap(),
+            NonZero::new(sample_rate).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn fed_samples_give_the_spectrum_that_a_source_of_them_gives() {
+        let pcm = sine_interleaved(440.0, 48_000, 2, 4_096, 0.5);
+        let mut spectra = Vec::new();
+        for fed in [false, true] {
+            let fft = RealTimeFFT::new();
+            // As while a host plays: the player's own output is not active.
+            fft.set_playback_active(false);
+            let receiver = fft.subscribe();
+            fft.set_enabled(true).unwrap();
+            fft.hold_worker();
+            if fed {
+                let writer = feed_writer(&fft, 2, 48_000);
+                // Not in the sizes of the chunks.
+                for samples in pcm.chunks(1_000) {
+                    writer.write(samples);
+                }
+            } else {
+                fft.wrap_source(pcm_source(2, 48_000, pcm.clone()))
+                    .for_each(drop);
+            }
+            fft.release_worker();
+            spectra.push(wait_for_active_flame(&receiver).await.values);
+        }
+        assert_eq!(spectra[0], spectra[1]);
+    }
+
+    fn queued_samples(fft: &RealTimeFFT) -> usize {
+        let mut consumer = fft.tap.consumer.lock().unwrap();
+        let mut samples = 0;
+        while let Ok(chunk) = consumer.as_mut().unwrap().pop() {
+            assert_eq!(chunk.epoch, fft.tap.current_epoch());
+            samples += chunk.initialized_samples().len();
+        }
+        samples
+    }
+
+    #[test]
+    fn a_feed_writer_copies_whole_frames_until_another_source_begins() {
+        // No worker, so that what is queued stays.
+        let fft = RealTimeFFT::new();
+        let writer = feed_writer(&fft, 3, 48_000);
+        writer.write(&[0.5; 9]);
+        fft.tap.ensure_ring();
+        assert_eq!(queued_samples(&fft), 0, "a disabled analyzer takes nothing");
+
+        fft.tap.set_enabled(true);
+        writer.write(&[0.5; 10]);
+        writer.write(&[0.5; 2]);
+        assert_eq!(queued_samples(&fft), 9);
+        writer.write(&[0.5; 3 * 500]);
+        assert_eq!(queued_samples(&fft), 1_500);
+
+        // A reset only drops what is queued.
+        fft.tap.advance_epoch();
+        writer.write(&[0.5; 3]);
+        assert_eq!(queued_samples(&fft), 3);
+
+        let wide = feed_writer(&fft, u16::try_from(CHUNK_SAMPLES + 1).unwrap(), 48_000);
+        wide.write(&[0.5; CHUNK_SAMPLES + 1]);
+        writer.write(&[0.5; 3]);
+        assert_eq!(queued_samples(&fft), 0);
     }
 
     #[tokio::test]

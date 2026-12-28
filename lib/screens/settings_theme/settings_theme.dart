@@ -6,6 +6,7 @@ import '../../widgets/settings/settings_scroll_view.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 
+import 'widgets/apple_music_visuals_setting.dart';
 import 'widgets/color_mode_setting.dart';
 import 'widgets/interface_scale_setting.dart';
 import 'widgets/library_home_setting.dart';
@@ -53,6 +54,7 @@ class _SettingsThemeState extends State<SettingsTheme> {
                 LibraryHomeSettingBlock(),
                 MediaControllerSettingBlock(),
                 VisualizerScenesSetting(),
+                AppleMusicVisualsSetting(),
               ],
             ),
           ],

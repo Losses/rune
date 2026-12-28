@@ -34,6 +34,10 @@ const kAdaptiveSwitchingKey = 'adaptive_switching';
 /// screen, Control Center and headphone buttons no longer control Rune.
 const kMixWithOthersKey = 'mix_with_others';
 
+/// macOS only. When on, Rune listens to the Apple Music tracks it plays, so
+/// that the visuals can follow them.
+const kAppleMusicVisualsKey = 'apple_music_visuals';
+
 /// This key is used to store the user's preference for the color mode of the
 /// application. This can include options such as "system", "dark", or "light".
 const kColorModeKey = 'color_mode';

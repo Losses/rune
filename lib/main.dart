@@ -50,6 +50,7 @@ import 'utils/update_color_mode.dart';
 import 'utils/theme_color_manager.dart';
 import 'utils/storage_key_manager.dart';
 import 'utils/api/set_adaptive_switching_enabled.dart';
+import 'utils/api/set_apple_music_visuals.dart';
 import 'utils/api/set_mix_with_others.dart';
 import 'utils/api/set_mix_visibility_config.dart';
 import 'utils/api/set_roaming_config.dart';
@@ -411,6 +412,7 @@ void main(List<String> arguments) async {
     );
     setAdaptiveSwitchingEnabled();
     setMixWithOthers();
+    unawaited(applySavedAppleMusicVisuals());
     unawaited(setRoamingConfig());
     unawaited(setMixVisibilityConfig());
   });

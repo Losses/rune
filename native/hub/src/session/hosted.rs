@@ -1,12 +1,14 @@
 //! Carries messages between the player and the platform host on this device, which lives in the
 //! app (Dart). Nothing here leaves the device.
 
+use anyhow::Result;
 use log::{debug, warn};
 use playback::hosted::{HostBridge, HostCommand, HostEvent};
 use rinf::{DartSignal, RustSignal};
 
-use crate::messages::{HostedPlayerCommand, HostedPlayerEvent};
-use crate::node::NodeSlot;
+use crate::apple_music_binding::APPLE_MUSIC_HOST;
+use crate::messages::{HostedPlayerCommand, HostedPlayerEvent, SetAppleMusicVisuals};
+use crate::node::{NodeContext, NodeSlot};
 use crate::service::reach::Reach;
 
 /// Serialises batches of commands and hands them to `sink`, which must not block.
@@ -110,13 +112,8 @@ pub async fn receive_hosted_player_events(node: &'static NodeSlot) {
                 continue;
             }
         };
-        let current_node = match node.current().await {
-            Ok(current_node) => current_node,
-            Err(error) => {
-                debug!("Dropping a host event before the node is ready: {error:#}");
-                continue;
-            }
-        };
+        // A host says only once that it can play, and plays nothing before there is a node.
+        let current_node = node.initialized().await;
         match value.get("type").and_then(serde_json::Value::as_str) {
             Some("networkState") => {
                 if let Ok(ReachabilityEvent::NetworkState {
@@ -143,6 +140,15 @@ pub async fn receive_hosted_player_events(node: &'static NodeSlot) {
                     if let Err(error) = current_node.note_host_volume(host, own_volume) {
                         warn!("Could not note the volume of host {host}: {error:#}");
                     }
+                    let can_play = ["authorized", "canPlay"].iter().all(|field| {
+                        value.get(field).and_then(serde_json::Value::as_bool) == Some(true)
+                    });
+                    if host == APPLE_MUSIC_HOST
+                        && let Err(error) = current_node
+                            .update_hosted_visuals(|visuals| visuals.host_ready(can_play))
+                    {
+                        warn!("Could not offer the visuals for Apple Music: {error:#}");
+                    }
                 }
             }
             _ => {}
@@ -161,6 +167,36 @@ pub async fn receive_hosted_player_events(node: &'static NodeSlot) {
             }
         }
     }
+}
+
+/// Passes the setting for the visuals of Apple Music's tracks to the node and to the local
+/// session's player. A session that starts later takes it from the node. The UI sends what was
+/// saved only once, so it waits here for a node that could not be initialized at first.
+pub async fn receive_apple_music_visuals(node: &'static NodeSlot) {
+    let receiver = SetAppleMusicVisuals::get_dart_signal_receiver();
+    while let Some(signal) = receiver.recv().await {
+        let node = node.initialized().await;
+        if let Err(error) = set_apple_music_visuals(&node, signal.message.enabled).await {
+            warn!("Could not set the visuals for Apple Music: {error:#}");
+        }
+    }
+}
+
+pub(crate) async fn set_apple_music_visuals(node: &NodeContext, enabled: bool) -> Result<()> {
+    node.update_hosted_visuals(|visuals| visuals.enable(enabled))?;
+    if let Ok(session) = node.session() {
+        session
+            .player
+            .lock()
+            .await
+            .set_hosted_capture(captured_host(enabled));
+    }
+    Ok(())
+}
+
+/// The host whose tracks the player captures.
+pub(crate) fn captured_host(enabled: bool) -> Option<String> {
+    enabled.then(|| APPLE_MUSIC_HOST.to_owned())
 }
 
 #[cfg(test)]
@@ -263,6 +299,7 @@ mod tests {
                 authorized: true,
                 can_play: true,
                 shows_in_media_controls: true,
+                own_volume: true,
             })
         );
     }
@@ -327,6 +364,7 @@ mod tests {
                     authorized: false,
                     can_play: false,
                     shows_in_media_controls: true,
+                    own_volume: false,
                 },
                 HostEvent::JukeboxStatus {
                     host: "host".into(),

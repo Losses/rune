@@ -224,6 +224,10 @@ pub enum HostEvent {
         /// leaves it out does, and it is written only when it is false.
         #[serde(default = "shows_itself", skip_serializing_if = "is_true")]
         shows_in_media_controls: bool,
+        /// Whether `SetGain` sets a volume of the host's own, which scales what it plays. A host
+        /// that leaves it out has none, and it is written only when it is true.
+        #[serde(default, skip_serializing_if = "is_false")]
+        own_volume: bool,
     },
     /// Which entry is current, by its index and its id, whether it plays and where it stands.
     /// `current_index` and `current_id` are none when the host holds no track, as after it
@@ -320,6 +324,36 @@ fn position_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Err
     }
 
     deserializer.deserialize_any(Millis)
+}
+
+/// What the capture of hosted tracks is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostedCaptureState {
+    /// It is switched off, or this system cannot capture.
+    Off,
+    /// Nothing is to be captured, or no sound has arrived yet.
+    Waiting,
+    /// Another track plays, so that what was [`Self::Unavailable`] is tried again. It follows
+    /// everything that was said of the tracks before.
+    TryingAgain,
+    /// Sound arrives.
+    Capturing,
+    /// Only zeros arrive though the host plays. The user may have denied the permission, which
+    /// the system does not tell, or the music is silent.
+    Silent,
+    /// The host plays, but its sound cannot be captured.
+    Unavailable(CaptureProblem),
+}
+
+/// Why the sound of a host that plays cannot be captured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureProblem {
+    /// No process of the platform player plays on this device, as when the sound goes to another.
+    NoProcess,
+    /// Several play, and nothing tells which one is this app's.
+    UnclearProcess,
+    /// The system refused.
+    Failed(String),
 }
 
 /// Why a host could not play a track. Not authorized makes the track unavailable as access
@@ -419,8 +453,19 @@ mod tests {
                 authorized: true,
                 can_play: false,
                 shows_in_media_controls: true,
+                own_volume: false,
             },
             r#"{"type":"hostReady","host":"host","authorized":true,"canPlay":false}"#,
+        );
+        assert_json(
+            HostEvent::HostReady {
+                host: "host".to_owned(),
+                authorized: true,
+                can_play: true,
+                shows_in_media_controls: true,
+                own_volume: true,
+            },
+            r#"{"type":"hostReady","host":"host","authorized":true,"canPlay":true,"ownVolume":true}"#,
         );
         assert_json(
             HostEvent::JukeboxStatus {
@@ -500,6 +545,7 @@ mod tests {
             authorized: true,
             can_play: true,
             shows_in_media_controls,
+            own_volume: false,
         };
         assert_json(
             ready(false),
