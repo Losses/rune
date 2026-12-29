@@ -21,7 +21,7 @@ use std::{
 use sync::{
     Coordinator, Digest, Event, ReceiveProgress, SessionAdvance, StoreIdentity, SyncError,
     SyncModel,
-    protocol::{CheckpointKey, Scope, digest_serde},
+    protocol::{BoxFuture, CheckpointKey, Scope, digest_serde},
     share::{
         BaseManifest, BaseRef, BaseSize, Checkpoint, ConditionalGet, DevicePrefix,
         ExportCursorStatus, FORMAT_VERSION, FloorBase, FloorBaseSelection, FormatError, GcInput,
@@ -52,6 +52,10 @@ const UNCONFIRMED_CREATIONS_TABLE: &str = "device_share_unconfirmed_creations";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShareState {
     pub library_id: Uuid,
+    /// The folder of the share that this state belongs to: empty for the share's own `devices/`,
+    /// otherwise the `schema_folder` this device syncs through.
+    #[serde(default)]
+    pub folder: String,
     pub stream: Uuid,
     pub generation: Uuid,
     pub writer_session: Uuid,
@@ -244,6 +248,7 @@ impl ShareState {
         );
         Ok(Self {
             library_id,
+            folder: String::new(),
             stream: Uuid::new_v5(&local_replica, b"rune-share"),
             generation: Uuid::new_v4(),
             writer_session: Uuid::new_v4(),
@@ -370,6 +375,10 @@ pub async fn load_or_create_state(
 /// Persist local share metadata, which is excluded from RuneModel and the causal journal.
 pub async fn save_state(db: &DatabaseConnection, state: &ShareState) -> Result<()> {
     ensure_tables(db).await?;
+    write_state_on(db, state).await
+}
+
+async fn write_state_on<C: ConnectionTrait>(db: &C, state: &ShareState) -> Result<()> {
     let encoded = serde_json::to_string(state)?;
     let insert = Query::insert()
         .into_table(Alias::new(STATE_TABLE))
@@ -383,6 +392,143 @@ pub async fn save_state(db: &DatabaseConnection, state: &ShareState) -> Result<(
         .to_owned();
     db.execute(&insert).await?;
     Ok(())
+}
+
+/// The folder, beside `devices/`, for the data of the current schema in a share whose
+/// `library.json` names an older one. `None` when the share is not on an older schema.
+///
+/// Devices still on the older schema go on syncing through `devices/`, which they could no longer
+/// do if `library.json` were raised to the current schema.
+pub fn schema_folder<M: SyncModel>(library: &LibraryFile) -> Option<String> {
+    let remote = library.schema.parse::<u64>().ok()?;
+    let local = M::schema_id().parse::<u64>().ok()?;
+    (library.model == M::model_id() && remote < local).then(|| format!("schema-{local}"))
+}
+
+/// One folder of a share, seen as a share of its own: keys are relative to `folder`.
+struct ShareFolder {
+    store: Arc<dyn ObjectStore>,
+    folder: String,
+}
+
+impl ShareFolder {
+    fn key(&self, key: &str) -> String {
+        format!("{}/{key}", self.folder)
+    }
+}
+
+impl ObjectStore for ShareFolder {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ObjectValue, StoreError> {
+        Box::pin(async move { self.store.get(&self.key(key)).await })
+    }
+
+    fn get_if_none_match<'a>(
+        &'a self,
+        key: &'a str,
+        tag: &'a ObjectTag,
+    ) -> BoxFuture<'a, ConditionalGet, StoreError> {
+        Box::pin(async move { self.store.get_if_none_match(&self.key(key), tag).await })
+    }
+
+    fn put<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> BoxFuture<'a, ObjectTag, StoreError> {
+        Box::pin(async move { self.store.put(&self.key(key), bytes).await })
+    }
+
+    fn create<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> BoxFuture<'a, ObjectTag, StoreError> {
+        Box::pin(async move { self.store.create(&self.key(key), bytes).await })
+    }
+
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        tag: &'a ObjectTag,
+        bytes: &'a [u8],
+    ) -> BoxFuture<'a, ObjectTag, StoreError> {
+        Box::pin(async move { self.store.put_if_match(&self.key(key), tag, bytes).await })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, (), StoreError> {
+        Box::pin(async move { self.store.delete(&self.key(key)).await })
+    }
+
+    fn list_prefix<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Vec<String>, StoreError> {
+        Box::pin(async move {
+            let root = self.key("");
+            let listed = self.store.list_prefix(&self.key(prefix)).await?;
+            Ok(listed
+                .iter()
+                .filter_map(|key| key.strip_prefix(root.as_str()))
+                .map(str::to_owned)
+                .collect())
+        })
+    }
+}
+
+/// Chooses the folder of the share that this device syncs through and returns the store for it.
+/// The local share state follows the choice: when it belongs to another folder, a new state takes
+/// its place.
+///
+/// A share this build cannot use, and one without `library.json`, comes back as it is, for the
+/// validation to report or create. Only a device that syncs through a `schema_folder` stops here
+/// when the share's `library.json` is gone, so that it does not create the share again.
+pub(crate) async fn open_share_folder<M: SyncModel>(
+    db: &DatabaseConnection,
+    store: Arc<dyn ObjectStore>,
+    writer: &ShareWriter,
+    local_replica: Uuid,
+    library_id: Uuid,
+    cache_path: PathBuf,
+) -> SharePullResult<Arc<dyn ObjectStore>> {
+    ensure_tables(db).await.map_err(internal_error)?;
+    let root = store.get(&library_key()).await;
+    let _guard = writer.lock().await;
+    let bound_folder = load_state(db, library_id)
+        .await
+        .map_err(internal_error)?
+        .map(|state| state.folder)
+        .unwrap_or_default();
+    let library = match root {
+        Ok(value) => decode_library(&value.bytes).ok(),
+        Err(StoreError::NotFound) if !bound_folder.is_empty() => {
+            return Err(SharePullError::ShareChanged);
+        }
+        Err(StoreError::NotFound) => None,
+        Err(error) => return Err(store_error(error)),
+    };
+    let Some(library) = library
+        .filter(|library| library.library_id == library_id && library.model == M::model_id())
+    else {
+        return Ok(store);
+    };
+    let folder = if library.schema == M::schema_id() {
+        String::new()
+    } else if let Some(folder) = schema_folder::<M>(&library) {
+        folder
+    } else {
+        return Ok(store);
+    };
+    if folder != bound_folder {
+        let mut state =
+            ShareState::new(local_replica, library_id, cache_path).map_err(internal_error)?;
+        state.folder.clone_from(&folder);
+        // The binding and the unconfirmed creation are about the folder the device leaves. With
+        // the new state but the old binding, the missing library.json of a folder that is yet to
+        // be created would read as a removed share for good.
+        let tx = db.begin().await.map_err(internal_error)?;
+        write_state_on(&tx, &state).await.map_err(internal_error)?;
+        for table in [LIBRARY_BINDINGS_TABLE, UNCONFIRMED_CREATIONS_TABLE] {
+            let delete = Query::delete()
+                .from_table(Alias::new(table))
+                .and_where(Expr::col(Alias::new("library_id")).eq(library_id.to_string()))
+                .to_owned();
+            tx.execute(&delete).await.map_err(internal_error)?;
+        }
+        tx.commit().await.map_err(internal_error)?;
+    }
+    if folder.is_empty() {
+        return Ok(store);
+    }
+    Ok(Arc::new(ShareFolder { store, folder }))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

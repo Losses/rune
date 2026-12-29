@@ -78,7 +78,7 @@ use scrobbling::manager::ScrobblingServiceManager;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use ::database::sync::model::RuneModel;
+use ::database::sync::{model::RuneModel, share::schema_folder};
 use ::database::{
     actions::{
         cover_art::bake_cover_art_by_media_files, metadata::MetadataSummary,
@@ -1122,7 +1122,7 @@ pub(crate) async fn detect_opendal_share_data(
     };
     let store = OpenDalObjectStore::new(config)
         .map_err(|_| RegisterLibraryFailureKind::OpenDalUnreachable)?;
-    let library = ObjectStore::get(&store, &library_key()).await;
+    let library = read_share_library(&store).await;
     // Some providers answer the descriptor GET with 403 instead of 404 for a missing file, so a
     // forbidden read still needs the write probe to tell an empty writable share from a
     // read-only one.
@@ -1136,6 +1136,31 @@ pub(crate) async fn detect_opendal_share_data(
         Ok(ObjectStoreCapabilities::default())
     };
     classify_opendal_share_data(library, probe)
+}
+
+/// Reads the `library.json` that this build joins. In a share created on an older schema that is
+/// the one in the folder of the current schema, if it names the same library; without it the
+/// older file comes back, which the callers refuse.
+async fn read_share_library(store: &dyn ObjectStore) -> Result<ObjectValue, StoreError> {
+    let root = store.get(&library_key()).await?;
+    let Ok(library) = decode_library(&root.bytes) else {
+        return Ok(root);
+    };
+    let Some(folder) = schema_folder::<RuneModel>(&library) else {
+        return Ok(root);
+    };
+    match store.get(&format!("{folder}/{}", library_key())).await {
+        Ok(current)
+            if decode_library(&current.bytes)
+                .is_ok_and(|current| current.library_id == library.library_id) =>
+        {
+            Ok(current)
+        }
+        // Some providers answer 403 for a missing file. The share still holds a library, so it
+        // must not pass for an empty one.
+        Ok(_) | Err(StoreError::NotFound | StoreError::PermissionDenied) => Ok(root),
+        Err(error) => Err(error),
+    }
 }
 
 fn classify_opendal_share_data(
@@ -1183,7 +1208,7 @@ async fn read_share_library_id(
 ) -> Result<Option<Uuid>, RegisterLibraryFailureKind> {
     let store = OpenDalObjectStore::new(config)
         .map_err(|_| RegisterLibraryFailureKind::OpenDalUnreachable)?;
-    match ObjectStore::get(&store, &library_key()).await {
+    match read_share_library(&store).await {
         Ok(value) => {
             let library = decode_library(&value.bytes)
                 .map_err(|_| RegisterLibraryFailureKind::OpenDalShareInvalid)?;
@@ -4172,26 +4197,32 @@ pub fn init_logging() {
 
 #[cfg(test)]
 mod opendal_share_data_detection_tests {
-    use super::{OpenDalShareDataDetection, classify_opendal_share_data};
+    use super::{OpenDalShareDataDetection, classify_opendal_share_data, read_share_library};
     use crate::messages::RegisterLibraryFailureKind;
     use database::sync::model::RuneModel;
     use fsio::ObjectStoreCapabilities;
     use sync::{
         protocol::SyncModel,
-        share::{FORMAT_VERSION, LibraryFile, ObjectTag, ObjectValue, StoreError, encode_library},
+        share::{
+            FORMAT_VERSION, LibraryFile, MemoryObjectStore, ObjectStore, ObjectTag, ObjectValue,
+            StoreError, encode_library,
+        },
     };
     use uuid::Uuid;
 
-    fn library_value(id: Uuid) -> ObjectValue {
-        let bytes = encode_library(&LibraryFile {
+    fn library_bytes(id: Uuid, schema: &str) -> Vec<u8> {
+        encode_library(&LibraryFile {
             format: FORMAT_VERSION,
             library_id: id,
             model: RuneModel::model_id().to_owned(),
-            schema: RuneModel::schema_id().to_owned(),
+            schema: schema.to_owned(),
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    fn library_value(id: Uuid) -> ObjectValue {
         ObjectValue {
-            bytes,
+            bytes: library_bytes(id, RuneModel::schema_id()),
             tag: ObjectTag::new("tag"),
         }
     }
@@ -4204,6 +4235,43 @@ mod opendal_share_data_detection_tests {
                 Ok(library_value(id)),
                 Ok(ObjectStoreCapabilities::default())
             ),
+            Ok(OpenDalShareDataDetection::ExistingLibrary {
+                library_id: id.to_string()
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_share_is_joined_only_through_the_current_folder_of_the_same_library() {
+        let id = Uuid::new_v4();
+        let store = MemoryObjectStore::default();
+        let detect = || async {
+            classify_opendal_share_data(
+                read_share_library(&store).await,
+                Ok(ObjectStoreCapabilities::default()),
+            )
+        };
+        let refused = Err(RegisterLibraryFailureKind::OpenDalShareInvalid);
+        store
+            .put("library.json", &library_bytes(id, "2"))
+            .await
+            .unwrap();
+        assert_eq!(detect().await, refused);
+
+        let schema = RuneModel::schema_id();
+        let current = format!("schema-{schema}/library.json");
+        store
+            .put(&current, &library_bytes(Uuid::new_v4(), schema))
+            .await
+            .unwrap();
+        assert_eq!(detect().await, refused);
+
+        store
+            .put(&current, &library_bytes(id, schema))
+            .await
+            .unwrap();
+        assert_eq!(
+            detect().await,
             Ok(OpenDalShareDataDetection::ExistingLibrary {
                 library_id: id.to_string()
             }),

@@ -257,6 +257,8 @@ Layout:
 
 ```
 <root>/.rune/sync/library.json                    {format, library_id, model, schema}; created once
+<root>/.rune/sync/schema-<n>/                     only in a share created on an older schema: a library.json
+                                                  and devices/ of its own for the devices on schema <n>
 <root>/.rune/sync/devices/<stream>.<generation>/   written only by its owner
     head.0.json, head.1.json                      alternating head slots, self-checksummed
     seg/<first>-<last>-<hash>.gz                  immutable change segments, levels L0 to L2
@@ -265,6 +267,7 @@ Layout:
 ```
 
 - `stream = uuid_v5(local replica, "rune-share")`, distinct from the replica id, so share checkpoints never collide with LAN checkpoints. `generation` is a fresh UUID at creation and after a clone or restore; each `<stream>.<generation>` prefix is an independent store identity.
+- When the schema in `library.json` is older than the device's own schema `n`, the device syncs in `schema-<n>/` instead, which has the same layout. Apart from the scratch objects of its store probe, it writes nothing outside that folder, so devices still on the older schema keep syncing with each other there and never see the new folder. Devices on different schemas do not receive each other's changes through the share. An upgraded device starts a new generation in the folder and publishes its whole local store there as a base; a change that only the older objects hold is not carried over. A newer schema in `library.json` stops the device with a typed state.
 - A head (about 4 KB) holds the identity, the writer session and counter, `head` and `floor` checkpoints, the floor base, up to about 35 segment references, the device's bases, acknowledgements of other streams, its local cursor, retired prefixes and a trailing checksum.
 - A segment is gzip JSON of a run of chained events; the reader recomputes every event digest and anchor.
 - A base manifest records which checkpoint of every stream it covers and, per collection, a root summary and 2^k bucket summaries with their chunk names. `base_id` is the blake3 of the manifest. Chunks hold one bucket's canonical candidates, about 1 MiB gzip, named by the blake3 of their bytes; k changes only when the average chunk leaves 0.5 to 2 MiB, so unchanged buckets keep their names.
@@ -304,7 +307,7 @@ Own-prefix garbage collection runs through the same writer as push and deletes o
 - Every format carries a version; a device that sees a newer format stops all writes and keeps reading.
 - One writer per prefix also inside a device: push, acknowledgement-only head writes, roll-up, base cut and garbage collection go through one serialized writer.
 - Only a real 404 or a digest mismatch can trigger reconciliation, `library.json` creation, rotation or retirement. 423, 5xx, timeouts and failed listings are transient typed errors with backoff.
-- `library.json` is re-validated on every pass. If it disappears or names another library under an existing binding, the device stops with a typed state and never recreates it.
+- `library.json` is re-validated on every pass. If it disappears or names another library under an existing binding, the device stops with a typed state and never recreates it. A device that syncs in `schema-<n>/` checks both that folder's `library.json` and the share's own.
 - On a store without create-if-absent, `library.json` is written with a plain PUT and read back at once. No wait could tell whether another library is writing it at the same moment, so the rule is: the library that wrote `library.json` last owns the folder. The other device finds another library on its next pass and stops with the typed state. The two libraries never merge, because every head names its library and pull skips heads of another library.
 - A device that wrote `library.json` and finds another library there before its creation held removes its own prefix, the only prefix it writes. The creation holds once the device finds its own `library.json` again after it has written its first head. Nothing is removed when the device did not write `library.json`, after the creation held, when `library.json` is missing or names this library, or when a head in the prefix was written by another writer session.
 - A share sync failure reaches the UI as a typed state of that library.
