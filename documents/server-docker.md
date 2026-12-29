@@ -42,35 +42,17 @@ address ("Add manually").
 
 ## Approving devices
 
-A device that asks to pair waits for approval. Approve it by its fingerprint
-through the server's HTTPS API. Do not use `rune-server permission modify`: it
-takes a position in a list whose order changes from one run to the next, so it
-can act on another device.
-
-Set a password for the API once:
+A device that asks to pair waits for approval. List the devices, then approve
+one by the fingerprint shown next to it:
 
 ```sh
-docker exec -it rune-server rune-server chpwd
+docker exec rune-server rune-server permission ls
+docker exec rune-server rune-server permission modify 'paste the fingerprint here' approved
 ```
 
-Then, in bash on the Docker host (this needs `curl` and `jq`; `-k` accepts the
-server's own certificate):
-
-```sh
-read -rsp 'Password: ' password
-token=$(printf '%s' "$password" | jq -Rs '{password: .}' |
-  curl -ks -H 'Content-Type: application/json' -d @- \
-    https://127.0.0.1:7863/panel/auth/login | jq -r .token)
-auth() { printf 'Authorization: Bearer %s' "$token"; }
-
-curl -ks -H @<(auth) https://127.0.0.1:7863/panel/users |
-  jq -r '.[] | [.status, .alias, .fingerprint] | @tsv'
-
-fingerprint='paste the fingerprint here'
-curl -ks -X PUT -H @<(auth) \
-  -H 'Content-Type: application/json' -d '{"status":"Approved"}' \
-  "https://127.0.0.1:7863/panel/users/$(jq -rn --arg f "$fingerprint" '$f|@uri')/status"
-```
+To manage devices from another machine, set a password with
+`docker exec -it rune-server rune-server chpwd` and use the server's HTTPS API
+under `/panel`.
 
 ## Adding music
 
