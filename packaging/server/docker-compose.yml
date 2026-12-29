@@ -1,0 +1,56 @@
+services:
+  rune-server:
+    # Pin an explicit release version tag (e.g., :v2.x.y) in production.
+    image: ghcr.io/losses/rune-server:latest
+    # Leave container_name unset so multiple instances can coexist cleanly.
+    # container_name: rune-server
+    restart: unless-stopped
+    # Rune's server CLI only handles SIGINT (ctrl_c), not SIGTERM.
+    # Without this, `docker stop` hangs for 10s and then sends SIGKILL.
+    stop_signal: SIGINT
+    # The image runs as non-root UID/GID 1000:1000 (USER rune). Pre-create
+    # host ./config and ./music owned by 1000:1000 (and chmod 0700 ./config),
+    # or override with `user:` to match your host UID/GID.
+    # user: "${PUID:-1000}:${PGID:-1000}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    # Provides writable /tmp for COVER_TEMP_DIR (/tmp/rune/cover_arts).
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    mem_limit: 1g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      # Bind to loopback by default so the server is not exposed before the
+      # root password is initialized. Once initialized, switch to "7863:7863"
+      # to expose on your LAN. Rune serves HTTPS/WSS using an auto-generated
+      # self-signed TLS certificate (rustls); for CA-trusted TLS, place it
+      # behind a reverse proxy that connects to the upstream over HTTPS.
+      - "127.0.0.1:7863:7863"
+    # Optional: replace the `ports` mapping above with `network_mode: host`
+    # if you want local network discovery via IPv4 UDP multicast
+    # (224.0.0.167:57863) to work across your LAN without container bridge NAT
+    # isolating multicast packets. Security trade-off: host networking shares
+    # the host network namespace and bypasses container network isolation.
+    # Initialize the root password first or override
+    # `command: ["server", "--addr", "127.0.0.1:7863", "/music"]` (or
+    # `<lan-ip>:7863`) so `0.0.0.0:7863` is not exposed on all interfaces.
+    # network_mode: host
+    volumes:
+      - ./config:/config
+      # By default, Rune uses portable storage and writes its library descriptor
+      # and SQLite catalog under <lib_path>/.rune/ (library.json, .0.db, and
+      # SQLite journal files). Therefore /music must be mounted read-write.
+      # Security trade-off: a read-write media mount increases the blast radius
+      # if the process is compromised. Prefer redirected storage (.rune/.redirect
+      # with a valid UUID, placing .0.db in /config) and mount read-only
+      # (`./music:/music:ro`) when possible; .rune/.redirect (containing a valid
+      # UUID) must be created while /music is writable before switching to :ro.
+      - ./music:/music

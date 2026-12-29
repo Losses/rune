@@ -1,0 +1,69 @@
+[Unit]
+Description=Rune Headless Media Server
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=rune
+Group=rune
+WorkingDirectory=/var/lib/rune
+Environment=HOME=/var/lib/rune/config
+Environment=XDG_CONFIG_HOME=/var/lib/rune/config
+# Bind to loopback by default; override RUNE_ADDR or RUNE_MUSIC_DIR in
+# /etc/rune/rune-server.env once the root password is initialized.
+# Create /etc/rune/rune-server.env with mode 0600 and owner root:root
+# (the leading '-' silently ignores a missing or unreadable file).
+# Rune serves HTTPS/WSS with an auto-generated self-signed TLS certificate (rustls).
+Environment=RUNE_ADDR=127.0.0.1:7863
+Environment=RUNE_MUSIC_DIR=/var/lib/rune/music
+EnvironmentFile=-/etc/rune/rune-server.env
+StateDirectory=rune rune/config
+StateDirectoryMode=0700
+
+# Runs in portable storage mode by default, which writes the library catalog
+# under /var/lib/rune/music/.rune/ (.0.db and library.json). Ensure the `rune`
+# system user/group and ${RUNE_MUSIC_DIR} (/var/lib/rune/music) exist and are
+# writable by `rune` in portable mode (unless redirected storage is
+# pre-configured via .rune/.redirect). If using a custom library path outside
+# /var/lib/rune, add ReadWritePaths= via a systemd drop-in.
+ExecStart=/usr/local/bin/rune-server server --addr "${RUNE_ADDR}" "${RUNE_MUSIC_DIR}"
+
+# Rune's server CLI only handles SIGINT (ctrl_c), not SIGTERM.
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=5
+
+# Sandboxing
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=true
+# AF_NETLINK is required for netdev::get_interfaces() multicast interface enumeration.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
