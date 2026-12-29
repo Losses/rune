@@ -3379,6 +3379,10 @@
   "@assistantSkinSubtitle": {
     "description": "Helper description for the assistant sheep outfit picker."
   },
+  "assistantSkinHandSubtitle": "Choose a color for the glove.",
+  "@assistantSkinHandSubtitle": {
+    "description": "Helper description for the glove color picker of the assistant hand."
+  },
   "assistantAnnounce": "Announce track changes",
   "@assistantAnnounce": {
     "description": "Settings toggle label to announce track changes in the assistant bubble."

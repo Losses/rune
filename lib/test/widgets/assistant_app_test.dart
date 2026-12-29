@@ -10,6 +10,8 @@ import 'package:rune/utils/character.dart';
 import 'package:rune/widgets/assistant/assistant_app.dart';
 import 'package:rune/widgets/assistant/assistant_bellamy.dart';
 import 'package:rune/widgets/assistant/assistant_bubble.dart';
+import 'package:rune/widgets/assistant/assistant_cast.dart';
+import 'package:rune/widgets/assistant/assistant_figure.dart';
 import 'package:rune/widgets/assistant/assistant_playback.dart';
 import 'package:rune/widgets/assistant/assistant_renderer.dart';
 
@@ -28,7 +30,7 @@ void main() {
   late AssistantBubbleController bubble;
   late AssistantPlaybackModel playback;
   late Character character;
-  late ValueNotifier<BellamySkin> skin;
+  late ValueNotifier<AssistantSkin> skin;
 
   setUp(() {
     bubble = AssistantBubbleController();
@@ -62,13 +64,14 @@ void main() {
             character: character,
             bubble: bubble,
             playback: playback,
-            characterSize: const Size(240, 220),
+            figure: BellamyFigure(),
             locale: const Locale('en'),
             onDrag: onDrag ?? (_) {},
             onDragStart: onDragStart ?? () {},
             onDragEnd: onDragEnd ?? () {},
             announceEnabled: announceEnabled ?? () => false,
             onAnnounceChanged: onAnnounceChanged ?? (_) {},
+            skins: kBellamySkins,
             skin: skin,
             onSkinChanged: onSkinChanged ?? (_) {},
           ),
@@ -186,7 +189,7 @@ void main() {
       tester,
       onSkinChanged: (name) {
         written = name;
-        skin.value = bellamySkinNamed(name);
+        skin.value = kBellamyCharacter.skinNamed(name);
       },
     );
     await tester.tap(characterDetector(), buttons: kMiddleMouseButton);

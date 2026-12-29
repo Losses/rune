@@ -32,7 +32,7 @@ import '../../utils/playing_item.dart';
 import '../../utils/process_cover_art_path.dart';
 import '../../utils/rune_log.dart';
 import 'assistant_announce.dart';
-import 'assistant_bellamy.dart';
+import 'assistant_cast.dart';
 import 'assistant_bubble.dart';
 import 'assistant_groove.dart';
 import 'assistant_ipc.dart';
@@ -43,15 +43,18 @@ AssistantProcessHost? $assistantWindow;
 
 /// Open the desktop assistant on a desktop that can show it. Does nothing on
 /// the kiosk's headless Linux or off desktop. [status] is the main window's
-/// playback provider, whose snapshots the assistant mirrors.
+/// playback provider, whose snapshots the assistant mirrors. It opens at [place],
+/// or in the corner of the screen without one.
 Future<void> openAssistantWindow({
   required PlaybackStatusProvider status,
   String characterName = 'Bellamy',
+  Offset? place,
 }) async {
   if ($assistantWindow != null) return;
   $assistantWindow = await AssistantProcessHost.open(
     status: status,
     characterName: characterName,
+    place: place,
   );
 }
 
@@ -105,7 +108,7 @@ class AssistantProcessHost with WidgetsBindingObserver {
   final Future<AssistantChildProcess> Function() spawn;
   final Future<Character> Function(String name) loadCharacter;
   final Future<void> Function(String name) unloadCharacter;
-  final AssistantGroove? Function(Character character) createGroove;
+  final AssistantGroove? Function(Character character)? createGroove;
   final Future<String> Function(String path) resolveCoverArt;
   final Future<bool> Function(PlayingItem item) fetchLiked;
   final Future<bool> Function(PlayingItem item, bool liked) writeLiked;
@@ -117,12 +120,18 @@ class AssistantProcessHost with WidgetsBindingObserver {
   /// How long dispose waits for the child's graceful exit before killing it.
   final Duration exitTimeout;
 
+  /// Where the window opens and, once it has left, where it was: its top left in
+  /// desktop units. Null is the corner of the screen.
+  Offset? get place => _place;
+  Offset? _place;
+
   AssistantProcessHost({
     required this.status,
+    Offset? place,
     Future<AssistantChildProcess> Function()? spawn,
     Future<Character> Function(String name)? loadCharacter,
     Future<void> Function(String name)? unloadCharacter,
-    AssistantGroove? Function(Character character)? createGroove,
+    this.createGroove,
     Future<String> Function(String path)? resolveCoverArt,
     Future<bool> Function(PlayingItem item)? fetchLiked,
     Future<bool> Function(PlayingItem item, bool liked)? writeLiked,
@@ -131,7 +140,8 @@ class AssistantProcessHost with WidgetsBindingObserver {
     VoidCallback? onNext,
     void Function(PlaybackMode mode)? onMode,
     this.exitTimeout = const Duration(milliseconds: 1500),
-  }) : spawn =
+  }) : _place = place,
+       spawn =
            spawn ??
            (() async => _OsChildProcess(
              await Process.start(Platform.resolvedExecutable, [
@@ -140,8 +150,6 @@ class AssistantProcessHost with WidgetsBindingObserver {
            )),
        loadCharacter = loadCharacter ?? Characters().load,
        unloadCharacter = unloadCharacter ?? Characters().unload,
-       createGroove =
-           createGroove ?? ((character) => AssistantGroove(character: character)),
        resolveCoverArt = resolveCoverArt ?? processCoverArtPath,
        fetchLiked = fetchLiked ?? getLiked,
        writeLiked = writeLiked ?? setLiked,
@@ -151,7 +159,7 @@ class AssistantProcessHost with WidgetsBindingObserver {
        onMode = onMode ?? playMode;
 
   Character? _character;
-  String _characterName = 'Bellamy';
+  AssistantCharacter _cast = kBellamyCharacter;
   AssistantChildProcess? _child;
   bool _childExited = false;
   bool _disposed = false;
@@ -178,6 +186,8 @@ class AssistantProcessHost with WidgetsBindingObserver {
   bool _playbackDirty = false;
   Timer? _playbackTimer;
 
+  late final Future<void> _closing = _close();
+
   /// Bring up the assistant child and load [characterName] into the runtime.
   ///
   /// Returns the host, or null when the child could not start. A failure here
@@ -185,6 +195,7 @@ class AssistantProcessHost with WidgetsBindingObserver {
   static Future<AssistantProcessHost?> open({
     required PlaybackStatusProvider status,
     String characterName = 'Bellamy',
+    Offset? place,
     Future<AssistantChildProcess> Function()? spawn,
     Future<Character> Function(String name)? loadCharacter,
     Future<void> Function(String name)? unloadCharacter,
@@ -200,6 +211,7 @@ class AssistantProcessHost with WidgetsBindingObserver {
   }) async {
     final host = AssistantProcessHost(
       status: status,
+      place: place,
       spawn: spawn,
       loadCharacter: loadCharacter,
       unloadCharacter: unloadCharacter,
@@ -226,14 +238,20 @@ class AssistantProcessHost with WidgetsBindingObserver {
   /// The character the assistant draws, once loaded.
   Character? get character => _character;
 
+  /// The name of the character this host was opened for.
+  String get characterName => _cast.name;
+
   /// Whether the assistant announces track changes right now.
   bool get announceEnabled => _announceEnabled;
+
+  /// Whether it closes or has closed.
+  bool get isClosing => _disposed;
 
   /// Whether the child booted and the assistant is up.
   bool get isOpen => _ready.isCompleted && !_disposed;
 
   Future<void> _open(String characterName) async {
-    _characterName = characterName;
+    _cast = assistantCharacterNamed(characterName);
     final character = await loadCharacter(characterName);
     _character = character;
 
@@ -248,14 +266,12 @@ class AssistantProcessHost with WidgetsBindingObserver {
       },
     );
 
-    final skin = bellamySkinNamed(
-      await $settingsManager.getValue<String>(kAssistantSheepSkinKey),
+    final skin = _cast.skinNamed(
+      await $settingsManager.getValue<String>(_cast.skinKey),
     );
     await character.setSkin(skin.name);
-    _skinSetting = $settingsManager.listenValue<String>(kAssistantSheepSkinKey, (
-      value,
-    ) {
-      final next = bellamySkinNamed(value);
+    _skinSetting = $settingsManager.listenValue<String>(_cast.skinKey, (value) {
+      final next = _cast.skinNamed(value);
       unawaited(_character?.setSkin(next.name));
       _send(AssistantSettingsMessage(skin: next.name));
     });
@@ -279,7 +295,14 @@ class AssistantProcessHost with WidgetsBindingObserver {
       }),
     );
 
-    _groove = createGroove(character);
+    final createGroove = this.createGroove;
+    _groove = createGroove != null
+        ? createGroove(character)
+        : AssistantGroove(
+            character: character,
+            // The hand hears the music itself and picks its own moves.
+            onMusic: _cast.dancesByItself ? _sendMusic : null,
+          );
     _announcer = AssistantAnnouncer(
       character: character,
       status: status,
@@ -301,16 +324,29 @@ class AssistantProcessHost with WidgetsBindingObserver {
         locale: AssistantIpcLocale.fromLocale(_assistantLocale()),
         theme: _currentTheme(),
         playback: _currentSnapshot(),
+        place: _place,
+      ),
+    );
+  }
+
+  void _sendMusic(List<double> signal) {
+    if (!_ready.isCompleted) return;
+    _send(
+      AssistantMusicMessage(
+        signal: Float32List.fromList(signal),
+        heardAt: DateTime.now().microsecondsSinceEpoch,
       ),
     );
   }
 
   void _onChildLine(String line) {
-    if (_disposed) return;
     final json = decodeAssistantIpcLine(line, requirePrefix: true);
     if (json == null) return;
     final message = AssistantChildMessage.fromJson(json);
     if (message == null) return;
+    if (message is AssistantPlaceMessage) _place = message.place;
+    // Nothing else counts from one that leaves.
+    if (_disposed) return;
     switch (message) {
       case AssistantReadyMessage():
         if (!_ready.isCompleted) _ready.complete();
@@ -325,6 +361,8 @@ class AssistantProcessHost with WidgetsBindingObserver {
         _onPlaybackAction(message);
       case AssistantToggleLikedMessage():
         unawaited(_toggleLiked(message.liked));
+      case AssistantPlaceMessage():
+        break;
       case AssistantClosedMessage():
         unawaited(dispose());
     }
@@ -414,10 +452,10 @@ class AssistantProcessHost with WidgetsBindingObserver {
   }
 
   void _setSkin(String name) {
-    final next = bellamySkinNamed(name);
+    final next = _cast.skinNamed(name);
     unawaited(_character?.setSkin(next.name));
     _send(AssistantSettingsMessage(skin: next.name));
-    unawaited($settingsManager.setValue(kAssistantSheepSkinKey, next.name));
+    unawaited($settingsManager.setValue(_cast.skinKey, next.name));
   }
 
   void _onProgress() {
@@ -559,17 +597,19 @@ class AssistantProcessHost with WidgetsBindingObserver {
   /// Close the assistant and unload the character. Safe to call more than
   /// once. The child plays its exit envelope and leaves cleanly; a child that
   /// does not exit within [exitTimeout] is killed.
-  Future<void> dispose() async {
-    if (_disposed) return;
+  ///
+  /// Everyone who asks waits until all of it is done: the next assistant must
+  /// not come while this one still unloads.
+  Future<void> dispose() => _closing;
+
+  Future<void> _close() async {
     _disposed = true;
-    if ($assistantWindow == this) $assistantWindow = null;
 
     _playbackTimer?.cancel();
     _announceSetting?.cancel();
     _skinSetting?.cancel();
     _characterFrames?.cancel();
     _characterEvents?.cancel();
-    _childStdout?.cancel();
     _childStderr?.cancel();
     status.removeListener(_onStatus);
     status.progressNotifier.removeListener(_onProgress);
@@ -603,11 +643,13 @@ class AssistantProcessHost with WidgetsBindingObserver {
         child.kill();
       }
     }
+    unawaited(_childStdout?.cancel());
     try {
-      await unloadCharacter(_characterName);
+      await unloadCharacter(_cast.name);
     } on Object catch (error) {
       warn$('Could not unload the desktop assistant: $error');
     }
+    if ($assistantWindow == this) $assistantWindow = null;
   }
 
   void _sendTo(AssistantChildProcess child, AssistantHostMessage message) {

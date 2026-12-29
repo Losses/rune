@@ -153,10 +153,12 @@ void main() {
   });
 
   Future<AssistantProcessHost?> openHost({
+    Offset? place,
     Duration exitTimeout = const Duration(milliseconds: 1500),
     Future<AssistantChildProcess> Function()? spawn,
   }) => AssistantProcessHost.open(
     status: status,
+    place: place,
     spawn: spawn ?? () async => child,
     loadCharacter: (_) async => character,
     unloadCharacter: (name) async => unloaded.add(name),
@@ -421,6 +423,28 @@ void main() {
     });
   });
 
+  testWidgets('the host learns where the window was from its last words', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      host = await openHost(place: const Offset(40, 50));
+      final init = child.messages.whereType<AssistantInitMessage>().single;
+      expect(init.place, const Offset(40, 50));
+      child.emit(const AssistantReadyMessage());
+      await settle(tester);
+
+      final done = host!.dispose();
+      await Future<void>.delayed(Duration.zero);
+      // One that never moved is still where it opened.
+      expect(host!.place, const Offset(40, 50));
+      child.emit(const AssistantPlaceMessage(Offset(700, 80)));
+      await Future<void>.delayed(Duration.zero);
+      child.exitWith(0);
+      await done;
+      expect(host!.place, const Offset(700, 80));
+    });
+  });
+
   testWidgets('a child that ignores shutdown is killed after the timeout', (
     tester,
   ) async {
@@ -460,6 +484,21 @@ void main() {
       await settle(tester);
       expect(host!.isOpen, isFalse);
       expect(unloaded, ['Bellamy']);
+    });
+  });
+
+  testWidgets('a second dispose waits until the first one is through', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      host = await openHost();
+      child.emit(const AssistantReadyMessage());
+      await settle(tester);
+
+      unawaited(host!.dispose());
+      final second = host!.dispose().then((_) => unloaded.length);
+      child.exitWith(0);
+      expect(await second, 1);
     });
   });
 

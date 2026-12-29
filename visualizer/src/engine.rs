@@ -352,21 +352,22 @@ impl Engine {
         }
     }
 
-    /// Advance simulation and transitions for the frame at `time`.
-    pub fn step(&mut self, time: f64) -> Result<FrameSnapshot> {
-        self.step_at(time, Instant::now())
+    /// Only hear the music of the frame at `time`, for whoever follows it while nobody sees the
+    /// picture.
+    pub fn listen(&mut self, time: f64) -> Vec<f32> {
+        self.with_frame(time, Instant::now(), Scene::listen)
+            .to_floats()
     }
 
-    /// Advance simulation and transitions for the frame at `time` using an
-    /// explicit monotonic `wall` timestamp for deterministic offline stepping.
-    pub fn step_at(&mut self, time: f64, wall: Instant) -> Result<FrameSnapshot> {
-        let plan = self.advance_transition(time);
-        // While a switch is under way the moments start no lens effect: a flare begun over a
-        // dissolve is a second light step on top of it.
-        self.scene
-            .set_moments_held(self.transitions.running.is_some());
-        let quality = self.quality;
-        let step_data = self.scene.step(
+    /// Give the scene what is known of the frame at `time`.
+    fn with_frame<T>(
+        &mut self,
+        time: f64,
+        wall: Instant,
+        run: impl FnOnce(&mut Scene, &FrameInput) -> T,
+    ) -> T {
+        run(
+            &mut self.scene,
             &FrameInput {
                 time,
                 rhythm: &self.rhythm,
@@ -382,8 +383,24 @@ impl Engine {
                 local_time: self.local_time,
                 cover_bytes: self.cover_bytes.as_ref(),
             },
-            quality,
-        );
+        )
+    }
+
+    /// Advance simulation and transitions for the frame at `time`.
+    pub fn step(&mut self, time: f64) -> Result<FrameSnapshot> {
+        self.step_at(time, Instant::now())
+    }
+
+    /// Advance simulation and transitions for the frame at `time` using an
+    /// explicit monotonic `wall` timestamp for deterministic offline stepping.
+    pub fn step_at(&mut self, time: f64, wall: Instant) -> Result<FrameSnapshot> {
+        let plan = self.advance_transition(time);
+        // While a switch is under way the moments start no lens effect: a flare begun over a
+        // dissolve is a second light step on top of it.
+        self.scene
+            .set_moments_held(self.transitions.running.is_some());
+        let quality = self.quality;
+        let step_data = self.with_frame(time, wall, |scene, frame| scene.step(frame, quality));
 
         self.handle_scene_events(time);
         self.transitions.prepare(plan);

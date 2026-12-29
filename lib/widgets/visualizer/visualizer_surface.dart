@@ -74,30 +74,33 @@ const int _stableNativeFrames = 5;
 /// and the desktop assistant.
 ///
 /// The engine stays visible whenever either at least one [VisualizerSurface] is
-/// mounted while the main window is visible, or the desktop assistant is open
-/// and visible.
+/// mounted while the main window is visible, or a desktop assistant that dances
+/// to its frames is open and visible. An assistant that hears the music itself
+/// needs no picture: it gets the music, and nothing is drawn for it.
 class VisualizerVisibilityCoordinator {
   static final VisualizerVisibilityCoordinator _instance =
       VisualizerVisibilityCoordinator._internal();
   factory VisualizerVisibilityCoordinator() => _instance;
 
-  final void Function(bool visible) _sendVisible;
+  final void Function(bool visible, bool followed) _sendVisible;
   int _activeSurfaces = 0;
   bool _isMainWindowVisible = true;
   bool _isAssistantVisible = false;
-  bool? _lastSent;
+  bool _assistantHears = false;
+  (bool visible, bool followed)? _lastSent;
 
   VisualizerVisibilityCoordinator._internal()
     : _sendVisible = _sendVisualizerVisible;
 
   @visibleForTesting
   VisualizerVisibilityCoordinator.forTesting({
-    required void Function(bool visible) onVisibleChanged,
+    required void Function(bool visible, bool followed) onVisibleChanged,
   }) : _sendVisible = onVisibleChanged;
 
   /// Whether the Rust visualizer engine should currently emit frames.
   bool get isEngineVisible =>
-      (_activeSurfaces > 0 && _isMainWindowVisible) || _isAssistantVisible;
+      (_activeSurfaces > 0 && _isMainWindowVisible) ||
+      (_isAssistantVisible && !_assistantHears);
 
   void registerSurface({required bool windowVisible}) {
     _activeSurfaces += 1;
@@ -116,21 +119,25 @@ class VisualizerVisibilityCoordinator {
     _sync();
   }
 
-  void setAssistantVisibility(bool isVisible) {
-    if (_isAssistantVisible == isVisible) return;
+  /// [hears] is whether the assistant follows the music itself.
+  void setAssistantVisibility(bool isVisible, {bool hears = false}) {
     _isAssistantVisible = isVisible;
+    _assistantHears = hears;
     _sync();
   }
 
   void _sync() {
-    final visible = isEngineVisible;
-    if (_lastSent == visible) return;
-    _lastSent = visible;
-    _sendVisible(visible);
+    final now = (isEngineVisible, _isAssistantVisible && _assistantHears);
+    if (_lastSent == now) return;
+    _lastSent = now;
+    _sendVisible(now.$1, now.$2);
   }
 
-  static void _sendVisualizerVisible(bool visible) {
-    SetVisualizerVisibleRequest(visible: visible).sendSignalToRust();
+  static void _sendVisualizerVisible(bool visible, bool followed) {
+    SetVisualizerVisibleRequest(
+      visible: visible,
+      followed: followed,
+    ).sendSignalToRust();
   }
 }
 

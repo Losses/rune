@@ -89,3 +89,12 @@ Rune is built with data of the IPADIC dictionary (mecab-ipadic), which gives
 Japanese names their readings. It is NOT covered by the Rune Asset License,
 Version 1.0. Copyright (c) Nara Institute of Science and Technology.
 The full notice is in `assets/licenses/ipadic-NOTICE.txt`.
+
+
+7. Third-Party Hand Measurements
+------------------------------------------------------------
+The joints and the proportions of the hand in `hand-puppet/` were measured
+from the generic hand mesh of WebXR Input Profiles
+(@webxr-input-profiles/assets 1.0.20), Copyright (c) 2019 Amazon, which is
+licensed under the MIT License.
+The full licence text is in `assets/licenses/webxr-input-profiles-LICENSE.txt`.

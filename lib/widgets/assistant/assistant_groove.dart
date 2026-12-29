@@ -86,7 +86,7 @@ class AssistantGroove with WidgetsBindingObserver {
   final Duration _maxPollEvery;
 
   final GroovePicker _picker = GroovePicker();
-  StreamSubscription<VisualizerFrameSignal>? _frames;
+  StreamSubscription<dynamic>? _frames;
   StreamSubscription<CharacterEvent>? _events;
   StreamSubscription<CharacterFrameSignal>? _characterFrames;
   Timer? _statusTimer;
@@ -103,10 +103,12 @@ class AssistantGroove with WidgetsBindingObserver {
   late Duration _currentPollInterval;
 
   /// Start watching the music for [character]. The injected readers and
-  /// streams stand in for rinf's in tests.
+  /// streams stand in for rinf's in tests. A character that picks its own moves
+  /// gives [onMusic]: it gets the [music] of every frame and no move is queued.
   AssistantGroove({
     required Character character,
     Stream<VisualizerFrameSignal>? frames,
+    Stream<VisualizerMusicSignal>? music,
     Stream<CharacterEvent>? events,
     Stream<CharacterFrameSignal>? characterFrames,
     Future<VisualizerStatusResponse> Function()? readStatus,
@@ -114,6 +116,7 @@ class AssistantGroove with WidgetsBindingObserver {
     void Function()? stopEngine,
     int Function()? activeSurfaces,
     void Function(bool visible)? onVisibilityChanged,
+    void Function(List<double> signal)? onMusic,
     Duration pollEvery = const Duration(milliseconds: 500),
     Duration maxPollEvery = const Duration(seconds: 2),
   }) : _character = character,
@@ -125,7 +128,9 @@ class AssistantGroove with WidgetsBindingObserver {
            stopEngine ?? (() => StopVisualizerRequest().sendSignalToRust()),
        _activeSurfaces = activeSurfaces ?? (() => VisualizerSurface.active),
        _onVisibilityChanged =
-           onVisibilityChanged ?? _defaultVisibilityChanged,
+           onVisibilityChanged ??
+           ((visible) =>
+               _defaultVisibilityChanged(visible, hears: onMusic != null)),
        _pollEvery = pollEvery,
        _maxPollEvery = maxPollEvery >= pollEvery ? maxPollEvery : pollEvery {
     _currentPollInterval = _pollEvery;
@@ -136,9 +141,15 @@ class AssistantGroove with WidgetsBindingObserver {
       // Pure unit tests may run without a Flutter binding initialized.
     }
     _setVisible(true);
-    _frames = (frames ?? VisualizerFrameSignal.rustSignalStream.map(
-      (signal) => signal.message,
-    )).listen(_onFrame);
+    if (onMusic != null) {
+      _frames = (music ?? VisualizerMusicSignal.rustSignalStream.map(
+        (signal) => signal.message,
+      )).listen((signal) => onMusic(signal.music));
+    } else {
+      _frames = (frames ?? VisualizerFrameSignal.rustSignalStream.map(
+        (signal) => signal.message,
+      )).listen(_onFrame);
+    }
     _events = (events ?? character.events).listen(_onEvent);
     _characterFrames = (characterFrames ?? character.frames).listen(
       _onCharacterFrame,
@@ -226,9 +237,12 @@ class AssistantGroove with WidgetsBindingObserver {
     _setVisible(frame.visible);
   }
 
-  static void _defaultVisibilityChanged(bool visible) {
+  static void _defaultVisibilityChanged(bool visible, {required bool hears}) {
     FFTVisualizerRegistry().setAssistantVisibility(visible);
-    VisualizerVisibilityCoordinator().setAssistantVisibility(visible);
+    VisualizerVisibilityCoordinator().setAssistantVisibility(
+      visible,
+      hears: hears,
+    );
   }
 
   void _onFrame(VisualizerFrameSignal frame) {
@@ -300,6 +314,8 @@ class AssistantGroove with WidgetsBindingObserver {
       } else {
         _resetPollBackoff();
       }
+      // A surface that came and went between two polls has stopped the engine.
+      if (_lastEngineRunning == true && !running) _startedEngine = false;
       _lastEngineRunning = running;
       if (!running && !_startedEngine) {
         _startEngine(20);

@@ -1,0 +1,1270 @@
+# Hawkin, a gloved hand. `pose` is the number of the act (`Act::number` in `hand-puppet`),
+# -2 is rest and -1 a nap. `ticks` is how long the act takes at 120 beats a minute.
+format = 1
+name = "Hawkin"
+
+[[animation]]
+name = "Idle"
+kind = "pose"
+pose = -2
+ticks = 20
+
+[[animation]]
+name = "Sleep"
+kind = "pose"
+pose = -1
+ticks = 60
+
+[[animation]]
+name = "Snap"
+kind = "pose"
+pose = 0
+ticks = 55
+
+[[animation]]
+name = "SnapAndShoot"
+kind = "pose"
+pose = 1
+ticks = 51
+
+[[animation]]
+name = "Flick"
+kind = "pose"
+pose = 2
+ticks = 55
+
+[[animation]]
+name = "Pinch"
+kind = "pose"
+pose = 3
+ticks = 60
+
+[[animation]]
+name = "Take"
+kind = "pose"
+pose = 4
+ticks = 74
+
+[[animation]]
+name = "Grab"
+kind = "pose"
+pose = 5
+ticks = 51
+
+[[animation]]
+name = "Count"
+kind = "pose"
+pose = 6
+ticks = 77
+
+[[animation]]
+name = "Ripple"
+kind = "pose"
+pose = 7
+ticks = 64
+
+[[animation]]
+name = "Grip"
+kind = "pose"
+pose = 8
+ticks = 52
+
+[[animation]]
+name = "TurnOver"
+kind = "pose"
+pose = 9
+ticks = 50
+
+[[animation]]
+name = "Claw"
+kind = "pose"
+pose = 10
+ticks = 55
+
+[[animation]]
+name = "Shrug"
+kind = "pose"
+pose = 11
+ticks = 53
+
+[[animation]]
+name = "Beckon"
+kind = "pose"
+pose = 12
+ticks = 57
+
+[[animation]]
+name = "PointAtYou"
+kind = "pose"
+pose = 13
+ticks = 58
+
+[[animation]]
+name = "ThumbUp"
+kind = "pose"
+pose = 14
+ticks = 49
+
+[[animation]]
+name = "Okay"
+kind = "pose"
+pose = 15
+ticks = 54
+
+[[animation]]
+name = "Bye"
+kind = "pose"
+pose = 16
+ticks = 60
+
+[[animation]]
+name = "Wag"
+kind = "pose"
+pose = 17
+ticks = 65
+
+[[animation]]
+name = "Peace"
+kind = "pose"
+pose = 18
+ticks = 62
+
+[[animation]]
+name = "Rock"
+kind = "pose"
+pose = 19
+ticks = 65
+
+[[animation]]
+name = "Phone"
+kind = "pose"
+pose = 20
+ticks = 62
+
+[[animation]]
+name = "Luck"
+kind = "pose"
+pose = 21
+ticks = 66
+
+[[animation]]
+name = "Bit"
+kind = "pose"
+pose = 22
+ticks = 59
+
+[[animation]]
+name = "Halt"
+kind = "pose"
+pose = 23
+ticks = 57
+
+[[animation]]
+name = "Please"
+kind = "pose"
+pose = 24
+ticks = 57
+
+[[animation]]
+name = "Punch"
+kind = "pose"
+pose = 25
+ticks = 48
+
+[[animation]]
+name = "Knock"
+kind = "pose"
+pose = 26
+ticks = 51
+
+[[animation]]
+name = "Hitch"
+kind = "pose"
+pose = 27
+ticks = 62
+
+[[animation]]
+name = "PointAside"
+kind = "pose"
+pose = 28
+ticks = 57
+
+[[animation]]
+name = "Shoo"
+kind = "pose"
+pose = 29
+ticks = 55
+
+[[animation]]
+name = "Pump"
+kind = "pose"
+pose = 30
+ticks = 56
+
+[[animation]]
+name = "Idea"
+kind = "pose"
+pose = 31
+ticks = 59
+
+[[animation]]
+name = "Ell"
+kind = "pose"
+pose = 32
+ticks = 59
+
+[[animation]]
+name = "SmallHeart"
+kind = "pose"
+pose = 33
+ticks = 67
+
+[[animation]]
+name = "MiddleFinger"
+kind = "pose"
+pose = 34
+ticks = 55
+
+[[animation]]
+name = "ThumbDown"
+kind = "pose"
+pose = 35
+ticks = 63
+
+[[animation]]
+name = "Come"
+kind = "pose"
+pose = 36
+ticks = 63
+
+[[animation]]
+name = "PointDown"
+kind = "pose"
+pose = 37
+ticks = 62
+
+[[animation]]
+name = "SoSo"
+kind = "pose"
+pose = 38
+ticks = 64
+
+[[animation]]
+name = "Chop"
+kind = "pose"
+pose = 39
+ticks = 61
+
+[[animation]]
+name = "Salute"
+kind = "pose"
+pose = 40
+ticks = 53
+
+[[animation]]
+name = "Ciao"
+kind = "pose"
+pose = 41
+ticks = 54
+
+[[animation]]
+name = "Vulcan"
+kind = "pose"
+pose = 42
+ticks = 63
+
+[[animation]]
+name = "MicDrop"
+kind = "pose"
+pose = 43
+ticks = 56
+
+[[animation]]
+name = "LuckyCat"
+kind = "pose"
+pose = 44
+ticks = 72
+
+[[animation]]
+name = "Pat"
+kind = "pose"
+pose = 45
+ticks = 73
+
+[[animation]]
+name = "Walk"
+kind = "pose"
+pose = 46
+ticks = 76
+
+[[animation]]
+name = "Salt"
+kind = "pose"
+pose = 47
+ticks = 106
+
+[[animation]]
+name = "PullCord"
+kind = "pose"
+pose = 48
+ticks = 79
+
+[[animation]]
+name = "FlipSwitch"
+kind = "pose"
+pose = 49
+ticks = 85
+
+[[animation]]
+name = "MimeSwitch"
+kind = "pose"
+pose = 50
+ticks = 85
+
+[[animation]]
+name = "PressButton"
+kind = "pose"
+pose = 51
+ticks = 76
+
+[[animation]]
+name = "MimeButton"
+kind = "pose"
+pose = 52
+ticks = 76
+
+[[animation]]
+name = "Write"
+kind = "pose"
+pose = 53
+ticks = 111
+
+[[animation]]
+name = "SpinPencil"
+kind = "pose"
+pose = 54
+ticks = 85
+
+[[animation]]
+name = "WaveWand"
+kind = "pose"
+pose = 55
+ticks = 80
+
+[[animation]]
+name = "ShowCard"
+kind = "pose"
+pose = 56
+ticks = 81
+
+[[animation]]
+name = "GiveFlower"
+kind = "pose"
+pose = 57
+ticks = 100
+
+[[animation]]
+name = "DrinkTea"
+kind = "pose"
+pose = 58
+ticks = 104
+
+[[animation]]
+name = "Paint"
+kind = "pose"
+pose = 59
+ticks = 99
+
+[[animation]]
+name = "HoldCigar"
+kind = "pose"
+pose = 60
+ticks = 112
+
+[[animation]]
+name = "EatCarrot"
+kind = "pose"
+pose = 61
+ticks = 92
+
+[[animation]]
+name = "CarryVase"
+kind = "pose"
+pose = 62
+ticks = 106
+
+[[animation]]
+name = "Twirl"
+kind = "pose"
+pose = 63
+ticks = 161
+
+[[animation]]
+name = "DanceSnaps"
+kind = "pose"
+pose = 64
+ticks = 113
+
+[[animation]]
+name = "DanceHorns"
+kind = "pose"
+pose = 65
+ticks = 123
+
+[[animation]]
+name = "Countdown"
+kind = "pose"
+pose = 66
+ticks = 163
+
+[[animation]]
+name = "Stroll"
+kind = "pose"
+pose = 67
+ticks = 245
+
+[[animation]]
+name = "Vogue"
+kind = "pose"
+pose = 68
+ticks = 113
+
+[[animation]]
+name = "Drum"
+kind = "pose"
+pose = 69
+ticks = 144
+
+[[animation]]
+name = "Conduct"
+kind = "pose"
+pose = 70
+ticks = 126
+
+[[animation]]
+name = "JazzHand"
+kind = "pose"
+pose = 71
+ticks = 193
+
+[[animation]]
+name = "RideWave"
+kind = "pose"
+pose = 72
+ticks = 133
+
+[[animation]]
+name = "PluckPetals"
+kind = "pose"
+pose = 73
+ticks = 150
+
+[[animation]]
+name = "Swipe"
+kind = "pose"
+pose = 74
+ticks = 192
+
+[[animation]]
+name = "Steeple"
+kind = "pose"
+pose = 75
+ticks = 72
+
+[[animation]]
+name = "Heart"
+kind = "pose"
+pose = 76
+ticks = 65
+
+[[animation]]
+name = "Pray"
+kind = "pose"
+pose = 77
+ticks = 71
+
+[[animation]]
+name = "Clap"
+kind = "pose"
+pose = 78
+ticks = 77
+
+[[animation]]
+name = "Applaud"
+kind = "pose"
+pose = 79
+ticks = 88
+
+[[animation]]
+name = "Cup"
+kind = "pose"
+pose = 80
+ticks = 65
+
+[[animation]]
+name = "Frame"
+kind = "pose"
+pose = 81
+ticks = 72
+
+[[animation]]
+name = "Triangle"
+kind = "pose"
+pose = 82
+ticks = 66
+
+[[animation]]
+name = "RubHands"
+kind = "pose"
+pose = 83
+ticks = 69
+
+[[animation]]
+name = "WrapFist"
+kind = "pose"
+pose = 84
+ticks = 72
+
+[[animation]]
+name = "Bump"
+kind = "pose"
+pose = 85
+ticks = 61
+
+[[animation]]
+name = "Shout"
+kind = "pose"
+pose = 86
+ticks = 68
+
+[[animation]]
+name = "Cover"
+kind = "pose"
+pose = 87
+ticks = 84
+
+[[animation]]
+name = "Guns"
+kind = "pose"
+pose = 88
+ticks = 70
+
+[[animation]]
+name = "RockPaperScissors"
+kind = "pose"
+pose = 89
+ticks = 74
+
+[[animation]]
+name = "PinkyPromise"
+kind = "pose"
+pose = 90
+ticks = 97
+
+[[animation]]
+name = "ShakeHands"
+kind = "pose"
+pose = 91
+ticks = 95
+
+[[animation]]
+name = "Talk"
+kind = "pose"
+pose = 92
+ticks = 97
+
+[[animation]]
+name = "Tug"
+kind = "pose"
+pose = 93
+ticks = 85
+
+[[animation]]
+name = "Lace"
+kind = "pose"
+pose = 94
+ticks = 79
+
+[[animation]]
+name = "Poke"
+kind = "pose"
+pose = 95
+ticks = 100
+
+[[animation]]
+name = "Seize"
+kind = "pose"
+pose = 96
+ticks = 78
+
+[[animation]]
+name = "Tickle"
+kind = "pose"
+pose = 97
+ticks = 93
+
+[[animation]]
+name = "Startle"
+kind = "pose"
+pose = 98
+ticks = 82
+
+[[animation]]
+name = "Pose0"
+kind = "pose"
+pose = 1000
+ticks = 88
+
+[[animation]]
+name = "Pose1"
+kind = "pose"
+pose = 1001
+ticks = 88
+
+[[animation]]
+name = "Pose2"
+kind = "pose"
+pose = 1002
+ticks = 88
+
+[[animation]]
+name = "Pose3"
+kind = "pose"
+pose = 1003
+ticks = 88
+
+[[animation]]
+name = "Pose4"
+kind = "pose"
+pose = 1004
+ticks = 88
+
+[[animation]]
+name = "Pose5"
+kind = "pose"
+pose = 1005
+ticks = 88
+
+[[animation]]
+name = "Pose6"
+kind = "pose"
+pose = 1006
+ticks = 88
+
+[[animation]]
+name = "Pose7"
+kind = "pose"
+pose = 1007
+ticks = 88
+
+[[animation]]
+name = "Pose8"
+kind = "pose"
+pose = 1008
+ticks = 88
+
+[[animation]]
+name = "Pose9"
+kind = "pose"
+pose = 1009
+ticks = 88
+
+[[animation]]
+name = "Pose10"
+kind = "pose"
+pose = 1010
+ticks = 88
+
+[[animation]]
+name = "Pose11"
+kind = "pose"
+pose = 1011
+ticks = 88
+
+[[animation]]
+name = "Pose12"
+kind = "pose"
+pose = 1012
+ticks = 88
+
+[[animation]]
+name = "Pose13"
+kind = "pose"
+pose = 1013
+ticks = 88
+
+[[animation]]
+name = "Pose14"
+kind = "pose"
+pose = 1014
+ticks = 88
+
+[[animation]]
+name = "Pose15"
+kind = "pose"
+pose = 1015
+ticks = 88
+
+[[animation]]
+name = "Pose16"
+kind = "pose"
+pose = 1016
+ticks = 88
+
+[[animation]]
+name = "Pose17"
+kind = "pose"
+pose = 1017
+ticks = 88
+
+[[animation]]
+name = "Pose18"
+kind = "pose"
+pose = 1018
+ticks = 88
+
+[[animation]]
+name = "Pose19"
+kind = "pose"
+pose = 1019
+ticks = 88
+
+[[animation]]
+name = "Pose20"
+kind = "pose"
+pose = 1020
+ticks = 88
+
+[[animation]]
+name = "Pose21"
+kind = "pose"
+pose = 1021
+ticks = 88
+
+[[animation]]
+name = "Pose22"
+kind = "pose"
+pose = 1022
+ticks = 88
+
+[[animation]]
+name = "Pose23"
+kind = "pose"
+pose = 1023
+ticks = 88
+
+[[animation]]
+name = "Pose24"
+kind = "pose"
+pose = 1024
+ticks = 88
+
+[[animation]]
+name = "Pose25"
+kind = "pose"
+pose = 1025
+ticks = 88
+
+[[animation]]
+name = "Pose26"
+kind = "pose"
+pose = 1026
+ticks = 88
+
+[[animation]]
+name = "Pose27"
+kind = "pose"
+pose = 1027
+ticks = 88
+
+[[animation]]
+name = "Pose28"
+kind = "pose"
+pose = 1028
+ticks = 88
+
+[[animation]]
+name = "Pose29"
+kind = "pose"
+pose = 1029
+ticks = 88
+
+[[animation]]
+name = "Pose30"
+kind = "pose"
+pose = 1030
+ticks = 88
+
+[[animation]]
+name = "Pose31"
+kind = "pose"
+pose = 1031
+ticks = 88
+
+[[animation]]
+name = "Pose32"
+kind = "pose"
+pose = 1032
+ticks = 88
+
+[[animation]]
+name = "Pose33"
+kind = "pose"
+pose = 1033
+ticks = 88
+
+[[animation]]
+name = "Pose34"
+kind = "pose"
+pose = 1034
+ticks = 88
+
+[[animation]]
+name = "Pose35"
+kind = "pose"
+pose = 1035
+ticks = 88
+
+[[animation]]
+name = "Pose36"
+kind = "pose"
+pose = 1036
+ticks = 88
+
+[[animation]]
+name = "Pose37"
+kind = "pose"
+pose = 1037
+ticks = 88
+
+[[animation]]
+name = "Pose38"
+kind = "pose"
+pose = 1038
+ticks = 88
+
+[[animation]]
+name = "Pose39"
+kind = "pose"
+pose = 1039
+ticks = 88
+
+[[animation]]
+name = "Pose40"
+kind = "pose"
+pose = 1040
+ticks = 88
+
+[[animation]]
+name = "Pose41"
+kind = "pose"
+pose = 1041
+ticks = 88
+
+[[animation]]
+name = "Pose42"
+kind = "pose"
+pose = 1042
+ticks = 88
+
+[[animation]]
+name = "Pose43"
+kind = "pose"
+pose = 1043
+ticks = 88
+
+[[animation]]
+name = "Pose44"
+kind = "pose"
+pose = 1044
+ticks = 88
+
+[[animation]]
+name = "Pose45"
+kind = "pose"
+pose = 1045
+ticks = 88
+
+[[animation]]
+name = "Pose46"
+kind = "pose"
+pose = 1046
+ticks = 88
+
+[[animation]]
+name = "Pose47"
+kind = "pose"
+pose = 1047
+ticks = 88
+
+[[animation]]
+name = "Pose48"
+kind = "pose"
+pose = 1048
+ticks = 88
+
+[[animation]]
+name = "Pose49"
+kind = "pose"
+pose = 1049
+ticks = 88
+
+[[animation]]
+name = "Pose50"
+kind = "pose"
+pose = 1050
+ticks = 88
+
+[[animation]]
+name = "Pose51"
+kind = "pose"
+pose = 1051
+ticks = 88
+
+[[animation]]
+name = "Pose52"
+kind = "pose"
+pose = 1052
+ticks = 88
+
+[[animation]]
+name = "Pose53"
+kind = "pose"
+pose = 1053
+ticks = 88
+
+[[animation]]
+name = "Pose54"
+kind = "pose"
+pose = 1054
+ticks = 88
+
+[[animation]]
+name = "Pose55"
+kind = "pose"
+pose = 1055
+ticks = 88
+
+[[animation]]
+name = "Pose56"
+kind = "pose"
+pose = 1056
+ticks = 88
+
+[[animation]]
+name = "Pose57"
+kind = "pose"
+pose = 1057
+ticks = 88
+
+[[animation]]
+name = "Pose58"
+kind = "pose"
+pose = 1058
+ticks = 88
+
+[[animation]]
+name = "Pose59"
+kind = "pose"
+pose = 1059
+ticks = 88
+
+[[animation]]
+name = "Pose60"
+kind = "pose"
+pose = 1060
+ticks = 88
+
+[[animation]]
+name = "Pose61"
+kind = "pose"
+pose = 1061
+ticks = 88
+
+[[animation]]
+name = "Pose62"
+kind = "pose"
+pose = 1062
+ticks = 88
+
+[[animation]]
+name = "Pose63"
+kind = "pose"
+pose = 1063
+ticks = 88
+
+[[animation]]
+name = "Pose64"
+kind = "pose"
+pose = 1064
+ticks = 88
+
+[[animation]]
+name = "Pose65"
+kind = "pose"
+pose = 1065
+ticks = 88
+
+[[animation]]
+name = "Pose66"
+kind = "pose"
+pose = 1066
+ticks = 88
+
+[[animation]]
+name = "Pose67"
+kind = "pose"
+pose = 1067
+ticks = 88
+
+[[animation]]
+name = "Pose68"
+kind = "pose"
+pose = 1068
+ticks = 88
+
+[[animation]]
+name = "Pose69"
+kind = "pose"
+pose = 1069
+ticks = 88
+
+[[animation]]
+name = "Pose70"
+kind = "pose"
+pose = 1070
+ticks = 88
+
+[[animation]]
+name = "Pose71"
+kind = "pose"
+pose = 1071
+ticks = 88
+
+[[animation]]
+name = "Pose72"
+kind = "pose"
+pose = 1072
+ticks = 88
+
+[[animation]]
+name = "Pose73"
+kind = "pose"
+pose = 1073
+ticks = 88
+
+[[animation]]
+name = "Pose74"
+kind = "pose"
+pose = 1074
+ticks = 88
+
+[[animation]]
+name = "Pose75"
+kind = "pose"
+pose = 1075
+ticks = 88
+
+[[animation]]
+name = "Pose76"
+kind = "pose"
+pose = 1076
+ticks = 88
+
+[[animation]]
+name = "Pose77"
+kind = "pose"
+pose = 1077
+ticks = 88
+
+[[animation]]
+name = "Pose78"
+kind = "pose"
+pose = 1078
+ticks = 88
+
+[[animation]]
+name = "Pose79"
+kind = "pose"
+pose = 1079
+ticks = 88
+
+[[animation]]
+name = "Pose80"
+kind = "pose"
+pose = 1080
+ticks = 88
+
+[[animation]]
+name = "Pose81"
+kind = "pose"
+pose = 1081
+ticks = 88
+
+[[animation]]
+name = "Pose82"
+kind = "pose"
+pose = 1082
+ticks = 88
+
+[[animation]]
+name = "Pose83"
+kind = "pose"
+pose = 1083
+ticks = 88
+
+[[animation]]
+name = "Pose84"
+kind = "pose"
+pose = 1084
+ticks = 88
+
+[[animation]]
+name = "Pose85"
+kind = "pose"
+pose = 1085
+ticks = 88
+
+[[animation]]
+name = "Pose86"
+kind = "pose"
+pose = 1086
+ticks = 88
+
+[[animation]]
+name = "Pose87"
+kind = "pose"
+pose = 1087
+ticks = 88
+
+[[animation]]
+name = "Pose88"
+kind = "pose"
+pose = 1088
+ticks = 88
+
+[[animation]]
+name = "Pose89"
+kind = "pose"
+pose = 1089
+ticks = 88
+
+[[animation]]
+name = "Pose90"
+kind = "pose"
+pose = 1090
+ticks = 88
+
+[[animation]]
+name = "Pose91"
+kind = "pose"
+pose = 1091
+ticks = 88
+
+[[animation]]
+name = "Pose92"
+kind = "pose"
+pose = 1092
+ticks = 88
+
+[[animation]]
+name = "Pose93"
+kind = "pose"
+pose = 1093
+ticks = 88
+
+[[animation]]
+name = "Pose94"
+kind = "pose"
+pose = 1094
+ticks = 88
+
+[[animation]]
+name = "Pose95"
+kind = "pose"
+pose = 1095
+ticks = 88
+
+[[animation]]
+name = "Pose96"
+kind = "pose"
+pose = 1096
+ticks = 88
+
+[[animation]]
+name = "Pose97"
+kind = "pose"
+pose = 1097
+ticks = 88
+
+[[animation]]
+name = "Pose98"
+kind = "pose"
+pose = 1098
+ticks = 88
+
+[[animation]]
+name = "Pose99"
+kind = "pose"
+pose = 1099
+ticks = 88
+
+[[animation]]
+name = "Pose100"
+kind = "pose"
+pose = 1100
+ticks = 88
+
+[[animation]]
+name = "Pose101"
+kind = "pose"
+pose = 1101
+ticks = 88
+
+[[animation]]
+name = "Pose102"
+kind = "pose"
+pose = 1102
+ticks = 88
+
+[[animation]]
+name = "Pose103"
+kind = "pose"
+pose = 1103
+ticks = 88
+
+[[animation]]
+name = "Pose104"
+kind = "pose"
+pose = 1104
+ticks = 88
+
+[[animation]]
+name = "Pose105"
+kind = "pose"
+pose = 1105
+ticks = 88
+
+[[animation]]
+name = "Pose106"
+kind = "pose"
+pose = 1106
+ticks = 88
+
+[[animation]]
+name = "Pose107"
+kind = "pose"
+pose = 1107
+ticks = 88
+
+[[animation]]
+name = "Pose108"
+kind = "pose"
+pose = 1108
+ticks = 88
+
+[[animation]]
+name = "Pose109"
+kind = "pose"
+pose = 1109
+ticks = 88

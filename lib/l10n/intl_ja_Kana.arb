@@ -2268,6 +2268,7 @@
   "@assistantSkinSubtitle": {
     "description": "Subtitle of the setting that picks the outfit of the assistant sheep."
   },
+  "assistantSkinHandSubtitle": "アシスタントのグローブのカラー。",
   "assistantAnnounce": "トラックチェンジをアナウンス",
   "@assistantAnnounce": {
     "description": "Settings toggle: announce track changes."

@@ -149,23 +149,21 @@ class AssistantPlaybackSnapshot {
     'isLiked': isLiked,
   };
 
-  static AssistantPlaybackSnapshot fromJson(Map<String, Object?> json) =>
-      AssistantPlaybackSnapshot(
-        title: json['title'] as String?,
-        artist: json['artist'] as String?,
-        coverArtLocalPath: json['coverArtLocalPath'] as String?,
-        progressPercentage: (json['progressPercentage'] as num? ?? 0)
-            .toDouble(),
-        progressSeconds: (json['progressSeconds'] as num? ?? 0).toDouble(),
-        state: PlaybackState.values.byName(
-          json['state'] as String? ?? 'stopped',
-        ),
-        playbackMode: json['playbackMode'] == null
-            ? null
-            : PlaybackMode.values.byName(json['playbackMode'] as String),
-        trackKey: json['trackKey'] as String?,
-        isLiked: json['isLiked'] as bool?,
-      );
+  static AssistantPlaybackSnapshot fromJson(
+    Map<String, Object?> json,
+  ) => AssistantPlaybackSnapshot(
+    title: json['title'] as String?,
+    artist: json['artist'] as String?,
+    coverArtLocalPath: json['coverArtLocalPath'] as String?,
+    progressPercentage: (json['progressPercentage'] as num? ?? 0).toDouble(),
+    progressSeconds: (json['progressSeconds'] as num? ?? 0).toDouble(),
+    state: PlaybackState.values.byName(json['state'] as String? ?? 'stopped'),
+    playbackMode: json['playbackMode'] == null
+        ? null
+        : PlaybackMode.values.byName(json['playbackMode'] as String),
+    trackKey: json['trackKey'] as String?,
+    isLiked: json['isLiked'] as bool?,
+  );
 }
 
 /// Whether a `character_event` shows or hides the character.
@@ -173,6 +171,14 @@ enum AssistantCharacterEventKind { show, hide }
 
 /// A transport control the child asks the main process to run.
 enum AssistantPlaybackAction { playPause, previous, next, mode }
+
+Map<String, Object?> _placeToJson(Offset place) => {
+  'x': place.dx,
+  'y': place.dy,
+};
+
+Offset _placeFromJson(Map<String, Object?> json) =>
+    Offset((json['x'] as num).toDouble(), (json['y'] as num).toDouble());
 
 /// Messages the main process sends to the assistant process over stdin.
 sealed class AssistantHostMessage {
@@ -197,6 +203,10 @@ sealed class AssistantHostMessage {
           playback: AssistantPlaybackSnapshot.fromJson(
             json['playback'] as Map<String, Object?>,
           ),
+          place: switch (json['place']) {
+            final Map<String, Object?> place => _placeFromJson(place),
+            _ => null,
+          },
         ),
         'frame' => AssistantFrameMessage(
           visible: json['visible'] as bool,
@@ -205,6 +215,10 @@ sealed class AssistantHostMessage {
           top: (json['top'] as num).toDouble(),
           blocks: decodeAssistantFloat32List(json['blocks'] as String),
           jumps: decodeAssistantFloat32List(json['jumps'] as String),
+        ),
+        'music' => AssistantMusicMessage(
+          signal: decodeAssistantFloat32List(json['signal'] as String),
+          heardAt: json['heard_at'] as int,
         ),
         'character_event' => AssistantCharacterEventMessage(
           kind: AssistantCharacterEventKind.values.byName(
@@ -251,6 +265,10 @@ class AssistantInitMessage extends AssistantHostMessage {
   final AssistantIpcTheme theme;
   final AssistantPlaybackSnapshot playback;
 
+  /// Where the assistant before this one was (see [AssistantPlaceMessage]), or
+  /// null when there was none.
+  final Offset? place;
+
   const AssistantInitMessage({
     required this.characterName,
     required this.skin,
@@ -258,6 +276,7 @@ class AssistantInitMessage extends AssistantHostMessage {
     required this.locale,
     required this.theme,
     required this.playback,
+    this.place,
   });
 
   @override
@@ -269,6 +288,7 @@ class AssistantInitMessage extends AssistantHostMessage {
     'locale': locale.toJson(),
     'theme': theme.toJson(),
     'playback': playback.toJson(),
+    if (place case final place?) 'place': _placeToJson(place),
   };
 }
 
@@ -299,6 +319,25 @@ class AssistantFrameMessage extends AssistantHostMessage {
     'top': top,
     'blocks': encodeAssistantFloat32List(blocks),
     'jumps': encodeAssistantFloat32List(jumps),
+  };
+}
+
+/// The music as the visualizer hears it (`VisualizerMusicSignal.music`), for
+/// a character that dances in the assistant process.
+class AssistantMusicMessage extends AssistantHostMessage {
+  final Float32List signal;
+
+  /// When it was heard, in microseconds since the epoch. Both processes read the
+  /// same clock, so the assistant knows how old the music is.
+  final int heardAt;
+
+  const AssistantMusicMessage({required this.signal, required this.heardAt});
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'music',
+    'signal': encodeAssistantFloat32List(signal),
+    'heard_at': heardAt,
   };
 }
 
@@ -409,6 +448,7 @@ sealed class AssistantChildMessage {
         'toggle_liked' => AssistantToggleLikedMessage(
           liked: json['liked'] as bool,
         ),
+        'place' => AssistantPlaceMessage(_placeFromJson(json)),
         'closed' => const AssistantClosedMessage(),
         _ => null,
       };
@@ -487,6 +527,17 @@ class AssistantToggleLikedMessage extends AssistantChildMessage {
 
   @override
   Map<String, Object?> toJson() => {'type': 'toggle_liked', 'liked': liked};
+}
+
+/// Where the assistant window is when it leaves: its top left in desktop units
+/// (see `AssistantDisplay`).
+class AssistantPlaceMessage extends AssistantChildMessage {
+  final Offset place;
+
+  const AssistantPlaceMessage(this.place);
+
+  @override
+  Map<String, Object?> toJson() => {'type': 'place', ..._placeToJson(place)};
 }
 
 /// The user closed the assistant window.

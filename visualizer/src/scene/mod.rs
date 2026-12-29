@@ -661,11 +661,13 @@ impl Scene {
         self.analyzer.clear_feed_spectrum();
     }
 
-    /// Advance the CPU simulation by one frame and produce a [`SceneStep`] for Flutter.
-    pub fn step(&mut self, input: &FrameInput, quality: f32) -> SceneStep {
-        let quality = quality.clamp(0.0, 1.0);
-        let started = *self.started.get_or_insert(input.time);
-        let time = (input.time - started) as f32;
+    /// Only hear the music of a frame: the same values as [`Scene::step`] has, and no picture.
+    pub fn listen(&mut self, input: &FrameInput) -> MusicValues {
+        self.hear(input).1
+    }
+
+    /// The seconds since the last frame, and the music of this one.
+    fn hear(&mut self, input: &FrameInput) -> (f32, MusicValues) {
         let dt = match self.last {
             Some(last) => (input.time - last).clamp(0.0, 0.1) as f32,
             None => 1.0 / 60.0,
@@ -676,12 +678,6 @@ impl Scene {
         }
         self.last_song = input.song.0;
         let levels = self.analyzer.update(dt);
-
-        let seed = match input.song_seed {
-            Some(song) => mix_seed(song, (input.song.0.max(0.0) / STEP).floor() as u32),
-            None => rand::random::<u32>(),
-        };
-
         if !self.warm
             && let Some(song) = input.song_chart
         {
@@ -698,6 +694,19 @@ impl Scene {
             self.wall.tick(input.wall),
         );
         self.music_values = music;
+        (dt, music)
+    }
+
+    /// Advance the CPU simulation by one frame and produce a [`SceneStep`] for Flutter.
+    pub fn step(&mut self, input: &FrameInput, quality: f32) -> SceneStep {
+        let quality = quality.clamp(0.0, 1.0);
+        let started = *self.started.get_or_insert(input.time);
+        let time = (input.time - started) as f32;
+        let (dt, music) = self.hear(input);
+        let seed = match input.song_seed {
+            Some(song) => mix_seed(song, (input.song.0.max(0.0) / STEP).floor() as u32),
+            None => rand::random::<u32>(),
+        };
 
         let rebuilt = mem::take(&mut self.restep);
         let stepped = match input.song_chart {

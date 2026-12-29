@@ -127,8 +127,11 @@ void main() {
   void feed(AssistantHostMessage message) =>
       process.handleLine(encodeAssistantIpcLine(message.toJson()));
 
-  AssistantInitMessage init() => AssistantInitMessage(
-    characterName: 'Bellamy',
+  AssistantInitMessage init({
+    String characterName = 'Bellamy',
+    Offset? place,
+  }) => AssistantInitMessage(
+    characterName: characterName,
     skin: 'Classic',
     announceEnabled: false,
     locale: AssistantIpcLocale.fromLocale(const Locale('en')),
@@ -137,6 +140,7 @@ void main() {
       accentColor: 0xFF3366CC,
     ),
     playback: const AssistantPlaybackSnapshot(),
+    place: place,
   );
 
   Future<void> boot(WidgetTester tester) async {
@@ -157,6 +161,53 @@ void main() {
     expect(app().locale, const Locale('en'));
     expect(app().brightness, Brightness.light);
     expect(app().character.name, 'Bellamy');
+  });
+
+  testWidgets('init with a place opens there, inside the work area', (
+    tester,
+  ) async {
+    for (final (place, at) in [
+      (const Offset(300, 200), const Rect.fromLTWH(300, 200, 340, 360)),
+      (const Offset(1700, 900), const Rect.fromLTWH(1580, 680, 340, 360)),
+    ]) {
+      platform = _FakePlatform();
+      process = AssistantWindowProcess(
+        platform: platform,
+        sendLine: lines.add,
+        exitProcess: exits.add,
+        delay: (_) => Future.value(),
+        runWidget: mounted.add,
+      );
+      feed(init(place: place));
+      await tester.pump();
+      expect(platform.rects.single, at);
+    }
+    // Its travels start from there.
+    app().onDrag(const Offset(-80, -30));
+    expect(platform.rects.last, const Rect.fromLTWH(1500, 650, 340, 360));
+  });
+
+  testWidgets('a place carries over at every display scale', (tester) async {
+    platform.displays = [0, 0, 1280, 720, 0, 0, 1280, 693, 1.5, 1];
+    await boot(tester);
+    app().onDrag(const Offset(-200, -100));
+    final left = platform.rects.last;
+    feed(const AssistantShutdownMessage());
+    await tester.pump();
+    final place = sent().whereType<AssistantPlaceMessage>().single.place;
+
+    platform = _FakePlatform()
+      ..displays = [0, 0, 1280, 720, 0, 0, 1280, 693, 1.5, 1];
+    process = AssistantWindowProcess(
+      platform: platform,
+      sendLine: lines.add,
+      exitProcess: exits.add,
+      delay: (_) => Future.value(),
+      runWidget: mounted.add,
+    );
+    feed(init(place: place));
+    await tester.pump();
+    expect(platform.rects.single, left);
   });
 
   testWidgets('noise and unknown lines are dropped', (tester) async {

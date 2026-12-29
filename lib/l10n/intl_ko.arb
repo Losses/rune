@@ -719,6 +719,7 @@
   "assistantCharacterSubtitle": "어시스턴트 창에 표시할 캐릭터를 선택하세요.",
   "assistantSkin": "스킨",
   "assistantSkinSubtitle": "양 캐릭터의 의상을 선택하세요.",
+  "assistantSkinHandSubtitle": "장갑의 색상을 선택하세요.",
   "assistantAnnounce": "트랙 변경 알리기",
   "assistantAnnounceSubtitle": "새 트랙의 제목과 아티스트를 말풍선으로 알립니다.",
   "roamingEngine": "로밍 엔진",

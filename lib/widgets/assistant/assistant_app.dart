@@ -12,11 +12,11 @@ import '../../utils/character.dart';
 import '../../utils/l10n.dart';
 import '../../utils/rune_log.dart';
 import '../ax_reveal/widgets/reveal_effect_context.dart';
-import 'assistant_bellamy.dart';
 import 'assistant_bounds.dart';
 import 'assistant_bubble.dart';
+import 'assistant_cast.dart';
+import 'assistant_figure.dart';
 import 'assistant_playback.dart';
-import 'assistant_renderer.dart';
 
 /// The widget tree rendered into the assistant window: the character drawn from the
 /// poses its clock produces, with its bubble opening above it, on a window that
@@ -32,9 +32,8 @@ class AssistantApp extends StatefulWidget {
   final AssistantBubbleController bubble;
   final AssistantPlaybackModel playback;
 
-  /// The character's box, in logical pixels; the window grows above it for the
-  /// bubble.
-  final Size characterSize;
+  /// How the character looks. The window has room above its box for the bubble.
+  final AssistantFigure figure;
   final Locale locale;
 
   /// The brightness the main window resolved, overriding the platform's own.
@@ -53,8 +52,9 @@ class AssistantApp extends StatefulWidget {
   final bool Function() announceEnabled;
   final void Function(bool value) onAnnounceChanged;
 
-  /// The outfit the sheep wears, and the write-back for the skin option.
-  final ValueListenable<BellamySkin> skin;
+  /// The looks the character has, the one it has on, and the write-back for the skin option.
+  final List<AssistantSkin> skins;
+  final ValueListenable<AssistantSkin> skin;
   final void Function(String name) onSkinChanged;
 
   const AssistantApp({
@@ -62,7 +62,7 @@ class AssistantApp extends StatefulWidget {
     required this.character,
     required this.bubble,
     required this.playback,
-    required this.characterSize,
+    required this.figure,
     required this.locale,
     this.brightness,
     required this.onDrag,
@@ -70,6 +70,7 @@ class AssistantApp extends StatefulWidget {
     required this.onDragEnd,
     required this.announceEnabled,
     required this.onAnnounceChanged,
+    required this.skins,
     required this.skin,
     required this.onSkinChanged,
   });
@@ -79,6 +80,9 @@ class AssistantApp extends StatefulWidget {
 }
 
 class _AssistantAppState extends State<AssistantApp> {
+  /// How often the dance option was chosen.
+  int _dances = 0;
+
   void _onCharacterDown(PointerDownEvent event, BuildContext context) {
     if (event.buttons == kMiddleMouseButton) {
       _showOptions(context);
@@ -129,8 +133,9 @@ class _AssistantAppState extends State<AssistantApp> {
                     builder: (context, _) {
                       final content = widget.bubble.content;
                       final layout = assistantWindowLayout(
-                        characterSize: widget.characterSize,
+                        characterSize: widget.figure.boxSize,
                         bubbleSize: content?.boxSize,
+                        headInBox: widget.figure.headInBox,
                       );
                       return Stack(
                         children: [
@@ -146,9 +151,9 @@ class _AssistantAppState extends State<AssistantApp> {
                               child: Listener(
                                 onPointerDown: (event) =>
                                     _onCharacterDown(event, context),
-                                child: AssistantCharacterView(
-                                  character: widget.character,
-                                  skin: widget.skin,
+                                child: widget.figure.view(
+                                  widget.character,
+                                  widget.skin,
                                 ),
                               ),
                             ),
@@ -184,7 +189,7 @@ class _AssistantAppState extends State<AssistantApp> {
         options: [
           AssistantOption(
             label: s.assistantOptionDance,
-            onChanged: (_) => _play('Bounce'),
+            onChanged: (_) => _dance(),
           ),
           AssistantOption(label: s.assistantOptionNap, onChanged: (_) => _play('Sleep')),
           AssistantOption(
@@ -200,7 +205,7 @@ class _AssistantAppState extends State<AssistantApp> {
           AssistantOption(
             label: s.assistantOptionSkin(widget.skin.value.name),
             onChanged: (_) {
-              final skins = kBellamySkins;
+              final skins = widget.skins;
               final at = skins.indexWhere((entry) => entry.name == widget.skin.value.name);
               final next = skins[(at + 1) % skins.length];
               widget.onSkinChanged(next.name);
@@ -209,6 +214,11 @@ class _AssistantAppState extends State<AssistantApp> {
         ],
       ),
     );
+  }
+
+  void _dance() {
+    final dances = widget.figure.dances;
+    _play(dances[_dances++ % dances.length]);
   }
 
   void _play(String animation) {

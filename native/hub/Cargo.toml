@@ -36,6 +36,7 @@ sync = { path = "../../sync" }
 sync-orm = { path = "../../sync-orm" }
 analysis = { path = "../../analysis" }
 playback = { path = "../../playback" }
+hand-puppet = { path = "../../hand-puppet" }
 visualizer = { path = "../../visualizer" }
 visualizer_gl = { package = "visualizer-gl", path = "../../visualizer-gl" }
 scrobbling = { path = "../../scrobbling" }

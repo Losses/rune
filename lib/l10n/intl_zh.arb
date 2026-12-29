@@ -2140,6 +2140,7 @@
   "assistantCharacterSubtitle": "助理視窗繪製的角色。",
   "assistantSkin": "皮膚",
   "assistantSkinSubtitle": "助理小羊穿的外觀。",
+  "assistantSkinHandSubtitle": "助理手套的顏色。",
   "assistantAnnounce": "播報曲目變更",
   "assistantAnnounceSubtitle": "助理在泡泡中說出每首新曲的標題與演出者。",
   "toggleOn": "開",

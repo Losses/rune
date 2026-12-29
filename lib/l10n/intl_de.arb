@@ -719,6 +719,7 @@
   "assistantCharacterSubtitle": "Wählen Sie die Figur aus, die im Assistentenfenster angezeigt wird.",
   "assistantSkin": "Outfit",
   "assistantSkinSubtitle": "Wählen Sie ein Outfit für das Schaf aus.",
+  "assistantSkinHandSubtitle": "Wählen Sie eine Farbe für den Handschuh aus.",
   "assistantAnnounce": "Titelwechsel ankündigen",
   "assistantAnnounceSubtitle": "Der Assistent nennt Namen und Interpret jedes neuen Titels in seiner Sprechblase.",
   "roamingEngine": "Roaming-Engine",

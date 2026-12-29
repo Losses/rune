@@ -88,6 +88,7 @@ void main() {
     await $settingsManager.removeValue<String>(kAssistantSkinKey);
     await $settingsManager.removeValue<bool>(kAssistantAnnounceTrackKey);
     await $settingsManager.removeValue<String>(kAssistantSheepSkinKey);
+    await $settingsManager.removeValue<String>(kAssistantHandSkinKey);
   });
 
   group('on desktop', () {
@@ -100,7 +101,7 @@ void main() {
       expect(_toggle(tester, 'Show the desktop assistant').value, isFalse);
       final picker = _characterPicker(tester);
       expect(picker.value, 'Bellamy');
-      expect(picker.items.map((item) => item.value), ['Bellamy']);
+      expect(picker.items.map((item) => item.value), ['Bellamy', 'Hawkin']);
       expect(_toggle(tester, 'Announce track changes').value, isFalse);
     }, variant: TargetPlatformVariant.desktop());
 
@@ -127,6 +128,31 @@ void main() {
       await _settle(tester);
       expect(await _stored<String>(tester, kAssistantSkinKey), 'Bellamy');
       expect(_characterPicker(tester).value, 'Bellamy');
+    }, variant: TargetPlatformVariant.desktop());
+
+    testWidgets('each character has looks of its own', (tester) async {
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+      expect(_skinPicker(tester).items.map((item) => item.value), contains('Punk'));
+
+      _characterPicker(tester).onChanged!('Hawkin');
+      await _settle(tester);
+      expect(await _stored<String>(tester, kAssistantSkinKey), 'Hawkin');
+      expect(_characterPicker(tester).value, 'Hawkin');
+      expect(_skinPicker(tester).value, 'Classic');
+      _skinPicker(tester).onChanged!('Mint');
+      await _settle(tester);
+      expect(await _stored<String>(tester, kAssistantHandSkinKey), 'Mint');
+      expect(await _stored<String>(tester, kAssistantSheepSkinKey), isNot('Mint'));
+
+      _characterPicker(tester).onChanged!('Bellamy');
+      await _settle(tester);
+      expect(_skinPicker(tester).value, 'Classic');
+      _characterPicker(tester).onChanged!('Hawkin');
+      // One turn for the choice of the character and one for its stored look.
+      await _settle(tester);
+      await _settle(tester);
+      expect(_skinPicker(tester).value, 'Mint');
     }, variant: TargetPlatformVariant.desktop());
 
     testWidgets('choosing a skin persists the choice', (tester) async {

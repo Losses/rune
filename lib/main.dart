@@ -70,6 +70,8 @@ import 'config/shortcuts.dart';
 import 'widgets/app_viewport.dart';
 import 'widgets/app_scale_shortcuts.dart';
 import 'widgets/assistant/assistant_process.dart';
+import 'widgets/assistant/assistant_cast.dart';
+import 'widgets/assistant/assistant_switch.dart';
 import 'widgets/assistant/assistant_window.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
@@ -389,10 +391,7 @@ void main(List<String> arguments) async {
       (c) => c.getPrimaryColorByTrackIdRequest,
     ),
   );
-  final screenSizeProvider = ScreenSizeProvider(
-    appScale,
-    !isDesktop,
-  );
+  final screenSizeProvider = ScreenSizeProvider(appScale, !isDesktop);
 
   mainLoop(
     licenseProvider,
@@ -433,7 +432,8 @@ void main(List<String> arguments) async {
 
       appWindow.size = windowSize;
       // Wayland forbids client-side window positioning; skip alignment there.
-      if (!Platform.isLinux || Platform.environment['WAYLAND_DISPLAY'] == null) {
+      if (!Platform.isLinux ||
+          Platform.environment['WAYLAND_DISPLAY'] == null) {
         appWindow.alignment = Alignment.center;
       }
       appWindow.show();
@@ -462,47 +462,35 @@ void main(List<String> arguments) async {
   // The Assistant settings page drives the enable setting live from here,
   // where the main window's playback provider is in scope.
   if (isDesktop && !isHeadlessLinux) {
-    Future<void> openAssistant() async {
-      final skin =
-          await settingsManager.getValue<String>(kAssistantSkinKey) ??
-          kAssistantDefaultSkin;
-      await openAssistantWindow(status: playbackStatus, characterName: skin);
-    }
-
-    // Rapid toggles must settle on the last switch value once the enter and
-    // exit animations finish. A debounce collapses a burst of flips into one
-    // transition, and a serialized chain keeps opens and closes from racing;
-    // each transition reads the latest desired state when its turn comes, so
-    // the window always converges to the last value the switch held.
-    var desired =
-        await settingsManager.getValue<bool>(kAssistantEnabledKey) ?? false;
-    var chain = Future<void>.value();
-    Timer? debounce;
-    void applyAssistant() {
-      chain = chain.then((_) async {
-        if (desired) {
-          await openAssistant();
-        } else {
-          await $assistantWindow?.dispose();
-        }
-      });
-    }
-
-    if (desired) {
-      // Open after the main window has settled so the assistant child never
-      // races the main window's first show for the focus.
-      unawaited(
-        Future<void>(() async {
-          await mainWindowReady.future;
-          applyAssistant();
-        }),
+    Future<String?> wantedAssistant() async {
+      final enabled = await settingsManager.getValue<bool>(
+        kAssistantEnabledKey,
       );
+      if (enabled != true) return null;
+      return assistantCharacterNamed(
+        await settingsManager.getValue<String>(kAssistantSkinKey),
+      ).name;
     }
-    settingsManager.listenValue<bool>(kAssistantEnabledKey, (enabled) {
-      desired = enabled ?? false;
-      debounce?.cancel();
-      debounce = Timer(const Duration(milliseconds: 250), applyAssistant);
-    });
+
+    final assistantSwitch = AssistantSwitch(
+      wanted: wantedAssistant,
+      open: (name, place) => openAssistantWindow(
+        status: playbackStatus,
+        characterName: name,
+        place: place,
+      ),
+    );
+    // Open after the main window has settled so the assistant child never
+    // races the main window's first show for the focus.
+    unawaited(mainWindowReady.future.then((_) => assistantSwitch.settle()));
+    settingsManager.listenValue<bool>(
+      kAssistantEnabledKey,
+      (_) => assistantSwitch.changed(),
+    );
+    settingsManager.listenValue<String>(
+      kAssistantSkinKey,
+      (_) => assistantSwitch.changed(),
+    );
   }
 }
 
@@ -826,10 +814,7 @@ class _RuneState extends State<Rune> {
               builder: (context, nativeUnderlayActive, inner) {
                 final solidBg = appTheme.windowEffect == WindowEffect.solid;
                 if (!solidBg) {
-                  return ColoredBox(
-                    color: Colors.transparent,
-                    child: inner!,
-                  );
+                  return ColoredBox(color: Colors.transparent, child: inner!);
                 }
                 if (!nativeUnderlayActive) {
                   return ColoredBox(
@@ -1172,7 +1157,10 @@ class RuneLifecycleState extends State<RuneLifecycle>
       _updateSyncForeground();
     }
 
-    final nextStatus = Provider.of<PlaybackStatusProvider>(context, listen: false);
+    final nextStatus = Provider.of<PlaybackStatusProvider>(
+      context,
+      listen: false,
+    );
     if (!identical(_status, nextStatus)) {
       if (isDesktop) {
         _status?.removeListener(_throttleUpdateTray);

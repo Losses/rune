@@ -146,7 +146,7 @@ void main() {
       );
       final tier = VisualizerTierProvider(autoLoad: false);
       final visibility = VisualizerVisibilityCoordinator.forTesting(
-        onVisibleChanged: (_) {},
+        onVisibleChanged: (_, _) {},
       );
       addTearDown(() async {
         await tester.pumpWidget(const SizedBox.shrink());
@@ -302,7 +302,7 @@ void main() {
       );
       final tier = VisualizerTierProvider(autoLoad: false);
       final visibility = VisualizerVisibilityCoordinator.forTesting(
-        onVisibleChanged: (_) {},
+        onVisibleChanged: (_, _) {},
       );
       addTearDown(() async {
         await tester.pumpWidget(const SizedBox.shrink());
@@ -380,7 +380,7 @@ void main() {
       );
       final tier = VisualizerTierProvider(autoLoad: false);
       final visibility = VisualizerVisibilityCoordinator.forTesting(
-        onVisibleChanged: (_) {},
+        onVisibleChanged: (_, _) {},
       );
 
       var pollCalls = 0;

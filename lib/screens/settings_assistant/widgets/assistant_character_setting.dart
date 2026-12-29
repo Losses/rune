@@ -2,16 +2,13 @@ import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../utils/l10n.dart';
 import '../../../utils/platform.dart';
+import '../../../widgets/assistant/assistant_cast.dart';
 import '../../../widgets/settings/settings_box_combo_box.dart';
 import '../../../constants/configurations.dart';
 import '../../../constants/settings_manager.dart';
 
-/// The characters the assistant can draw, each backed by a catalog in
-/// `visualizer/characters/`. Add a name here when its catalog lands.
-const kAssistantCharacters = <String>[kAssistantDefaultSkin];
-
-/// The picker for the assistant's character. The assistant reads the stored skin when
-/// it opens.
+/// The picker for the assistant's character. An open assistant changes places with
+/// the new one.
 class AssistantCharacterSetting extends StatefulWidget {
   const AssistantCharacterSetting({super.key});
 
@@ -33,10 +30,7 @@ class AssistantCharacterSettingState extends State<AssistantCharacterSetting> {
     final stored = await $settingsManager.getValue<String>(kAssistantSkinKey);
     if (!mounted) return;
     setState(() {
-      // A skin stored by an older build may no longer have a catalog.
-      character = kAssistantCharacters.contains(stored)
-          ? stored!
-          : kAssistantDefaultSkin;
+      character = assistantCharacterNamed(stored).name;
     });
   }
 
@@ -58,8 +52,8 @@ class AssistantCharacterSettingState extends State<AssistantCharacterSetting> {
       subtitle: s.assistantCharacterSubtitle,
       value: character,
       items: [
-        for (final name in kAssistantCharacters)
-          SettingsBoxComboBoxItem(value: name, title: name),
+        for (final entry in kAssistantCharacters)
+          SettingsBoxComboBoxItem(value: entry.name, title: entry.name),
       ],
       onChanged: (newValue) {
         if (newValue != null) {

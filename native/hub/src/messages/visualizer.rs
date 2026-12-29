@@ -170,6 +170,10 @@ pub struct SetVisualizerAccentRequest {
 #[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerVisibleRequest {
     pub visible: bool,
+    /// Whether the desktop assistant follows the music. Then [`VisualizerMusicSignal`] comes, also
+    /// while the Cover Wall is shown or no picture is seen.
+    #[serde(default)]
+    pub followed: bool,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -852,6 +856,13 @@ pub struct VisualizerPlanResponse {
     pub song: Option<VisualizerSongInfo>,
     #[serde(default)]
     pub call_id: Option<u64>,
+}
+
+/// The music of a frame for whoever follows it without a picture, in the order of
+/// `VisualizerFrameSignal::music_floats`.
+#[derive(Serialize, Deserialize, RustSignal, Clone, Debug, PartialEq)]
+pub struct VisualizerMusicSignal {
+    pub music: Vec<f32>,
 }
 
 /// Per-frame evaluated visualizer state pushed to Flutter's shader graph renderer.

@@ -11,6 +11,7 @@ import '../../utils/character.dart';
 import '../../utils/rune_log.dart';
 import '../visualizer/engine/tier_frame_pace.dart';
 import 'assistant_bellamy.dart';
+import 'assistant_cast.dart';
 
 /// The asset of the shader that draws the assistant's sheep alone, on transparency.
 const String kAssistantSheepShaderAsset =
@@ -43,7 +44,7 @@ class AssistantCharacterView extends StatefulWidget {
 
   /// The outfit the sheep wears; the window owns it and the skin option
   /// changes it live.
-  final ValueListenable<BellamySkin> skin;
+  final ValueListenable<AssistantSkin> skin;
   final double targetFps;
 
   const AssistantCharacterView({
@@ -189,38 +190,52 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
 
   @override
   Widget build(BuildContext context) {
-    return FadeTransition(
-      opacity: _presence,
-      child: AnimatedBuilder(
-        animation: _presence,
-        builder: (context, child) {
-          return FractionalTranslation(
-            translation: Offset(
-              0,
-              (1 - _presence.value) * kAssistantPresenceSlide,
-            ),
-            child: child,
-          );
-        },
-        child: ValueListenableBuilder<int>(
-          valueListenable: _facing,
-          builder: (context, facing, child) => Transform(
-            alignment: Alignment.center,
-            transform: Matrix4.diagonal3Values(
-              facing > 0 ? -1.0 : 1.0,
-              1.0,
-              1.0,
-            ),
-            child: child,
+    return AssistantPresence(
+      animation: _presence,
+      child: ValueListenableBuilder<int>(
+        valueListenable: _facing,
+        builder: (context, facing, child) => Transform(
+          alignment: Alignment.center,
+          transform: Matrix4.diagonal3Values(
+            facing > 0 ? -1.0 : 1.0,
+            1.0,
+            1.0,
           ),
-          child: CustomPaint(
-            painter: _AssistantSheepPainter(shader: _shader, blocks: _blocks),
-            size: Size.infinite,
-          ),
+          child: child,
+        ),
+        child: CustomPaint(
+          painter: _AssistantSheepPainter(shader: _shader, blocks: _blocks),
+          size: Size.infinite,
         ),
       ),
     );
   }
+}
+
+/// The envelope a character enters and leaves with: it fades and slides a little
+/// way up as [animation] goes from 0 to 1.
+class AssistantPresence extends StatelessWidget {
+  final Animation<double> animation;
+  final Widget child;
+
+  const AssistantPresence({
+    super.key,
+    required this.animation,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(
+    opacity: animation,
+    child: AnimatedBuilder(
+      animation: animation,
+      builder: (context, child) => FractionalTranslation(
+        translation: Offset(0, (1 - animation.value) * kAssistantPresenceSlide),
+        child: child,
+      ),
+      child: child,
+    ),
+  );
 }
 
 Future<ui.FragmentProgram>? _maskProgram;

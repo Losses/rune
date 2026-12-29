@@ -149,6 +149,7 @@ void main() {
           accentColor: 0xFF0000FF,
         ),
         playback: const AssistantPlaybackSnapshot(title: 'Song'),
+        place: const Offset(-12.5, 340),
       );
       final back = _hostRoundTrip(message);
       expect(back, isA<AssistantInitMessage>());
@@ -159,6 +160,7 @@ void main() {
       expect(init.locale.toLocale(), const Locale('ja'));
       expect(init.theme.brightness, Brightness.dark);
       expect(init.playback.title, 'Song');
+      expect(init.place, const Offset(-12.5, 340));
     });
 
     test('frame round-trips its float arrays', () {
@@ -257,6 +259,13 @@ void main() {
           isA<AssistantReadyMessage>());
       expect(_childRoundTrip(const AssistantClosedMessage()),
           isA<AssistantClosedMessage>());
+    });
+
+    test('the place round-trips', () {
+      final back = _childRoundTrip(
+        const AssistantPlaceMessage(Offset(1456.5, -20)),
+      )! as AssistantPlaceMessage;
+      expect(back.place, const Offset(1456.5, -20));
     });
 
     test('play animation round-trips', () {

@@ -60,6 +60,11 @@ impl Catalog {
         Self::from_toml(include_str!("../../characters/bellamy.toml"))
     }
 
+    /// The catalog of Hawkin, the hand, compiled into the program.
+    pub fn hawkin() -> Result<Self> {
+        Self::from_toml(include_str!("../../characters/hawkin.toml"))
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.format == FORMAT,

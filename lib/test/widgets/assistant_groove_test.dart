@@ -227,6 +227,34 @@ void main() {
       });
     });
 
+    test('a character that hears the music itself gets it and no moves', () {
+      fakeAsync((async) {
+        final heard = <List<double>>[];
+        groove = AssistantGroove(
+          character: character,
+          frames: frames.stream,
+          music: Stream.fromIterable(const [
+            VisualizerMusicSignal(music: [1, 2]),
+            VisualizerMusicSignal(music: [3, 4]),
+          ]),
+          events: events.stream,
+          readStatus: () async => _status(running: true),
+          startEngine: (_) {},
+          stopEngine: () {},
+          activeSurfaces: () => 0,
+          onVisibilityChanged: (_) {},
+          onMusic: heard.add,
+        );
+        frames.add(_frame(energy: 0.9, beat: 1));
+        async.flushMicrotasks();
+        expect(heard, [
+          [1, 2],
+          [3, 4],
+        ]);
+        expect(plays(), isEmpty);
+      });
+    });
+
     test('a move that never completes lets go after four seconds of frames', () {
       fakeAsync((async) {
         groove = buildGroove();
@@ -270,6 +298,36 @@ void main() {
         expect(stops, [1]);
       });
     });
+
+    test(
+      'starts the engine again when a surface stopped it between two polls',
+      () {
+        fakeAsync((async) {
+          final starts = <int>[];
+          var running = false;
+          final groove = AssistantGroove(
+            character: Character('Hawkin'),
+            frames: const Stream.empty(),
+            events: const Stream.empty(),
+            characterFrames: const Stream.empty(),
+            readStatus: () async => _status(running: running),
+            startEngine: (fps) {
+              starts.add(fps);
+              running = true;
+            },
+            stopEngine: () {},
+            activeSurfaces: () => 0,
+            onVisibilityChanged: (_) {},
+          );
+          async.elapse(const Duration(seconds: 5));
+          expect(starts, [20]);
+          running = false;
+          async.elapse(const Duration(seconds: 3));
+          expect(starts, [20, 20]);
+          groove.dispose();
+        });
+      },
+    );
 
     test('a mounted surface owns the engine instead', () {
       fakeAsync((async) {
@@ -466,7 +524,7 @@ void main() {
     test('VisualizerVisibilityCoordinator keeps engine visible for assistant', () {
       final sent = <bool>[];
       final coordinator = VisualizerVisibilityCoordinator.forTesting(
-        onVisibleChanged: sent.add,
+        onVisibleChanged: (visible, _) => sent.add(visible),
       );
 
       // Surface mounts while main window visible -> visible.
@@ -499,5 +557,36 @@ void main() {
       expect(coordinator.isEngineVisible, isTrue);
       expect(sent, [true, false, true, false, true]);
     });
+
+    test(
+      'an assistant that hears the music asks for it and for no picture',
+      () {
+        final sent = <(bool, bool)>[];
+        final coordinator = VisualizerVisibilityCoordinator.forTesting(
+          onVisibleChanged: (visible, followed) =>
+              sent.add((visible, followed)),
+        );
+        coordinator.registerSurface(windowVisible: true);
+        coordinator.setAssistantVisibility(true);
+        expect(sent, [(true, false)]);
+
+        // The other character takes its place.
+        coordinator.setAssistantVisibility(true, hears: true);
+        coordinator.setAssistantVisibility(true, hears: true);
+        expect(sent, [(true, false), (true, true)]);
+
+        // Nobody sees the picture any more, but the music goes on.
+        coordinator.unregisterSurface();
+        expect(sent.last, (false, true));
+
+        coordinator.setAssistantVisibility(false, hears: true);
+        expect(sent, [
+          (true, false),
+          (true, true),
+          (false, true),
+          (false, false),
+        ]);
+      },
+    );
   });
 }

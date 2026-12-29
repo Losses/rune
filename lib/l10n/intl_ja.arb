@@ -2223,6 +2223,7 @@
   "@assistantSkinSubtitle": {
     "description": "Subtitle of the setting that picks the outfit of the assistant sheep."
   },
+  "assistantSkinHandSubtitle": "助手の手袋を染める色。",
   "assistantAnnounce": "曲の切り替えを知らせる",
   "assistantAnnounceSubtitle": "新しい曲の曲名と音楽家を吹き出しで知らせます。",
   "@assistantAnnounceSubtitle": {

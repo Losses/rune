@@ -8,11 +8,11 @@ import '../../widgets/navigation_bar/page_content_frame.dart';
 
 import 'widgets/assistant_enable_setting.dart';
 import 'widgets/assistant_announce_setting.dart';
+import 'widgets/assistant_character_setting.dart';
 import 'widgets/assistant_skin_setting.dart';
 
 /// The Assistant settings page: the desktop assistant's enable toggle, its
-/// track-announcement toggle and the sheep's outfit. The character picker stays
-/// hidden while only one character catalog exists.
+/// character, its track-announcement toggle and the character's look.
 class SettingsAssistantPage extends StatelessWidget {
   const SettingsAssistantPage({super.key});
 
@@ -26,6 +26,7 @@ class SettingsAssistantPage extends StatelessWidget {
               title: S.of(context).assistant,
               children: const [
                 AssistantEnableSetting(),
+                AssistantCharacterSetting(),
                 AssistantAnnounceSetting(),
                 AssistantSkinSetting(),
               ],

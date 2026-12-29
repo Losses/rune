@@ -719,6 +719,7 @@
   "assistantCharacterSubtitle": "Виберіть персонажа для вікна асистента.",
   "assistantSkin": "Образ",
   "assistantSkinSubtitle": "Виберіть образ для вівці.",
+  "assistantSkinHandSubtitle": "Виберіть колір рукавички.",
   "assistantAnnounce": "Оголошувати зміну треку",
   "assistantAnnounceSubtitle": "Асистент показує назву й виконавця кожного нового треку у своїй бульбашці.",
   "roamingEngine": "Алгоритм радіопотоку",

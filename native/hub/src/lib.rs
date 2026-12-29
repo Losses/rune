@@ -49,6 +49,10 @@ use rustls::crypto::ring::default_provider;
 use tokio::sync::Mutex;
 use tracing_subscriber::{EnvFilter, fmt};
 
+pub use hand_puppet::ffi::{
+    RuneHand, RuneHandState, rune_hand_advance, rune_hand_create, rune_hand_destroy,
+    rune_hand_draw, rune_hand_hear, rune_hand_play, rune_hand_wear,
+};
 pub use tokio;
 pub use utils::{RemoteEventDeclaration, RemoteEventScope, RinfRustSignal};
 pub use visualizer_gl::ffi::{
@@ -77,6 +81,17 @@ static RUNE_GL_FFI_KEEPALIVE: [KeepAlivePtr; 9] = [
     KeepAlivePtr(rune_gl_warmup_begin as *const c_void),
     KeepAlivePtr(rune_gl_warmup_step as *const c_void),
     KeepAlivePtr(rune_gl_warmup_get_progress as *const c_void),
+];
+
+#[used]
+static RUNE_HAND_FFI_KEEPALIVE: [KeepAlivePtr; 7] = [
+    KeepAlivePtr(rune_hand_create as *const c_void),
+    KeepAlivePtr(rune_hand_destroy as *const c_void),
+    KeepAlivePtr(rune_hand_hear as *const c_void),
+    KeepAlivePtr(rune_hand_wear as *const c_void),
+    KeepAlivePtr(rune_hand_play as *const c_void),
+    KeepAlivePtr(rune_hand_advance as *const c_void),
+    KeepAlivePtr(rune_hand_draw as *const c_void),
 ];
 
 use ::scrobbling::manager::ScrobblingManager;

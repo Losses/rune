@@ -4,7 +4,7 @@
 # various Rust configurations.
 
 [workspace]
-members = ["native/hub", "native/requests", "cli", "tag-editor", "discovery", "sync", "sync-orm", "fsio", "fsio-browse", "fsio-media-source", "playback", "http-request", "visualizer", "visualizer-gl", "chart-analyzer", "subsonic", "apple-music", "midas2", "gpu-catalog", "gpu-benchmark", "semantic-tone", "generative-art", "name-reading"]
+members = ["native/hub", "native/requests", "cli", "tag-editor", "discovery", "sync", "sync-orm", "fsio", "fsio-browse", "fsio-media-source", "playback", "http-request", "visualizer", "visualizer-gl", "chart-analyzer", "subsonic", "apple-music", "midas2", "gpu-catalog", "gpu-benchmark", "semantic-tone", "hand-puppet", "generative-art", "name-reading"]
 resolver = "2"
 exclude = ["stream-download"]
 
@@ -22,6 +22,28 @@ strip = false
 
 # Hub tests create RSA device identities when pairing fresh nodes.
 [profile.test.package.num-bigint-dig]
+opt-level = 3
+
+# The hand is drawn on the processor. Without this a debug build shows it at 5 to 20 frames a second.
+[profile.dev.package.hand-puppet]
+opt-level = 3
+
+# Finding the beats of a song takes minutes without this, and nothing goes with the music until then.
+[profile.dev.package.chart_analyzer]
+opt-level = 3
+[profile.dev.package.rustfft]
+opt-level = 3
+[profile.dev.package.rubato]
+opt-level = 3
+[profile.dev.package.symphonia-core]
+opt-level = 3
+[profile.dev.package.symphonia-bundle-flac]
+opt-level = 3
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+[profile.dev.package.symphonia-codec-vorbis]
 opt-level = 3
 
 [patch.crates-io]

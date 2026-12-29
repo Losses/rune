@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'assistant_bellamy.dart';
@@ -39,10 +40,13 @@ class AssistantWindowLayout {
 }
 
 /// Lay out the fixed assistant window for the character alone, or with a bubble
-/// of [bubbleSize] whose tail points at the head.
+/// of [bubbleSize] whose tail points at the head. [headInBox] finds the head in the
+/// character's box. A bubble that is too tall for the room above the head comes
+/// down over the character.
 AssistantWindowLayout assistantWindowLayout({
   required Size characterSize,
   Size? bubbleSize,
+  Offset Function(Rect box) headInBox = bellamyHeadInBox,
 }) {
   const size = kAssistantOverlaySize;
   final characterBox = Rect.fromLTWH(
@@ -51,7 +55,7 @@ AssistantWindowLayout assistantWindowLayout({
     characterSize.width,
     characterSize.height,
   );
-  final head = bellamyHeadInBox(characterBox);
+  final head = headInBox(characterBox);
   final bubbleBottom = head.dy - kAssistantBubbleTipGap - kAssistantTailLength;
   return AssistantWindowLayout(
     size: size,
@@ -61,7 +65,7 @@ AssistantWindowLayout assistantWindowLayout({
         ? null
         : Rect.fromLTWH(
             (size.width - bubbleSize.width) / 2,
-            bubbleBottom - bubbleSize.height,
+            math.max(0, bubbleBottom - bubbleSize.height),
             bubbleSize.width,
             bubbleSize.height,
           ),

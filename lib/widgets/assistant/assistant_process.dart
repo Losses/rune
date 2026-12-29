@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart' show Colors;
 import 'package:flutter/widgets.dart';
@@ -25,8 +25,12 @@ import 'assistant_app.dart';
 import 'assistant_bellamy.dart';
 import 'assistant_bounds.dart';
 import 'assistant_bubble.dart';
+import 'assistant_cast.dart';
 import 'assistant_display.dart';
+import 'assistant_figure.dart';
+import 'assistant_hand_worker.dart';
 import 'assistant_ipc.dart';
+import 'assistant_hawkin.dart';
 import 'assistant_playback.dart';
 import 'assistant_renderer.dart';
 import 'assistant_window_channel.dart';
@@ -88,19 +92,23 @@ class AssistantWindowProcess {
   final Future<void> Function(Duration duration) delay;
   final void Function(Widget widget) runWidget;
 
+  /// Makes the puppet of the hand; the native one by default.
+  final HandDancer Function()? createHand;
+
   AssistantWindowProcess({
     required this.platform,
     void Function(String line)? sendLine,
     void Function(int code)? exitProcess,
     Future<void> Function(Duration duration)? delay,
     void Function(Widget widget)? runWidget,
+    this.createHand,
   }) : sendLine = sendLine ?? stdout.writeln,
        exitProcess = exitProcess ?? exit,
        delay = delay ?? Future<void>.delayed,
        runWidget = runWidget ?? runApp;
 
   final AssistantBubbleController _bubble = AssistantBubbleController();
-  final ValueNotifier<BellamySkin> _skin = ValueNotifier(kBellamyClassicSkin);
+  final ValueNotifier<AssistantSkin> _skin = ValueNotifier(kBellamyClassicSkin);
   final StreamController<CharacterFrameSignal> _frames =
       StreamController<CharacterFrameSignal>.broadcast();
   final StreamController<CharacterEvent> _events =
@@ -117,7 +125,9 @@ class AssistantWindowProcess {
       ),
     ),
     onNext: () => _send(
-      const AssistantPlaybackActionMessage(action: AssistantPlaybackAction.next),
+      const AssistantPlaybackActionMessage(
+        action: AssistantPlaybackAction.next,
+      ),
     ),
     onMode: (mode) => _send(
       AssistantPlaybackActionMessage(
@@ -129,7 +139,7 @@ class AssistantWindowProcess {
   );
 
   Character? _character;
-  String _characterName = 'Bellamy';
+  AssistantCharacter _cast = kBellamyCharacter;
   CharacterFrameSignal? _lastFrame;
   int _requestId = 0;
   bool _initialized = false;
@@ -168,14 +178,13 @@ class AssistantWindowProcess {
   int? _lastFacing;
   int _presenceGeneration = 0;
 
-  AssistantWindowLayout _layout = assistantWindowLayout(
-    characterSize: kAssistantWindowSize,
-  );
+  AssistantFigure _figure = BellamyFigure();
+  late AssistantWindowLayout _layout = _layOut();
   List<AssistantDisplay> _displays = const [];
   Offset? _origin;
   Offset? _restCenter;
   (double, double)? _lastPlace;
-  List<Rect> _sheepInput = const [];
+  List<Rect> _figureInput = const [];
   int _maskAt = 0;
   int _maskGeneration = 0;
 
@@ -191,6 +200,9 @@ class AssistantWindowProcess {
         unawaited(_init(message));
       case AssistantFrameMessage():
         _onFrame(message);
+      case AssistantMusicMessage():
+        final age = DateTime.now().microsecondsSinceEpoch - message.heardAt;
+        _figure.hear(message.signal, age: age / Duration.microsecondsPerSecond);
       case AssistantCharacterEventMessage():
         _events.add(
           message.kind == AssistantCharacterEventKind.show
@@ -198,6 +210,7 @@ class AssistantWindowProcess {
               : const CharacterEventHide(),
         );
       case AssistantPlaybackMessage():
+        _thankForLike(message.playback);
         _playback.update(message.playback);
       case AssistantBubbleDialogueMessage():
         _onDialogue(message.text);
@@ -222,14 +235,22 @@ class AssistantWindowProcess {
 
   Future<void> _init(AssistantInitMessage message) async {
     if (_initialized) return;
-    _characterName = message.characterName;
-    _skin.value = bellamySkinNamed(message.skin);
+    _cast = assistantCharacterNamed(message.characterName);
+    final figure = AssistantFigure.of(_cast, createHand: createHand);
+    if (figure is HawkinFigure) {
+      figure.leeway = _leeway;
+      figure.onWalk = _walkBy;
+    }
+    _figure = figure;
+    _layout = _layOut();
+    _skin.addListener(_wearSkin);
+    _skin.value = _cast.skinNamed(message.skin);
     _announceEnabled = message.announceEnabled;
     _locale = message.locale.toLocale();
     _applyTheme(message.theme);
     _playback.update(message.playback);
     _character = Character.withStreams(
-      _characterName,
+      _cast.name,
       send: _sendCommand,
       status: _readStatus,
       events: _events.stream,
@@ -241,7 +262,12 @@ class AssistantWindowProcess {
     _initialized = true;
 
     await _refreshDisplays();
-    _restAtBottomRight();
+    final place = message.place;
+    if (place == null) {
+      _restAtBottomRight();
+    } else {
+      _restAt(place);
+    }
     _syncInput();
     _mount();
     await platform.showWindow();
@@ -252,7 +278,7 @@ class AssistantWindowProcess {
     final character = _character;
     if (character == null) return;
     final frame = CharacterFrameSignal(
-      character: _characterName,
+      character: _cast.name,
       x: 0,
       y: 0,
       hx: 0,
@@ -274,6 +300,16 @@ class AssistantWindowProcess {
     _onCommandFrame(frame);
   }
 
+  /// The character answers a new like of the track that is on.
+  void _thankForLike(AssistantPlaybackSnapshot next) {
+    final thanks = _figure.thanks;
+    final last = _playback.snapshot;
+    if (thanks == null || last.trackKey != next.trackKey) return;
+    if (last.isLiked == false && next.isLiked == true) {
+      _send(AssistantPlayAnimationMessage(animation: thanks));
+    }
+  }
+
   void _onDialogue(String text) {
     if (text.isEmpty) {
       if (_bubble.content is AssistantDialogueBubble) _bubble.hide();
@@ -284,13 +320,15 @@ class AssistantWindowProcess {
 
   void _onSettings(AssistantSettingsMessage message) {
     if (message.skin != null) {
-      _skin.value = bellamySkinNamed(message.skin);
+      _skin.value = _cast.skinNamed(message.skin);
       _maskAt = 0;
     }
     if (message.announceEnabled != null) {
       _announceEnabled = message.announceEnabled!;
     }
   }
+
+  void _wearSkin() => _figure.wear(_skin.value);
 
   void _applyTheme(AssistantIpcTheme theme) {
     _brightness = theme.brightness;
@@ -312,7 +350,7 @@ class AssistantWindowProcess {
         character: character,
         bubble: _bubble,
         playback: _playback,
-        characterSize: kAssistantWindowSize,
+        figure: _figure,
         locale: _locale,
         brightness: _brightness,
         onDrag: _dragBy,
@@ -323,9 +361,10 @@ class AssistantWindowProcess {
           _announceEnabled = value;
           _send(AssistantSetAnnounceMessage(enabled: value));
         },
+        skins: _cast.skins,
         skin: _skin,
         onSkinChanged: (name) {
-          final next = bellamySkinNamed(name);
+          final next = _cast.skinNamed(name);
           _skin.value = next;
           _maskAt = 0;
           _send(AssistantSetSkinMessage(skin: next.name));
@@ -337,21 +376,23 @@ class AssistantWindowProcess {
   /// The character's commands never reach a Rust hub here: an animation
   /// request travels to the main process, which queues it on the real runtime;
   /// everything else is answered locally.
-  Future<CharacterCommandResponse> _sendCommand(CharacterCommand command) async {
+  Future<CharacterCommandResponse> _sendCommand(
+    CharacterCommand command,
+  ) async {
     if (command is CharacterCommandPlay) {
       _send(AssistantPlayAnimationMessage(animation: command.animation));
       return CharacterCommandResponse(
-        character: _characterName,
+        character: _cast.name,
         requestId: Uint64.fromBigInt(BigInt.from(++_requestId)),
       );
     }
-    return CharacterCommandResponse(character: _characterName);
+    return CharacterCommandResponse(character: _cast.name);
   }
 
   Future<CharacterStatusResponse> _readStatus() async {
     final frame = _lastFrame;
     return CharacterStatusResponse(
-      character: _characterName,
+      character: _cast.name,
       visible: frame?.visible ?? false,
       left: frame?.left ?? 0,
       top: frame?.top ?? 0,
@@ -395,15 +436,15 @@ class AssistantWindowProcess {
     _platformEvents?.cancel();
     _dragEndedSub?.cancel();
     _bubble.hide();
+    if (_origin case final origin?) _send(AssistantPlaceMessage(origin));
     _events.add(const CharacterEventHide());
-    await delay(
-      kAssistantPresenceDuration + const Duration(milliseconds: 40),
-    );
+    await delay(kAssistantPresenceDuration + const Duration(milliseconds: 40));
     try {
       await platform.detach();
     } on Object catch (error) {
       warn$('Could not detach the assistant overlay: $error');
     }
+    _figure.dispose();
     exitProcess(0);
   }
 
@@ -447,9 +488,11 @@ class AssistantWindowProcess {
     for (final display in _displays) {
       if (display.bounds.contains(point)) return display;
       final r = display.bounds;
-      final dx = (r.left - point.dx).clamp(0.0, double.infinity) +
+      final dx =
+          (r.left - point.dx).clamp(0.0, double.infinity) +
           (point.dx - r.right).clamp(0.0, double.infinity);
-      final dy = (r.top - point.dy).clamp(0.0, double.infinity) +
+      final dy =
+          (r.top - point.dy).clamp(0.0, double.infinity) +
           (point.dy - r.bottom).clamp(0.0, double.infinity);
       final distance = dx * dx + dy * dy;
       if (distance < best) {
@@ -482,16 +525,67 @@ class AssistantWindowProcess {
     _rememberRest(clamped.topLeft, scale);
   }
 
+  /// Open where the assistant before this one was. All characters stand on the
+  /// same point of the window, so that the next one appears in its place.
+  void _restAt(Offset place) {
+    final display = _displayOfWindow(place);
+    if (display == null) return;
+    final scale = display.unitScale;
+    final origin = clampRectToArea(
+      place & (_layout.size * scale),
+      display.workArea,
+    ).topLeft;
+    _placeWindow(origin, scale);
+    _rememberRest(origin, scale);
+  }
+
   /// Refresh the layout and the input region for the bubble. The window itself
   /// never resizes: it is born at the fixed overlay size, so opening a bubble
   /// cannot rescale the sheep or race the compositor's configure.
   void _onBubbleChanged() {
     if (_shuttingDown) return;
-    _layout = assistantWindowLayout(
-      characterSize: kAssistantWindowSize,
-      bubbleSize: _bubble.content?.boxSize,
-    );
+    _layout = _layOut();
     _syncInput();
+  }
+
+  AssistantWindowLayout _layOut() => assistantWindowLayout(
+    characterSize: _figure.boxSize,
+    bubbleSize: _bubble.content?.boxSize,
+    headInBox: _figure.headInBox,
+  );
+
+  /// How far the window can go to the left and to the right inside the work
+  /// area, in logical pixels.
+  (double, double) _leeway() {
+    final start = _origin;
+    final display = start == null ? null : _displayOfWindow(start);
+    if (start == null || display == null || _drag != _Drag.idle) {
+      return (0, 0);
+    }
+    final scale = display.unitScale;
+    final area = display.workArea;
+    final right = area.right - start.dx - _layout.size.width * scale;
+    return (
+      math.max(0, (start.dx - area.left) / scale),
+      math.max(0, right / scale),
+    );
+  }
+
+  /// The character walks by [pixels] logical pixels and the window goes along.
+  /// While the user drags the window it walks on the spot.
+  void _walkBy(double pixels) {
+    final start = _origin;
+    if (_shuttingDown || start == null || _drag != _Drag.idle) return;
+    final display = _displayOfWindow(start);
+    if (display == null) return;
+    final scale = display.unitScale;
+    final moved = start.translate(pixels * scale, 0);
+    final origin = clampRectToArea(
+      moved & (_layout.size * scale),
+      display.workArea,
+    ).topLeft;
+    _placeWindow(origin, scale);
+    _rememberRest(origin, scale);
   }
 
   /// Follow a command-driven travel: the runtime's place is measured from where
@@ -516,7 +610,7 @@ class AssistantWindowProcess {
       _turnFull = true;
       _syncInput();
     }
-    _refreshSheepInput(frame, force: entering || turned);
+    _refreshInput(frame, force: entering || turned);
     final place = (frame.left, frame.top);
     if (_drag == _Drag.pendingNative) {
       // The drag may still be refused: keep the place apart from `_lastPlace`
@@ -588,7 +682,7 @@ class AssistantWindowProcess {
       delay(kAssistantPresenceDuration).then((_) {
         if (_shuttingDown || generation != _presenceGeneration) return;
         _maskGeneration++;
-        _sheepInput = const [];
+        _figureInput = const [];
         _presenceFull = false;
         _turnFull = false;
         _syncInput();
@@ -600,17 +694,17 @@ class AssistantWindowProcess {
   /// sheep's own silhouette (click and drag) and, while open, the bubble (pure
   /// interaction). Everything else stays transparent and clicks through.
   void _syncInput() {
-    final canvas = bellamyCanvasInBox(_layout.characterBox);
+    final canvas = _figure.canvasInBox(_layout.characterBox);
     final bubble = _layout.bubbleBox;
     // Until the first silhouette is rasterized the mask would be empty, which
     // makes the whole window click-through: keep the character box instead.
-    final awaitingMask = _wasVisible && _sheepInput.isEmpty;
+    final awaitingMask = _wasVisible && _figureInput.isEmpty;
     unawaited(
       platform.setInput([
         if (_presenceFull || _turnFull || awaitingMask)
           _layout.characterBox
         else
-          for (final run in _sheepInput) run.shift(canvas.topLeft),
+          for (final run in _figureInput) run.shift(canvas.topLeft),
         if (bubble != null) bubble,
       ]),
     );
@@ -619,29 +713,30 @@ class AssistantWindowProcess {
   /// Rasterize the sheep's silhouette into input runs, a few times a second:
   /// the pose breathes every tick, but the silhouette barely moves between
   /// quarter seconds, and the compositor need not churn its region every frame.
-  void _refreshSheepInput(CharacterFrameSignal frame, {bool force = false}) {
+  void _refreshInput(CharacterFrameSignal frame, {bool force = false}) {
     if (frame.blocks.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (!force && now - _maskAt < 250) return;
     _maskAt = now;
     final generation = ++_maskGeneration;
-    final canvas = bellamyCanvasInBox(_layout.characterBox);
+    final canvas = _figure.canvasInBox(_layout.characterBox);
     unawaited(
-      bellamySheepInputRects(
-        Float32List.fromList(frame.blocks),
-        canvas,
-        mirrored: frame.facing > 0,
-      ).then((runs) {
-        if (_shuttingDown || generation != _maskGeneration) return;
-        _sheepInput = runs;
-        _turnFull = false;
-        _syncInput();
-      }, onError: (Object error) {
-        warn$('Could not rasterize the assistant input mask: $error');
-        if (_shuttingDown || generation != _maskGeneration) return;
-        _turnFull = false;
-        _syncInput();
-      }),
+      _figure
+          .inputRuns(frame, canvas)
+          .then(
+            (runs) {
+              if (_shuttingDown || generation != _maskGeneration) return;
+              _figureInput = runs;
+              _turnFull = false;
+              _syncInput();
+            },
+            onError: (Object error) {
+              warn$('Could not rasterize the assistant input mask: $error');
+              if (_shuttingDown || generation != _maskGeneration) return;
+              _turnFull = false;
+              _syncInput();
+            },
+          ),
     );
   }
 
@@ -685,9 +780,9 @@ class AssistantWindowProcess {
     try {
       started = await Future.any<bool>([
         platform.startDrag(dragId),
-        delay(kAssistantDragStartTimeout).then<bool>(
-          (_) => throw TimeoutException('start_drag got no answer'),
-        ),
+        delay(
+          kAssistantDragStartTimeout,
+        ).then<bool>((_) => throw TimeoutException('start_drag got no answer')),
       ]);
     } on Object catch (error) {
       failure = error;

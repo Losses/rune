@@ -719,6 +719,7 @@
   "assistantCharacterSubtitle": "Scegli il personaggio mostrato nella finestra dell'assistente.",
   "assistantSkin": "Skin",
   "assistantSkinSubtitle": "Scegli un costume per la pecora.",
+  "assistantSkinHandSubtitle": "Scegli un colore per il guanto.",
   "assistantAnnounce": "Annuncia i cambi di brano",
   "assistantAnnounceSubtitle": "L'assistente annuncia titolo e artista di ogni nuovo brano nella sua nuvoletta.",
   "roamingEngine": "Motore di roaming",

@@ -54,6 +54,7 @@ dependencies:
   crclib: ^3.0.0
   material_color_utilities: ^0.13.0
   get_storage: ^2.1.1
+  ffi: ^2.1.4
   hashlib: ^1.19.2
   rxdart: ^0.28.0
   flutter_shaders: ^0.1.2
@@ -143,6 +144,7 @@ flutter:
   # To add assets to your application, add an assets section, like this:
   assets:
     - assets/licenses/ipadic-NOTICE.txt
+    - assets/licenses/webxr-input-profiles-LICENSE.txt
     - assets/arrow-circle-left-solid.svg
     - assets/mono_color_logo.svg
     - assets/device-layer-1.svg

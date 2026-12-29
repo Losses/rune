@@ -11,7 +11,7 @@ use ::visualizer::{
     Inspect, LabCommand, LabEvent, LabEventKind, LabTransition, Level, Location, PcmInput,
     SceneInputs,
 };
-use rinf::RustSignalBinary;
+use rinf::{RustSignal, RustSignalBinary};
 
 use crate::{
     Session, Signal,
@@ -160,12 +160,16 @@ impl Signal for StartVisualizerRequest {
             let (signal, surface_rgba) = VisualizerFrameSignal::from_snapshot(snapshot);
             signal.send_signal_to_dart(surface_rgba);
         })));
+        visualizer.set_music_listener(Some(Arc::new(|music| {
+            VisualizerMusicSignal { music }.send_signal_to_dart();
+        })));
         visualizer.set_covers_listener(Some(Arc::new(|payload| {
             visualizer_gl::state::publish_covers(Arc::new(payload));
         })));
         let result = visualizer.start(input, dart_signal.fps);
         if result.is_err() {
             visualizer.set_frame_listener(None);
+            visualizer.set_music_listener(None);
             visualizer.set_covers_listener(None);
             tap.set_enabled(false);
             return report("start", result, &visualizer);
@@ -197,6 +201,7 @@ impl Signal for StopVisualizerRequest {
         tap.set_enabled(false);
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
         visualizer.set_frame_listener(None);
+        visualizer.set_music_listener(None);
         visualizer.set_covers_listener(None);
         visualizer_gl::state::clear_snapshot();
         visualizer_gl::state::clear_covers();
@@ -251,6 +256,7 @@ impl Signal for SetVisualizerVisibleRequest {
     ) -> Result<Option<Self::Response>> {
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
         visualizer.set_visible(dart_signal.visible);
+        visualizer.set_followed(dart_signal.followed);
         Ok(Some(()))
     }
 }

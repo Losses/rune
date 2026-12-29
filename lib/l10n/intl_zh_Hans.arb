@@ -2140,6 +2140,7 @@
   "assistantCharacterSubtitle": "助手窗口中显示的角色。",
   "assistantSkin": "皮肤",
   "assistantSkinSubtitle": "助手小羊的装扮。",
+  "assistantSkinHandSubtitle": "助手手套的颜色。",
   "assistantAnnounce": "播报曲目切换",
   "assistantAnnounceSubtitle": "助手会在气泡中说出每首新曲目的标题和艺术家。",
   "roamingEngine": "漫游引擎",

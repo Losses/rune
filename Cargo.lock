@@ -3145,6 +3145,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hand-puppet"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+ "log",
+ "png",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3385,6 +3394,7 @@ dependencies = [
  "futures-util",
  "generative_art",
  "gpu_catalog",
+ "hand-puppet",
  "http-request",
  "humantime",
  "hyper",
@@ -9485,6 +9495,7 @@ dependencies = [
  "chart_analyzer",
  "fearless_simd",
  "fsio",
+ "hand-puppet",
  "image",
  "log",
  "playback",

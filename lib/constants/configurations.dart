@@ -249,6 +249,9 @@ const kAssistantDefaultSkin = 'Bellamy';
 /// cycles it live; the assistant reads it when it opens.
 const kAssistantSheepSkinKey = 'assistant_sheep_skin';
 
+/// The glove the assistant's hand wears. It works as [kAssistantSheepSkinKey].
+const kAssistantHandSkinKey = 'assistant_hand_skin';
+
 /// Whether the desktop assistant announces each new track's title and artist in its
 /// bubble. Off by default; the Assistant settings page and the assistant's options
 /// bubble both write it.

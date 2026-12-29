@@ -719,6 +719,7 @@
   "assistantCharacterSubtitle": "Choisissez le personnage affiché dans la fenêtre de l’assistant.",
   "assistantSkin": "Tenue",
   "assistantSkinSubtitle": "Choisissez une tenue pour le mouton.",
+  "assistantSkinHandSubtitle": "Choisissez une couleur pour le gant.",
   "assistantAnnounce": "Annoncer les changements de piste",
   "assistantAnnounceSubtitle": "L’assistant annonce le titre et l’artiste de chaque nouvelle piste dans sa bulle.",
   "roamingEngine": "Moteur d’exploration",

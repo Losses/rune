@@ -9,6 +9,7 @@
 
 mod bellamy;
 mod catalog;
+mod hawkin;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -17,6 +18,7 @@ use anyhow::{Context, Result, ensure};
 
 pub use bellamy::BellamyDriver;
 pub use catalog::{AnimationKind, AnimationSpec, Catalog};
+pub use hawkin::HawkinDriver;
 
 /// Seconds of one tick of the character clock (the original sheep's 20 ticks a second).
 pub const TICK: f32 = 0.05;
@@ -289,6 +291,11 @@ impl CharacterRuntime {
             Box::new(BellamyDriver::default()),
             sink,
         )
+    }
+
+    /// Hawkin, the hand, with its compiled-in catalog.
+    pub fn hawkin(sink: impl FnMut(Event) + 'static) -> Result<Self> {
+        Self::new(Catalog::hawkin()?, Box::new(HawkinDriver::default()), sink)
     }
 
     /// Queue an animation by name. A name the character's catalog does not declare is a typed

@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/widgets/assistant/assistant_bellamy.dart';
+import 'package:rune/widgets/assistant/assistant_cast.dart';
 import 'package:rune/widgets/assistant/assistant_renderer.dart';
 
 /// Builds a minimal packed sheep block buffer for silhouette shader tests
@@ -63,10 +64,10 @@ void main() {
     });
 
     test('an unknown name falls back to the classic skin', () {
-      expect(bellamySkinNamed('Retired').name, kBellamyClassicSkin.name);
-      expect(bellamySkinNamed(null).name, kBellamyClassicSkin.name);
-      expect(bellamySkinNamed('Cocoa').name, kBellamyClassicSkin.name);
-      expect(bellamySkinNamed('Punk').id, 6);
+      expect(kBellamyCharacter.skinNamed('Retired').name, kBellamyClassicSkin.name);
+      expect(kBellamyCharacter.skinNamed(null).name, kBellamyClassicSkin.name);
+      expect(kBellamyCharacter.skinNamed('Cocoa').name, kBellamyClassicSkin.name);
+      expect(kBellamyCharacter.skinNamed('Punk').id, 6);
     });
   });
 

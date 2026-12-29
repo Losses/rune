@@ -150,6 +150,9 @@ pub struct CoverPayload {
 /// Receives each evaluated [`FrameSnapshot`] at the visualizer cadence.
 pub type FrameListener = Arc<dyn Fn(FrameSnapshot) + Send + Sync>;
 
+/// Receives the music of each frame, in the order of [`FrameSnapshot::music_floats`].
+pub type MusicListener = Arc<dyn Fn(Vec<f32>) + Send + Sync>;
+
 /// Receives updated [`CoverPayload`] images when covers change.
 pub type CoversListener = Arc<dyn Fn(CoverPayload) + Send + Sync>;
 
@@ -257,9 +260,13 @@ struct Shared {
     status: Mutex<Status>,
     /// Whether the music plays. While it does not, the picture and its clock stand still.
     playing: AtomicBool,
-    /// Whether the app's window can be seen. While it cannot, nothing is drawn and the clock
-    /// stands still, as while the music is paused.
+    /// Whether the picture can be seen. While it cannot, nothing is drawn and the clock stands
+    /// still, as while the music is paused.
     visible: AtomicBool,
+    /// Whether somebody follows the music without a picture (see [`Visualizer::set_followed`]).
+    followed: AtomicBool,
+    /// Who is told the music of every frame while it is followed.
+    music_listener: Mutex<Option<MusicListener>>,
     /// The app's accent colour (0xAARRGGBB) for scenes, or 0 before the app tells it.
     accent: AtomicU32,
     /// Render viewport width in physical pixels (default 1280).
@@ -541,6 +548,8 @@ impl Visualizer {
                 lab_events: Mutex::default(),
                 lab: Mutex::default(),
                 visible: AtomicBool::new(true),
+                followed: AtomicBool::new(false),
+                music_listener: Mutex::new(None),
                 accent: AtomicU32::new(0),
                 viewport_width: AtomicU32::new(1280),
                 viewport_height: AtomicU32::new(720),
@@ -1064,11 +1073,21 @@ impl Visualizer {
         Ok(())
     }
 
-    /// Follow the app's window: while it is minimised, hidden or covered, the visualizer stands
-    /// still like it does while the music is paused, and picks up where it was when it shows
-    /// again.
+    /// Follow whether the picture is seen: while the app's window is minimised, hidden or covered,
+    /// or shows no picture, the visualizer stands still like it does while the music is paused, and
+    /// picks up where it was when it shows again.
     pub fn set_visible(&self, visible: bool) {
         self.shared.visible.store(visible, Ordering::Relaxed);
+    }
+
+    /// Tell whether somebody follows the music besides the picture, as the desktop assistant does.
+    /// They get it from the [`MusicListener`], also while nobody sees the picture or the Cover Wall
+    /// is shown. Then only the music is heard and nothing is drawn.
+    pub fn set_followed(&self, followed: bool) {
+        if self.shared.followed.swap(followed, Ordering::Relaxed) != followed {
+            // Without a worker there is nobody to wake.
+            let _ = self.send(Command::Wake);
+        }
     }
 
     /// Start the pure-CPU visualizer worker thread at `fps`.
@@ -1199,6 +1218,12 @@ impl Visualizer {
     /// Register a listener notified with each evaluated [`FrameSnapshot`].
     pub fn set_frame_listener(&self, listener: Option<FrameListener>) {
         *lock(&self.shared.frame_listener) = listener;
+    }
+
+    /// Register a listener told the music of each frame while it is followed (see
+    /// [`Self::set_followed`]).
+    pub fn set_music_listener(&self, listener: Option<MusicListener>) {
+        *lock(&self.shared.music_listener) = listener;
     }
 
     /// Register a listener notified whenever the cover payload changes.
@@ -1351,6 +1376,8 @@ fn run(
     let mut window_frames = 0u32;
     let mut frozen = Duration::ZERO;
     let mut still_drawn = false;
+    // Whether the picture was seen in the last frame.
+    let mut still_seen = false;
     let mut drawn_position: Option<Duration> = None;
     // The viewport (width, height, quality bits, tier) of the last frame drawn,
     // so a paused worker redraws when the window or tier changes under it.
@@ -1394,6 +1421,7 @@ fn run(
     }
 
     loop {
+        let round = Instant::now();
         loop {
             match commands.try_recv() {
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
@@ -1533,7 +1561,7 @@ fn run(
             });
         }
 
-        if hidden {
+        if hidden && !shared.followed.load(Ordering::Relaxed) {
             let since = Instant::now();
             match commands.recv() {
                 Ok(Command::Stop) | Err(_) => return Ok(()),
@@ -1548,18 +1576,20 @@ fn run(
             window_frames = 0;
             continue;
         }
-        // Only tick chart analysis while a non-Cover-Wall scene is active so
-        // entering Cover Wall does not spin up background audio decoding.
+        // Only tick chart analysis while a non-Cover-Wall scene is active, or while somebody
+        // follows the music, so entering Cover Wall does not spin up background audio decoding.
         let chart = charts.tick(&lock(&shared.playback), Instant::now());
-        let paused =
-            !shared.playing.load(Ordering::Relaxed) || !shared.visible.load(Ordering::Relaxed);
+        let followed = shared.followed.load(Ordering::Relaxed);
+        let visible = shared.visible.load(Ordering::Relaxed);
+        let seen = visible && !hidden;
+        let paused = !shared.playing.load(Ordering::Relaxed) || !(visible || followed);
         let viewport = (
             shared.viewport_width.load(Ordering::Relaxed),
             shared.viewport_height.load(Ordering::Relaxed),
             shared.quality_bits.load(Ordering::Relaxed),
             shared.device_tier.load(Ordering::Relaxed),
         );
-        if paused && still_drawn && !engine.switching() {
+        if paused && still_drawn && still_seen == seen && !(seen && engine.switching()) {
             let since = Instant::now();
             match commands.recv_timeout(PAUSED_POLL) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -1570,7 +1600,7 @@ fn run(
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let position = lock(&shared.playback).position;
-            if shared.visible.load(Ordering::Relaxed)
+            if seen
                 && (drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
                     || drawn_viewport != Some(viewport))
             {
@@ -1583,6 +1613,7 @@ fn run(
             continue;
         }
         still_drawn = paused;
+        still_seen = seen;
         drawn_position = Some(lock(&shared.playback).position);
         if !pcm.is_empty() {
             engine.push_pcm(&pcm, channels);
@@ -1615,16 +1646,25 @@ fn run(
         engine.set_effect_chances(shared.effect_chances());
         engine.record_events(shared.inspecting.load(Ordering::Relaxed));
 
-        let snapshot = engine.step(time)?;
-        drawn_viewport = Some(viewport);
-        if !hidden {
+        let music = if seen {
+            let snapshot = engine.step(time)?;
+            let music = snapshot.music_floats.clone();
+            drawn_viewport = Some(viewport);
             let mut status = shared.status();
             if status.preset_name != engine.preset_name() {
                 status.preset_name = engine.preset_name().to_string();
             }
-        }
-        if let Some(listener) = lock(&shared.frame_listener).clone() {
-            listener(snapshot);
+            drop(status);
+            if let Some(listener) = lock(&shared.frame_listener).clone() {
+                listener(snapshot);
+            }
+            music
+        } else {
+            // The clock of the picture stands still meanwhile.
+            engine.listen(started.elapsed().as_secs_f64())
+        };
+        if followed && let Some(listener) = lock(&shared.music_listener).clone() {
+            listener(music);
         }
 
         let events = engine.take_events();
@@ -1668,6 +1708,9 @@ fn run(
             }
         } else if now - deadline >= interval {
             deadline = now;
+        }
+        if !seen {
+            frozen += round.elapsed();
         }
     }
 }
@@ -2062,6 +2105,8 @@ mod tests {
     use std::env;
     #[cfg(target_os = "linux")]
     use std::process as std_process;
+
+    use hand_puppet::music::Music;
 
     fn feed_item(track: &str) -> ChartItem {
         ChartItem::LibraryTrack {
@@ -2630,6 +2675,106 @@ mod tests {
         };
         assert_eq!((last.bucket, last.columns_version), (4800, old));
         assert_eq!((first.bucket, first.columns_version), (0, new));
+    }
+
+    #[test]
+    fn the_cover_wall_only_sends_the_music_to_somebody_who_follows_it() {
+        let visualizer = Visualizer::new();
+        let (frames, music) = start_with_listeners(&visualizer);
+        visualizer
+            .send(Command::LoadScene(Location::CoverWall))
+            .unwrap();
+        while !frames.recv_timeout(LONG).unwrap().is_cover_wall {}
+        assert!(rests(&music));
+
+        visualizer.set_followed(true);
+        for _ in 0..5 {
+            assert!(hears_playing(&music));
+        }
+        // The worker shows it by itself when it starts with no scene for the source, so one more
+        // of these may come.
+        assert!(rests(&frames));
+
+        visualizer.set_followed(false);
+        assert!(rests(&music));
+        visualizer.stop();
+    }
+
+    #[test]
+    fn a_picture_that_nobody_sees_is_not_drawn_while_the_music_is_followed() {
+        let visualizer = Visualizer::new();
+        let (frames, music) = start_with_listeners(&visualizer);
+        visualizer
+            .send(Command::LoadScene(Location::Builtin("Armillary".into())))
+            .unwrap();
+        while frames.recv_timeout(LONG).unwrap().scene_name != "Armillary" {}
+        assert!(music.try_recv().is_err());
+        visualizer.set_followed(true);
+        assert!(hears_playing(&music));
+
+        visualizer.set_visible(false);
+        thread::sleep(Duration::from_millis(200));
+        let last = frames.try_iter().last().expect("it was drawn until now");
+        assert!(rests(&frames));
+        while music.try_recv().is_ok() {}
+        for _ in 0..5 {
+            assert!(hears_playing(&music));
+        }
+
+        // It goes on where it stopped, and the music goes with it.
+        visualizer.set_visible(true);
+        let next = frames.recv_timeout(LONG).unwrap();
+        assert!((0.0..0.3).contains(&(next.time - last.time)));
+        while music.try_recv().is_ok() {}
+        assert!(hears_playing(&music));
+
+        // A pause is told once, and then there is nothing to tell.
+        visualizer.set_visible(false);
+        visualizer.set_playing(false);
+        assert!(rests(&frames) && rests(&music));
+        // The picture is drawn for whoever comes to see it, though nothing plays.
+        visualizer.set_visible(true);
+        assert!(frames.recv_timeout(LONG).is_ok());
+        assert!(rests(&frames));
+        visualizer.stop();
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// Play a song without a file, and get every frame and the music of those that are followed.
+    fn start_with_listeners(
+        visualizer: &Visualizer,
+    ) -> (Receiver<FrameSnapshot>, Receiver<Vec<f32>>) {
+        let (sender, frames) = mpsc::channel();
+        visualizer.set_frame_listener(Some(Arc::new(move |frame| {
+            let _ = sender.send(frame);
+        })));
+        let (sender, music) = mpsc::channel();
+        visualizer.set_music_listener(Some(Arc::new(move |heard| {
+            let _ = sender.send(heard);
+        })));
+        visualizer.set_playback(None, Duration::ZERO, true, None);
+        let (_producer, consumer) = rtrb::RingBuffer::new(1024);
+        let input = PcmInput {
+            consumer,
+            channels: Arc::new(AtomicU32::new(2)),
+            sample_rate: Arc::new(AtomicU32::new(44_100)),
+            track_starts: Box::new(|_, starts| starts.clear()),
+            on_consumer_abandoned: Box::new(|| None),
+        };
+        visualizer.start(input, 60).unwrap();
+        (frames, music)
+    }
+
+    fn rests<T>(told: &Receiver<T>) -> bool {
+        thread::sleep(Duration::from_millis(200));
+        while told.try_recv().is_ok() {}
+        told.recv_timeout(Duration::from_millis(300)).is_err()
+    }
+
+    fn hears_playing(music: &Receiver<Vec<f32>>) -> bool {
+        let heard = music.recv_timeout(LONG).unwrap();
+        Music::from_signal(&heard).is_some_and(|music| music.playing)
     }
 
     /// Cover jobs that are overtaken while they wait for the lock of their slot. Linux shows which

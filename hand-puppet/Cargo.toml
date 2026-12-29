@@ -1,0 +1,20 @@
+[package]
+name = "hand-puppet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A gloved hand that acts: a jointed rig, a cloth surface, spring motion, a repertoire of gestures and an ink renderer."
+
+[lib]
+name = "hand_puppet"
+path = "src/lib.rs"
+
+[dependencies]
+fearless_simd = "1.2.0"
+log = "0.4.22"
+
+[dev-dependencies]
+png = "0.17.14"
+
+[lints]
+workspace = true

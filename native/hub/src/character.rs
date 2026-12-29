@@ -311,11 +311,13 @@ fn frame_signal(character: &str, loaded: &Loaded) -> CharacterFrameSignal {
     }
 }
 
-/// Bring a character's runtime up by name. Bellamy is the one character compiled in; a later
-/// package reads more catalogs from `visualizer/characters/`.
+/// Bring a character's runtime up by name. The characters in `visualizer/characters/` are compiled
+/// in.
 fn build(character: &str, sink: impl FnMut(Event) + 'static) -> Result<CharacterRuntime> {
     if character.eq_ignore_ascii_case("bellamy") {
         CharacterRuntime::bellamy(sink)
+    } else if character.eq_ignore_ascii_case("hawkin") {
+        CharacterRuntime::hawkin(sink)
     } else {
         Err(anyhow!("there is no character {character}"))
     }
@@ -542,6 +544,30 @@ mod tests {
     fn an_unknown_character_cannot_load() {
         let mut store = CharacterStore::new();
         assert!(store.dispatch("Nobody", Action::Load).is_err());
+    }
+
+    #[test]
+    fn hawkin_loads_and_tells_the_window_which_act_is_on() {
+        let mut store = CharacterStore::new();
+        store.dispatch("Hawkin", Action::Load).unwrap();
+        store.dispatch("Hawkin", Action::Show).unwrap();
+        let names = store.status("Hawkin").unwrap().animations;
+        assert!(names.len() > 200 && names.contains(&"Stroll".to_string()));
+        let cues = |outputs: Vec<Output>| -> Vec<Vec<f32>> {
+            let frames = outputs.into_iter().filter_map(|output| match output {
+                Output::Frame(frame) => Some(frame.blocks),
+                Output::Event(_) => None,
+            });
+            frames.collect()
+        };
+        let before = cues(store.tick(TICK));
+        store
+            .dispatch("Hawkin", Action::Play("Rock".into()))
+            .unwrap();
+        store.tick(TICK);
+        let after = cues(store.tick(TICK));
+        assert_eq!(after[0][0], before[0][0] + 1.0);
+        assert_ne!(after[0][1], before[0][1]);
     }
 
     #[test]
