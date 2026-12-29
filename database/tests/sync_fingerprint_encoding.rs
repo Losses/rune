@@ -942,24 +942,30 @@ async fn schema_2_upgrade_imports_preexisting_local_history_events_and_syncs_to_
 }
 
 #[tokio::test]
-async fn schema_2_upgrade_keeps_a_removal_made_on_another_device() -> Result<()> {
+async fn schema_2_upgrade_keeps_removals_made_on_another_device() -> Result<()> {
     let namespace = Uuid::new_v4();
     let (actor_a, actor_b) = (Uuid::new_v4(), Uuid::new_v4());
-    let track_id = Uuid::new_v4();
+    let removed_before = Uuid::new_v4();
+    let removed_after = Uuid::new_v4();
     let a = Schema2Library::new(namespace, actor_a).await?;
     let b = Schema2Library::new(namespace, actor_b).await?;
-    a.endpoint
-        .write_local(
-            schema2_key(Collection::Tracks, track_id),
-            Some(support::track()),
-        )
-        .await?;
+    for track_id in [removed_before, removed_after] {
+        a.endpoint
+            .write_local(
+                schema2_key(Collection::Tracks, track_id),
+                Some(support::track()),
+            )
+            .await?;
+    }
     a.exchange_to(&b).await?;
 
-    // A upgrades and removes the track while B is still on schema 2 and cannot be told.
+    // A removes one track before its own upgrade and one after it. B learns of neither.
+    a.endpoint
+        .write_local(schema2_key(Collection::Tracks, removed_before), None)
+        .await?;
     let upgraded_a = LibrarySyncStore::open(a.db.clone(), actor_a, Some(namespace)).await?;
     upgraded_a
-        .write_local(support::key(Collection::Tracks, track_id), None)
+        .write_local(support::key(Collection::Tracks, removed_after), None)
         .await?;
 
     let upgraded_b = LibrarySyncStore::open(b.db.clone(), actor_b, Some(namespace)).await?;
@@ -969,11 +975,16 @@ async fn schema_2_upgrade_keeps_a_removal_made_on_another_device() -> Result<()>
     support::exchange(&a_peer, &b_peer).await?;
 
     for (device, db) in [("A", &a.db), ("B", &b.db)] {
-        let track = media_files::Entity::find()
-            .filter(media_files::Column::SourceUuid.eq(track_id.to_string()))
-            .one(db)
-            .await?;
-        assert!(track.is_none(), "the removed track is present on {device}");
+        for track_id in [removed_before, removed_after] {
+            let track = media_files::Entity::find()
+                .filter(media_files::Column::SourceUuid.eq(track_id.to_string()))
+                .one(db)
+                .await?;
+            assert!(
+                track.is_none(),
+                "removed track {track_id} is present on {device}"
+            );
+        }
     }
     Ok(())
 }
@@ -1021,5 +1032,28 @@ async fn schema_2_upgrade_does_not_replace_a_newer_edit_from_another_device() ->
         let record = store.get(&playlist_key).await?.unwrap();
         assert_eq!(record.value, support::playlist("New name"));
     }
+    Ok(())
+}
+
+/// Raising the schema id without a conversion from the previous one fails here. A rebuild from
+/// source rows would fail too: it starts a new replica.
+#[tokio::test]
+async fn the_previous_schema_is_converted_in_place() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let actor = Uuid::new_v4();
+    let library = support::SqlLibrary::new(namespace, actor).await?;
+    let replica = library.sync_store.identity().await?.replica;
+    let previous = RuneModel::schema_id().parse::<u32>()? - 1;
+    let update = Query::update()
+        .table(Alias::new("sync_meta"))
+        .value(Alias::new("schema"), previous.to_string())
+        .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+        .to_owned();
+    library.db.execute(&update).await?;
+
+    let upgraded = LibrarySyncStore::open(library.db.clone(), actor, Some(namespace)).await?;
+    let identity = upgraded.identity().await?;
+    assert_eq!(identity.model.schema, RuneModel::schema_id());
+    assert_eq!(identity.replica, replica);
     Ok(())
 }

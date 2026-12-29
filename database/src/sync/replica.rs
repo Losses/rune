@@ -223,14 +223,30 @@ where
     Ok(winners)
 }
 
-/// Moves a schema 2 store to the current schema in place. Payloads did not change between the
-/// two, so each live candidate keeps its dot, revision and author and only gets a new schema id
-/// and digest. The observed dots stay as they are: they are the memory of removed rows.
+/// Converts a store on an older schema in place, if that schema has a conversion. Raising the
+/// schema id needs a `legacy_model!` line and an entry here for the previous id.
+async fn convert_old_schema(
+    db: &DatabaseConnection,
+    namespace: Uuid,
+    schema: &str,
+) -> Result<bool> {
+    match schema {
+        "2" => convert_in_place::<Schema2Model>(db, namespace).await,
+        _ => Ok(false),
+    }
+}
+
+/// Moves a store from schema `M` to the current schema in place. Both share their payload
+/// formats, so each live candidate keeps its dot, revision and author and only gets a new schema
+/// id and digest. The observed dots stay as they are: they are the memory of removed rows.
 ///
 /// Journal events and manifests embed old digests, so they are dropped. The generation changes
 /// and the history floor moves to the head, which makes peers reconcile from a snapshot.
-/// Returns false if the store is no longer on schema 2.
-async fn convert_schema_2(db: &DatabaseConnection, namespace: Uuid) -> Result<bool> {
+/// Returns false if the store is no longer on schema `M`.
+async fn convert_in_place<M>(db: &DatabaseConnection, namespace: Uuid) -> Result<bool>
+where
+    M: SyncModel<Collection = Collection, Payload = Payload>,
+{
     use sea_orm::ExprTrait as _;
     let in_namespace = || Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec());
     let tx = db.begin().await?;
@@ -244,13 +260,14 @@ async fn convert_schema_2(db: &DatabaseConnection, namespace: Uuid) -> Result<bo
         return Ok(false);
     };
     if row.try_get_by_index::<String>(0)? != RuneModel::model_id()
-        || row.try_get_by_index::<String>(1)? != Schema2Model::schema_id()
+        || row.try_get_by_index::<String>(1)? != M::schema_id()
     {
         return Ok(false);
     }
     ensure!(
         row.try_get_by_index::<String>(2)? == "canonical-json-1",
-        "incompatible schema 2 codec"
+        "incompatible schema {} codec",
+        M::schema_id()
     );
     let identity = StoreIdentity {
         namespace,
@@ -309,8 +326,7 @@ async fn convert_schema_2(db: &DatabaseConnection, namespace: Uuid) -> Result<bo
             )
             .await?;
             for row in &page.rows {
-                let candidate =
-                    decode_legacy_candidate::<Schema2Model>(namespace, collection, row)?;
+                let candidate = decode_legacy_candidate::<M>(namespace, collection, row)?;
                 let body = canonical_candidate(&with_current_schema(&candidate))?;
                 let update = Query::update()
                     .table(Alias::new("sync_candidates"))
@@ -326,19 +342,24 @@ async fn convert_schema_2(db: &DatabaseConnection, namespace: Uuid) -> Result<bo
                     .to_owned();
                 ensure!(
                     tx.execute(&update).await?.rows_affected() == 1,
-                    "schema 2 candidate disappeared during conversion"
+                    "schema {} candidate disappeared during conversion",
+                    M::schema_id()
                 );
             }
             if page.done {
                 break;
             }
-            ensure!(page.next != after, "schema 2 traversal made no progress");
+            ensure!(
+                page.next != after,
+                "schema {} traversal made no progress",
+                M::schema_id()
+            );
             after = page.next;
         }
     }
 
     let anchor = initial_anchor(&identity)?.to_vec();
-    // Clearing `initialized_at` lets the import publish rows of kinds schema 2 did not have.
+    // Clearing `initialized_at` lets the import publish rows of kinds the old schema did not have.
     let update = Query::update()
         .table(Alias::new("sync_meta"))
         .value(Alias::new("schema"), identity.model.schema)
@@ -680,7 +701,10 @@ impl LibrarySyncStore {
                 .filter(|model| model.model == RuneModel::model_id())
                 .map(|model| model.schema)
         };
-        let converted = old_schema.as_deref() == Some("2") && convert_schema_2(&db, actual).await?;
+        let converted = match old_schema.as_deref() {
+            Some(schema) => convert_old_schema(&db, actual, schema).await?,
+            None => false,
+        };
         let rebuilt = if old_schema.as_deref() == Some("1") {
             rebuild_schema_encoding(&db, actual, node_id, file_token).await?
         } else {
