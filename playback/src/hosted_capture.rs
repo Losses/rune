@@ -666,6 +666,8 @@ pub(crate) mod fake {
         pub answer: Option<Receiver<()>>,
         pub started: Vec<PlayerProcess>,
         pub ended: Vec<PlayerProcess>,
+        /// How often the worker has asked which processes play.
+        pub looks: u32,
         /// Where the samples of the latest capture go. It outlives the capture, as a callback
         /// that still runs does.
         pub sink: Option<CaptureSink>,
@@ -684,7 +686,9 @@ pub(crate) mod fake {
 
     impl CapturePlatform for FakePlatform {
         fn playing(&self) -> Result<Vec<PlayerProcess>> {
-            Ok(lock(&self.0).playing.clone())
+            let mut system = lock(&self.0);
+            system.looks += 1;
+            Ok(system.playing.clone())
         }
 
         fn capture(
@@ -729,6 +733,12 @@ pub(crate) mod fake {
                 assert!(Instant::now() < deadline, "the capture did not get there");
                 thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        /// Waits for the worker's first look at the processes, which notes what plays before the
+        /// host starts. A process that starts playing before that look is taken for another app's.
+        pub fn wait_first_look(&self) {
+            self.wait_until(|system| system.looks > 0);
         }
     }
 

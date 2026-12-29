@@ -903,6 +903,7 @@ async fn the_own_volume_of_a_host_is_undone_in_what_is_captured() -> Result<()> 
         })?;
         f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
         start_first(f, &[f.hosted("1440")], None).await?;
+        platform.wait_first_look();
         platform.play(&[process(1)]);
         f.send(PlayerCommand::SetVolume(0.5))?;
         f.report(status(1, true, 0))?;
@@ -920,9 +921,10 @@ async fn a_refused_capture_leaves_the_playback_alone() -> Result<()> {
     let (internal, fixture, platform) = capturing_engine();
     with_engine(internal, fixture, async move |f| {
         platform.0.lock().unwrap().refusal = Some("refused".to_owned());
-        platform.play(&[process(1)]);
         f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
         start_first(f, &[f.hosted("1440")], None).await?;
+        platform.wait_first_look();
+        platform.play(&[process(1)]);
         f.report(status(1, true, 0))?;
         let mut seen = until(&mut f.events, |event| {
             matches!(
@@ -959,9 +961,10 @@ async fn playing_again_after_a_pause_is_a_new_try_even_if_nothing_wants_the_soun
             )
         };
         platform.0.lock().unwrap().refusal = Some("refused".to_owned());
-        platform.play(&[process(1)]);
         f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
         start_first(f, &[f.hosted("1440")], None).await?;
+        platform.wait_first_look();
+        platform.play(&[process(1)]);
         f.report(status(1, true, 0))?;
         until(&mut f.events, |event| {
             matches!(
@@ -996,6 +999,7 @@ async fn the_sound_of_a_hosted_track_is_captured_until_a_local_one_takes_over() 
         };
         f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
         start_first(f, &[f.hosted("1440"), f.local(0)], None).await?;
+        platform.wait_first_look();
         platform.play(&[process(1)]);
         f.settle().await?;
         assert!(
