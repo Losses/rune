@@ -42,37 +42,32 @@ address ("Add manually").
 
 ## Approving devices
 
-A device that asks to pair waits for approval. While it is the only device
-listed, approve it by its index:
+A device that asks to pair waits for approval. Approve it by its fingerprint
+through the server's HTTPS API. Do not use `rune-server permission modify`: it
+takes a position in a list whose order changes from one run to the next, so it
+can act on another device.
 
-```sh
-docker exec rune-server rune-server permission ls
-docker exec rune-server rune-server permission modify 1 approved
-```
-
-With more than one device listed, do not use the index. The order of the list
-changes from one run to the next, so `permission modify` can act on another
-device. Use the server's HTTPS API, which takes the fingerprint. Set a password
-for it once:
+Set a password for the API once:
 
 ```sh
 docker exec -it rune-server rune-server chpwd
 ```
 
-Then, on the Docker host (this needs `curl` and `jq`; `-k` accepts the server's
-own certificate):
+Then, in bash on the Docker host (this needs `curl` and `jq`; `-k` accepts the
+server's own certificate):
 
 ```sh
 read -rsp 'Password: ' password
-token=$(jq -n --arg password "$password" '{password: $password}' |
+token=$(printf '%s' "$password" | jq -Rs '{password: .}' |
   curl -ks -H 'Content-Type: application/json' -d @- \
     https://127.0.0.1:7863/panel/auth/login | jq -r .token)
+auth() { printf 'Authorization: Bearer %s' "$token"; }
 
-curl -ks -H "Authorization: Bearer $token" https://127.0.0.1:7863/panel/users |
+curl -ks -H @<(auth) https://127.0.0.1:7863/panel/users |
   jq -r '.[] | [.status, .alias, .fingerprint] | @tsv'
 
 fingerprint='paste the fingerprint here'
-curl -ks -X PUT -H "Authorization: Bearer $token" \
+curl -ks -X PUT -H @<(auth) \
   -H 'Content-Type: application/json' -d '{"status":"Approved"}' \
   "https://127.0.0.1:7863/panel/users/$(jq -rn --arg f "$fingerprint" '$f|@uri')/status"
 ```
@@ -101,8 +96,10 @@ and the configuration first:
 
 ```sh
 docker stop rune-server
-cp -a ~/Music/.rune ~/rune-catalog-backup
-cp -a ~/rune-config ~/rune-config-backup
+backup=~/rune-backup-$(date +%Y%m%d-%H%M%S)
+mkdir "$backup"
+cp -a ~/Music/.rune "$backup/catalog"
+cp -a ~/rune-config "$backup/config"
 ```
 
 Then pull the newer image, remove the container and create it again with the
