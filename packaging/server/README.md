@@ -77,8 +77,8 @@ The directory is created automatically if it does not exist. In the Docker image
 | `rune-server chpwd` | **Initialize** the root password interactively. Refuses to overwrite an existing `root_password.hash`. |
 | `rune-server broadcast` | Broadcast server presence to the local network (every 3 seconds). |
 | `rune-server permission ls` | List all known devices/users and their permission statuses. |
-| `rune-server permission modify <INDEX> <STATUS>` | Update a user's status (`approved`, `pending`, or `blocked`) by 1-based `<INDEX>`. |
-| `rune-server permission delete <INDEX>` | Remove a user's permission and trusted certificate by 1-based `<INDEX>`. |
+| `rune-server permission modify <INDEX\|FINGERPRINT> <STATUS>` | Update a user's status (`approved`, `pending`, or `blocked`) by the 1-based number or fingerprint shown by `rune-server permission ls`. |
+| `rune-server permission delete <INDEX\|FINGERPRINT>` | Remove a user's permission and trusted certificate by the 1-based number or fingerprint shown by `rune-server permission ls`. |
 
 ### Root Password Initialization & Reset
 
@@ -324,10 +324,10 @@ Paired devices transition through three permission states:
 - `approved` — allowed to connect and control the server
 - `blocked` — explicitly denied access
 
-Inspect devices with `rune-server permission ls`, change state with `rune-server permission modify <INDEX> <STATUS>`, and immediately revoke a lost or compromised device with:
+Inspect devices with `rune-server permission ls`, change state with `rune-server permission modify <INDEX|FINGERPRINT> <STATUS>`, and immediately revoke a lost or compromised device with (selecting by the 1-based number or fingerprint shown by `rune-server permission ls`):
 
 ```sh
-rune-server permission delete <INDEX>
+rune-server permission delete <INDEX|FINGERPRINT>
 ```
 
 ## Troubleshooting
