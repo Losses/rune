@@ -24,8 +24,8 @@ use std::{
 };
 use sync::{
     Candidate, EventRef, ExactContext, MAX_MUTATIONS, MergeDelta, ModelId, PageRead, ReceiveStore,
-    Revision, StoreIdentity, SyncModel, SyncPeer, SyncStore, candidate_digest, candidate_rank,
-    decode_candidate,
+    Revision, StoreIdentity, SyncModel, SyncPeer, SyncStore, candidate_bytes_digest,
+    candidate_digest, candidate_rank, canonical_candidate, decode_candidate, initial_anchor,
     share::{
         BaseSize, Checkpoint, DevicePrefix, ExportCursorStatus, FormatError, Head, JournalEvent,
         KeeperDecision, NewestBase, ObjectKey as ShareObjectKey, ObjectStore, PublishDecision,
@@ -33,6 +33,7 @@ use sync::{
         plan_publish,
     },
 };
+use sync_orm::body_codec;
 use sync_orm::causal_progress;
 use sync_orm::causal_store;
 use sync_orm::maintenance;
@@ -47,7 +48,7 @@ use sync_orm::{
 };
 use uuid::Uuid;
 
-macro_rules! legacy_playback_statistics_model {
+macro_rules! legacy_model {
     ($name:ident, $schema:literal) => {
         #[derive(Clone, Debug, PartialEq, Eq)]
         struct $name;
@@ -104,11 +105,12 @@ macro_rules! legacy_playback_statistics_model {
     };
 }
 
-legacy_playback_statistics_model!(Schema1PlaybackStatistics, "1");
-legacy_playback_statistics_model!(Schema2PlaybackStatistics, "2");
+legacy_model!(Schema1Model, "1");
+legacy_model!(Schema2Model, "2");
 
-fn decode_legacy_statistics_candidate<M>(
+fn decode_legacy_candidate<M>(
     namespace: Uuid,
+    collection: Collection,
     row: &CandidateRow,
 ) -> Result<Candidate<M>>
 where
@@ -117,17 +119,37 @@ where
     let candidate = decode_candidate::<M>(&row.body)?;
     ensure!(
         candidate.namespace == namespace
-            && candidate.key.collection == Collection::PlaybackStatistics
+            && candidate.key.collection == collection
             && candidate.key.id.as_bytes() == row.object.as_slice()
             && candidate.dot.writer_incarnation.as_bytes() == row.writer.as_slice()
             && i64::try_from(candidate.dot.counter)? == row.counter
             && candidate.revision.actor.as_bytes() == row.author.as_slice()
             && i64::try_from(candidate.revision.counter)? == row.revision
             && candidate_digest(&candidate)?.as_slice() == row.digest.as_slice(),
-        "stored schema {} statistics candidate identity mismatch",
+        "stored schema {} candidate identity mismatch",
         M::schema_id()
     );
     Ok(candidate)
+}
+
+fn with_current_schema<M>(candidate: &Candidate<M>) -> Candidate<RuneModel>
+where
+    M: SyncModel<Collection = Collection, Payload = Payload>,
+{
+    Candidate {
+        model: ModelId {
+            model: RuneModel::model_id().into(),
+            schema: RuneModel::schema_id().into(),
+        },
+        namespace: candidate.namespace,
+        key: ObjectKey {
+            collection: candidate.key.collection,
+            id: candidate.key.id,
+        },
+        dot: candidate.dot,
+        revision: candidate.revision,
+        payload: candidate.payload.clone(),
+    }
 }
 
 fn select_legacy_winner<M>(candidates: &[Candidate<M>]) -> Result<Option<Candidate<RuneModel>>>
@@ -142,20 +164,7 @@ where
             best = Some((rank, candidate));
         }
     }
-    Ok(best.map(|(_, winner)| Candidate {
-        model: ModelId {
-            model: RuneModel::model_id().into(),
-            schema: RuneModel::schema_id().into(),
-        },
-        namespace: winner.namespace,
-        key: ObjectKey {
-            collection: winner.key.collection,
-            id: winner.key.id,
-        },
-        dot: winner.dot,
-        revision: winner.revision,
-        payload: winner.payload.clone(),
-    }))
+    Ok(best.map(|(_, winner)| with_current_schema(winner)))
 }
 
 async fn collect_legacy_accepted_statistics<M>(
@@ -187,7 +196,8 @@ where
         )
         .await?;
         for row in &page.rows {
-            let candidate = decode_legacy_statistics_candidate::<M>(namespace, row)?;
+            let candidate =
+                decode_legacy_candidate::<M>(namespace, Collection::PlaybackStatistics, row)?;
             if current_key != Some(candidate.key.id) {
                 if let Some(winner) = select_legacy_winner(&current_group)? {
                     winners.push(winner);
@@ -211,6 +221,192 @@ where
         winners.push(winner);
     }
     Ok(winners)
+}
+
+/// Converts a store on an older schema in place, if that schema has a conversion. Raising the
+/// schema id needs a `legacy_model!` line and an entry here for the previous id.
+async fn convert_old_schema(
+    db: &DatabaseConnection,
+    namespace: Uuid,
+    schema: &str,
+) -> Result<bool> {
+    match schema {
+        "2" => convert_in_place::<Schema2Model>(db, namespace).await,
+        _ => Ok(false),
+    }
+}
+
+/// Project the winner of a key that has several live candidates.
+async fn project_conflict(
+    tx: &DatabaseTransaction,
+    winner: Option<(Candidate<RuneModel>, bool)>,
+) -> Result<()> {
+    if let Some((winner, true)) = winner {
+        RuneModel::project_on(tx, &winner.key, Some(&winner.payload)).await?;
+    }
+    Ok(())
+}
+
+/// Moves a store from schema `M` to the current schema in place. Both share their payload
+/// formats, so each live candidate keeps its dot, revision and author and only gets a new schema
+/// id and digest. The observed dots stay as they are: they are the memory of removed rows.
+/// The digest breaks ties between candidates of equal revision, so the winner of a conflict can
+/// change, and its value is projected again.
+///
+/// Journal events and manifests embed old digests, so they are dropped. The generation changes
+/// and the history floor moves to the head, which makes peers reconcile from a snapshot.
+/// Returns false if the store is no longer on schema `M`.
+async fn convert_in_place<M>(db: &DatabaseConnection, namespace: Uuid) -> Result<bool>
+where
+    M: SyncModel<Collection = Collection, Payload = Payload>,
+{
+    use sea_orm::ExprTrait as _;
+    let in_namespace = || Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec());
+    let tx = db.begin().await?;
+    lock_on(&tx, namespace).await?;
+    let meta = Query::select()
+        .columns(["model", "schema", "codec", "replica", "state_seq"].map(Alias::new))
+        .from(Alias::new("sync_meta"))
+        .and_where(in_namespace())
+        .to_owned();
+    let Some(row) = tx.query_one(&meta).await? else {
+        return Ok(false);
+    };
+    if row.try_get_by_index::<String>(0)? != RuneModel::model_id()
+        || row.try_get_by_index::<String>(1)? != M::schema_id()
+    {
+        return Ok(false);
+    }
+    ensure!(
+        row.try_get_by_index::<String>(2)? == "canonical-json-1",
+        "incompatible schema {} codec",
+        M::schema_id()
+    );
+    let identity = StoreIdentity {
+        namespace,
+        model: ModelId {
+            model: RuneModel::model_id().into(),
+            schema: RuneModel::schema_id().into(),
+        },
+        replica: Uuid::from_slice(&row.try_get_by_index::<Vec<u8>>(3)?)?,
+        generation: Uuid::new_v4(),
+    };
+    let state_seq: i64 = row.try_get_by_index(4)?;
+
+    for table in [
+        "sync_export_cursors",
+        "sync_leases",
+        "sync_manifest_edges",
+        "sync_chunks",
+        "sync_manifests",
+        "sync_checkpoints",
+        "sync_journal",
+    ] {
+        let delete = Query::delete()
+            .from_table(Alias::new(table))
+            .and_where(in_namespace())
+            .to_owned();
+        tx.execute(&delete).await?;
+    }
+    // Retired candidates only served the dropped history.
+    let retired = Query::delete()
+        .from_table(Alias::new("sync_candidates"))
+        .and_where(in_namespace())
+        .and_where(
+            Expr::col(Alias::new("live_from"))
+                .is_null()
+                .or(Expr::col(Alias::new("live_until")).is_not_null()),
+        )
+        .to_owned();
+    tx.execute(&retired).await?;
+
+    for collection in RuneModel::collections() {
+        let tag = RuneModel::collection_tag(&collection).as_bytes();
+        let mut after = None;
+        // The winner so far for the current key, and whether the key has other candidates.
+        let mut winner: Option<(Candidate<RuneModel>, bool)> = None;
+        loop {
+            let page = candidate_page_on(
+                &tx,
+                CandidatePageRequest {
+                    namespace,
+                    collection: tag,
+                    state_seq,
+                    lower: None,
+                    upper: None,
+                    after: after.clone(),
+                    max_items: 128,
+                    max_bytes: 4 * 1024 * 1024,
+                },
+            )
+            .await?;
+            for row in &page.rows {
+                let candidate =
+                    with_current_schema(&decode_legacy_candidate::<M>(namespace, collection, row)?);
+                let body = canonical_candidate(&candidate)?;
+                let update = Query::update()
+                    .table(Alias::new("sync_candidates"))
+                    .value(
+                        Alias::new("digest"),
+                        candidate_bytes_digest(&body)?.to_vec(),
+                    )
+                    .value(Alias::new("body"), body_codec::encode(&body))
+                    .and_where(in_namespace())
+                    .and_where(Expr::col(Alias::new("collection")).eq(tag.to_vec()))
+                    .and_where(Expr::col(Alias::new("writer")).eq(row.writer.clone()))
+                    .and_where(Expr::col(Alias::new("counter")).eq(row.counter))
+                    .to_owned();
+                ensure!(
+                    tx.execute(&update).await?.rows_affected() == 1,
+                    "schema {} candidate disappeared during conversion",
+                    M::schema_id()
+                );
+                winner = match winner.take() {
+                    Some((best, _)) if best.key == candidate.key => {
+                        if candidate_rank(&candidate)? > candidate_rank(&best)? {
+                            Some((candidate, true))
+                        } else {
+                            Some((best, true))
+                        }
+                    }
+                    previous => {
+                        project_conflict(&tx, previous).await?;
+                        Some((candidate, false))
+                    }
+                };
+            }
+            if page.done {
+                project_conflict(&tx, winner).await?;
+                break;
+            }
+            ensure!(
+                page.next != after,
+                "schema {} traversal made no progress",
+                M::schema_id()
+            );
+            after = page.next;
+        }
+    }
+
+    let anchor = initial_anchor(&identity)?.to_vec();
+    // Clearing `initialized_at` lets the import publish rows of kinds the old schema did not have.
+    let update = Query::update()
+        .table(Alias::new("sync_meta"))
+        .value(Alias::new("schema"), identity.model.schema)
+        .value(
+            Alias::new("generation"),
+            identity.generation.as_bytes().to_vec(),
+        )
+        .value(Alias::new("head_anchor"), anchor.clone())
+        .value(Alias::new("floor_anchor"), anchor)
+        .value(Alias::new("history_floor"), Expr::col(Alias::new("head")))
+        .value(Alias::new("floor_state_seq"), state_seq)
+        .value(Alias::new("initialized_at"), Expr::val(None::<String>))
+        .and_where(in_namespace())
+        .to_owned();
+    tx.execute(&update).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 async fn rebuild_schema_encoding(
@@ -244,7 +440,7 @@ async fn rebuild_schema_encoding(
     };
     let model: String = row.try_get_by_index(0)?;
     let schema: String = row.try_get_by_index(1)?;
-    if model != RuneModel::model_id() || (schema != "1" && schema != "2") {
+    if model != RuneModel::model_id() || schema != "1" {
         tx.commit().await?;
         return Ok(None);
     }
@@ -262,23 +458,10 @@ async fn rebuild_schema_encoding(
         "invalid schema {schema} replica metadata"
     );
 
-    // Preserve accepted playback statistics across schema 1/2 -> 3 encoding rebuilds so
+    // Preserve accepted playback statistics across the schema 1 encoding rebuild so
     // records owned by other devices remain forwardable without authoring them as local.
-    let preserved_stats = match schema.as_str() {
-        "1" => {
-            collect_legacy_accepted_statistics::<Schema1PlaybackStatistics>(
-                &tx, namespace, state_seq,
-            )
-            .await?
-        }
-        "2" => {
-            collect_legacy_accepted_statistics::<Schema2PlaybackStatistics>(
-                &tx, namespace, state_seq,
-            )
-            .await?
-        }
-        _ => unreachable!(),
-    };
+    let preserved_stats =
+        collect_legacy_accepted_statistics::<Schema1Model>(&tx, namespace, state_seq).await?;
     let old_identity = StoreIdentity {
         namespace,
         model: ModelId { model, schema },
@@ -540,16 +723,24 @@ impl LibrarySyncStore {
             library_id.is_none_or(|id| id == actual),
             "namespace mismatch"
         );
-        let rebuilt = if !existing.is_empty()
-            && let Some(model) = namespace_model_on(&db, actual).await?
-            && model.model == RuneModel::model_id()
-            && (model.schema == "1" || model.schema == "2")
-        {
+        let old_schema = if existing.is_empty() {
+            None
+        } else {
+            namespace_model_on(&db, actual)
+                .await?
+                .filter(|model| model.model == RuneModel::model_id())
+                .map(|model| model.schema)
+        };
+        let converted = match old_schema.as_deref() {
+            Some(schema) => convert_old_schema(&db, actual, schema).await?,
+            None => false,
+        };
+        let rebuilt = if old_schema.as_deref() == Some("1") {
             rebuild_schema_encoding(&db, actual, node_id, file_token).await?
         } else {
             None
         };
-        let rebuild_encoding = rebuilt.is_some();
+        let import_rows = reset || converted || rebuilt.is_some();
         let inner = if let Some(inner) = rebuilt {
             inner
         } else if existing.is_empty() {
@@ -571,7 +762,7 @@ impl LibrarySyncStore {
             endpoint,
             share_writer: ShareWriter::default(),
         };
-        if reset || rebuild_encoding {
+        if import_rows {
             library.import_existing(node_id).await?;
         }
         Ok(library)

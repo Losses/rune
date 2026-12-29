@@ -940,3 +940,152 @@ async fn schema_2_upgrade_imports_preexisting_local_history_events_and_syncs_to_
     assert_eq!(c_row.snap_title, "Pre-Upgrade Track");
     Ok(())
 }
+
+#[tokio::test]
+async fn schema_2_upgrade_keeps_removals_made_on_another_device() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let (actor_a, actor_b) = (Uuid::new_v4(), Uuid::new_v4());
+    let removed_before = Uuid::new_v4();
+    let removed_after = Uuid::new_v4();
+    let a = Schema2Library::new(namespace, actor_a).await?;
+    let b = Schema2Library::new(namespace, actor_b).await?;
+    for track_id in [removed_before, removed_after] {
+        a.endpoint
+            .write_local(
+                schema2_key(Collection::Tracks, track_id),
+                Some(support::track()),
+            )
+            .await?;
+    }
+    a.exchange_to(&b).await?;
+
+    // A removes one track before its own upgrade and one after it. B learns of neither.
+    a.endpoint
+        .write_local(schema2_key(Collection::Tracks, removed_before), None)
+        .await?;
+    let upgraded_a = LibrarySyncStore::open(a.db.clone(), actor_a, Some(namespace)).await?;
+    upgraded_a
+        .write_local(support::key(Collection::Tracks, removed_after), None)
+        .await?;
+
+    let upgraded_b = LibrarySyncStore::open(b.db.clone(), actor_b, Some(namespace)).await?;
+    let a_peer: support::Peer = Arc::new(upgraded_a.endpoint());
+    let b_peer: support::Peer = Arc::new(upgraded_b.endpoint());
+    support::exchange(&b_peer, &a_peer).await?;
+    support::exchange(&a_peer, &b_peer).await?;
+
+    for (device, db) in [("A", &a.db), ("B", &b.db)] {
+        for track_id in [removed_before, removed_after] {
+            let track = media_files::Entity::find()
+                .filter(media_files::Column::SourceUuid.eq(track_id.to_string()))
+                .one(db)
+                .await?;
+            assert!(
+                track.is_none(),
+                "removed track {track_id} is present on {device}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_2_upgrade_does_not_replace_a_newer_edit_from_another_device() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let (actor_a, actor_b) = (Uuid::new_v4(), Uuid::new_v4());
+    let playlist_id = Uuid::new_v4();
+    let playlist_key = support::key(Collection::Playlists, playlist_id);
+    let a = Schema2Library::new(namespace, actor_a).await?;
+    let b = Schema2Library::new(namespace, actor_b).await?;
+    let written = a
+        .endpoint
+        .write_local(
+            schema2_key(Collection::Playlists, playlist_id),
+            support::playlist("Old name"),
+        )
+        .await?;
+    a.exchange_to(&b).await?;
+    // B's revision counter runs ahead, so a value it published again would outrank A's edit.
+    for name in ["One", "Two", "Three", "Four"] {
+        b.endpoint
+            .write_local(
+                schema2_key(Collection::Playlists, Uuid::new_v4()),
+                support::playlist(name),
+            )
+            .await?;
+    }
+
+    let upgraded_a = LibrarySyncStore::open(a.db.clone(), actor_a, Some(namespace)).await?;
+    upgraded_a
+        .write_local(playlist_key.clone(), support::playlist("New name"))
+        .await?;
+
+    let upgraded_b = LibrarySyncStore::open(b.db.clone(), actor_b, Some(namespace)).await?;
+    let kept = upgraded_b.get(&playlist_key).await?.unwrap();
+    assert_eq!(kept.revision, written.revision);
+
+    let a_peer: support::Peer = Arc::new(upgraded_a.endpoint());
+    let b_peer: support::Peer = Arc::new(upgraded_b.endpoint());
+    support::exchange(&b_peer, &a_peer).await?;
+    support::exchange(&a_peer, &b_peer).await?;
+    for store in [&upgraded_a, &upgraded_b] {
+        let record = store.get(&playlist_key).await?.unwrap();
+        assert_eq!(record.value, support::playlist("New name"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_2_upgrade_projects_the_winner_of_equal_revisions() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let actor = Uuid::new_v4();
+    // Two copies of one device's library write with the same author and revision counter.
+    let library = Schema2Library::new(namespace, actor).await?;
+    let copy = Schema2Library::new(namespace, actor).await?;
+    // The digest decides between equal revisions, so the upgrade changes some of the winners.
+    let playlists: Vec<Uuid> = (0..16).map(|_| Uuid::new_v4()).collect();
+    for id in &playlists {
+        let key = schema2_key(Collection::Playlists, *id);
+        let ours = library
+            .endpoint
+            .write_local(key.clone(), support::playlist("Ours"))
+            .await?;
+        let theirs = copy
+            .endpoint
+            .write_local(key, support::playlist("Theirs"))
+            .await?;
+        assert_eq!(ours.revision, theirs.revision);
+    }
+    copy.exchange_to(&library).await?;
+
+    let upgraded = LibrarySyncStore::open(library.db.clone(), actor, Some(namespace)).await?;
+    for id in playlists {
+        let key = support::key(Collection::Playlists, id);
+        let accepted = upgraded.get(&key).await?.unwrap().value;
+        assert_eq!(RuneModel::encode_on(&library.db, &key).await?, accepted);
+    }
+    Ok(())
+}
+
+/// Raising the schema id without a conversion from the previous one fails here. A rebuild from
+/// source rows would fail too: it starts a new replica.
+#[tokio::test]
+async fn the_previous_schema_is_converted_in_place() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let actor = Uuid::new_v4();
+    let library = support::SqlLibrary::new(namespace, actor).await?;
+    let replica = library.sync_store.identity().await?.replica;
+    let previous = RuneModel::schema_id().parse::<u32>()? - 1;
+    let update = Query::update()
+        .table(Alias::new("sync_meta"))
+        .value(Alias::new("schema"), previous.to_string())
+        .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+        .to_owned();
+    library.db.execute(&update).await?;
+
+    let upgraded = LibrarySyncStore::open(library.db.clone(), actor, Some(namespace)).await?;
+    let identity = upgraded.identity().await?;
+    assert_eq!(identity.model.schema, RuneModel::schema_id());
+    assert_eq!(identity.replica, replica);
+    Ok(())
+}
