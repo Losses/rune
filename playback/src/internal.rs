@@ -6760,34 +6760,66 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = task::spawn_local(async move { internal.run().await });
-                async {
-                    let library_id = Uuid::new_v4();
-                    let current = library_item(library_id, file_uuids[0]);
-                    let expected = library_item(library_id, file_uuids[2]);
-                    commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
-                    commands_sender.send(PlayerCommand::Switch(0))?;
-                    expect_playing(&mut events, &current).await?;
+                let library_id = Uuid::new_v4();
+                let current = library_item(library_id, file_uuids[0]);
+                let expected = library_item(library_id, file_uuids[2]);
+                commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
+                commands_sender.send(PlayerCommand::Switch(0))?;
+                let first = run_until_track_state(&mut internal, &mut events).await?;
+                assert!(
+                    matches!(&first, PlayerEvent::Playing { item, .. } if *item == current),
+                    "{first:?}"
+                );
 
-                    // The old track plays on while the chosen one loads, and runs out first.
-                    commands_sender.send(PlayerCommand::Switch(2))?;
-                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
-                    commands_sender.send(PlayerCommand::Seek(4.9))?;
-                    progress_at_or_after(&mut events, Duration::from_secs(5)).await?;
-                    release.notify_one();
+                // Start loading the chosen track and pause the runner once it enters Loading.
+                commands_sender.send(PlayerCommand::Switch(2))?;
+                tokio_time::timeout(TEST_DEADLINE, async {
+                    let runner = internal.run();
+                    tokio::pin!(runner);
+                    tokio::select! {
+                        result = &mut runner => result,
+                        _ = started.notified() => Ok(()),
+                    }
+                })
+                .await??;
+                assert_eq!(internal.state, InternalPlaybackState::Loading);
 
-                    let event = next_track_state(&mut events).await?;
-                    assert!(
-                        matches!(&event, PlayerEvent::Playing { item, .. } if *item == expected),
-                        "{event:?}"
-                    );
-                    assert_eq!(&*ids.lock().unwrap(), &[1, 3]);
+                // Replace the old track's sink with an empty one while the chosen track is still
+                // loading, then run the production progress check directly (no wall-clock or 5.0s
+                // boundary wait).
+                let output_handle = internal
+                    .output_handle
+                    .as_ref()
+                    .context("output handle missing")?;
+                internal.sink = Some(try_new_sink(output_handle)?);
+                assert!(internal.sink.as_ref().is_some_and(Player::empty));
+                while events.try_recv().is_ok() {}
+                internal.send_progress()?;
+                assert_eq!(internal.state, InternalPlaybackState::Loading);
 
-                    runner.abort();
-                    let _ = fs::remove_file(wav_path);
-                    Ok::<(), anyhow::Error>(())
+                let mut saw_end = false;
+                while let Ok(event) = events.try_recv() {
+                    if matches!(
+                        event,
+                        PlayerEvent::EndOfTrack { .. } | PlayerEvent::TrackEnded(_)
+                    ) {
+                        saw_end = true;
+                    }
                 }
-                .await
+                assert!(!saw_end, "old track end must be suppressed while loading");
+                assert_eq!(&*ids.lock().unwrap(), &[1, 3]);
+
+                // Once the chosen load finishes, it plays normally.
+                release.notify_one();
+                let event = run_until_track_state(&mut internal, &mut events).await?;
+                assert!(
+                    matches!(&event, PlayerEvent::Playing { item, .. } if *item == expected),
+                    "{event:?}"
+                );
+                assert_eq!(&*ids.lock().unwrap(), &[1, 3]);
+
+                let _ = fs::remove_file(wav_path);
+                Ok::<(), anyhow::Error>(())
             })
             .await?;
         Ok(())
