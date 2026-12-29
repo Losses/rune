@@ -57,6 +57,22 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.31" date="2026-12-29">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add Hawkin, a gloved hand desktop assistant that moves to the music.</li>
+          <li>Let visualizer scenes and the playback bar spectrum follow Apple Music on macOS 14.4 and later by @ChestnutLUO in https://github.com/Losses/rune/pull/1104.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fix Endless Subway stalling when loading album covers for a new track.</li>
+          <li>Keep syncing shared folders created with an older sync format by @Ovler-Young in https://github.com/Losses/rune/pull/1108.</li>
+          <li>Preserve deletions and edits when upgrading synced libraries by @Ovler-Young in https://github.com/Losses/rune/pull/1106.</li>
+          <li>Keep visualizer and navigation controls visible over scenes in the light theme by @ChestnutLUO in https://github.com/Losses/rune/pull/1103.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.30" date="2026-12-26">
       <description>
         <p>Features</p>
