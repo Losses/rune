@@ -1,0 +1,11 @@
+*
+!dist/
+!dist/amd64/
+!dist/amd64/rune-server
+!dist/amd64/rune-client
+!dist/arm64/
+!dist/arm64/rune-server
+!dist/arm64/rune-client
+!dist/riscv64/
+!dist/riscv64/rune-server
+!dist/riscv64/rune-client
