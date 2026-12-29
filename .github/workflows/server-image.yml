@@ -1,0 +1,126 @@
+name: Server image
+
+# Publishes ghcr.io/<owner>/rune-server. A v* tag gets its version as the image
+# tag, plus "alpha" for an alpha release or "latest" for a final one. A run
+# started by hand from a branch gets sha-<commit> only.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - v*
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Fetch semantic-tone weights
+        run: git lfs pull --include "semantic-tone/weights/*"
+
+      - name: Name the image
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rune-server" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          docker buildx create --use
+          docker buildx build --load --tag rune-server:test \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Scan a library, serve it and stop
+        run: |
+          docker run --rm rune-server:test grep -qa "$(git rev-parse HEAD)" /usr/local/bin/rune-server
+          music=$(mktemp -d)
+          config=$(mktemp -d)
+          ffmpeg -loglevel error -f lavfi -i sine=duration=5 \
+            -metadata title='Container check' "$music/tone.flac"
+          run=(docker run --user "$(id -u):$(id -g)" -v "$music:/music" -v "$config:/config")
+          "${run[@]}" --rm rune-server:test rune-cli /music scan
+          "${run[@]}" --rm rune-server:test rune-cli /music info -f 1 | tee info.txt
+          grep -q 'Container check' info.txt
+
+          "${run[@]}" --detach --name rune -p 7863:7863 rune-server:test
+          trap 'docker logs rune' EXIT
+          curl --insecure --fail --silent --show-error --retry 60 --retry-delay 1 --retry-all-errors \
+            --write-out '\nping: %{http_code}\n' https://127.0.0.1:7863/ping
+          time docker stop rune
+          code=$(docker inspect --format '{{.State.ExitCode}}' rune)
+          echo "exit code: $code"
+          test "$code" = 0
+
+      - name: Push by digest
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx build \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --provenance=false --metadata-file metadata.json \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
+          docker image ls rune-server:test
+          mkdir digests
+          jq -r '."containerimage.digest"' metadata.json > "digests/${{ matrix.arch }}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: server-image-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: server-image-digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Tag the multi-architecture image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rune-server"
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            version=${GITHUB_REF_NAME#v}
+            tags=("$version")
+            case $version in
+              *-alpha*) tags+=(alpha) ;;
+              *-*) ;;
+              *) tags+=(latest) ;;
+            esac
+          else
+            tags=("sha-${GITHUB_SHA::7}")
+          fi
+
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          args=()
+          for tag in "${tags[@]}"; do args+=(--tag "$image:$tag"); done
+          sources=()
+          for file in digests/*; do sources+=("$image@$(cat "$file")"); done
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$image:${tags[0]}"

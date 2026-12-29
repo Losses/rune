@@ -1,0 +1,4 @@
+# Local build output. .git stays: the build reads the commit from it.
+**/target
+build
+.dart_tool
