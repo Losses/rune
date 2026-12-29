@@ -3,7 +3,7 @@ use log::info;
 
 use hub::server::{
     api::remove_trusted_device,
-    utils::permission::{parse_status, print_permission_table, validate_index},
+    utils::permission::{find_device, parse_status, print_permission_table, short_fingerprint},
 };
 
 use crate::PermissionAction;
@@ -19,21 +19,28 @@ pub async fn handle_permission(action: PermissionAction) -> Result<()> {
             let users = pm.list_users().await;
             print_permission_table(&users);
         }
-        PermissionAction::Modify { index, status } => {
+        PermissionAction::Modify { device, status } => {
             let users = pm.list_users().await;
-            validate_index(index, users.len())?;
-            let user = &users[index - 1];
+            let user = find_device(&users, &device)?;
             let status = parse_status(&status)?;
-            pm.change_user_status(&user.fingerprint, status).await?;
-            info!("User status updated successfully");
+            pm.change_user_status(&user.fingerprint, status.clone())
+                .await?;
+            info!(
+                "Status of {} {} set to {status:?}",
+                user.alias,
+                short_fingerprint(&user.fingerprint)
+            );
         }
-        PermissionAction::Delete { index } => {
+        PermissionAction::Delete { device } => {
             let users = pm.list_users().await;
-            validate_index(index, users.len())?;
-            let user = &users[index - 1];
+            let user = find_device(&users, &device)?;
             let validator = CertValidator::new(config_path).await?;
             remove_trusted_device(&pm, &validator, &user.fingerprint).await?;
-            info!("User deleted successfully");
+            info!(
+                "Deleted {} {}",
+                user.alias,
+                short_fingerprint(&user.fingerprint)
+            );
         }
     }
     Ok(())

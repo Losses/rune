@@ -65,18 +65,18 @@ enum PermissionAction {
     Ls,
     /// Modify user status
     Modify {
-        /// User index number
-        #[arg(value_name = "INDEX")]
-        index: usize,
+        /// Number or fingerprint shown by `ls`
+        #[arg(value_name = "INDEX|FINGERPRINT")]
+        device: String,
         /// New status (approved/pending/blocked)
         #[arg(value_name = "STATUS")]
         status: String,
     },
     /// Delete user permission
     Delete {
-        /// User index number
-        #[arg(value_name = "INDEX")]
-        index: usize,
+        /// Number or fingerprint shown by `ls`
+        #[arg(value_name = "INDEX|FINGERPRINT")]
+        device: String,
     },
 }
 

@@ -283,8 +283,11 @@ impl PermissionManager {
     ///
     /// # Returns
     /// `Vec<UserSummary>` - A vector of `UserSummary` structs, each representing a user in the system.
+    /// Lists every user, oldest first. Users added at the same time are ordered by
+    /// fingerprint, so every process that reads the list sees the same order.
     pub async fn list_users(&self) -> Vec<UserSummary> {
-        self.storage
+        let mut users: Vec<UserSummary> = self
+            .storage
             .read()
             .await // Acquire read lock on the permission storage
             .users // Access the users HashMap
@@ -298,7 +301,9 @@ impl PermissionManager {
                 status: user.status.clone(),
                 add_time: user.add_time,
             })
-            .collect() // Collect UserSummary into a Vec
+            .collect(); // Collect UserSummary into a Vec
+        users.sort_by(|a, b| (a.add_time, &a.fingerprint).cmp(&(b.add_time, &b.fingerprint)));
+        users
     }
 
     /// Adds a new user to the permission system.
@@ -1090,6 +1095,29 @@ mod change_tests {
                 .all(|(fingerprint, status)| fingerprint != "victim" || status.is_some()),
             "evicting a decided request reported a trust removal"
         );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn users_are_listed_in_the_order_they_were_added() -> Result<(), Box<dyn error::Error>> {
+        let dir = env::temp_dir().join(format!("permission-list-order-{}", Uuid::new_v4()));
+        let manager = PermissionManager::new(&dir)?;
+        // Added in reverse, so that ordering by fingerprint alone would not pass.
+        let added = ["j", "i", "h", "g", "f", "e", "d", "c", "b", "a"];
+        for name in added {
+            add_permission_user(&manager, name).await?;
+        }
+
+        for manager in [&manager, &PermissionManager::new(&dir)?] {
+            let listed: Vec<String> = manager
+                .list_users()
+                .await
+                .into_iter()
+                .map(|user| user.fingerprint)
+                .collect();
+            assert_eq!(listed, added);
+        }
         fs::remove_dir_all(dir)?;
         Ok(())
     }
