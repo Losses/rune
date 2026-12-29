@@ -49,7 +49,9 @@ docker exec rune-server rune-server permission ls
 docker exec rune-server rune-server permission modify 1 approved
 ```
 
-`1` is the index shown by `permission ls`.
+`1` is the index shown by `permission ls`. The order of the list can change from
+one run to the next, so when it has more than one device, run `permission ls`
+again afterwards and check which one changed.
 
 To set the password for managing the server remotely:
 

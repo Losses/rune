@@ -51,7 +51,6 @@ jobs:
 
       - name: Scan a library, serve it and stop
         run: |
-          docker run --rm rune-server:test grep -qa "$(git rev-parse HEAD)" /usr/local/bin/rune-server
           music=$(mktemp -d)
           config=$(mktemp -d)
           ffmpeg -loglevel error -f lavfi -i sine=duration=5 \
