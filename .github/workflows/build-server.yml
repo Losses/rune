@@ -1,0 +1,697 @@
+name: Build Server
+
+env:
+  # Fetch git dependencies with the system git instead of libgit2, which can
+  # hang indefinitely on runner network failures.
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version tag override for archive naming (defaults to dev-<short-sha>)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare Metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_latest_stable: ${{ steps.meta.outputs.is_latest_stable }}
+      is_latest_alpha: ${{ steps.meta.outputs.is_latest_alpha }}
+    steps:
+      - uses: benjlevesque/short-sha@v5.0
+        id: short-sha
+        with:
+          length: 7
+
+      - name: Compute release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          SHORT_SHA: ${{ steps.short-sha.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          is_prerelease_tag() {
+            local value="${1,,}"
+            case "$value" in
+              dev-*|*-alpha|*-alpha[0-9.-]*|*-beta|*-beta[0-9.-]*|*-rc|*-rc[0-9.-]*|*-dev|*-dev[0-9.-]*|*-pre|*-pre[0-9.-]*|*-canary|*-canary[0-9.-]*|*-nightly|*-nightly[0-9.-]*|*.alpha|*.alpha[0-9.-]*|*.beta|*.beta[0-9.-]*|*.rc|*.rc[0-9.-]*|*.dev|*.dev[0-9.-]*|*.pre|*.pre[0-9.-]*|*.canary|*.canary[0-9.-]*|*.nightly|*.nightly[0-9.-]*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          is_alpha_tag() {
+            local value="${1,,}"
+            case "$value" in
+              *-alpha|*-alpha[0-9.-]*|*.alpha|*.alpha[0-9.-]*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            is_tag="true"
+          else
+            is_tag="false"
+            if [ -n "$INPUT_TAG" ]; then
+              if [[ "$INPUT_TAG" == *".."* ]]; then
+                tag="dev-${SHORT_SHA}"
+              else
+                sanitized="$(printf '%s' "$INPUT_TAG" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | LC_ALL=C sed 's/^[^A-Za-z0-9]*//;s/[^A-Za-z0-9]*$//')"
+                if [ -z "$sanitized" ] || (( ${#sanitized} > 128 )) || [[ "$sanitized" == *".."* ]] || ! [[ "$sanitized" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+                  tag="dev-${SHORT_SHA}"
+                else
+                  tag="$sanitized"
+                fi
+              fi
+            else
+              tag="dev-${SHORT_SHA}"
+            fi
+          fi
+
+          if is_prerelease_tag "$tag"; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+
+          is_latest_stable="false"
+          is_latest_alpha="false"
+          if [ "$is_tag" = "true" ]; then
+            all_tags="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v" --paginate --jq '.[].ref | sub("^refs/tags/"; "")')"
+            if [ "$is_prerelease" = "false" ]; then
+              stable_tags=()
+              while IFS= read -r candidate; do
+                [ -n "$candidate" ] || continue
+                [[ "$candidate" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || continue
+                if ! is_prerelease_tag "$candidate"; then
+                  stable_tags+=("$candidate")
+                fi
+              done <<< "$all_tags"
+              if (( ${#stable_tags[@]} > 0 )); then
+                latest_stable="$(printf '%s\n' "${stable_tags[@]}" | LC_ALL=C sort -V | tail -n 1)"
+                if [ "$tag" = "$latest_stable" ]; then
+                  is_latest_stable="true"
+                fi
+              fi
+            elif is_alpha_tag "$tag"; then
+              alpha_tags=()
+              while IFS= read -r candidate; do
+                [ -n "$candidate" ] || continue
+                [[ "$candidate" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || continue
+                if is_alpha_tag "$candidate"; then
+                  alpha_tags+=("$candidate")
+                fi
+              done <<< "$all_tags"
+              if (( ${#alpha_tags[@]} > 0 )); then
+                latest_alpha="$(printf '%s\n' "${alpha_tags[@]}" | LC_ALL=C sort -V | tail -n 1)"
+                if [ "$tag" = "$latest_alpha" ]; then
+                  is_latest_alpha="true"
+                fi
+              fi
+            fi
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "is_tag=$is_tag"
+            echo "is_prerelease=$is_prerelease"
+            echo "is_latest_stable=$is_latest_stable"
+            echo "is_latest_alpha=$is_latest_alpha"
+          } >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Server Linux (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    # Debian 12 (bookworm) links amd64/arm64 against glibc 2.36 for broad Linux
+    # compatibility. riscv64 uses Debian 13 (trixie), where the riscv64
+    # cross-toolchain and dev packages are available.
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            container: debian:bookworm
+            rust_target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            strip_tool: strip
+            cross: false
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            container: debian:bookworm
+            rust_target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            strip_tool: strip
+            cross: false
+          - arch: riscv64
+            runner: ubuntu-24.04
+            container: debian:trixie
+            rust_target: riscv64gc-unknown-linux-gnu
+            deb_arch: riscv64
+            strip_tool: riscv64-linux-gnu-strip
+            cross: true
+    steps:
+      - name: Install system dependencies
+        env:
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          CROSS_PKGS=()
+          if [ "$DEB_ARCH" = riscv64 ]; then
+            dpkg --add-architecture riscv64
+            CROSS_PKGS=("gcc-riscv64-linux-gnu" "g++-riscv64-linux-gnu" "libc6-dev-riscv64-cross")
+          fi
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates cmake curl file git git-lfs build-essential pkg-config "${CROSS_PKGS[@]}" \
+            "libssl-dev:$DEB_ARCH" "libasound2-dev:$DEB_ARCH" "libdbus-1-dev:$DEB_ARCH" \
+            && rm -rf /var/lib/apt/lists/*
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch and verify Git LFS semantic-tone weights
+        run: |
+          set -euo pipefail
+          git lfs version
+          git lfs pull --include "semantic-tone/weights/*"
+          file_count=0
+          for f in semantic-tone/weights/*; do
+            [ -f "$f" ] || continue
+            file_count=$((file_count + 1))
+            if LC_ALL=C head -c 23 -- "$f" | LC_ALL=C grep -qxF 'version https://git-lfs'; then
+              echo "::error::Unresolved Git LFS pointer found in $f" >&2
+              exit 1
+            fi
+          done
+          if [ "$file_count" -eq 0 ]; then
+            echo "::error::semantic-tone/weights/ contains no files after git lfs pull" >&2
+            exit 1
+          fi
+          echo "Verified ${file_count} real file(s) in semantic-tone/weights/"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: server-linux-${{ matrix.arch }}-${{ matrix.container == 'debian:trixie' && 'trixie' || 'bookworm' }}
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Build rune-server and rune-client
+        env:
+          IS_CROSS: ${{ matrix.cross }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_CROSS" = "true" ]; then
+            export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER="riscv64-linux-gnu-gcc"
+            export CC_riscv64gc_unknown_linux_gnu="riscv64-linux-gnu-gcc"
+            export CXX_riscv64gc_unknown_linux_gnu="riscv64-linux-gnu-g++"
+            export PKG_CONFIG_ALLOW_CROSS=1
+            unset PKG_CONFIG_PATH
+            export PKG_CONFIG_LIBDIR="/usr/lib/riscv64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+          fi
+          cargo build --release --target "$RUST_TARGET" -p hub --bin rune-server --bin rune-client
+
+      - name: Package server archive and prepare Docker binaries
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          STRIP_TOOL: ${{ matrix.strip_tool }}
+        run: |
+          set -euo pipefail
+          bin_dir="target/${RUST_TARGET}/release"
+          scripts/package_server_unix.sh \
+            --tag "$TAG" \
+            --platform linux \
+            --arch "$ARCH" \
+            --bin-dir "$bin_dir" \
+            --out-dir dist/archives \
+            --strip-tool "$STRIP_TOOL" \
+            --symbols-dir dist/symbols
+
+          sidecar="dist/archives/Rune-Server-${TAG}-linux-${ARCH}.tar.gz.sha256"
+          test -s "$sidecar"
+
+          mkdir -p "dist/docker/${ARCH}"
+          for bin in rune-server rune-client; do
+            cp -p "${bin_dir}/${bin}" "dist/docker/${ARCH}/${bin}"
+            chmod 0755 "dist/docker/${ARCH}/${bin}"
+            "$STRIP_TOOL" --strip-unneeded "dist/docker/${ARCH}/${bin}"
+          done
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rune-server-archive-linux-${{ matrix.arch }}
+          path: |
+            dist/archives/*.tar.gz
+            dist/archives/*.sha256
+          if-no-files-found: error
+
+      - name: Upload debug symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: rune-server-symbols-linux-${{ matrix.arch }}
+          path: dist/symbols/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload Docker binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rune-server-bin-linux-${{ matrix.arch }}
+          path: dist/docker/${{ matrix.arch }}/
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Server Windows (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch and verify Git LFS semantic-tone weights
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git lfs version
+          if ($LASTEXITCODE -ne 0) {
+            throw "git lfs is not available on this runner"
+          }
+          git lfs pull --include "semantic-tone/weights/*"
+          if ($LASTEXITCODE -ne 0) {
+            throw "git lfs pull failed for semantic-tone/weights/*"
+          }
+          $weightsDir = "semantic-tone/weights"
+          $files = @(Get-ChildItem -LiteralPath $weightsDir -File -ErrorAction Stop)
+          if ($files.Count -eq 0) {
+            throw "$weightsDir contains no files after git lfs pull"
+          }
+          $pointerPrefix = "version https://git-lfs"
+          $prefixBytes = $pointerPrefix.Length
+          foreach ($file in $files) {
+            $stream = [System.IO.File]::OpenRead($file.FullName)
+            try {
+              $buffer = New-Object byte[] $prefixBytes
+              $read = $stream.Read($buffer, 0, $prefixBytes)
+              if ($read -eq $prefixBytes) {
+                $header = [System.Text.Encoding]::ASCII.GetString($buffer)
+                if ($header -eq $pointerPrefix) {
+                  throw "Unresolved Git LFS pointer found in $($file.FullName)"
+                }
+              }
+            } finally {
+              $stream.Dispose()
+            }
+          }
+          Write-Host "Verified $($files.Count) real file(s) in $weightsDir"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: server-windows-${{ matrix.arch }}
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Build rune-server and rune-client
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          cargo build --release --target $env:RUST_TARGET -p hub --bin rune-server --bin rune-client
+
+      - name: Package server archive
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          ./scripts/package_server_windows.ps1 `
+            -Tag $env:TAG `
+            -Arch $env:ARCH `
+            -BinDir "target/$($env:RUST_TARGET)/release" `
+            -OutDir "dist/archives" `
+            -SymbolsDir "dist/symbols"
+
+          $sidecar = "dist/archives/Rune-Server-$($env:TAG)-windows-$($env:ARCH).zip.sha256"
+          if (-not (Test-Path -LiteralPath $sidecar -PathType Leaf) -or (Get-Item -LiteralPath $sidecar).Length -le 0) {
+            throw "Expected non-empty checksum sidecar not found: $sidecar"
+          }
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rune-server-archive-windows-${{ matrix.arch }}
+          path: |
+            dist/archives/*.zip
+            dist/archives/*.sha256
+          if-no-files-found: error
+
+      - name: Upload debug symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: rune-server-symbols-windows-${{ matrix.arch }}
+          path: dist/symbols/*.pdb
+          retention-days: 90
+          if-no-files-found: error
+
+  build-macos:
+    name: Build Server macOS (universal)
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch and verify Git LFS semantic-tone weights
+        run: |
+          set -euo pipefail
+          if ! command -v git-lfs >/dev/null 2>&1; then
+            brew install git-lfs
+          fi
+          git lfs version
+          git lfs pull --include "semantic-tone/weights/*"
+          file_count=0
+          for f in semantic-tone/weights/*; do
+            [ -f "$f" ] || continue
+            file_count=$((file_count + 1))
+            if LC_ALL=C head -c 23 -- "$f" | LC_ALL=C grep -qxF 'version https://git-lfs'; then
+              echo "::error::Unresolved Git LFS pointer found in $f" >&2
+              exit 1
+            fi
+          done
+          if [ "$file_count" -eq 0 ]; then
+            echo "::error::semantic-tone/weights/ contains no files after git lfs pull" >&2
+            exit 1
+          fi
+          echo "Verified ${file_count} real file(s) in semantic-tone/weights/"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: server-macos-universal
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Build rune-server and rune-client (x86_64 and arm64)
+        run: |
+          set -euo pipefail
+          cargo build --release --target x86_64-apple-darwin -p hub --bin rune-server --bin rune-client
+          cargo build --release --target aarch64-apple-darwin -p hub --bin rune-server --bin rune-client
+
+      - name: Combine universal binaries with lipo
+        run: |
+          set -euo pipefail
+          mkdir -p dist/universal
+          for bin in rune-server rune-client; do
+            lipo -create \
+              "target/x86_64-apple-darwin/release/${bin}" \
+              "target/aarch64-apple-darwin/release/${bin}" \
+              -output "dist/universal/${bin}"
+            chmod 0755 "dist/universal/${bin}"
+            lipo -info "dist/universal/${bin}"
+          done
+
+      - name: Package server archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          scripts/package_server_unix.sh \
+            --tag "$TAG" \
+            --platform macOS \
+            --arch universal \
+            --bin-dir dist/universal \
+            --out-dir dist/archives \
+            --symbols-dir dist/symbols
+
+          sidecar="dist/archives/Rune-Server-${TAG}-macOS.tar.gz.sha256"
+          test -s "$sidecar"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rune-server-archive-macos-universal
+          path: |
+            dist/archives/*.tar.gz
+            dist/archives/*.sha256
+          if-no-files-found: error
+
+      - name: Upload debug symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: rune-server-symbols-macos-universal
+          path: dist/symbols/
+          retention-days: 90
+          if-no-files-found: error
+
+  docker-server:
+    name: Build Docker Image (multi-arch)
+    needs: [prepare, build-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download Linux amd64 binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: rune-server-bin-linux-amd64
+          path: dist/amd64
+
+      - name: Download Linux arm64 binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: rune-server-bin-linux-arm64
+          path: dist/arm64
+
+      - name: Download Linux riscv64 binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: rune-server-bin-linux-riscv64
+          path: dist/riscv64
+
+      - name: Ensure binaries are executable
+        id: build-info
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64 riscv64; do
+            chmod 0755 "dist/${arch}/rune-server" "dist/${arch}/rune-client"
+            ls -lh "dist/${arch}/rune-server" "dist/${arch}/rune-client"
+          done
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/rune-server
+          tags: |
+            type=semver,pattern={{version}},enable=${{ github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true' && needs.prepare.outputs.is_latest_stable == 'true' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true' && needs.prepare.outputs.is_latest_stable == 'true' }}
+            type=raw,value=alpha,enable=${{ github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true' && needs.prepare.outputs.is_latest_alpha == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.tag }},enable=${{ !(github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true') }}
+
+      - name: Build linux/amd64 image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/server/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: rune-server:smoke
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.tag }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.build-info.outputs.created }}
+          cache-from: type=gha
+
+      - name: Smoke test linux/amd64 container
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP}/rune-smoke.XXXXXX")"
+          mkdir -p "$SMOKE_DIR/config" "$SMOKE_DIR/music"
+          cleanup() {
+            docker rm -f rune-smoke >/dev/null 2>&1 || true
+            rm -rf "$SMOKE_DIR"
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name rune-smoke \
+            --user "$(id -u):$(id -g)" \
+            -e XDG_CONFIG_HOME=/config \
+            -e HOME=/config \
+            -p 127.0.0.1:7863:7863 \
+            -v "$SMOKE_DIR/config:/config" \
+            -v "$SMOKE_DIR/music:/music" \
+            rune-server:smoke
+
+          ready=false
+          response=""
+          for _ in $(seq 1 30); do
+            if response="$(curl -fsSk https://127.0.0.1:7863/ping 2>/dev/null)"; then
+              if [[ "$response" == *"pong"* ]]; then
+                ready=true
+                break
+              fi
+            fi
+            sleep 1
+          done
+
+          if [ "$ready" != "true" ]; then
+            echo "::error::Container failed /ping smoke test (last response: ${response})" >&2
+            docker logs rune-smoke >&2 || true
+            exit 1
+          fi
+          echo "Ping response verified: ${response}"
+
+          docker stop -t 10 rune-smoke >/dev/null
+          exit_code="$(docker inspect -f '{{.State.ExitCode}}' rune-smoke)"
+          if [ "$exit_code" != "0" ]; then
+            echo "::error::Expected clean SIGINT shutdown exit code 0, got ${exit_code}" >&2
+            docker logs rune-smoke >&2 || true
+            exit 1
+          fi
+          echo "Clean SIGINT shutdown verified (exit code 0)"
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/server/Dockerfile
+          platforms: linux/amd64,linux/arm64,linux/riscv64
+          push: ${{ github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.tag }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.build-info.outputs.created }}
+          cache-from: type=gha
+          cache-to: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && 'type=gha,mode=max' || '' }}
+
+  release-server:
+    name: Aggregate Checksums and Release
+    needs: [prepare, build-linux, build-windows, build-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download all server archive artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rune-server-archive-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Combine SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 6
+          diff -u <(printf '%s\n' *.tar.gz *.zip | LC_ALL=C sort) <(awk '{sub(/^\*/, "", $2); print $2}' SHA256SUMS.txt | LC_ALL=C sort)
+
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rune-server-checksums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload server assets to GitHub Release
+        uses: ncipollo/release-action@v1
+        if: github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true'
+        with:
+          artifacts: "release-assets/*.tar.gz,release-assets/*.zip,release-assets/SHA256SUMS.txt"
+          allowUpdates: true
+          replacesArtifacts: false
+          omitBodyDuringUpdate: true
+          omitPrereleaseDuringUpdate: true
+          omitDraftDuringUpdate: true
+          omitNameDuringUpdate: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          makeLatest: ${{ needs.prepare.outputs.is_latest_stable == 'true' }}
