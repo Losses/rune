@@ -5752,3 +5752,200 @@ async fn keeper_cuts_new_base_on_quiet_push_after_incremental_candidate_tail() -
 
     Ok(())
 }
+
+/// Names `schema` in the share's library.json, as the build that created the share would have.
+async fn set_share_schema(store: &MemoryObjectStore, namespace: Uuid, schema: &str) -> Result<()> {
+    let library = LibraryFile {
+        format: share::FORMAT_VERSION,
+        library_id: namespace,
+        model: RuneModel::model_id().to_owned(),
+        schema: schema.to_owned(),
+    };
+    store
+        .put(&share::library_key(), &share::encode_library(&library)?)
+        .await
+        .map_err(|error| anyhow::anyhow!("write library.json: {error:?}"))?;
+    Ok(())
+}
+
+fn current_schema_folder() -> String {
+    format!("schema-{}/", RuneModel::schema_id())
+}
+
+/// Every object of the share that is not in the folder of the current schema.
+async fn older_share_objects(store: &MemoryObjectStore) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut objects = BTreeMap::new();
+    for key in store
+        .list_prefix("")
+        .await
+        .map_err(|error| anyhow::anyhow!("list the share: {error:?}"))?
+    {
+        if !key.starts_with(&current_schema_folder()) {
+            let object = store
+                .get(&key)
+                .await
+                .map_err(|error| anyhow::anyhow!("read {key}: {error:?}"))?;
+            objects.insert(key, object.bytes);
+        }
+    }
+    Ok(objects)
+}
+
+/// Two devices that are bound to a share created on schema 2 and have objects in it. Their share
+/// state is stored without a folder, as builds before the schema folders wrote it.
+async fn devices_on_an_older_share(
+    store: &Arc<MemoryObjectStore>,
+    namespace: Uuid,
+) -> Result<[SqlLibrary; 2]> {
+    let devices = [
+        SqlLibrary::new(namespace, Uuid::new_v4()).await?,
+        SqlLibrary::new(namespace, Uuid::new_v4()).await?,
+    ];
+    for (device, id) in devices.iter().zip([1801, 1802]) {
+        publish_first_share_pass(device, store, namespace, id).await?;
+        device
+            .db
+            .execute_unprepared(
+                "UPDATE device_share_state SET state_json = json_remove(state_json, '$.folder')",
+            )
+            .await?;
+    }
+    set_share_schema(store, namespace, "2").await?;
+    Ok(devices)
+}
+
+async fn push_all(
+    devices: &[SqlLibrary],
+    store: &Arc<MemoryObjectStore>,
+    namespace: Uuid,
+) -> Result<()> {
+    for device in devices {
+        device
+            .sync_store
+            .push_share(store.clone(), namespace, cache_path(), Default::default())
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgraded_devices_sync_beside_the_untouched_objects_of_an_older_share() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let devices = devices_on_an_older_share(&store, namespace).await?;
+    let [first, second] = &devices;
+    let older = older_share_objects(&store).await?;
+    ensure!(
+        older.keys().any(|key| key.starts_with("devices/")),
+        "the older share holds no device objects"
+    );
+
+    let key = ObjectKey {
+        collection: Collection::Playlists,
+        id: Uuid::from_u128(1803),
+    };
+    first
+        .sync_store
+        .write_local(key.clone(), support::playlist("after the upgrade"))
+        .await?;
+    push_all(&devices, &store, namespace).await?;
+    assert_eq!(
+        second
+            .sync_store
+            .get(&key)
+            .await?
+            .context("the record did not reach the other device")?
+            .value,
+        support::playlist("after the upgrade")
+    );
+
+    second.sync_store.write_local(key.clone(), None).await?;
+    for _ in 0..3 {
+        push_all(&devices, &store, namespace).await?;
+    }
+    for device in [first, second] {
+        assert!(
+            device.sync_store.get(&key).await?.is_none(),
+            "the removed record came back"
+        );
+    }
+
+    // A device that adds the share now receives what the upgraded devices hold.
+    let joining = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    joining
+        .sync_store
+        .pull_share(store.clone(), namespace, cache_path(), Default::default())
+        .await?;
+    for id in [1801, 1802] {
+        let key = ObjectKey {
+            collection: Collection::Playlists,
+            id: Uuid::from_u128(id),
+        };
+        assert!(joining.sync_store.get(&key).await?.is_some());
+    }
+
+    assert_eq!(older_share_objects(&store).await?, older);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_share_on_a_newer_schema_is_a_schema_mismatch() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let local = RuneModel::schema_id().to_owned();
+    let remote = (local.parse::<u64>()? + 1).to_string();
+    set_share_schema(&store, namespace, &remote).await?;
+    assert_eq!(
+        device
+            .sync_store
+            .pull_share(store.clone(), namespace, cache_path(), Default::default())
+            .await
+            .unwrap_err(),
+        SharePullError::SchemaMismatch {
+            remote: remote.clone(),
+            local: local.clone(),
+        }
+    );
+    assert_eq!(
+        device
+            .sync_store
+            .push_share(store.clone(), namespace, cache_path(), Default::default())
+            .await
+            .unwrap_err(),
+        SharePushError::SchemaMismatch { remote, local }
+    );
+    Ok(())
+}
+
+/// Once a device syncs through the schema folder, neither a deleted folder nor a deleted
+/// library.json of the share itself makes it create the share again.
+#[tokio::test]
+async fn a_deleted_schema_folder_or_share_is_reported_and_not_recreated() -> Result<()> {
+    for removed in [current_schema_folder(), String::new()] {
+        let namespace = Uuid::new_v4();
+        let store = Arc::new(MemoryObjectStore::default());
+        let devices = devices_on_an_older_share(&store, namespace).await?;
+        push_all(&devices, &store, namespace).await?;
+        for key in store
+            .list_prefix(&removed)
+            .await
+            .map_err(|error| anyhow::anyhow!("list {removed}: {error:?}"))?
+        {
+            store
+                .delete(&key)
+                .await
+                .map_err(|error| anyhow::anyhow!("delete {key}: {error:?}"))?;
+        }
+        assert_eq!(
+            devices[0]
+                .sync_store
+                .push_share(store.clone(), namespace, cache_path(), Default::default())
+                .await
+                .unwrap_err(),
+            SharePushError::ShareChanged
+        );
+        assert!(store.list_prefix(&removed).await.unwrap().is_empty());
+    }
+    Ok(())
+}

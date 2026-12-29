@@ -7,7 +7,8 @@ use super::share::{
     BaseCutRequest, LostCreation, PublishJournalRequest, ShareCapabilities, SharePullError,
     SharePullRequest, SharePullResult, SharePushError, SharePushResult, ShareWriter,
     base_gzip_sizes, collect_own_prefix, cut_base, discard_lost_creation, event_has_candidates,
-    load_or_create_state, publish_journal, pull, push_store_error, segments_have_candidates,
+    load_or_create_state, open_share_folder, publish_journal, pull, push_store_error,
+    segments_have_candidates,
 };
 use crate::sync::{import, legacy};
 use anyhow::{Result, ensure};
@@ -526,6 +527,20 @@ async fn rebuild_schema_encoding(
     Ok(Some(inner))
 }
 
+/// The push error for a pull that failed as the first step of a push.
+fn push_step_error(error: SharePullError) -> SharePushError {
+    match error {
+        SharePullError::ShareChanged => SharePushError::ShareChanged,
+        SharePullError::SchemaMismatch { remote, local } => {
+            SharePushError::SchemaMismatch { remote, local }
+        }
+        SharePullError::ReadOnly => SharePushError::ReadOnly,
+        SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
+        SharePullError::MissingObject(_) => SharePushError::MissingObject,
+        other => SharePushError::Failed(other.to_string()),
+    }
+}
+
 #[derive(Clone)]
 pub struct LibrarySyncStore {
     db: DatabaseConnection,
@@ -805,6 +820,40 @@ impl LibrarySyncStore {
         capabilities: ShareCapabilities,
         committed: Option<&AtomicBool>,
     ) -> SharePullResult<Vec<sync::ReceiveProgress>> {
+        let store = self
+            .open_share(store, library_id, cache_path.clone())
+            .await?;
+        self.pull_share_pass(store, library_id, cache_path, capabilities, committed)
+            .await
+    }
+    /// The store for the folder of the share that this build syncs through.
+    async fn open_share(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        library_id: Uuid,
+        cache_path: PathBuf,
+    ) -> SharePullResult<Arc<dyn ObjectStore>> {
+        let identity = SyncPeer::identity(&self.endpoint)
+            .await
+            .map_err(|error| SharePullError::Store(error.to_string()))?;
+        open_share_folder::<RuneModel>(
+            &self.db,
+            store,
+            &self.share_writer,
+            identity.replica,
+            library_id,
+            cache_path,
+        )
+        .await
+    }
+    async fn pull_share_pass(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        library_id: Uuid,
+        cache_path: PathBuf,
+        capabilities: ShareCapabilities,
+        committed: Option<&AtomicBool>,
+    ) -> SharePullResult<Vec<sync::ReceiveProgress>> {
         let result = pull::<RuneModel>(SharePullRequest {
             db: &self.db,
             local: &self.endpoint,
@@ -845,6 +894,10 @@ impl LibrarySyncStore {
         capabilities: ShareCapabilities,
         committed: Option<&AtomicBool>,
     ) -> SharePushResult<Option<Head>> {
+        let store = self
+            .open_share(store, library_id, cache_path.clone())
+            .await
+            .map_err(push_step_error)?;
         let result = self
             .push_share_pass(
                 store.clone(),
@@ -880,7 +933,7 @@ impl LibrarySyncStore {
         capabilities: ShareCapabilities,
         committed: Option<&AtomicBool>,
     ) -> SharePushResult<Option<Head>> {
-        self.pull_share_with_commit_flag(
+        self.pull_share_pass(
             store.clone(),
             library_id,
             cache_path.clone(),
@@ -888,16 +941,7 @@ impl LibrarySyncStore {
             committed,
         )
         .await
-        .map_err(|error| match error {
-            SharePullError::ShareChanged => SharePushError::ShareChanged,
-            SharePullError::SchemaMismatch { remote, local } => {
-                SharePushError::SchemaMismatch { remote, local }
-            }
-            SharePullError::ReadOnly => SharePushError::ReadOnly,
-            SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
-            SharePullError::MissingObject(_) => SharePushError::MissingObject,
-            other => SharePushError::Failed(other.to_string()),
-        })?;
+        .map_err(push_step_error)?;
 
         let identity = SyncPeer::identity(&self.endpoint)
             .await
