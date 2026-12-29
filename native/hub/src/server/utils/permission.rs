@@ -80,10 +80,10 @@ mod tests {
 
     #[test]
     fn a_device_is_found_by_number_or_by_an_unambiguous_fingerprint() {
-        let users = [device("ᚠᚡ"), device("ᚠᚢ")];
-        assert_eq!(find_device(&users, "2").unwrap().fingerprint, "ᚠᚢ");
-        // The fingerprint names the same device after an earlier one is gone.
-        assert_eq!(find_device(&users[1..], "ᚠᚢ").unwrap().fingerprint, "ᚠᚢ");
+        let users = [device("ᚠᚡᚣ"), device("ᚠᚢᚣ")];
+        assert_eq!(find_device(&users, "2").unwrap().fingerprint, "ᚠᚢᚣ");
+        // The start of a fingerprint names the same device after an earlier one is gone.
+        assert_eq!(find_device(&users[1..], "ᚠᚢ").unwrap().fingerprint, "ᚠᚢᚣ");
         for wrong in ["0", "3", "ᚠ", "ᚣ", ""] {
             assert!(find_device(&users, wrong).is_err(), "{wrong:?}");
         }

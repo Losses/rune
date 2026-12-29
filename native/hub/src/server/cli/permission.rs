@@ -25,8 +25,9 @@ pub async fn handle_permission(action: PermissionAction) -> Result<()> {
             let status = parse_status(&status)?;
             pm.change_user_status(&user.fingerprint, status.clone())
                 .await?;
+            // The device chose its alias, so it is escaped before it is logged.
             info!(
-                "Status of {} {} set to {status:?}",
+                "Status of {:?} {} set to {status:?}",
                 user.alias,
                 short_fingerprint(&user.fingerprint)
             );
@@ -37,7 +38,7 @@ pub async fn handle_permission(action: PermissionAction) -> Result<()> {
             let validator = CertValidator::new(config_path).await?;
             remove_trusted_device(&pm, &validator, &user.fingerprint).await?;
             info!(
-                "Deleted {} {}",
+                "Deleted {:?} {}",
                 user.alias,
                 short_fingerprint(&user.fingerprint)
             );
