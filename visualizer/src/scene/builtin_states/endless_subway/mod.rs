@@ -24,7 +24,7 @@ use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{DeviceTier, UpdateContext};
 
 use self::atlas::Atlas;
-use self::covers::CoverBank;
+use self::covers::{CoverBank, CoverLoader};
 use self::math::{EV_ACCENT, EV_KICK, WIN};
 use self::raster::{FrameParams, Rasterizer};
 use self::sim::{
@@ -156,6 +156,7 @@ impl TierBudget {
 struct SubwayRuntime {
     atlas: Atlas,
     covers: CoverBank,
+    cover_loader: CoverLoader,
     world: World,
     rasterizer: Rasterizer,
     dyn_lights: Vec<[f32; 4]>,
@@ -231,6 +232,7 @@ impl EndlessSubwayState {
             SubwayRuntime {
                 atlas,
                 covers,
+                cover_loader: CoverLoader::default(),
                 world,
                 rasterizer,
                 dyn_lights: vec![[0.0; 4]; WIN * WIN],
@@ -310,7 +312,7 @@ impl EndlessSubwayState {
 
         // Sync external album cover art if updated.
         if let Some(cb) = ctx.cover_bytes
-            && rt.covers.sync_external(cb)
+            && rt.cover_loader.sync(&mut rt.covers, cb)
         {
             rt.posters
                 .refresh_all(&rt.world, eval_t, &mut || rt.covers.pick());
@@ -499,7 +501,9 @@ impl EndlessSubwayState {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use std::time::Instant;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use image::{ImageFormat, Rgba, RgbaImage};
 
@@ -666,18 +670,16 @@ mod tests {
             .expect("encode test PNG");
 
         let mut bank = CoverBank::new(12345);
+        let mut loader = CoverLoader::default();
         let cb = CoverBytes {
             playing: Some(png_bytes.into()),
             random: Vec::new().into(),
             version: 1,
         };
+        wait_for_covers(&mut loader, &mut bank, &cb);
         assert!(
-            bank.sync_external(&cb),
-            "sync_external should report change"
-        );
-        assert!(
-            !bank.sync_external(&cb),
-            "sync_external with same version should be a no-op"
+            !loader.sync(&mut bank, &cb),
+            "sync with same version should be a no-op"
         );
         let layer = bank.pick() as usize;
         let avg = bank.avg_color(layer);
@@ -685,6 +687,63 @@ mod tests {
             avg[0] > 0.1 && avg[1] > 0.1 && avg[2] > 0.1,
             "decoded cover avg color should reflect bright PNG: {avg:?}"
         );
+    }
+
+    /// Go on until the bank has the covers.
+    fn wait_for_covers(loader: &mut CoverLoader, bank: &mut CoverBank, covers: &CoverBytes) {
+        let since = Instant::now();
+        while !loader.sync(bank, covers) {
+            assert!(since.elapsed() < Duration::from_secs(30), "no covers came");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_frame_does_not_wait_for_the_covers() {
+        let cover = |red: u8| {
+            let img = RgbaImage::from_fn(500, 500, |x, y| {
+                Rgba([red, (x * y) as u8, (x ^ y) as u8, 255])
+            });
+            let mut png_bytes = Vec::new();
+            img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+                .expect("encode test PNG");
+            Arc::new(png_bytes)
+        };
+        let (first, second, other) = (cover(10), cover(120), cover(240));
+        let mut covers = CoverBytes {
+            playing: Some(first),
+            random: vec![Arc::clone(&other)].into(),
+            version: 1,
+        };
+        let mut bank = CoverBank::new(1);
+        let mut loader = CoverLoader::default();
+        let placeholder = bank.first_id();
+        assert!(!loader.sync(&mut bank, &covers));
+        assert_eq!(bank.first_id(), placeholder);
+        wait_for_covers(&mut loader, &mut bank, &covers);
+        let picture = bank.picture_of(&other).expect("it was decoded");
+
+        // The covers of the last song stay until those of the next are there. Only the new one has
+        // to be decoded.
+        covers.playing = Some(Arc::clone(&second));
+        covers.version = 2;
+        assert!(!loader.sync(&mut bank, &covers));
+        assert!(bank.has_user_covers() && bank.picture_of(&second).is_none());
+        wait_for_covers(&mut loader, &mut bank, &covers);
+        assert!(bank.picture_of(&second).is_some());
+        let kept = bank.picture_of(&other);
+        assert!(kept.is_some_and(|kept| Arc::ptr_eq(&kept, &picture)));
+
+        // Covers that are not wanted any more do not come.
+        covers.playing = Some(cover(60));
+        covers.version = 3;
+        assert!(!loader.sync(&mut bank, &covers));
+        let none = CoverBytes {
+            version: 4,
+            ..CoverBytes::default()
+        };
+        wait_for_covers(&mut loader, &mut bank, &none);
+        assert!(!bank.has_user_covers());
     }
 
     #[test]
@@ -707,20 +766,36 @@ mod tests {
             version: 0,
         };
 
-        // Run enough frames for kicks to reveal posters while keeping blank sentinel slots intact.
-        for i in 0..30u32 {
+        let mut frame = 0;
+        let mut run = |st: &mut EndlessSubwayState, covers: &CoverBytes, label: &str| {
             let (_head, surf) = run_frame(
-                &mut st,
-                i,
+                st,
+                frame,
                 0.1,
                 1.0,
                 1.0,
                 DeviceTier::T1,
                 (1280.0, 720.0),
-                Some(&cb0),
+                Some(covers),
             );
-            assert_valid_surface(&surf, "real_cover_magenta");
+            assert_valid_surface(&surf, label);
+            frame += 1;
+        };
+        // The covers come while the frames go on.
+        let is_cover = |st: &EndlessSubwayState, id: Option<u32>| {
+            let rt = st.rt.as_ref().expect("runtime initialized");
+            rt.covers.has_user_covers() && rt.covers.first_id() != id
+        };
+        run(&mut st, &cb0, "real_cover_magenta");
+        while !is_cover(&st, None) {
+            thread::sleep(Duration::from_millis(1));
+            run(&mut st, &cb0, "real_cover_magenta");
         }
+        // Run enough frames for kicks to reveal posters while keeping blank sentinel slots intact.
+        for _ in 0..30 {
+            run(&mut st, &cb0, "real_cover_magenta");
+        }
+        let magenta = st.rt.as_ref().and_then(|rt| rt.covers.first_id());
 
         {
             let rt = st.rt.as_ref().expect("runtime initialized");
@@ -768,18 +843,12 @@ mod tests {
             random: Vec::new().into(),
             version: 1,
         };
-        for i in 30..45u32 {
-            let (_head, surf) = run_frame(
-                &mut st,
-                i,
-                0.1,
-                1.0,
-                1.0,
-                DeviceTier::T1,
-                (1280.0, 720.0),
-                Some(&cb1),
-            );
-            assert_valid_surface(&surf, "real_cover_cyan");
+        while !is_cover(&st, magenta) {
+            thread::sleep(Duration::from_millis(1));
+            run(&mut st, &cb1, "real_cover_cyan");
+        }
+        for _ in 0..15 {
+            run(&mut st, &cb1, "real_cover_cyan");
         }
 
         let rt = st.rt.as_ref().expect("runtime initialized");

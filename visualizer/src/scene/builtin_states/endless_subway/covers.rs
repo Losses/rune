@@ -5,8 +5,13 @@
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::mem;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
 
 use image::imageops::{FilterType, crop_imm, resize};
+use log::error;
 
 use super::glyphs::{TextAlign, draw_ascii};
 use crate::scene::rv::CoverBytes;
@@ -17,9 +22,122 @@ const LAYER_BYTES: usize = COVER_PX * COVER_PX * 4;
 
 struct CoverItem {
     id: u32,
+    picture: Arc<Picture>,
+    origin: Origin,
+}
+
+/// A cover in the size of a layer.
+pub struct Picture {
     rgba: Vec<u8>,
     avg: [f32; 3],
-    user: bool,
+}
+
+/// Where the picture of a cover is from.
+enum Origin {
+    Placeholder,
+    /// The file it was decoded from.
+    Album(Arc<Vec<u8>>),
+}
+
+impl CoverItem {
+    fn is_of(&self, file: &Arc<Vec<u8>>) -> bool {
+        matches!(&self.origin, Origin::Album(own) if Arc::ptr_eq(own, file))
+    }
+
+    fn is_album(&self) -> bool {
+        matches!(self.origin, Origin::Album(_))
+    }
+}
+
+/// A cover to show, and its picture if it was decoded before.
+struct Wanted {
+    file: Arc<Vec<u8>>,
+    known: Option<Arc<Picture>>,
+}
+
+/// Gets the album covers ready for a [`CoverBank`]. They are decoded in a thread of their own, for
+/// that takes longer than a frame.
+#[derive(Default)]
+pub struct CoverLoader {
+    last_version: Option<u64>,
+    decoding: Option<Decoding>,
+}
+
+impl CoverLoader {
+    /// Synchronize external album art from `CoverBytes` when `version` changes. The bank changes
+    /// when all covers are there.
+    ///
+    /// Returns `true` if the cover bank contents changed.
+    pub fn sync(&mut self, bank: &mut CoverBank, covers: &CoverBytes) -> bool {
+        if self.last_version != Some(covers.version) {
+            self.last_version = Some(covers.version);
+            let files = covers.playing.iter().chain(covers.random.iter());
+            let wanted = files.map(|file| Wanted {
+                file: Arc::clone(file),
+                known: bank.picture_of(file),
+            });
+            self.decoding = Some(Decoding::start(wanted.collect()));
+        }
+        let Some(decoding) = &mut self.decoding else {
+            return false;
+        };
+        if !decoding.finished() {
+            return false;
+        }
+        let covers = mem::take(&mut decoding.done);
+        self.decoding = None;
+        bank.show(covers)
+    }
+}
+
+/// The covers that a thread decodes, in the order in which they come. The thread ends at its next
+/// cover when this goes.
+struct Decoding {
+    pictures: Receiver<(Arc<Vec<u8>>, Arc<Picture>)>,
+    done: Vec<(Arc<Vec<u8>>, Arc<Picture>)>,
+}
+
+impl Decoding {
+    fn start(wanted: Vec<Wanted>) -> Self {
+        let (sender, pictures) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("subway-covers".into())
+            .spawn(move || decode_covers(wanted, &sender));
+        if let Err(e) = spawned {
+            error!("Endless Subway: no thread for the covers: {e}");
+        }
+        Self {
+            pictures,
+            done: Vec::with_capacity(COVER_N),
+        }
+    }
+
+    /// Take what has come. True when nothing more will.
+    fn finished(&mut self) -> bool {
+        loop {
+            match self.pictures.try_recv() {
+                Ok(cover) => self.done.push(cover),
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => return true,
+            }
+        }
+    }
+}
+
+fn decode_covers(wanted: Vec<Wanted>, pictures: &Sender<(Arc<Vec<u8>>, Arc<Picture>)>) {
+    let mut sent = 0;
+    for Wanted { file, known } in wanted {
+        let Some(picture) = known.or_else(|| decode_cover_square(&file).map(Arc::new)) else {
+            continue;
+        };
+        if pictures.send((file, picture)).is_err() {
+            return;
+        }
+        sent += 1;
+        if sent == COVER_N {
+            return;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +172,6 @@ pub struct CoverBank {
     cyc: usize,
     seed: u32,
     shuffle_rng: Mulberry32,
-    last_version: Option<u64>,
 }
 
 impl CoverBank {
@@ -72,7 +189,6 @@ impl CoverBank {
             cyc: 0,
             seed,
             shuffle_rng: Mulberry32::new(seed ^ 0x9E37_79B9),
-            last_version: None,
         };
         bank.make_placeholders();
         bank.warm_layers();
@@ -83,48 +199,33 @@ impl CoverBank {
     #[cfg(test)]
     #[inline]
     pub fn has_user_covers(&self) -> bool {
-        self.items.iter().any(|it| it.user)
+        self.items.iter().any(CoverItem::is_album)
     }
 
-    /// Synchronize external album art from `CoverBytes` when `version` changes.
-    ///
-    /// Returns `true` if the cover bank contents changed.
-    pub fn sync_external(&mut self, covers: &CoverBytes) -> bool {
-        if self.last_version == Some(covers.version) {
-            return false;
-        }
-        self.last_version = Some(covers.version);
+    #[cfg(test)]
+    pub fn first_id(&self) -> Option<u32> {
+        self.items.first().map(|it| it.id)
+    }
 
-        let mut decoded: Vec<CoverItem> = Vec::with_capacity(COVER_N);
-        if let Some(ref playing) = covers.playing
-            && let Some((rgba, avg)) = decode_cover_square(playing)
-        {
-            let id = self.next_uid();
-            decoded.push(CoverItem {
-                id,
-                rgba,
-                avg,
-                user: true,
-            });
-        }
-        for bytes in covers.random.iter() {
-            if decoded.len() >= COVER_N {
-                break;
-            }
-            if let Some((rgba, avg)) = decode_cover_square(bytes) {
-                let id = self.next_uid();
-                decoded.push(CoverItem {
-                    id,
-                    rgba,
-                    avg,
-                    user: true,
+    /// The picture of a cover that is in the bank. The next song has most covers of the one before.
+    pub fn picture_of(&self, file: &Arc<Vec<u8>>) -> Option<Arc<Picture>> {
+        let item = self.items.iter().find(|it| it.is_of(file))?;
+        Some(Arc::clone(&item.picture))
+    }
+
+    /// Put these covers in the place of all others. True if the contents changed.
+    fn show(&mut self, covers: Vec<(Arc<Vec<u8>>, Arc<Picture>)>) -> bool {
+        if !covers.is_empty() {
+            let mut items = Vec::with_capacity(covers.len());
+            for (file, picture) in covers {
+                items.push(CoverItem {
+                    id: self.next_uid(),
+                    picture,
+                    origin: Origin::Album(file),
                 });
             }
-        }
-
-        if !decoded.is_empty() {
-            let first_id = decoded[0].id;
-            self.items = decoded;
+            let first_id = items[0].id;
+            self.items = items;
             self.reset_layers();
             self.reshuffle(Some(first_id));
             self.warm_layers();
@@ -132,7 +233,7 @@ impl CoverBank {
         }
 
         // If external covers were cleared and we previously held user covers, restore placeholders.
-        if self.items.iter().any(|it| it.user) {
+        if self.items.iter().any(CoverItem::is_album) {
             self.items.clear();
             self.reset_layers();
             self.make_placeholders();
@@ -177,8 +278,9 @@ impl CoverBank {
                 self.layer_item[l] = Some(id);
                 self.layer_of.insert(id, l);
                 let dst = l * LAYER_BYTES;
-                self.layers[dst..dst + LAYER_BYTES].copy_from_slice(&self.items[item_idx].rgba);
-                self.layer_avg[l] = self.items[item_idx].avg;
+                self.layers[dst..dst + LAYER_BYTES]
+                    .copy_from_slice(&self.items[item_idx].picture.rgba);
+                self.layer_avg[l] = self.items[item_idx].picture.avg;
                 l
             }
         };
@@ -212,7 +314,7 @@ impl CoverBank {
     pub fn regenerate_placeholders(&mut self, seed: u32) {
         self.seed = seed;
         self.shuffle_rng = Mulberry32::new(seed ^ 0x9E37_79B9);
-        if !self.items.iter().any(|it| it.user) {
+        if !self.items.iter().any(CoverItem::is_album) {
             self.reset_layers();
             self.make_placeholders();
             self.warm_layers();
@@ -234,7 +336,7 @@ impl CoverBank {
     }
 
     fn make_placeholders(&mut self) {
-        self.items.retain(|it| it.user);
+        self.items.retain(CoverItem::is_album);
         let mut rng = Mulberry32::new(self.seed ^ 0x0000_C0FE);
         for _ in 0..COVER_N {
             let rgba = generate_placeholder(&mut rng);
@@ -242,9 +344,8 @@ impl CoverBank {
             let id = self.next_uid();
             self.items.push(CoverItem {
                 id,
-                rgba,
-                avg,
-                user: false,
+                picture: Arc::new(Picture { rgba, avg }),
+                origin: Origin::Placeholder,
             });
         }
         self.reshuffle(None);
@@ -258,8 +359,8 @@ impl CoverBank {
         for l in 0..COVER_N {
             let it = &self.items[l % n];
             let dst = l * LAYER_BYTES;
-            self.layers[dst..dst + LAYER_BYTES].copy_from_slice(&it.rgba);
-            self.layer_avg[l] = it.avg;
+            self.layers[dst..dst + LAYER_BYTES].copy_from_slice(&it.picture.rgba);
+            self.layer_avg[l] = it.picture.avg;
             if l < n {
                 self.layer_item[l] = Some(it.id);
                 self.layer_of.insert(it.id, l);
@@ -291,7 +392,7 @@ impl CoverBank {
 //  Real cover decoding (`image` crate)
 // -----------------------------------------------------------------------------
 
-fn decode_cover_square(bytes: &[u8]) -> Option<(Vec<u8>, [f32; 3])> {
+fn decode_cover_square(bytes: &[u8]) -> Option<Picture> {
     if bytes.is_empty() {
         return None;
     }
@@ -311,12 +412,12 @@ fn decode_cover_square(bytes: &[u8]) -> Option<(Vec<u8>, [f32; 3])> {
         COVER_PX as u32,
         FilterType::Triangle,
     );
-    let raw = resized.into_raw();
-    if raw.len() != LAYER_BYTES {
+    let rgba = resized.into_raw();
+    if rgba.len() != LAYER_BYTES {
         return None;
     }
-    let avg = compute_avg_rgb(&raw);
-    Some((raw, avg))
+    let avg = compute_avg_rgb(&rgba);
+    Some(Picture { rgba, avg })
 }
 
 fn compute_avg_rgb(rgba: &[u8]) -> [f32; 3] {
