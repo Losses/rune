@@ -940,3 +940,86 @@ async fn schema_2_upgrade_imports_preexisting_local_history_events_and_syncs_to_
     assert_eq!(c_row.snap_title, "Pre-Upgrade Track");
     Ok(())
 }
+
+#[tokio::test]
+async fn schema_2_upgrade_keeps_a_removal_made_on_another_device() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let (actor_a, actor_b) = (Uuid::new_v4(), Uuid::new_v4());
+    let track_id = Uuid::new_v4();
+    let a = Schema2Library::new(namespace, actor_a).await?;
+    let b = Schema2Library::new(namespace, actor_b).await?;
+    a.endpoint
+        .write_local(
+            schema2_key(Collection::Tracks, track_id),
+            Some(support::track()),
+        )
+        .await?;
+    a.exchange_to(&b).await?;
+
+    // A upgrades and removes the track while B is still on schema 2 and cannot be told.
+    let upgraded_a = LibrarySyncStore::open(a.db.clone(), actor_a, Some(namespace)).await?;
+    upgraded_a
+        .write_local(support::key(Collection::Tracks, track_id), None)
+        .await?;
+
+    let upgraded_b = LibrarySyncStore::open(b.db.clone(), actor_b, Some(namespace)).await?;
+    let a_peer: support::Peer = Arc::new(upgraded_a.endpoint());
+    let b_peer: support::Peer = Arc::new(upgraded_b.endpoint());
+    support::exchange(&b_peer, &a_peer).await?;
+    support::exchange(&a_peer, &b_peer).await?;
+
+    for (device, db) in [("A", &a.db), ("B", &b.db)] {
+        let track = media_files::Entity::find()
+            .filter(media_files::Column::SourceUuid.eq(track_id.to_string()))
+            .one(db)
+            .await?;
+        assert!(track.is_none(), "the removed track is present on {device}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_2_upgrade_does_not_replace_a_newer_edit_from_another_device() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let (actor_a, actor_b) = (Uuid::new_v4(), Uuid::new_v4());
+    let playlist_id = Uuid::new_v4();
+    let playlist_key = support::key(Collection::Playlists, playlist_id);
+    let a = Schema2Library::new(namespace, actor_a).await?;
+    let b = Schema2Library::new(namespace, actor_b).await?;
+    let written = a
+        .endpoint
+        .write_local(
+            schema2_key(Collection::Playlists, playlist_id),
+            support::playlist("Old name"),
+        )
+        .await?;
+    a.exchange_to(&b).await?;
+    // B's revision counter runs ahead, so a value it published again would outrank A's edit.
+    for name in ["One", "Two", "Three", "Four"] {
+        b.endpoint
+            .write_local(
+                schema2_key(Collection::Playlists, Uuid::new_v4()),
+                support::playlist(name),
+            )
+            .await?;
+    }
+
+    let upgraded_a = LibrarySyncStore::open(a.db.clone(), actor_a, Some(namespace)).await?;
+    upgraded_a
+        .write_local(playlist_key.clone(), support::playlist("New name"))
+        .await?;
+
+    let upgraded_b = LibrarySyncStore::open(b.db.clone(), actor_b, Some(namespace)).await?;
+    let kept = upgraded_b.get(&playlist_key).await?.unwrap();
+    assert_eq!(kept.revision, written.revision);
+
+    let a_peer: support::Peer = Arc::new(upgraded_a.endpoint());
+    let b_peer: support::Peer = Arc::new(upgraded_b.endpoint());
+    support::exchange(&b_peer, &a_peer).await?;
+    support::exchange(&a_peer, &b_peer).await?;
+    for store in [&upgraded_a, &upgraded_b] {
+        let record = store.get(&playlist_key).await?.unwrap();
+        assert_eq!(record.value, support::playlist("New name"));
+    }
+    Ok(())
+}
