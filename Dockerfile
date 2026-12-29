@@ -18,7 +18,7 @@ RUN for weight in semantic-tone/weights/*; do \
     done
 RUN cargo build --release -p hub -p rune-cli \
     --bin rune-server --bin rune-client --bin rune-cli \
-    && grep -h VERGEN_GIT target/release/build/hub-*/output # TEMPORARY
+    && grep -rh '^cargo:rustc-env=VERGEN_GIT' target/release/build | sort -u # TEMPORARY
 
 FROM debian:trixie-slim
 RUN apt-get update \

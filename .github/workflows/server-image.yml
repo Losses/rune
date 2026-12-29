@@ -44,6 +44,16 @@ jobs:
           docker buildx build --load --tag rune-server:test \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
 
+      # TEMPORARY: keep the image, so a failing test can be rerun without compiling
+      - name: Save the image
+        run: docker save rune-server:test | gzip > rune-server.tar.gz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tmp-image-${{ matrix.arch }}
+          path: rune-server.tar.gz
+          retention-days: 1
+
       - name: Install ffmpeg
         run: |
           sudo apt-get update
