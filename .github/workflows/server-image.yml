@@ -8,6 +8,8 @@ on:
   push:
     tags:
       - v*
+    branches:
+      - feat/server-docker-image # TEMPORARY: fork test run
 
 permissions:
   contents: read
