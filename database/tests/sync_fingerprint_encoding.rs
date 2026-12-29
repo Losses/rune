@@ -1035,6 +1035,38 @@ async fn schema_2_upgrade_does_not_replace_a_newer_edit_from_another_device() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn schema_2_upgrade_projects_the_winner_of_equal_revisions() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let actor = Uuid::new_v4();
+    // Two copies of one device's library write with the same author and revision counter.
+    let library = Schema2Library::new(namespace, actor).await?;
+    let copy = Schema2Library::new(namespace, actor).await?;
+    // The digest decides between equal revisions, so the upgrade changes some of the winners.
+    let playlists: Vec<Uuid> = (0..16).map(|_| Uuid::new_v4()).collect();
+    for id in &playlists {
+        let key = schema2_key(Collection::Playlists, *id);
+        let ours = library
+            .endpoint
+            .write_local(key.clone(), support::playlist("Ours"))
+            .await?;
+        let theirs = copy
+            .endpoint
+            .write_local(key, support::playlist("Theirs"))
+            .await?;
+        assert_eq!(ours.revision, theirs.revision);
+    }
+    copy.exchange_to(&library).await?;
+
+    let upgraded = LibrarySyncStore::open(library.db.clone(), actor, Some(namespace)).await?;
+    for id in playlists {
+        let key = support::key(Collection::Playlists, id);
+        let accepted = upgraded.get(&key).await?.unwrap().value;
+        assert_eq!(RuneModel::encode_on(&library.db, &key).await?, accepted);
+    }
+    Ok(())
+}
+
 /// Raising the schema id without a conversion from the previous one fails here. A rebuild from
 /// source rows would fail too: it starts a new replica.
 #[tokio::test]

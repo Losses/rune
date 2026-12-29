@@ -236,9 +236,22 @@ async fn convert_old_schema(
     }
 }
 
+/// Project the winner of a key that has several live candidates.
+async fn project_conflict(
+    tx: &DatabaseTransaction,
+    winner: Option<(Candidate<RuneModel>, bool)>,
+) -> Result<()> {
+    if let Some((winner, true)) = winner {
+        RuneModel::project_on(tx, &winner.key, Some(&winner.payload)).await?;
+    }
+    Ok(())
+}
+
 /// Moves a store from schema `M` to the current schema in place. Both share their payload
 /// formats, so each live candidate keeps its dot, revision and author and only gets a new schema
 /// id and digest. The observed dots stay as they are: they are the memory of removed rows.
+/// The digest breaks ties between candidates of equal revision, so the winner of a conflict can
+/// change, and its value is projected again.
 ///
 /// Journal events and manifests embed old digests, so they are dropped. The generation changes
 /// and the history floor moves to the head, which makes peers reconcile from a snapshot.
@@ -310,6 +323,8 @@ where
     for collection in RuneModel::collections() {
         let tag = RuneModel::collection_tag(&collection).as_bytes();
         let mut after = None;
+        // The winner so far for the current key, and whether the key has other candidates.
+        let mut winner: Option<(Candidate<RuneModel>, bool)> = None;
         loop {
             let page = candidate_page_on(
                 &tx,
@@ -326,8 +341,9 @@ where
             )
             .await?;
             for row in &page.rows {
-                let candidate = decode_legacy_candidate::<M>(namespace, collection, row)?;
-                let body = canonical_candidate(&with_current_schema(&candidate))?;
+                let candidate =
+                    with_current_schema(&decode_legacy_candidate::<M>(namespace, collection, row)?);
+                let body = canonical_candidate(&candidate)?;
                 let update = Query::update()
                     .table(Alias::new("sync_candidates"))
                     .value(
@@ -345,8 +361,22 @@ where
                     "schema {} candidate disappeared during conversion",
                     M::schema_id()
                 );
+                winner = match winner.take() {
+                    Some((best, _)) if best.key == candidate.key => {
+                        if candidate_rank(&candidate)? > candidate_rank(&best)? {
+                            Some((candidate, true))
+                        } else {
+                            Some((best, true))
+                        }
+                    }
+                    previous => {
+                        project_conflict(&tx, previous).await?;
+                        Some((candidate, false))
+                    }
+                };
             }
             if page.done {
+                project_conflict(&tx, winner).await?;
                 break;
             }
             ensure!(
