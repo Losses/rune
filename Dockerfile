@@ -6,6 +6,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         clang cmake libasound2-dev libssl-dev ninja-build pkg-config
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
+# The release profile keeps debug info, which would make the image four times larger.
+ENV CARGO_PROFILE_RELEASE_STRIP=debuginfo
 WORKDIR /src
 COPY . .
 # The weights are compiled into the binaries, and a build with LFS pointers in
@@ -17,8 +19,7 @@ RUN for weight in semantic-tone/weights/*; do \
         fi; \
     done
 RUN cargo build --release -p hub -p rune-cli \
-    --bin rune-server --bin rune-client --bin rune-cli \
-    && grep -rh '^cargo:rustc-env=VERGEN_GIT' target/release/build | sort -u # TEMPORARY
+    --bin rune-server --bin rune-client --bin rune-cli
 
 FROM debian:trixie-slim
 RUN apt-get update \
