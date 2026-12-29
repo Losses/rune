@@ -49,14 +49,15 @@ Before cutting a release, verify:
 
 1. `pubspec.yaml`: `version:` (`numericVersion`) and `msix_version:` (`msixVersion`)
 2. `nix/packages/rune.nix`: `version = "<numericVersion>";`
-3. `nix/platforms/windows/package.nix`: `version = "<numericVersion>";`
-4. `rune.iss`: `#define MyAppVersion "<rawVersion>"`
-5. `assets/source/linux/rune.metainfo.xml`: prepends a new `<release version="<rawVersion>" date="YYYY-MM-DD">` entry inside `<releases>`
-6. `macos/Runner.xcodeproj/project.pbxproj`: `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION`
-7. `ios/Runner.xcodeproj/project.pbxproj`: `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION`
-8. `android/local.properties` (if present locally, git-ignored): `flutter.versionName` and `flutter.versionCode`
+3. `nix/packages/rune-server.nix`: `version = "<numericVersion>";`
+4. `nix/platforms/windows/package.nix`: `version = "<numericVersion>";`
+5. `rune.iss`: `#define MyAppVersion "<rawVersion>"`
+6. `assets/source/linux/rune.metainfo.xml`: prepends a new `<release version="<rawVersion>" date="YYYY-MM-DD">` entry inside `<releases>`
+7. `macos/Runner.xcodeproj/project.pbxproj`: `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION`
+8. `ios/Runner.xcodeproj/project.pbxproj`: `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION`
+9. `android/local.properties` (if present locally, git-ignored): `flutter.versionName` and `flutter.versionCode`
 
-> **Note:** `scripts/release.ts` only stages and commits the tracked files (1–7 above). Do **not** manually generate or commit a `CHANGELOG.md` file.
+> **Note:** `scripts/release.ts` only stages and commits the tracked files (1–8 above). Do **not** manually generate or commit a `CHANGELOG.md` file.
 
 ---
 
@@ -172,7 +173,7 @@ bun scripts/release.ts 2.0.0-alpha.21
 
 This performs all of the following in sequence:
 1. Validates `RELEASE_NOTES.txt`.
-2. Updates all 7 tracked version/metadata files (plus `android/local.properties` if present).
+2. Updates all 8 tracked version/metadata files (plus `android/local.properties` if present).
 3. Stages those files and commits `chore: Bump to \`v<version>\``.
 4. Creates tag `v<version>`.
 5. Pushes `HEAD` and `v<version>` to `origin`.

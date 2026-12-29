@@ -561,6 +561,7 @@ function updateInnoSetupScript(info: VersionInfo, dryRun: boolean): string | nul
 function updateNixPackages(info: VersionInfo, dryRun: boolean): string[] {
   const files = [
     path.join(ROOT_DIR, "nix/packages/rune.nix"),
+    path.join(ROOT_DIR, "nix/packages/rune-server.nix"),
     path.join(ROOT_DIR, "nix/platforms/windows/package.nix"),
   ];
 
