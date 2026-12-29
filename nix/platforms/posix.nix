@@ -14,6 +14,16 @@ let
     };
   };
 
+  pkgsUnfreeDisabled = import nixpkgs {
+    inherit system;
+    config = {
+      allowUnfree = false;
+      android_sdk = {
+        accept_license = false;
+      };
+    };
+  };
+
   prebuiltOpenSSL = pkgs.stdenv.mkDerivation rec {
     pname = "openssl-android-prebuilt";
     version = "3.4.0";
@@ -50,7 +60,7 @@ let
   masterPkgs = import master-nixpkgs {
     inherit system;
   };
-  
+
   androidPkgs = import android-nixpkgs {
     inherit system;
   };
@@ -96,5 +106,7 @@ in {
     default = pkgs.callPackage ../packages/rune.nix {
       rinf-cli = import ../packages/rinf-cli.nix { inherit pkgs; };
     };
+  } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+    rune-server = pkgsUnfreeDisabled.callPackage ../packages/rune-server.nix { };
   };
 }
