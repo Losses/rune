@@ -25,6 +25,9 @@ jobs:
     name: Prepare Metadata
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       is_tag: ${{ steps.meta.outputs.is_tag }}
@@ -138,6 +141,9 @@ jobs:
     needs: prepare
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     # Debian 12 (bookworm) links amd64/arm64 against glibc 2.36 for broad Linux
     # compatibility. riscv64 uses Debian 13 (trixie), where the riscv64
     # cross-toolchain and dev packages are available.
@@ -407,6 +413,9 @@ jobs:
     needs: prepare
     runs-on: macos-15
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
@@ -507,6 +516,9 @@ jobs:
     needs: [prepare, build-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
       packages: write
@@ -655,6 +667,9 @@ jobs:
     needs: [prepare, build-linux, build-windows, build-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: write
     steps:
