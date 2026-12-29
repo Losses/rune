@@ -105,16 +105,24 @@ jobs:
       - name: Tag the multi-architecture image
         env:
           TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rune-server"
           if [[ $GITHUB_REF == refs/tags/v* ]]; then
             version=${GITHUB_REF_NAME#v}
             tags=("$version")
+            # alpha and latest mean the newest such release, so a late or
+            # repeated run of an older tag leaves them where they are.
+            released=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate --jq '.[].ref')
+            newest() { sed 's|^refs/tags/v||' <<< "$released" | grep -e "$1" | sort -V | tail -n 1; }
             case $version in
-              *-alpha*) tags+=(alpha) ;;
-              *-*) ;;
-              *) tags+=(latest) ;;
+              *-alpha*) channel=alpha pattern=-alpha ;;
+              *-*) channel= ;;
+              *) channel=latest pattern='^[^-]*$' ;;
             esac
+            if [[ -n $channel && $version == "$(newest "$pattern")" ]]; then
+              tags+=("$channel")
+            fi
           else
             tags=("sha-${GITHUB_SHA::7}")
           fi
