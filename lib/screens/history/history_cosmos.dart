@@ -152,12 +152,18 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     return map;
   }
 
-  List<CosmosPosition> _initialHighlights(CosmosMap? map) {
+  List<CosmosPosition> _initialHighlights(
+    CosmosMap? map, {
+    int? preferredFileId,
+  }) {
     if (map != null && map.length > 0) {
-      final brightest = map.brightest;
-      final nearby = map.nearby(brightest);
+      final preferredIndex = preferredFileId == null
+          ? null
+          : map.indexOf(preferredFileId);
+      final seed = preferredIndex ?? map.brightest;
+      final nearby = map.nearby(seed);
       return [
-        map.position(brightest),
+        map.position(seed),
         if (nearby.isNotEmpty) map.position(nearby.first),
       ];
     }
@@ -307,8 +313,20 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                           stageSize.width,
                           math.max(0.0, stageSize.height - heroTopOffset),
                         );
+                        final now = context
+                            .read<PlaybackStatusProvider?>()
+                            ?.playingItem;
+                        final explicitFocus =
+                            _parameter?.focusFileId != null ||
+                            (_parameter?.focusTrackKey?.isNotEmpty ?? false);
+                        final preferredFileId = explicitFocus
+                            ? _parameter?.focusFileId
+                            : now?.inLibrary;
                         final targetPose = CosmosCamera.computeInitialPose(
-                          _initialHighlights(effectiveMap),
+                          _initialHighlights(
+                            effectiveMap,
+                            preferredFileId: preferredFileId,
+                          ),
                           skyBoxSize,
                           hudInset: stageLayout.inset,
                           topInset: targetTitleSpace > 0 ? 0.0 : targetTopInset,
@@ -418,13 +436,13 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                             final skyOpacity = hasMap
                                 ? (reversing
                                           ? const Interval(
-                                              0.68,
-                                              1.0,
+                                              0.0,
+                                              0.65,
                                               curve: Curves.easeIn,
                                             ).transform(t)
                                           : const Interval(
-                                              0.68,
-                                              1.0,
+                                              0.0,
+                                              0.65,
                                               curve: Curves.easeOut,
                                             ).transform(t))
                                       .clamp(0.0, 1.0)
@@ -916,8 +934,8 @@ class _StageState extends State<_Stage> {
           Positioned(
             left: identityLeft + (band ? 52 : 0),
             top: topInset + gutter,
-            child: FractionalTranslation(
-              translation: Offset(0, -0.15 * (1.0 - widget.identityProgress)),
+            child: Transform.translate(
+              offset: Offset(0, -16.0 * (1.0 - widget.identityProgress)),
               child: Opacity(
                 opacity: widget.identityOpacity,
                 child: ConstrainedBox(
@@ -968,8 +986,8 @@ class _StageState extends State<_Stage> {
           Positioned(
             left: gutter,
             bottom: bottomInset + (gutter == 24 ? 18 : gutter),
-            child: FractionalTranslation(
-              translation: Offset(0, 0.15 * (1.0 - widget.controlsProgress)),
+            child: Transform.translate(
+              offset: Offset(0, 16.0 * (1.0 - widget.controlsProgress)),
               child: Opacity(
                 opacity: widget.controlsOpacity,
                 child: ConstrainedBox(
@@ -1049,8 +1067,8 @@ class _StageState extends State<_Stage> {
                 right: 0,
                 top: 0,
                 bottom: 0,
-                child: FractionalTranslation(
-                  translation: Offset(1.0 - widget.sidebarProgress, 0.0),
+                child: Transform.translate(
+                  offset: Offset(48.0 * (1.0 - widget.sidebarProgress), 0.0),
                   child: Opacity(
                     opacity: widget.sidebarOpacity,
                     child: CosmosSidebar(

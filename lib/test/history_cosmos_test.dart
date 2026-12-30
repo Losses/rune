@@ -21,6 +21,7 @@ import '../providers/request_capabilities.dart';
 import '../providers/responsive_providers.dart';
 import '../screens/history/cosmos/cosmos_camera.dart';
 import '../screens/history/cosmos/cosmos_controller.dart';
+import '../screens/history/cosmos/cosmos_controls.dart';
 import '../screens/history/cosmos/cosmos_label_bounds.dart';
 import '../screens/history/cosmos/cosmos_map.dart';
 import '../screens/history/cosmos/cosmos_panel.dart';
@@ -2956,10 +2957,13 @@ void main() {
         null,
       );
       expect(pushAt0, isA<ClipRRect>());
+      expect(debugCosmosShuttleOpacity(pushAt0), 1.0);
       expectPoseClose(debugCosmosShuttlePose(pushAt0)!, kCosmosPreviewPose);
       controller.value = 1.0;
       final pushAt1 = pushShuttle.builder(stageKey.currentContext!, null);
-      expect(pushAt1, isA<ClipRRect>());
+      expect(pushAt1, isA<Opacity>());
+      expect(debugCosmosShuttleOpacity(pushAt1), 0.0);
+      expect((pushAt1 as Opacity).child, isA<ClipRRect>());
       expectPoseClose(debugCosmosShuttlePose(pushAt1)!, popPose);
 
       // Pop: Flutter swaps heroes (fromHero = stage, toHero = tile, 1.0 -> 0.0).
@@ -2977,11 +2981,14 @@ void main() {
         stageKey.currentContext!,
         null,
       );
-      expect(popAt1, isA<ClipRRect>());
+      expect(popAt1, isA<Opacity>());
+      expect(debugCosmosShuttleOpacity(popAt1), 0.0);
+      expect((popAt1 as Opacity).child, isA<ClipRRect>());
       expectPoseClose(debugCosmosShuttlePose(popAt1)!, popPose);
       controller.value = 0.0;
       final popAt0 = popShuttle.builder(tileKey.currentContext!, null);
       expect(popAt0, isA<ClipRRect>());
+      expect(debugCosmosShuttleOpacity(popAt0), 1.0);
       expectPoseClose(debugCosmosShuttlePose(popAt0)!, kCosmosPreviewPose);
       expect(tester.takeException(), isNull);
     },
@@ -3547,6 +3554,328 @@ void main() {
       tester.view.resetDevicePixelRatio();
     },
   );
+
+  testWidgets(
+    'highlighted Cosmos enter and exit crossfade smoothly to the target track',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      // Pick a track whose x position differs substantially from brightest.
+      final brightestPos = fullMap.position(fullMap.brightest);
+      var targetFileId = fullMap.id(fullMap.brightest);
+      var maxDx = 0.0;
+      for (var i = 0; i < fullMap.length; i++) {
+        final dx = (fullMap.position(i).x - brightestPos.x).abs();
+        if (dx > maxDx) {
+          maxDx = dx;
+          targetFileId = fullMap.id(i);
+        }
+      }
+      expect(maxDx, greaterThan(0.5));
+
+      final navKey = GlobalKey<NavigatorState>();
+      const viewportSize = Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = viewportSize;
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      final heroController = HeroController();
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              key: navKey,
+              observers: [heroController, FlyoutRouteObserver()],
+              onGenerateRoute: (settings) {
+                if (settings.name == historyCosmosRoute) {
+                  return RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => HistoryCosmosPage(
+                      library: library,
+                      parameter: HistoryCosmosParameter(
+                        focusFileId: targetFileId,
+                      ),
+                    ),
+                    transitionDuration: const Duration(milliseconds: 680),
+                    reverseTransitionDuration: const Duration(
+                      milliseconds: 520,
+                    ),
+                  );
+                }
+                return RuneContentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => Align(
+                    alignment: Alignment.topLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 40, top: 60),
+                      child: SizedBox(
+                        width: 380,
+                        height: 270,
+                        child: HistoryCosmosPreview(
+                          scope: _scope,
+                          todayLocalDate: today,
+                          tracks: const [],
+                          library: library,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      ({CosmosCameraPose pose, double opacity})? findShuttle() {
+        for (final element in find.byType(AnimatedBuilder).evaluate()) {
+          final widget = element.widget;
+          if (widget is! AnimatedBuilder) continue;
+          try {
+            final built = widget.builder(element, widget.child);
+            final pose = debugCosmosShuttlePose(built);
+            if (pose != null) {
+              return (
+                pose: pose,
+                opacity: debugCosmosShuttleOpacity(built) ?? 1.0,
+              );
+            }
+          } catch (_) {
+            // Skip builders that require ancestor context not needed here.
+          }
+        }
+        return null;
+      }
+
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pump();
+
+      final pushOpacities = <({int ms, double opacity, double focusX})>[];
+      CosmosCameraPose? lastShuttlePose;
+      for (var ms = 0; ms <= 680; ms += 34) {
+        if (ms > 0) await tester.pump(const Duration(milliseconds: 34));
+        final shuttle = findShuttle();
+        if (shuttle != null) {
+          lastShuttlePose = shuttle.pose;
+          pushOpacities.add((
+            ms: ms,
+            opacity: shuttle.opacity,
+            focusX: shuttle.pose.focus.x,
+          ));
+        }
+      }
+
+      // Just after the shuttle finishes and is removed.
+      await tester.pump(const Duration(milliseconds: 34));
+      final skyState = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final skyFocusX = skyState.debugPose.focus.x;
+
+      expect(lastShuttlePose, isNotNull);
+      expect(
+        (lastShuttlePose!.focus.x - skyFocusX).abs(),
+        lessThan(0.01),
+        reason:
+            'Shuttle must land on the highlighted track pose '
+            '(shuttle=${lastShuttlePose.focus.x}, sky=$skyFocusX)',
+      );
+      // Shuttle must fade out smoothly before t = 1.0.
+      final midFade = pushOpacities.where(
+        (s) => s.opacity > 0.01 && s.opacity < 0.99,
+      );
+      expect(
+        midFade,
+        isNotEmpty,
+        reason: 'Push shuttle must crossfade smoothly (0 < opacity < 1)',
+      );
+
+      // Verify exit crossfade starts transparent instead of snapping opaque.
+      await tester.pumpAndSettle();
+      navKey.currentState!.pop();
+      await tester.pump();
+
+      final popOpacities = <({int ms, double opacity})>[];
+      for (var ms = 0; ms <= 520; ms += 26) {
+        if (ms > 0) await tester.pump(const Duration(milliseconds: 26));
+        final shuttle = findShuttle();
+        if (shuttle != null) {
+          popOpacities.add((ms: ms, opacity: shuttle.opacity));
+        }
+      }
+      expect(popOpacities, isNotEmpty);
+      expect(
+        popOpacities.first.opacity,
+        lessThan(0.5),
+        reason:
+            'Pop shuttle must fade in smoothly from the highlighted sky '
+            'instead of occluding it at full opacity on frame 1',
+      );
+      expect(
+        popOpacities.last.opacity,
+        closeTo(1.0, 0.01),
+        reason: 'Pop shuttle must reach full opacity while returning to tile',
+      );
+
+      // ignore: avoid_print
+      print(
+        '[DIAG 1A/1B] targetFileId=$targetFileId '
+        'shuttleEndFocusX=${lastShuttlePose.focus.x.toStringAsFixed(4)} '
+        'skyFocusX=${skyFocusX.toStringAsFixed(4)} '
+        'pushMidFadeCount=${midFade.length} '
+        'popFirstOpacity=${popOpacities.first.opacity.toStringAsFixed(3)} '
+        'popLastOpacity=${popOpacities.last.opacity.toStringAsFixed(3)}',
+      );
+
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+      heroController.dispose();
+      history.dispose();
+      responsive.dispose();
+      screen.dispose();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+
+  testWidgets(
+    'CosmosIdentity entrance moves monotonically when async metadata arrives',
+    (tester) async {
+      final library = _DelayedMetadataLibrary(delayMs: 350);
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await _Library().map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      final navKey = GlobalKey<NavigatorState>();
+      const viewportSize = Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = viewportSize;
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      final heroController = HeroController();
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              key: navKey,
+              observers: [heroController, FlyoutRouteObserver()],
+              onGenerateRoute: (settings) {
+                if (settings.name == historyCosmosRoute) {
+                  return RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => HistoryCosmosPage(library: library),
+                    transitionDuration: const Duration(milliseconds: 680),
+                    reverseTransitionDuration: const Duration(
+                      milliseconds: 520,
+                    ),
+                  );
+                }
+                return RuneContentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => const SizedBox.shrink(),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pump();
+
+      final samples = <({int ms, double top, double height})>[];
+      for (var ms = 0; ms <= 720; ms += 16) {
+        if (ms > 0) await tester.pump(const Duration(milliseconds: 16));
+        final finder = find.byType(CosmosIdentity);
+        if (finder.evaluate().isEmpty) continue;
+        final rect = tester.getRect(finder.first);
+        samples.add((ms: ms, top: rect.top, height: rect.height));
+      }
+
+      expect(samples, isNotEmpty);
+      var maxUpwardJump = 0.0;
+      for (var i = 1; i < samples.length; i++) {
+        final dy = samples[i].top - samples[i - 1].top;
+        if (dy < -maxUpwardJump) maxUpwardJump = -dy;
+        expect(
+          dy,
+          greaterThanOrEqualTo(-0.01),
+          reason:
+              'CosmosIdentity jumped upward between '
+              '${samples[i - 1].ms}ms (${samples[i - 1].top.toStringAsFixed(2)}, '
+              'h=${samples[i - 1].height.toStringAsFixed(1)}) and '
+              '${samples[i].ms}ms (${samples[i].top.toStringAsFixed(2)}, '
+              'h=${samples[i].height.toStringAsFixed(1)}), '
+              'dy=${dy.toStringAsFixed(2)}',
+        );
+      }
+
+      // ignore: avoid_print
+      print(
+        '[DIAG 2 IDENTITY] samples=${samples.length} '
+        'hStart=${samples.first.height.toStringAsFixed(1)} '
+        'hEnd=${samples.last.height.toStringAsFixed(1)} '
+        'topStart=${samples.first.top.toStringAsFixed(2)} '
+        'topEnd=${samples.last.top.toStringAsFixed(2)} '
+        'maxUpwardJump=${maxUpwardJump.toStringAsFixed(4)}px',
+      );
+
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+      heroController.dispose();
+      history.dispose();
+      responsive.dispose();
+      screen.dispose();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+}
+
+class _DelayedMetadataLibrary extends _Library {
+  _DelayedMetadataLibrary({this.delayMs = 0});
+  final int delayMs;
+
+  @override
+  Future<List<InternalMediaFile>> tracks(List<int> ids) async {
+    if (delayMs > 0) {
+      await Future<void>.delayed(Duration(milliseconds: delayMs));
+    }
+    return super.tracks(ids);
+  }
 }
 
 class _DelayedMapLibrary extends _Library {

@@ -219,8 +219,9 @@ CosmosHeroSurface? _extractHeroSurface(BuildContext context) {
 /// [cosmosHeroFlightShuttle] for frame-by-frame transition verification.
 @visibleForTesting
 CosmosCameraPose? debugCosmosShuttlePose(Widget widget) {
-  if (widget is ClipRRect && widget.child is ColoredBox) {
-    final colored = widget.child! as ColoredBox;
+  final inner = widget is Opacity ? widget.child : widget;
+  if (inner is ClipRRect && inner.child is ColoredBox) {
+    final colored = inner.child! as ColoredBox;
     if (colored.child is RepaintBoundary) {
       final boundary = colored.child! as RepaintBoundary;
       if (boundary.child is CustomPaint) {
@@ -229,6 +230,15 @@ CosmosCameraPose? debugCosmosShuttlePose(Widget widget) {
       }
     }
   }
+  return null;
+}
+
+/// Extracts the crossfade opacity from a widget built by
+/// [cosmosHeroFlightShuttle] for frame-by-frame transition verification.
+@visibleForTesting
+double? debugCosmosShuttleOpacity(Widget widget) {
+  if (widget is Opacity) return widget.opacity;
+  if (widget is ClipRRect) return 1.0;
   return null;
 }
 
@@ -274,18 +284,31 @@ Widget cosmosHeroFlightShuttle(
   final stageChild = isPush ? toChild : fromChild;
 
   return AnimatedBuilder(
-    animation: curved,
+    animation: Listenable.merge([animation, curved]),
     builder: (context, _) {
       final t = curved.value;
+      final rawT = animation.value;
+      // Crossfade the unhighlighted shuttle with the real CosmosSky over the
+      // final portion of push and initial portion of pop so highlights,
+      // beacon, labels, and HUD transition smoothly instead of snapping.
+      final shuttleOpacity =
+          (1.0 -
+                  const Interval(
+                    0.65,
+                    1.0,
+                    curve: Curves.easeInOut,
+                  ).transform(rawT))
+              .clamp(0.0, 1.0);
       final radius = BorderRadius.lerp(
         BorderRadius.circular(Tile.defaultRadius),
         BorderRadius.zero,
         t,
       )!;
+      final Widget shuttleContent;
       if (surface != null) {
         final pose = CosmosCameraPose.lerp(tilePose, stagePose, t);
         final currentShift = lerpDouble(tileShift, 0.0, t)!;
-        return ClipRRect(
+        shuttleContent = ClipRRect(
           borderRadius: radius,
           child: ColoredBox(
             color: kCosmosBackdropColor,
@@ -306,22 +329,27 @@ Widget cosmosHeroFlightShuttle(
             ),
           ),
         );
-      }
-      return ClipRRect(
-        borderRadius: radius,
-        child: ColoredBox(
-          color: kCosmosBackdropColor,
-          child: RepaintBoundary(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Opacity(opacity: (1 - t).clamp(0.0, 1.0), child: tileChild),
-                Opacity(opacity: t.clamp(0.0, 1.0), child: stageChild),
-              ],
+      } else {
+        shuttleContent = ClipRRect(
+          borderRadius: radius,
+          child: ColoredBox(
+            color: kCosmosBackdropColor,
+            child: RepaintBoundary(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Opacity(opacity: (1 - t).clamp(0.0, 1.0), child: tileChild),
+                  Opacity(opacity: t.clamp(0.0, 1.0), child: stageChild),
+                ],
+              ),
             ),
           ),
-        ),
-      );
+        );
+      }
+      if (shuttleOpacity < 1.0) {
+        return Opacity(opacity: shuttleOpacity, child: shuttleContent);
+      }
+      return shuttleContent;
     },
   );
 }
