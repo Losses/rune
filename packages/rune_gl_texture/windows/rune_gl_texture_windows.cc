@@ -9,7 +9,7 @@ namespace rune_gl {
 
 namespace {
 
-constexpr uint32_t kSurfaceFlagFlipY = 1u;
+constexpr uint32_t kSurfaceFlagNone = 0u;
 
 thread_local const AngleLoader* g_tls_angle_loader = nullptr;
 
@@ -1326,8 +1326,16 @@ void RuneGlTextureWindows::RenderThreadMain() {
       continue;
     }
 
+    // Y-orientation proof (flags = 0 -> uFlipYHeight = 0.0):
+    // 1. All visualizer-gl scenes store scene top (sky) at row 0 (v = 0.0,
+    //    gl_FragCoord.y = 0.5) of their offscreen output texture.
+    // 2. With uFlipYHeight = 0.0, composite.frag, upscalers, and blits write
+    //    scene top to row 0 (gl_FragCoord.y = 0.5) of the bound EGL pbuffer.
+    // 3. EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE wraps the shared ID3D11Texture2D
+    //    without a SwapChain11 flip, so GL row 0 maps directly to D3D11 row 0,
+    //    which Flutter's DXGI shared surface displays at the top of the widget.
     const int32_t rc = hub_.render_to_surface(
-        rust_renderer_, back_slot->width, back_slot->height, kSurfaceFlagFlipY,
+        rust_renderer_, back_slot->width, back_slot->height, kSurfaceFlagNone,
         &ResolveCurrentThreadGlProc);
     // rc == 1: frame presented; rc == 0: T0 AB-frame Phase A deferred (skip
     // swap/present); rc < 0: render error.
