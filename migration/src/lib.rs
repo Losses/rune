@@ -67,6 +67,7 @@ mod m20261217_000049_track_cosmos_changes;
 mod m20261218_000050_history_last_play_order;
 mod m20261219_000051_add_semantic_tone_extraction_mode;
 mod m20261225_000052_add_collection_readings;
+mod m20261230_000053_index_release_key_sources;
 mod retired;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
@@ -194,6 +195,7 @@ impl MigratorTrait for Migrator {
             Box::new(retired::semantic_tone_extraction_mode_fork::Migration),
             Box::new(m20261219_000051_add_semantic_tone_extraction_mode::Migration),
             Box::new(m20261225_000052_add_collection_readings::Migration),
+            Box::new(m20261230_000053_index_release_key_sources::Migration),
         ]
     }
 }

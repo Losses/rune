@@ -309,9 +309,9 @@ pub(super) async fn store_fresh_batch(
             anyhow::bail!("expected local album source");
         };
         let mut keys = release_group::ReleaseKeys::from_track(metadata);
-        let local_key = keys.local_key();
+        let local_key = keys.local_key(directory_path);
         let scope = release_group::directory_scope(directory_path, local_key.as_deref());
-        let edition_key = (scope.clone(), keys.clone());
+        let edition_key = (scope.clone(), keys.cache_key());
         let album_id = match cache.editions.get(&edition_key) {
             Some(&id) => id,
             None => {
@@ -455,13 +455,13 @@ async fn store_on(
     let managed_key = if managed {
         Some(release_group::managed_key(db, source_uuid, &keys).await?)
     } else {
-        keys.local_key()
+        keys.local_key(directory_path)
     };
 
     // Only new local files can reuse a match without checking previous membership.
     let local_scope = release_group::directory_scope(directory_path, managed_key.as_deref());
     let edition_key = (!managed && moved_from.is_none() && is_new_file)
-        .then(|| (local_scope.clone(), keys.clone()));
+        .then(|| (local_scope.clone(), keys.cache_key()));
     let album_id = match edition_key.as_ref().and_then(|key| cache.editions.get(key)) {
         Some(&id) => id,
         None => {

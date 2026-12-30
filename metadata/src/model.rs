@@ -347,10 +347,15 @@ pub enum MetadataLinkRelation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Attachment directories discovered beside a local album.
 pub enum AlbumExtraResourceType {
+    /// Scanned booklets and packaging in a Scans directory.
     Scans,
+    /// Artwork in an Art directory.
     Art,
+    /// Artwork in an Artwork directory.
     Artwork,
+    /// Supplementary material in an Extras directory.
     Extras,
 }
 
