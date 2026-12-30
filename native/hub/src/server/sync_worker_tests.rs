@@ -557,6 +557,7 @@ fn fast_share_timers() -> ShareWorkerTimers {
         push_debounce: Duration::from_millis(10),
         statistics_push: Duration::from_millis(50),
         idle_push: Duration::from_millis(100),
+        transient_failure_threshold: SHARE_TRANSIENT_FAILURE_THRESHOLD,
     }
 }
 
@@ -1305,6 +1306,7 @@ async fn share_worker_skips_redirected_catalog_before_opening_a_store() -> Resul
             push_debounce: Duration::from_millis(10),
             statistics_push: Duration::from_millis(50),
             idle_push: Duration::from_millis(100),
+            transient_failure_threshold: SHARE_TRANSIENT_FAILURE_THRESHOLD,
         },
     ));
     wait_until("the later in-share catalog store request", || async {
@@ -3032,6 +3034,7 @@ impl ShareSwitchFixture {
                 push_debounce: Duration::from_millis(10),
                 statistics_push: Duration::from_millis(50),
                 idle_push: Duration::from_millis(100),
+                transient_failure_threshold: SHARE_TRANSIENT_FAILURE_THRESHOLD,
             },
         ));
         Ok(Self {
@@ -3777,5 +3780,309 @@ async fn share_library_pass_does_not_map_local_registry_error_to_store_unavailab
         "local error must schedule/retain exponential backoff"
     );
     assert!(!state.sessions.contains_key(&share_id));
+    Ok(())
+}
+
+#[test]
+fn transient_failure_debounce_suppresses_blips_and_emits_when_sustained() {
+    let mut state = ShareWorkerState::default();
+    let library_id = Uuid::new_v4();
+    let threshold = SHARE_TRANSIENT_FAILURE_THRESHOLD;
+
+    // First (threshold - 1) consecutive transient failures must be suppressed.
+    for attempt in 1..threshold {
+        assert!(
+            !state.should_broadcast_failure(
+                library_id,
+                ShareSyncFailure::StoreUnavailable,
+                threshold,
+            ),
+            "transient failure {attempt}/{threshold} must not broadcast StoreUnavailable"
+        );
+    }
+
+    // A healthy pass clears the streak without claiming a previously emitted error.
+    assert!(
+        !state.clear_failures(library_id),
+        "clearing suppressed transient failures must not report recovery from a hidden error"
+    );
+
+    // Reaching the threshold emits StoreUnavailable and marks it as reported.
+    for _ in 1..threshold {
+        assert!(!state.should_broadcast_failure(
+            library_id,
+            ShareSyncFailure::StoreUnavailable,
+            threshold,
+        ));
+    }
+    assert!(
+        state.should_broadcast_failure(library_id, ShareSyncFailure::StoreUnavailable, threshold),
+        "sustained transient failure reaching threshold must broadcast StoreUnavailable"
+    );
+
+    // Recovery after a reported transient failure returns true so the UI clears the error.
+    assert!(
+        state.clear_failures(library_id),
+        "clearing a reported transient failure must signal recovery"
+    );
+    assert!(!state.transient_failures.contains_key(&library_id));
+
+    // Retryable clears transient debounce state without removing retry backoff.
+    state.record_failure(library_id);
+    for _ in 1..threshold {
+        assert!(!state.should_broadcast_failure(
+            library_id,
+            ShareSyncFailure::StoreUnavailable,
+            threshold,
+        ));
+    }
+    assert!(state.should_broadcast_failure(
+        library_id,
+        ShareSyncFailure::StoreUnavailable,
+        threshold,
+    ));
+    assert!(state.clear_transient_failures(library_id));
+    assert!(!state.transient_failures.contains_key(&library_id));
+    assert!(state.retry.contains_key(&library_id));
+}
+
+#[test]
+fn non_transient_failures_broadcast_immediately_and_clear_transient_streak() {
+    let mut state = ShareWorkerState::default();
+    let library_id = Uuid::new_v4();
+
+    assert!(!state.should_broadcast_failure(
+        library_id,
+        ShareSyncFailure::StoreUnavailable,
+        SHARE_TRANSIENT_FAILURE_THRESHOLD,
+    ));
+    for failure in [
+        ShareSyncFailure::CredentialsRejected,
+        ShareSyncFailure::ReadOnlyShare,
+        ShareSyncFailure::ShareChanged,
+        ShareSyncFailure::ObjectMissing,
+        ShareSyncFailure::SchemaMismatch,
+        ShareSyncFailure::ProbeFailed,
+    ] {
+        assert!(
+            state.should_broadcast_failure(library_id, failure, SHARE_TRANSIENT_FAILURE_THRESHOLD),
+            "{failure:?} must broadcast immediately without debouncing"
+        );
+        assert!(!state.transient_failures.contains_key(&library_id));
+    }
+}
+
+#[test]
+fn share_error_classification_excludes_non_transient_errors_from_store_unavailable() {
+    assert_eq!(
+        share_pull_failure(SharePullError::Transient("503".into())),
+        ShareSyncFailure::StoreUnavailable
+    );
+    assert_eq!(
+        share_pull_failure(SharePullError::Store("remote store error".into())),
+        ShareSyncFailure::StoreUnavailable
+    );
+    assert_eq!(
+        share_pull_failure(SharePullError::Invalid("bad format".into())),
+        ShareSyncFailure::ProbeFailed
+    );
+    assert_eq!(
+        share_push_failure(SharePushError::Transient("timeout".into())),
+        ShareSyncFailure::StoreUnavailable
+    );
+    assert_eq!(
+        share_push_failure(SharePushError::Failed("remote write error".into())),
+        ShareSyncFailure::StoreUnavailable
+    );
+    assert_ne!(
+        share_push_failure(SharePushError::StaleHead),
+        ShareSyncFailure::StoreUnavailable
+    );
+    assert_ne!(
+        share_push_failure(SharePushError::NeedsBase),
+        ShareSyncFailure::StoreUnavailable
+    );
+}
+
+struct TransientFailStore {
+    inner: Arc<MemoryObjectStore>,
+    remaining_failures: AtomicUsize,
+    failures_injected: Arc<AtomicUsize>,
+}
+
+impl ObjectStore for TransientFailStore {
+    fn get<'a>(&'a self, key: &'a str) -> SyncBoxFuture<'a, ObjectValue, StoreError> {
+        if self
+            .remaining_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            self.failures_injected.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(async { Err(StoreError::Transient("simulated 503".into())) });
+        }
+        self.inner.get(key)
+    }
+
+    fn get_if_none_match<'a>(
+        &'a self,
+        key: &'a str,
+        tag: &'a ObjectTag,
+    ) -> SyncBoxFuture<'a, ConditionalGet, StoreError> {
+        self.inner.get_if_none_match(key, tag)
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: &'a [u8],
+    ) -> SyncBoxFuture<'a, ObjectTag, StoreError> {
+        self.inner.put(key, bytes)
+    }
+
+    fn create<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: &'a [u8],
+    ) -> SyncBoxFuture<'a, ObjectTag, StoreError> {
+        self.inner.create(key, bytes)
+    }
+
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        tag: &'a ObjectTag,
+        bytes: &'a [u8],
+    ) -> SyncBoxFuture<'a, ObjectTag, StoreError> {
+        self.inner.put_if_match(key, tag, bytes)
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> SyncBoxFuture<'a, (), StoreError> {
+        self.inner.delete(key)
+    }
+
+    fn list_prefix<'a>(&'a self, prefix: &'a str) -> SyncBoxFuture<'a, Vec<String>, StoreError> {
+        self.inner.list_prefix(prefix)
+    }
+}
+
+#[tokio::test]
+async fn worker_absorbs_single_transient_failure_without_broadcasting_store_unavailable()
+-> Result<()> {
+    let namespace = Uuid::new_v4();
+    let failures_injected = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(TransientFailStore {
+        inner: Arc::new(MemoryObjectStore::default()),
+        remaining_failures: AtomicUsize::new(1),
+        failures_injected: failures_injected.clone(),
+    });
+    let session = ShareStoreSession {
+        store,
+        capabilities: ShareCapabilities::default(),
+    };
+    let library = support::SqlLibrary::new_persistent(namespace, Uuid::new_v4()).await?;
+    let mut hub = worker_hub_on_share_prepared(namespace, session, library).await?;
+    hub.timers.transient_failure_threshold = 3;
+    hub.start_worker();
+
+    wait_until("worker to recover after transient blip", || async {
+        Ok((hub
+            .broadcaster
+            .successful_share_passes
+            .load(Ordering::SeqCst)
+            >= 1)
+            .then_some(()))
+    })
+    .await?;
+
+    let statuses = hub
+        .broadcaster
+        .share_statuses
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    hub.stop().await?;
+    assert!(
+        failures_injected.load(Ordering::SeqCst) >= 1,
+        "test must inject at least one transient failure"
+    );
+    assert!(
+        !statuses.contains(&Some(ShareSyncFailure::StoreUnavailable)),
+        "single transient failure below threshold must not broadcast StoreUnavailable: {statuses:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_broadcasts_store_unavailable_at_threshold_and_recovers_on_healthy_pass()
+-> Result<()> {
+    let namespace = Uuid::new_v4();
+    let failures_injected = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(TransientFailStore {
+        inner: Arc::new(MemoryObjectStore::default()),
+        remaining_failures: AtomicUsize::new(3),
+        failures_injected: failures_injected.clone(),
+    });
+    let session = ShareStoreSession {
+        store,
+        capabilities: ShareCapabilities::default(),
+    };
+    let library = support::SqlLibrary::new_persistent(namespace, Uuid::new_v4()).await?;
+    let mut hub = worker_hub_on_share_prepared(namespace, session, library).await?;
+    hub.timers.transient_failure_threshold = 3;
+    hub.timers.tick = Duration::from_millis(10);
+    hub.start_worker();
+
+    // First 2 failures must be suppressed; failure 3 broadcasts Some(StoreUnavailable).
+    wait_until(
+        "worker to broadcast StoreUnavailable at threshold",
+        || async {
+            let statuses = hub
+                .broadcaster
+                .share_statuses
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            Ok(statuses
+                .contains(&Some(ShareSyncFailure::StoreUnavailable))
+                .then_some(()))
+        },
+    )
+    .await?;
+
+    // Subsequent healthy pass broadcasts None recovery.
+    wait_until("worker to recover and broadcast None", || async {
+        let statuses = hub
+            .broadcaster
+            .share_statuses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let saw_error = statuses
+            .iter()
+            .position(|status| *status == Some(ShareSyncFailure::StoreUnavailable));
+        let saw_recovery =
+            saw_error.is_some_and(|idx| statuses[idx + 1..].iter().any(Option::is_none));
+        Ok(saw_recovery.then_some(()))
+    })
+    .await?;
+
+    let statuses = hub
+        .broadcaster
+        .share_statuses
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    hub.stop().await?;
+    assert_eq!(
+        failures_injected.load(Ordering::SeqCst),
+        3,
+        "test must inject exactly 3 transient failures"
+    );
+    let err_count = statuses
+        .iter()
+        .filter(|status| **status == Some(ShareSyncFailure::StoreUnavailable))
+        .count();
+    assert_eq!(
+        err_count, 1,
+        "expected exactly one StoreUnavailable broadcast at threshold=3, got: {statuses:?}"
+    );
     Ok(())
 }

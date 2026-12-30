@@ -107,6 +107,8 @@ const METADATA_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
 const TOKEN_SAFETY_MARGIN: Duration = Duration::from_secs(30);
 const SHARE_RETRY_START: Duration = Duration::from_secs(1);
 const SHARE_RETRY_CAP: Duration = Duration::from_secs(30);
+const SHARE_TRANSIENT_FAILURE_THRESHOLD: u32 = 3;
+const MAX_MANUAL_RETRYABLE_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Copy, Debug)]
 struct ShareWorkerTimers {
@@ -116,6 +118,7 @@ struct ShareWorkerTimers {
     push_debounce: Duration,
     statistics_push: Duration,
     idle_push: Duration,
+    transient_failure_threshold: u32,
 }
 
 impl Default for ShareWorkerTimers {
@@ -127,6 +130,7 @@ impl Default for ShareWorkerTimers {
             push_debounce: Duration::from_secs(10),
             statistics_push: Duration::from_secs(30 * 60),
             idle_push: Duration::from_secs(24 * 60 * 60),
+            transient_failure_threshold: SHARE_TRANSIENT_FAILURE_THRESHOLD,
         }
     }
 }
@@ -233,6 +237,13 @@ impl ShareStoreFactory for OpenDalShareStoreFactory {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareSyncStep {
+    Completed { pulled: bool },
+    Retryable,
+    Cancelled,
+}
+
 async fn share_sync_pass(
     library_sync: &LibrarySyncStore,
     library_id: Uuid,
@@ -240,7 +251,7 @@ async fn share_sync_pass(
     session: &ShareStoreSession,
     pass: SharePass,
     notify: impl Fn(),
-) -> Result<bool, ShareSyncFailure> {
+) -> Result<ShareSyncStep, ShareSyncFailure> {
     let committed = AtomicBool::new(false);
     let pulled = match library_sync
         .pull_share_with_commit_flag(
@@ -256,6 +267,10 @@ async fn share_sync_pass(
         Err(error) => {
             if committed.load(Ordering::Acquire) {
                 notify();
+            }
+            if matches!(error, SharePullError::Cancelled) {
+                log::debug!("Share pull for {library_id} cancelled");
+                return Ok(ShareSyncStep::Cancelled);
             }
             return Err(share_pull_failure(error));
         }
@@ -276,11 +291,22 @@ async fn share_sync_pass(
         if committed.load(Ordering::Acquire) {
             notify();
         }
-        if let Err(error) = push_result {
-            return Err(share_push_failure(error));
+        match push_result {
+            Ok(_) => {}
+            Err(SharePushError::Cancelled) => {
+                log::debug!("Share push for {library_id} cancelled");
+                return Ok(ShareSyncStep::Cancelled);
+            }
+            Err(error @ (SharePushError::StaleHead | SharePushError::NeedsBase)) => {
+                log::debug!("Share push for {library_id} requires retry: {error}");
+                return Ok(ShareSyncStep::Retryable);
+            }
+            Err(error) => return Err(share_push_failure(error)),
         }
     }
-    Ok(!pulled.is_empty())
+    Ok(ShareSyncStep::Completed {
+        pulled: !pulled.is_empty(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -704,10 +730,18 @@ impl ShareSyncRequests {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TransientFailureState {
+    consecutive: u32,
+    first_failure_at: Instant,
+    reported: bool,
+}
+
 #[derive(Default)]
 struct ShareWorkerState {
     sessions: HashMap<Uuid, ShareStoreSession>,
     retry: HashMap<Uuid, (Duration, Instant)>,
+    transient_failures: HashMap<Uuid, TransientFailureState>,
     schedules: HashMap<Uuid, ShareSchedule>,
 }
 
@@ -715,12 +749,14 @@ impl ShareWorkerState {
     fn forget(&mut self, id: Uuid) {
         self.sessions.remove(&id);
         self.retry.remove(&id);
+        self.transient_failures.remove(&id);
         self.schedules.remove(&id);
     }
 
     fn retain(&mut self, ids: &[Uuid]) {
         self.sessions.retain(|id, _| ids.contains(id));
         self.retry.retain(|id, _| ids.contains(id));
+        self.transient_failures.retain(|id, _| ids.contains(id));
         self.schedules.retain(|id, _| ids.contains(id));
     }
 
@@ -735,6 +771,54 @@ impl ShareWorkerState {
         let (wait, next_delay) = next_share_backoff(previous);
         self.retry.insert(id, (next_delay, Instant::now() + wait));
     }
+
+    /// Clear only transient failure debounce state without dropping retry backoff.
+    /// Returns `true` if a transient unavailability error had previously been broadcast to the UI.
+    fn clear_transient_failures(&mut self, id: Uuid) -> bool {
+        self.transient_failures
+            .remove(&id)
+            .is_some_and(|entry| entry.reported)
+    }
+
+    /// Clear retry and transient failure state after a healthy pass.
+    /// Returns `true` if a transient unavailability error had previously been broadcast to the UI.
+    fn clear_failures(&mut self, id: Uuid) -> bool {
+        self.retry.remove(&id);
+        self.clear_transient_failures(id)
+    }
+
+    fn should_broadcast_failure(
+        &mut self,
+        id: Uuid,
+        failure: ShareSyncFailure,
+        threshold: u32,
+    ) -> bool {
+        if failure != ShareSyncFailure::StoreUnavailable {
+            self.transient_failures.remove(&id);
+            return true;
+        }
+        let threshold = threshold.max(1);
+        let entry = self
+            .transient_failures
+            .entry(id)
+            .or_insert_with(|| TransientFailureState {
+                consecutive: 0,
+                first_failure_at: Instant::now(),
+                reported: false,
+            });
+        entry.consecutive = entry.consecutive.saturating_add(1);
+        if entry.consecutive >= threshold {
+            entry.reported = true;
+            true
+        } else {
+            log::debug!(
+                "Suppressing transient share unavailability for library {id} ({}/{threshold} consecutive failures over {:?})",
+                entry.consecutive,
+                entry.first_failure_at.elapsed()
+            );
+            false
+        }
+    }
 }
 
 /// One pass over one library. `None` means it is not a library stored in a shared folder on
@@ -747,6 +831,8 @@ enum SharePassOutcome {
     NotInShare,
     Deferred,
     LocalError,
+    Cancelled,
+    Retryable,
     Completed(bool),
 }
 
@@ -877,7 +963,7 @@ async fn share_library_pass(
         return Ok(SharePassOutcome::Completed(false));
     }
     let pass_notify = pass_notification(global, &library, notify);
-    let pulled = share_sync_pass(
+    let step = share_sync_pass(
         &library.library_sync,
         library.library_id,
         cache_path,
@@ -890,6 +976,11 @@ async fn share_library_pass(
         || pass_notify(),
     )
     .await?;
+    let pulled = match step {
+        ShareSyncStep::Completed { pulled } => pulled,
+        ShareSyncStep::Retryable => return Ok(SharePassOutcome::Retryable),
+        ShareSyncStep::Cancelled => return Ok(SharePassOutcome::Cancelled),
+    };
     schedule.last_pull = Some(now);
     if push_due {
         schedule.last_push = now;
@@ -975,33 +1066,60 @@ async fn run_share_worker(
             return;
         };
         if let Some((id, reply)) = request {
-            let operation = share_library_pass(
-                &global, id, None, &mut state, &*factory, &timers, &notify, true,
-            );
-            let Some(result) = select_share_cancellation(cancel.clone(), operation).await else {
-                return;
-            };
-            let answer = match result {
-                Ok(SharePassOutcome::Completed(did_work)) => {
-                    state.retry.remove(&id);
-                    if did_work {
-                        report_share_sync_success(&global, id);
+            let mut attempt = 0;
+            let answer = loop {
+                attempt += 1;
+                let operation = share_library_pass(
+                    &global, id, None, &mut state, &*factory, &timers, &notify, true,
+                );
+                let Some(result) = select_share_cancellation(cancel.clone(), operation).await
+                else {
+                    return;
+                };
+                match result {
+                    Ok(SharePassOutcome::Completed(did_work)) => {
+                        let recovered = state.clear_failures(id);
+                        if did_work || recovered {
+                            report_share_sync_success(&global, id);
+                        }
+                        break Ok(Ok(()));
                     }
-                    Ok(Ok(()))
-                }
-                Ok(SharePassOutcome::Deferred) => Ok(Ok(())),
-                Ok(SharePassOutcome::LocalError) => Err(anyhow::anyhow!(
-                    "share sync failed due to a local database or library registry error"
-                )),
-                Ok(SharePassOutcome::NotInShare) => Err(ExpectedRequestError::invalid_input(
-                    "the library is not stored in a shared folder",
-                )
-                .into()),
-                // The answer is the report, so the failure is not broadcast as well: the UI
-                // would show it twice.
-                Err(failure) => {
-                    state.record_failure(id);
-                    Ok(Err(failure))
+                    Ok(SharePassOutcome::Deferred | SharePassOutcome::Cancelled) => {
+                        break Ok(Ok(()));
+                    }
+                    Ok(SharePassOutcome::Retryable) => {
+                        if attempt < MAX_MANUAL_RETRYABLE_ATTEMPTS {
+                            log::debug!(
+                                "Retrying manual share sync for {id} after Retryable outcome (attempt {attempt}/{MAX_MANUAL_RETRYABLE_ATTEMPTS})"
+                            );
+                            continue;
+                        }
+                        state.record_failure(id);
+                        break Ok(Err(ShareSyncFailure::StoreUnavailable));
+                    }
+                    Ok(SharePassOutcome::LocalError) => {
+                        break Err(anyhow::anyhow!(
+                            "share sync failed due to a local database or library registry error"
+                        ));
+                    }
+                    Ok(SharePassOutcome::NotInShare) => {
+                        if state.clear_failures(id) {
+                            report_share_sync_success(&global, id);
+                        }
+                        break Err(ExpectedRequestError::invalid_input(
+                            "the library is not stored in a shared folder",
+                        )
+                        .into());
+                    }
+                    // The answer is the report, so the failure is not broadcast as well: the UI
+                    // would show it twice.
+                    Err(failure) => {
+                        if failure != ShareSyncFailure::StoreUnavailable {
+                            state.transient_failures.remove(&id);
+                        }
+                        state.record_failure(id);
+                        break Ok(Err(failure));
+                    }
                 }
             };
             // The requester may have stopped waiting.
@@ -1054,21 +1172,39 @@ async fn run_share_worker(
             };
             match result {
                 Ok(SharePassOutcome::Completed(did_work)) => {
-                    state.retry.remove(&id);
-                    if did_work {
+                    let recovered = state.clear_failures(id);
+                    if did_work || recovered {
                         report_share_sync_success(&global, id);
                     }
                 }
                 Ok(SharePassOutcome::NotInShare) => {
-                    state.retry.remove(&id);
+                    if state.clear_failures(id) {
+                        report_share_sync_success(&global, id);
+                    }
                 }
-                Ok(SharePassOutcome::Deferred | SharePassOutcome::LocalError) => {}
+                Ok(SharePassOutcome::Retryable) => {
+                    if state.clear_transient_failures(id) {
+                        report_share_sync_success(&global, id);
+                    }
+                    state.record_failure(id);
+                }
+                Ok(
+                    SharePassOutcome::Cancelled
+                    | SharePassOutcome::Deferred
+                    | SharePassOutcome::LocalError,
+                ) => {}
                 Err(failure) => {
                     state.record_failure(id);
-                    global.gui_broadcaster.broadcast(&LibrarySyncStatusUpdated {
-                        library_id: id.to_string(),
-                        share_failure: Some(failure),
-                    });
+                    if state.should_broadcast_failure(
+                        id,
+                        failure,
+                        timers.transient_failure_threshold,
+                    ) {
+                        global.gui_broadcaster.broadcast(&LibrarySyncStatusUpdated {
+                            library_id: id.to_string(),
+                            share_failure: Some(failure),
+                        });
+                    }
                 }
             }
         }
@@ -1150,8 +1286,11 @@ fn share_push_failure(error: SharePushError) -> ShareSyncFailure {
         SharePushError::ReadOnly => ShareSyncFailure::ReadOnlyShare,
         SharePushError::CredentialsRejected => ShareSyncFailure::CredentialsRejected,
         SharePushError::MissingObject => ShareSyncFailure::ObjectMissing,
-        SharePushError::Failed(_) | SharePushError::NeedsBase | SharePushError::StaleHead => {
+        SharePushError::Transient(_) | SharePushError::Failed(_) => {
             ShareSyncFailure::StoreUnavailable
+        }
+        SharePushError::NeedsBase | SharePushError::StaleHead | SharePushError::Cancelled => {
+            ShareSyncFailure::ProbeFailed
         }
     }
 }

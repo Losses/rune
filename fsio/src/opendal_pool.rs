@@ -15,15 +15,15 @@ use opendal_http_transport_reqwest::ReqwestTransport;
 use reqwest::{Client, Url};
 use tokio::runtime::Handle;
 
-use crate::opendal_fs::shared_tls_config;
 use crate::OpenDalConfig;
+use crate::opendal_fs::shared_tls_config;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_REQUESTS: usize = 8;
-const RETRY_MAX_TIMES: usize = 3;
-const RETRY_MIN_DELAY: Duration = Duration::from_millis(200);
-const RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
+pub(crate) const RETRY_MAX_TIMES: usize = 3;
+pub(crate) const RETRY_MIN_DELAY: Duration = Duration::from_millis(200);
+pub(crate) const RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 
 static ENDPOINT_POOL: LazyLock<Mutex<HashMap<String, Weak<EndpointTransport>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));

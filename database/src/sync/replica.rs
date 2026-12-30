@@ -527,20 +527,6 @@ async fn rebuild_schema_encoding(
     Ok(Some(inner))
 }
 
-/// The push error for a pull that failed as the first step of a push.
-fn push_step_error(error: SharePullError) -> SharePushError {
-    match error {
-        SharePullError::ShareChanged => SharePushError::ShareChanged,
-        SharePullError::SchemaMismatch { remote, local } => {
-            SharePushError::SchemaMismatch { remote, local }
-        }
-        SharePullError::ReadOnly => SharePushError::ReadOnly,
-        SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
-        SharePullError::MissingObject(_) => SharePushError::MissingObject,
-        other => SharePushError::Failed(other.to_string()),
-    }
-}
-
 #[derive(Clone)]
 pub struct LibrarySyncStore {
     db: DatabaseConnection,
@@ -896,8 +882,7 @@ impl LibrarySyncStore {
     ) -> SharePushResult<Option<Head>> {
         let store = self
             .open_share(store, library_id, cache_path.clone())
-            .await
-            .map_err(push_step_error)?;
+            .await?;
         let result = self
             .push_share_pass(
                 store.clone(),
@@ -940,8 +925,7 @@ impl LibrarySyncStore {
             capabilities,
             committed,
         )
-        .await
-        .map_err(push_step_error)?;
+        .await?;
 
         let identity = SyncPeer::identity(&self.endpoint)
             .await

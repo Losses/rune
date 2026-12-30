@@ -571,6 +571,8 @@ pub enum SharePushError {
     NeedsBase,
     #[error("share head changed during publication")]
     StaleHead,
+    #[error("share storage temporarily unavailable: {0}")]
+    Transient(String),
     #[error("share is read-only")]
     ReadOnly,
     #[error("share credentials rejected")]
@@ -583,9 +585,28 @@ pub enum SharePushError {
     SchemaMismatch { remote: String, local: String },
     #[error("share push failed: {0}")]
     Failed(String),
+    #[error("share push cancelled")]
+    Cancelled,
 }
 
 pub type SharePushResult<T> = result::Result<T, SharePushError>;
+
+impl From<SharePullError> for SharePushError {
+    fn from(error: SharePullError) -> Self {
+        match error {
+            SharePullError::ShareChanged => Self::ShareChanged,
+            SharePullError::SchemaMismatch { remote, local } => {
+                Self::SchemaMismatch { remote, local }
+            }
+            SharePullError::ReadOnly => Self::ReadOnly,
+            SharePullError::CredentialsRejected => Self::CredentialsRejected,
+            SharePullError::MissingObject(_) => Self::MissingObject,
+            SharePullError::Transient(message) => Self::Transient(message),
+            SharePullError::Cancelled => Self::Cancelled,
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
 
 pub struct PublishJournalRequest<'a, M: SyncModel> {
     pub db: &'a DatabaseConnection,
@@ -651,17 +672,7 @@ pub async fn cut_base<M: SyncModel>(request: BaseCutRequest<'_, M>) -> SharePush
         stream: state.stream,
         generation: state.generation,
     };
-    validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true)
-        .await
-        .map_err(|error| match error {
-            SharePullError::ShareChanged => SharePushError::ShareChanged,
-            SharePullError::SchemaMismatch { remote, local } => {
-                SharePushError::SchemaMismatch { remote, local }
-            }
-            SharePullError::ReadOnly => SharePushError::ReadOnly,
-            SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
-            other => SharePushError::Failed(other.to_string()),
-        })?;
+    validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true).await?;
     let latest = match current_head {
         Some(expected) => {
             let latest = refresh_own_head(store, &prefix).await?;
@@ -1983,17 +1994,7 @@ pub async fn publish_journal<M: SyncModel>(
     let expected_counter = current_head.counter;
     let expected_writer_session = current_head.writer_session;
     let writer_guard = writer.lock().await;
-    validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true)
-        .await
-        .map_err(|error| match error {
-            SharePullError::ShareChanged => SharePushError::ShareChanged,
-            SharePullError::SchemaMismatch { remote, local } => {
-                SharePushError::SchemaMismatch { remote, local }
-            }
-            SharePullError::ReadOnly => SharePushError::ReadOnly,
-            SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
-            other => SharePushError::Failed(other.to_string()),
-        })?;
+    validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true).await?;
     let own_prefix = DevicePrefix {
         stream: state.stream,
         generation: state.generation,
@@ -2423,7 +2424,7 @@ pub(super) fn push_store_error(error: StoreError) -> SharePushError {
     match error {
         StoreError::PermissionDenied => SharePushError::ReadOnly,
         StoreError::Unauthorized => SharePushError::CredentialsRejected,
-        StoreError::Transient(message) => SharePushError::Failed(format!("transient: {message}")),
+        StoreError::Transient(message) => SharePushError::Transient(message),
         StoreError::NotFound => SharePushError::MissingObject,
         other => SharePushError::Failed(format!("{other:?}")),
     }
