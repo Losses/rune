@@ -248,7 +248,7 @@ impl<M: SyncModel> SharePeer<M> {
     }
 
     async fn read_base(&self) -> ProtocolResult<(String, BaseManifest<M>, ReceiveProgress)> {
-        let head = self.read_head().await?;
+        let head = self.read_head_fresh().await?;
         if let Some(selected) = &self.selected_base {
             // The stream can cut a newer base while a reader reconciles against this one. Once the
             // stream's floor has passed this base, reconciling against it again cannot bring the
@@ -335,6 +335,10 @@ impl<M: SyncModel> SnapshotSource<M> for SharePeer<M> {
             snapshots.retain(|_, binding| binding.request_id != request_id);
             self.range_works()?
                 .retain(|_, work| snapshots.contains_key(&work.snapshot));
+            self.fragment_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             Ok(())
         })
     }
@@ -347,6 +351,10 @@ impl<M: SyncModel> SnapshotSource<M> for SharePeer<M> {
                 .remove(&snapshot);
             self.range_works()?
                 .retain(|_, work| work.snapshot != snapshot);
+            self.fragment_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             Ok(())
         })
     }
@@ -409,7 +417,8 @@ impl<M: SyncModel> SnapshotSource<M> for SharePeer<M> {
                 roots.push(summary.root.clone());
                 contexts.push(
                     self.context_entry(&owner_prefix, collection, summary)
-                        .await?,
+                        .await?
+                        .0,
                 );
             }
             if roots.len() != scope.collections.len() {
@@ -663,13 +672,12 @@ impl<M: SyncModel> SnapshotSource<M> for SharePeer<M> {
                     .collections
                     .get(M::collection_tag(collection))
                     .ok_or(SyncError::IncompatibleModel)?;
-                let entry = self
+                let (entry, bytes) = self
                     .context_entry(&binding.owner_prefix, collection, summary)
                     .await?;
                 if entry.context.manifest != manifest_ref {
                     continue;
                 }
-                let bytes = self.context_bytes(&binding.owner_prefix, summary).await?;
                 fragment_response_bytes(&manifest_ref, ordinal, max_bytes)?;
                 let (start, end) = fragment_bounds(&manifest_ref, ordinal)?;
                 let start = usize::try_from(start).map_err(|_| SyncError::LogicalLimit)?;
@@ -695,7 +703,7 @@ impl<M: SyncModel> SharePeer<M> {
         prefix: &str,
         collection: &M::Collection,
         summary: &CollectionSummary<M>,
-    ) -> ProtocolResult<CollectionContext<M>> {
+    ) -> ProtocolResult<(CollectionContext<M>, Vec<u8>)> {
         let bytes = self.context_bytes(prefix, summary).await?;
         let context = decode_context(&bytes)?;
         let mut manifest = ManifestRef {
@@ -708,13 +716,16 @@ impl<M: SyncModel> SharePeer<M> {
         };
         manifest.manifest_digest = manifest_digest(&manifest)?;
         let context_digest = context_digest(&context)?;
-        Ok(CollectionContext {
-            collection: collection.clone(),
-            context: ContextRef {
-                digest: context_digest,
-                manifest,
+        Ok((
+            CollectionContext {
+                collection: collection.clone(),
+                context: ContextRef {
+                    digest: context_digest,
+                    manifest,
+                },
             },
-        })
+            bytes,
+        ))
     }
 
     async fn context_bytes(

@@ -32,7 +32,7 @@ use database::library_registry::{
 };
 use database::sync::Maintenance;
 use database::sync::model::RuneModel;
-use database::sync::share::{ShareCapabilities, SharePullError, SharePushError};
+use database::sync::share::{ShareCapabilities, ShareHeadCache, SharePullError, SharePushError};
 use database::sync::{LibrarySyncStore, replica::PendingShareChange};
 use discovery::access_policy::{AccessPolicy, PeerIdentity};
 use discovery::client;
@@ -231,6 +231,8 @@ impl ShareStoreFactory for OpenDalShareStoreFactory {
                     conditional_create: probed.conditional_create,
                     conditional_head_write: probed.conditional_put,
                     conditional_get: probed.conditional_get,
+                    list_etag: probed.list_etag,
+                    stat_etag: probed.stat_etag,
                 },
             })
         })
@@ -244,69 +246,80 @@ enum ShareSyncStep {
     Cancelled,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn share_sync_pass(
     library_sync: &LibrarySyncStore,
     library_id: Uuid,
     cache_path: PathBuf,
     session: &ShareStoreSession,
     pass: SharePass,
+    head_cache: Option<&ShareHeadCache>,
+    pull_succeeded: &AtomicBool,
     notify: impl Fn(),
 ) -> Result<ShareSyncStep, ShareSyncFailure> {
     let committed = AtomicBool::new(false);
-    let pulled = match library_sync
-        .pull_share_with_commit_flag(
-            session.store.clone(),
-            library_id,
-            cache_path.clone(),
-            session.capabilities,
-            Some(&committed),
-        )
-        .await
-    {
-        Ok(pulled) => pulled,
-        Err(error) => {
-            if committed.load(Ordering::Acquire) {
+    match pass {
+        SharePass::PullOnly => {
+            let pulled = match library_sync
+                .pull_share_with_cache(
+                    session.store.clone(),
+                    library_id,
+                    cache_path,
+                    session.capabilities,
+                    Some(&committed),
+                    head_cache,
+                )
+                .await
+            {
+                Ok(pulled) => pulled,
+                Err(error) => {
+                    if committed.load(Ordering::Acquire) {
+                        notify();
+                    }
+                    if matches!(error, SharePullError::Cancelled) {
+                        log::debug!("Share pull for {library_id} cancelled");
+                        return Ok(ShareSyncStep::Cancelled);
+                    }
+                    return Err(share_pull_failure(error));
+                }
+            };
+            pull_succeeded.store(true, Ordering::Release);
+            let did_pull = !pulled.is_empty() || committed.swap(false, Ordering::AcqRel);
+            if did_pull {
                 notify();
             }
-            if matches!(error, SharePullError::Cancelled) {
-                log::debug!("Share pull for {library_id} cancelled");
-                return Ok(ShareSyncStep::Cancelled);
-            }
-            return Err(share_pull_failure(error));
+            Ok(ShareSyncStep::Completed { pulled: did_pull })
         }
-    };
-    if !pulled.is_empty() || committed.swap(false, Ordering::AcqRel) {
-        notify();
-    }
-    if pass == SharePass::PullAndPush {
-        let push_result = library_sync
-            .push_share_with_commit_flag(
-                session.store.clone(),
-                library_id,
-                cache_path,
-                session.capabilities,
-                Some(&committed),
-            )
-            .await;
-        if committed.load(Ordering::Acquire) {
-            notify();
-        }
-        match push_result {
-            Ok(_) => {}
-            Err(SharePushError::Cancelled) => {
-                log::debug!("Share push for {library_id} cancelled");
-                return Ok(ShareSyncStep::Cancelled);
+        SharePass::PullAndPush => {
+            let push_result = library_sync
+                .push_share_with_cache(
+                    session.store.clone(),
+                    library_id,
+                    cache_path,
+                    session.capabilities,
+                    Some(&committed),
+                    Some(pull_succeeded),
+                    head_cache,
+                )
+                .await;
+            let did_pull = committed.load(Ordering::Acquire);
+            if did_pull {
+                notify();
             }
-            Err(error @ (SharePushError::StaleHead | SharePushError::NeedsBase)) => {
-                log::debug!("Share push for {library_id} requires retry: {error}");
-                return Ok(ShareSyncStep::Retryable);
+            match push_result {
+                Ok(_) => Ok(ShareSyncStep::Completed { pulled: did_pull }),
+                Err(SharePushError::Cancelled) => {
+                    log::debug!("Share push for {library_id} cancelled");
+                    Ok(ShareSyncStep::Cancelled)
+                }
+                Err(error @ (SharePushError::StaleHead | SharePushError::NeedsBase)) => {
+                    log::debug!("Share push for {library_id} requires retry: {error}");
+                    Ok(ShareSyncStep::Retryable)
+                }
+                Err(error) => Err(share_push_failure(error)),
             }
-            Err(error) => return Err(share_push_failure(error)),
         }
     }
-    Ok(ShareSyncStep::Completed {
-        pulled: !pulled.is_empty(),
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -740,6 +753,7 @@ struct TransientFailureState {
 #[derive(Default)]
 struct ShareWorkerState {
     sessions: HashMap<Uuid, ShareStoreSession>,
+    head_caches: HashMap<Uuid, ShareHeadCache>,
     retry: HashMap<Uuid, (Duration, Instant)>,
     transient_failures: HashMap<Uuid, TransientFailureState>,
     schedules: HashMap<Uuid, ShareSchedule>,
@@ -748,6 +762,7 @@ struct ShareWorkerState {
 impl ShareWorkerState {
     fn forget(&mut self, id: Uuid) {
         self.sessions.remove(&id);
+        self.head_caches.remove(&id);
         self.retry.remove(&id);
         self.transient_failures.remove(&id);
         self.schedules.remove(&id);
@@ -755,6 +770,7 @@ impl ShareWorkerState {
 
     fn retain(&mut self, ids: &[Uuid]) {
         self.sessions.retain(|id, _| ids.contains(id));
+        self.head_caches.retain(|id, _| ids.contains(id));
         self.retry.retain(|id, _| ids.contains(id));
         self.transient_failures.retain(|id, _| ids.contains(id));
         self.schedules.retain(|id, _| ids.contains(id));
@@ -962,8 +978,10 @@ async fn share_library_pass(
     if !pull_due && !push_due {
         return Ok(SharePassOutcome::Completed(false));
     }
+    let head_cache = state.head_caches.entry(id).or_default().clone();
+    let pull_succeeded = AtomicBool::new(false);
     let pass_notify = pass_notification(global, &library, notify);
-    let step = share_sync_pass(
+    let step = match share_sync_pass(
         &library.library_sync,
         library.library_id,
         cache_path,
@@ -973,13 +991,40 @@ async fn share_library_pass(
         } else {
             SharePass::PullOnly
         },
+        Some(&head_cache),
+        &pull_succeeded,
         || pass_notify(),
     )
-    .await?;
+    .await
+    {
+        Ok(step) => step,
+        Err(failure) => {
+            if matches!(
+                failure,
+                ShareSyncFailure::ShareChanged | ShareSyncFailure::SchemaMismatch
+            ) {
+                state.head_caches.remove(&id);
+            }
+            if pull_succeeded.load(Ordering::Acquire) {
+                state.schedules.entry(id).or_default().last_pull = Some(now);
+            }
+            return Err(failure);
+        }
+    };
     let pulled = match step {
         ShareSyncStep::Completed { pulled } => pulled,
-        ShareSyncStep::Retryable => return Ok(SharePassOutcome::Retryable),
-        ShareSyncStep::Cancelled => return Ok(SharePassOutcome::Cancelled),
+        ShareSyncStep::Retryable => {
+            if pull_succeeded.load(Ordering::Acquire) {
+                schedule.last_pull = Some(now);
+            }
+            return Ok(SharePassOutcome::Retryable);
+        }
+        ShareSyncStep::Cancelled => {
+            if pull_succeeded.load(Ordering::Acquire) {
+                schedule.last_pull = Some(now);
+            }
+            return Ok(SharePassOutcome::Cancelled);
+        }
     };
     schedule.last_pull = Some(now);
     if push_due {
@@ -1248,12 +1293,15 @@ async fn flush_share_worker(
             .join("share-cache")
             .join(id.to_string());
         let pass_notify = pass_notification(&global, &library, notify);
+        let pull_succeeded = AtomicBool::new(false);
         if let Err(error) = share_sync_pass(
             &library.library_sync,
             library.library_id,
             cache_path,
             session,
             SharePass::PullAndPush,
+            None,
+            &pull_succeeded,
             || pass_notify(),
         )
         .await

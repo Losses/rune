@@ -1,6 +1,8 @@
 //! In-memory asynchronous object store for share tests.
 use super::super::{ObjectKey, parse_key};
-use super::{ConditionalGet, ObjectStore, ObjectTag, ObjectValue, StoreError, StoreOperation};
+use super::{
+    ConditionalGet, ObjectEntry, ObjectStore, ObjectTag, ObjectValue, StoreError, StoreOperation,
+};
 use crate::protocol::BoxFuture;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,7 +19,6 @@ pub struct MemoryStoreConfig {
     pub partial_write_bytes: Option<usize>,
 }
 
-#[derive(Default)]
 pub struct MemoryObjectStore {
     objects: Mutex<BTreeMap<String, ObjectValue>>,
     failures: Mutex<BTreeMap<StoreOperation, StoreError>>,
@@ -26,6 +27,24 @@ pub struct MemoryObjectStore {
     calls: Mutex<BTreeSet<StoreOperation>>,
     gets: Mutex<BTreeMap<String, u64>>,
     creates: Mutex<BTreeMap<String, u64>>,
+    list_etag: Mutex<bool>,
+    stat_etag: Mutex<bool>,
+}
+
+impl Default for MemoryObjectStore {
+    fn default() -> Self {
+        Self {
+            objects: Mutex::default(),
+            failures: Mutex::default(),
+            kind_failures: Mutex::default(),
+            config: Mutex::default(),
+            calls: Mutex::default(),
+            gets: Mutex::default(),
+            creates: Mutex::default(),
+            list_etag: Mutex::new(true),
+            stat_etag: Mutex::new(true),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,6 +79,14 @@ impl MemoryObjectStore {
 
     pub fn configure(&self, config: MemoryStoreConfig) {
         *recover_lock(&self.config) = config;
+    }
+
+    pub fn set_list_etag(&self, enabled: bool) {
+        *recover_lock(&self.list_etag) = enabled;
+    }
+
+    pub fn set_stat_etag(&self, enabled: bool) {
+        *recover_lock(&self.stat_etag) = enabled;
     }
 
     pub fn calls(&self) -> BTreeSet<StoreOperation> {
@@ -259,6 +286,63 @@ impl ObjectStore for MemoryObjectStore {
                 .filter(|key| key.starts_with(prefix))
                 .cloned()
                 .collect())
+        })
+    }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        Box::pin(async move {
+            self.before(StoreOperation::List).await?;
+            let include_tag = *recover_lock(&self.list_etag);
+            Ok(recover_lock(&self.objects)
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| ObjectEntry {
+                    key: key.clone(),
+                    tag: include_tag.then(|| value.tag.clone()),
+                })
+                .collect())
+        })
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Vec<String>, StoreError> {
+        Box::pin(async move {
+            self.before(StoreOperation::ListChildren).await?;
+            let normalized = if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", prefix.trim_matches('/'))
+            };
+            let mut children = BTreeSet::new();
+            for key in recover_lock(&self.objects).keys() {
+                let Some(remainder) = key.strip_prefix(&normalized) else {
+                    continue;
+                };
+                if remainder.is_empty() {
+                    continue;
+                }
+                if let Some((dir, _)) = remainder.split_once('/') {
+                    if !dir.is_empty() {
+                        children.insert(format!("{normalized}{dir}/"));
+                    }
+                } else {
+                    children.insert(key.clone());
+                }
+            }
+            Ok(children.into_iter().collect())
+        })
+    }
+
+    fn stat_tag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Option<ObjectTag>, StoreError> {
+        Box::pin(async move {
+            self.before_key(StoreOperation::Stat, key).await?;
+            let include_tag = *recover_lock(&self.stat_etag);
+            recover_lock(&self.objects)
+                .get(key)
+                .map(|value| include_tag.then(|| value.tag.clone()))
+                .ok_or(StoreError::NotFound)
         })
     }
 }

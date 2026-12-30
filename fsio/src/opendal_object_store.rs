@@ -1,13 +1,15 @@
 //! OpenDAL-backed object storage for the library's `.rune/sync/` namespace.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     future::Future,
     time::{Duration, Instant},
 };
 
 use opendal::{Buffer, ErrorKind, Operator as AsyncOperator, services};
-use sync::share::{ConditionalGet, ObjectStore, ObjectTag, ObjectValue, ProbeObject, StoreError};
+use sync::share::{
+    ConditionalGet, ObjectEntry, ObjectStore, ObjectTag, ObjectValue, ProbeObject, StoreError,
+};
 
 use crate::OpenDalConfig;
 use crate::opendal_pool::{
@@ -92,6 +94,13 @@ pub struct ObjectStoreCapabilities {
     pub conditional_create: bool,
     pub conditional_put: bool,
     pub conditional_get: bool,
+    pub list_etag: bool,
+    pub stat_etag: bool,
+}
+
+fn is_strong_etag(tag: &ObjectTag) -> bool {
+    let value = tag.as_str();
+    !value.is_empty() && !value.starts_with("W/") && !value.starts_with("w/")
 }
 
 #[derive(Clone)]
@@ -165,22 +174,52 @@ impl OpenDalObjectStore {
         let prefix = validate_device_prefix(own_prefix)?;
         let scratch_key = |object: ProbeObject| format!("{prefix}{}", object.name(Uuid::new_v4()));
         let name = scratch_key(ProbeObject::Roundtrip);
-        let bytes = b"rune object-store probe";
+        let bytes = b"probe-etag-alpha";
+        let bytes_b = b"probe-etag-bravo";
+        debug_assert_eq!(bytes.len(), bytes_b.len());
         let mut caps = ObjectStoreCapabilities::default();
         let probe_result = async {
             self.put(&name, bytes).await?;
-            let value = self.get(&name).await?;
-            if value.bytes != bytes {
+            let get_a = self.get(&name).await?;
+            if get_a.bytes != bytes {
                 return Err(StoreError::Permanent(
                     "object-store probe returned different bytes".into(),
                 ));
             }
-            let listed = self.list_prefix(&prefix).await?;
-            if !listed.iter().any(|key| key == &name) {
+            let listed_a = self.list_prefix_entries(&prefix).await?;
+            let list_entry_a = listed_a.iter().find(|entry| entry.key == name);
+            let Some(list_entry_a) = list_entry_a else {
                 return Err(StoreError::Permanent(
                     "object-store probe object is absent from LIST".into(),
                 ));
+            };
+            let list_a = list_entry_a.tag.clone();
+            let stat_a = self.stat_tag(&name).await.ok().flatten();
+
+            self.put(&name, bytes_b).await?;
+            let get_b = self.get(&name).await?;
+            if get_b.bytes != bytes_b {
+                return Err(StoreError::Permanent(
+                    "object-store probe overwrite returned different bytes".into(),
+                ));
             }
+            let list_b = self
+                .list_prefix_entries(&prefix)
+                .await
+                .ok()
+                .and_then(|entries| entries.into_iter().find(|entry| entry.key == name))
+                .and_then(|entry| entry.tag);
+            let stat_b = self.stat_tag(&name).await.ok().flatten();
+
+            let strong_distinct =
+                is_strong_etag(&get_a.tag) && is_strong_etag(&get_b.tag) && get_a.tag != get_b.tag;
+            caps.list_etag = strong_distinct
+                && list_a.as_ref() == Some(&get_a.tag)
+                && list_b.as_ref() == Some(&get_b.tag);
+            caps.stat_etag = strong_distinct
+                && stat_a.as_ref() == Some(&get_a.tag)
+                && stat_b.as_ref() == Some(&get_b.tag);
+
             self.delete(&name).await?;
             if !matches!(self.get(&name).await, Err(StoreError::NotFound)) {
                 return Err(StoreError::Permanent(
@@ -622,6 +661,16 @@ impl ObjectStore for OpenDalObjectStore {
         prefix: &'a str,
     ) -> protocol::BoxFuture<'a, Vec<String>, StoreError> {
         Box::pin(async move {
+            let entries = self.list_prefix_entries(prefix).await?;
+            Ok(entries.into_iter().map(|entry| entry.key).collect())
+        })
+    }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> protocol::BoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        Box::pin(async move {
             const LIST_CONCURRENCY: usize = 4;
             let prefix = if prefix.is_empty() {
                 String::new()
@@ -630,7 +679,7 @@ impl ObjectStore for OpenDalObjectStore {
             };
             let mut pending = std::collections::VecDeque::from([prefix.clone()]);
             let mut visited = BTreeSet::from([prefix]);
-            let mut objects = BTreeSet::new();
+            let mut objects = BTreeMap::new();
             let mut in_flight = tokio::task::JoinSet::new();
             loop {
                 while in_flight.len() < LIST_CONCURRENCY {
@@ -658,7 +707,8 @@ impl ObjectStore for OpenDalObjectStore {
                 })??;
                 for entry in entries {
                     if entry.metadata().mode().is_file() {
-                        objects.insert(entry.path().to_owned());
+                        let tag = entry.metadata().etag().map(ObjectTag::new);
+                        objects.insert(entry.path().to_owned(), tag);
                     } else if entry.metadata().mode().is_dir()
                         && visited.insert(entry.path().to_owned())
                     {
@@ -666,7 +716,67 @@ impl ObjectStore for OpenDalObjectStore {
                     }
                 }
             }
-            Ok(objects.into_iter().collect())
+            Ok(objects
+                .into_iter()
+                .map(|(key, tag)| ObjectEntry { key, tag })
+                .collect())
+        })
+    }
+
+    fn list_children<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> protocol::BoxFuture<'a, Vec<String>, StoreError> {
+        Box::pin(async move {
+            let path = if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", object_key(prefix.trim_end_matches('/'))?)
+            };
+            let operator = self.operator.clone();
+            let retry_policy = self.retry_policy;
+            let entries = retry_transient(retry_policy, |_| async {
+                operator
+                    .list(&path)
+                    .await
+                    .map_err(|error| operation_error("LIST", &path, error))
+            })
+            .await?;
+            let mut children = BTreeSet::new();
+            for entry in entries {
+                let entry_path = entry.path();
+                if entry_path == path || (path.is_empty() && entry_path == "/") {
+                    continue;
+                }
+                if entry.metadata().mode().is_dir() {
+                    let normalized = if entry_path.ends_with('/') {
+                        entry_path.to_owned()
+                    } else {
+                        format!("{entry_path}/")
+                    };
+                    children.insert(normalized);
+                } else if entry.metadata().mode().is_file() {
+                    children.insert(entry_path.to_owned());
+                }
+            }
+            Ok(children.into_iter().collect())
+        })
+    }
+
+    fn stat_tag<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> protocol::BoxFuture<'a, Option<ObjectTag>, StoreError> {
+        Box::pin(async move {
+            let key = object_key(key)?;
+            let metadata = retry_transient(self.retry_policy, |_| async {
+                self.operator
+                    .stat(&key)
+                    .await
+                    .map_err(|error| operation_error("STAT", &key, error))
+            })
+            .await?;
+            Ok(metadata.etag().map(ObjectTag::new))
         })
     }
 }

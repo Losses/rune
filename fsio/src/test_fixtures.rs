@@ -114,6 +114,10 @@ pub struct WebDavFixture {
     not_modified_for_every_tag: Arc<AtomicBool>,
     omit_put_etag: Arc<AtomicBool>,
     #[allow(dead_code)]
+    weak_etag: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    constant_size_etag: Arc<AtomicBool>,
+    #[allow(dead_code)]
     forbid_missing_descriptor_reads: Arc<AtomicBool>,
     task: Arc<JoinHandle<()>>,
 }
@@ -131,6 +135,8 @@ impl WebDavFixture {
         let reject_writes = Arc::new(AtomicBool::new(false));
         let not_modified_for_every_tag = Arc::new(AtomicBool::new(false));
         let omit_put_etag = Arc::new(AtomicBool::new(false));
+        let weak_etag = Arc::new(AtomicBool::new(false));
+        let constant_size_etag = Arc::new(AtomicBool::new(false));
         let forbid_missing_descriptor_reads = Arc::new(AtomicBool::new(false));
         let server_state = WebDavServerState {
             files: files.clone(),
@@ -142,6 +148,8 @@ impl WebDavFixture {
             reject_writes: reject_writes.clone(),
             not_modified_for_every_tag: not_modified_for_every_tag.clone(),
             omit_put_etag: omit_put_etag.clone(),
+            weak_etag: weak_etag.clone(),
+            constant_size_etag: constant_size_etag.clone(),
             forbid_missing_descriptor_reads: forbid_missing_descriptor_reads.clone(),
         };
         let task = tokio::spawn(async move {
@@ -171,6 +179,8 @@ impl WebDavFixture {
             reject_writes,
             not_modified_for_every_tag,
             omit_put_etag,
+            weak_etag,
+            constant_size_etag,
             forbid_missing_descriptor_reads,
             task: Arc::new(task),
         })
@@ -238,6 +248,19 @@ impl WebDavFixture {
     #[allow(dead_code)]
     pub fn omit_etag_in_put_responses(&self) {
         self.omit_put_etag.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on emits weak ETags (`W/"..."`) for newly written files.
+    #[allow(dead_code)]
+    pub fn emit_weak_etags(&self) {
+        self.weak_etag.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on derives ETags purely from byte length, so same-length overwrites keep
+    /// the exact same ETag.
+    #[allow(dead_code)]
+    pub fn emit_constant_size_etags(&self) {
+        self.constant_size_etag.store(true, Ordering::SeqCst);
     }
 
     /// From now on answers reads of the library descriptor with 403 while the file is absent,
@@ -718,6 +741,8 @@ struct WebDavServerState {
     reject_writes: Arc<AtomicBool>,
     not_modified_for_every_tag: Arc<AtomicBool>,
     omit_put_etag: Arc<AtomicBool>,
+    weak_etag: Arc<AtomicBool>,
+    constant_size_etag: Arc<AtomicBool>,
     forbid_missing_descriptor_reads: Arc<AtomicBool>,
 }
 
@@ -732,6 +757,8 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
         reject_writes,
         not_modified_for_every_tag,
         omit_put_etag,
+        weak_etag,
+        constant_size_etag,
         forbid_missing_descriptor_reads,
     } = state;
     let mut reader = BufReader::new(stream);
@@ -817,7 +844,21 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
             if condition_failed {
                 (412, "text/plain", String::new(), Vec::new())
             } else if method == "PUT" {
-                let file = FixtureFile::new(request_body);
+                let mut file = FixtureFile::new(request_body);
+                if constant_size_etag.load(Ordering::SeqCst) {
+                    let etag = format!("\"len-{}\"", file.bytes.len());
+                    file = Arc::new(FixtureFile {
+                        bytes: file.bytes.clone(),
+                        etag,
+                    });
+                }
+                if weak_etag.load(Ordering::SeqCst) {
+                    let etag = format!("W/{}", file.etag);
+                    file = Arc::new(FixtureFile {
+                        bytes: file.bytes.clone(),
+                        etag,
+                    });
+                }
                 files
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())

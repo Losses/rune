@@ -2638,3 +2638,392 @@ async fn share_peer_read_page_stops_downloading_segments_once_max_scanned_reache
         "read_page should stop after loading only the first segment"
     );
 }
+
+#[tokio::test]
+async fn memory_store_supports_list_prefix_entries_list_children_and_stat_tag() {
+    let store = MemoryObjectStore::default();
+    let t1 = store.put("devices/a.b/seg/1.gz", b"one").await.unwrap();
+    let t2 = store.put("devices/a.b/head.0.json", b"two").await.unwrap();
+    let _t3 = store
+        .put("devices/c.d/head.0.json", b"three")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.list_children("devices/").await.unwrap(),
+        vec!["devices/a.b/", "devices/c.d/"]
+    );
+    assert_eq!(
+        store.list_children("devices/a.b").await.unwrap(),
+        vec!["devices/a.b/head.0.json", "devices/a.b/seg/"]
+    );
+    assert_eq!(
+        store.list_children("devices/missing/").await.unwrap(),
+        Vec::<String>::new()
+    );
+
+    let entries = store.list_prefix_entries("devices/a.b/").await.unwrap();
+    assert_eq!(
+        entries,
+        vec![
+            ObjectEntry {
+                key: "devices/a.b/head.0.json".into(),
+                tag: Some(t2.clone()),
+            },
+            ObjectEntry {
+                key: "devices/a.b/seg/1.gz".into(),
+                tag: Some(t1.clone()),
+            },
+        ]
+    );
+    assert_eq!(
+        store.stat_tag("devices/a.b/head.0.json").await.unwrap(),
+        Some(t2)
+    );
+    assert_eq!(
+        store.stat_tag("devices/a.b/missing").await,
+        Err(StoreError::NotFound)
+    );
+
+    store.set_list_etag(false);
+    store.set_stat_etag(false);
+    let entries_no_tag = store.list_prefix_entries("devices/a.b/").await.unwrap();
+    assert!(entries_no_tag.iter().all(|entry| entry.tag.is_none()));
+    assert_eq!(
+        store.stat_tag("devices/a.b/head.0.json").await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn seeded_share_peer_skips_library_and_head_gets_until_fresh_read() {
+    #[derive(Clone)]
+    struct TrackingStore {
+        inner: Arc<MemoryObjectStore>,
+        library_gets: Arc<std::sync::atomic::AtomicUsize>,
+        head_gets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ObjectStore for TrackingStore {
+        fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ObjectValue, StoreError> {
+            Box::pin(async move {
+                if key == library_key() {
+                    self.library_gets
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                } else if key.contains("/head.") {
+                    self.head_gets
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.inner.get(key).await
+            })
+        }
+
+        fn get_if_none_match<'a>(
+            &'a self,
+            key: &'a str,
+            tag: &'a ObjectTag,
+        ) -> BoxFuture<'a, ConditionalGet, StoreError> {
+            self.inner.get_if_none_match(key, tag)
+        }
+
+        fn put<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, ObjectTag, StoreError> {
+            self.inner.put(key, bytes)
+        }
+
+        fn create<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, ObjectTag, StoreError> {
+            self.inner.create(key, bytes)
+        }
+
+        fn put_if_match<'a>(
+            &'a self,
+            key: &'a str,
+            tag: &'a ObjectTag,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, ObjectTag, StoreError> {
+            self.inner.put_if_match(key, tag, bytes)
+        }
+
+        fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, (), StoreError> {
+            self.inner.delete(key)
+        }
+
+        fn list_prefix<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Vec<String>, StoreError> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    let fixture = base_peer_fixture(1).await;
+    let library_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let head_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tracking = Arc::new(TrackingStore {
+        inner: fixture.objects.clone(),
+        library_gets: library_gets.clone(),
+        head_gets: head_gets.clone(),
+    });
+    let peer = SharePeer::<Model>::new(
+        tracking,
+        fixture.identity.namespace,
+        share_prefix(&fixture.identity),
+        share_cache_dir(),
+    )
+    .unwrap()
+    .with_seeded_head(fixture.head.clone(), true);
+
+    assert_eq!(peer.identity().await.unwrap(), fixture.identity);
+    let head = peer.head().await.unwrap();
+    assert_eq!(head.sequence, fixture.head.head.seq);
+    let _status = peer
+        .history_status(
+            &CheckpointKey {
+                namespace: fixture.identity.namespace,
+                source_replica: fixture.identity.replica,
+                source_generation: fixture.identity.generation,
+                scope_id: scope_id(&share_scope()).unwrap(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let _page = peer
+        .read_page(PageRequest {
+            source: fixture.identity.clone(),
+            after: ReceiveProgress {
+                sequence: fixture.head.floor.seq,
+                anchor: fixture.head.floor.anchor,
+            },
+            through: head,
+            scope: share_scope(),
+            limits: share_limits().pages,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(library_gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(head_gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // `below_floor_after_refresh` and `read_base` (via `open_snapshot`) must bypass cached_head.
+    let _ = peer.below_floor_after_refresh(&fixture.head).await.unwrap();
+    assert_eq!(library_gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(head_gets.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let _ = SnapshotSource::open_snapshot(
+        &peer,
+        Uuid::new_v4(),
+        share_scope(),
+        share_limits().work,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(library_gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(head_gets.load(std::sync::atomic::Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn share_peer_read_fragment_serves_all_ordinals_from_cache() {
+    #[derive(Clone)]
+    struct CountingStore {
+        inner: Arc<MemoryObjectStore>,
+        segment_gets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ObjectStore for CountingStore {
+        fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ObjectValue, StoreError> {
+            Box::pin(async move {
+                if key.contains("/seg/") {
+                    self.segment_gets
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.inner.get(key).await
+            })
+        }
+
+        fn get_if_none_match<'a>(
+            &'a self,
+            key: &'a str,
+            tag: &'a ObjectTag,
+        ) -> BoxFuture<'a, ConditionalGet, StoreError> {
+            self.inner.get_if_none_match(key, tag)
+        }
+
+        fn put<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, ObjectTag, StoreError> {
+            self.inner.put(key, bytes)
+        }
+
+        fn create<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, ObjectTag, StoreError> {
+            self.inner.create(key, bytes)
+        }
+
+        fn put_if_match<'a>(
+            &'a self,
+            key: &'a str,
+            tag: &'a ObjectTag,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, ObjectTag, StoreError> {
+            self.inner.put_if_match(key, tag, bytes)
+        }
+
+        fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, (), StoreError> {
+            self.inner.delete(key)
+        }
+
+        fn list_prefix<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Vec<String>, StoreError> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    let fixture = peer_fixture(0).await;
+    let large_text = "x".repeat(4000);
+    fixture
+        .source
+        .write_local(
+            SyncObjectKey {
+                collection: Collection::Notes,
+                id: Uuid::from_u128(500),
+            },
+            Some(Payload { text: large_text }),
+        )
+        .await
+        .unwrap();
+    let previous = ReceiveProgress {
+        sequence: fixture.head.head.seq,
+        anchor: fixture.head.head.anchor,
+    };
+    let through = fixture.source.head().await.unwrap();
+    let page = fixture
+        .source
+        .read_page(PageRequest {
+            source: fixture.identity.clone(),
+            scope: share_scope(),
+            after: previous.clone(),
+            through: through.clone(),
+            limits: PageLimits {
+                max_scanned: 8,
+                max_bytes: 256 * 1024,
+            },
+        })
+        .await
+        .unwrap();
+    let PageRead::Page(page) = page else {
+        panic!("expected inline page from memory source");
+    };
+    let link = page.links.into_iter().next().unwrap();
+    let event = match link.event.unwrap() {
+        EventRef::Inline(event) => event,
+        EventRef::Fragmented(_) => panic!("expected inline event from memory source"),
+    };
+    let anchor = next_anchor::<Model>(
+        previous.anchor,
+        link.sequence,
+        &link.collection,
+        link.event_digest,
+    )
+    .unwrap();
+    let segment = Segment {
+        format: FORMAT_VERSION,
+        prev_anchor: previous.anchor,
+        links: vec![SegmentLink {
+            seq: link.sequence,
+            collection: link.collection,
+            event,
+        }],
+        last_anchor: anchor,
+    };
+    let bytes = encode_segment(&segment).unwrap();
+    let name = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    let prefix = share_prefix(&fixture.identity);
+    fixture
+        .objects
+        .put(
+            &segment_key(&prefix, link.sequence, link.sequence, &name).unwrap(),
+            &bytes,
+        )
+        .await
+        .unwrap();
+    let mut head = fixture.head.clone();
+    head.counter += 1;
+    head.head = Checkpoint {
+        seq: through.sequence,
+        anchor: through.anchor,
+    };
+    head.segments.push(SegmentRef {
+        level: 0,
+        first: link.sequence,
+        last: link.sequence,
+        prev_anchor: previous.anchor,
+        last_anchor: anchor,
+        name,
+        bytes: bytes.len() as u64,
+    });
+    let slot = (head.counter % 2) as u8;
+    fixture
+        .objects
+        .put(
+            &head_key(&prefix, slot).unwrap(),
+            &encode_head(&head).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let segment_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = Arc::new(CountingStore {
+        inner: fixture.objects.clone(),
+        segment_gets: segment_gets.clone(),
+    });
+    let peer = SharePeer::<Model>::new(
+        counting,
+        fixture.identity.namespace,
+        prefix,
+        share_cache_dir(),
+    )
+    .unwrap();
+
+    let small_limit = 2048;
+    let page = peer
+        .read_page(PageRequest {
+            source: fixture.identity.clone(),
+            after: previous,
+            through,
+            scope: share_scope(),
+            limits: PageLimits {
+                max_scanned: 8,
+                max_bytes: small_limit,
+            },
+        })
+        .await
+        .unwrap();
+    let PageRead::FragmentNeeded { manifest, .. } = page else {
+        panic!("expected PageRead::FragmentNeeded");
+    };
+    assert!(manifest.fragment_count > 1);
+    let gets_after_page = segment_gets.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(gets_after_page, 1);
+
+    for ordinal in 0..manifest.fragment_count {
+        let fragment = SyncPeer::read_fragment(&peer, manifest.clone(), ordinal, small_limit)
+            .await
+            .unwrap();
+        assert_eq!(fragment.ordinal, ordinal);
+    }
+    assert_eq!(
+        segment_gets.load(std::sync::atomic::Ordering::SeqCst),
+        gets_after_page,
+        "all fragment ordinals should be served from fragment_cache without extra segment GETs"
+    );
+}

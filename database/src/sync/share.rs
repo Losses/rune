@@ -2,6 +2,7 @@
 use crate::sync::model::RuneModel;
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
+use futures::stream::{self, StreamExt};
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, ExprTrait, TransactionTrait,
     sea_query::{Alias, ColumnDef, Expr, OnConflict, Query, Table},
@@ -25,7 +26,7 @@ use sync::{
     share::{
         BaseManifest, BaseRef, BaseSize, Checkpoint, ConditionalGet, DevicePrefix,
         ExportCursorStatus, FORMAT_VERSION, FloorBase, FloorBaseSelection, FormatError, GcInput,
-        GcObservation, Head, InProgressCut, JournalEvent, LibraryFile, ManifestStatus,
+        GcObservation, Head, InProgressCut, JournalEvent, LibraryFile, ManifestStatus, ObjectEntry,
         ObjectGcState, ObjectKey, ObjectStore, ObjectTag, ObjectValue, OwnBase, OwnChunk,
         OwnSegment, PublishDecision, PublishInput, RetainedManifest, RetirementCandidate,
         RetirementPrecondition, RetirementReadStatus, RollupInput, SEGMENT_RETENTION_MS, Segment,
@@ -262,13 +263,17 @@ impl ShareState {
     }
 
     /// Starts retention timers from now when the persisted clock began in the future.
-    pub fn normalize_future_times(&mut self, now_ms: i64) {
+    /// Returns whether any timestamp was clamped.
+    pub fn normalize_future_times(&mut self, now_ms: i64) -> bool {
+        let mut changed = false;
         for observed in self.observed_objects.values_mut() {
             if observed.first_seen_ms > now_ms {
                 observed.first_seen_ms = now_ms;
+                changed = true;
             }
             if observed.last_change_ms > now_ms {
                 observed.last_change_ms = now_ms;
+                changed = true;
             }
             match &mut observed.gc_state {
                 ObjectGcState::Current => (),
@@ -278,23 +283,28 @@ impl ShareState {
                 } => {
                     if *first_seen_ms > now_ms {
                         *first_seen_ms = now_ms;
+                        changed = true;
                     }
                     let normalized_now = Ord::max(now_ms, 0) as u64;
                     if let GcObservation::ObservedAt(second_seen_ms) = second_observation
                         && *second_seen_ms > normalized_now
                     {
                         *second_observation = GcObservation::ObservedAt(normalized_now);
+                        changed = true;
                     }
                 }
                 ObjectGcState::Superseded { since_ms } if *since_ms > now_ms => {
                     *since_ms = now_ms;
+                    changed = true;
                 }
                 ObjectGcState::Superseded { .. } => (),
             }
         }
+        changed
     }
 
-    pub fn observe_tag(&mut self, object: ObjectKey, tag: ObjectTag, now_ms: i64) {
+    /// Records the observed tag for `object`. Returns whether the state changed.
+    pub fn observe_tag(&mut self, object: ObjectKey, tag: ObjectTag, now_ms: i64) -> bool {
         match self.observed_objects.entry(object) {
             Entry::Vacant(entry) => {
                 entry.insert(ObservedObject {
@@ -303,6 +313,7 @@ impl ShareState {
                     last_change_ms: now_ms,
                     gc_state: ObjectGcState::Current,
                 });
+                true
             }
             Entry::Occupied(mut entry) => {
                 let observed = entry.get_mut();
@@ -310,6 +321,9 @@ impl ShareState {
                     observed.tag = tag;
                     observed.last_change_ms = now_ms;
                     observed.gc_state = ObjectGcState::Current;
+                    true
+                } else {
+                    false
                 }
             }
         }
@@ -363,8 +377,9 @@ pub async fn load_or_create_state(
             state.library_id == library_id,
             "local share binding changed"
         );
-        state.normalize_future_times(now_ms);
-        save_state(db, &state).await?;
+        if state.normalize_future_times(now_ms) {
+            save_state(db, &state).await?;
+        }
         return Ok(state);
     }
     let state = ShareState::new(local_replica, library_id, cache_path)?;
@@ -462,6 +477,44 @@ impl ObjectStore for ShareFolder {
                 .collect())
         })
     }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        Box::pin(async move {
+            let root = self.key("");
+            let listed = self.store.list_prefix_entries(&self.key(prefix)).await?;
+            Ok(listed
+                .into_iter()
+                .filter_map(|entry| {
+                    entry
+                        .key
+                        .strip_prefix(root.as_str())
+                        .map(|key| ObjectEntry {
+                            key: key.to_owned(),
+                            tag: entry.tag,
+                        })
+                })
+                .collect())
+        })
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Vec<String>, StoreError> {
+        Box::pin(async move {
+            let root = self.key("");
+            let listed = self.store.list_children(&self.key(prefix)).await?;
+            Ok(listed
+                .iter()
+                .filter_map(|key| key.strip_prefix(root.as_str()))
+                .map(str::to_owned)
+                .collect())
+        })
+    }
+
+    fn stat_tag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Option<ObjectTag>, StoreError> {
+        Box::pin(async move { self.store.stat_tag(&self.key(key)).await })
+    }
 }
 
 /// Chooses the folder of the share that this device syncs through and returns the store for it.
@@ -539,6 +592,49 @@ pub struct ShareCapabilities {
     pub conditional_head_write: bool,
     /// Set only after the store's conditional GET probe succeeds.
     pub conditional_get: bool,
+    /// Set only after the store's listing probe reports distinct strong ETags.
+    pub list_etag: bool,
+    /// Set only after the store's metadata stat probe reports distinct strong ETags.
+    pub stat_etag: bool,
+}
+
+/// Per-library in-memory cache of fetched head objects for conditional GET revalidation.
+#[derive(Clone, Default)]
+pub struct ShareHeadCache(Arc<std::sync::Mutex<BTreeMap<String, ObjectValue>>>);
+
+impl ShareHeadCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, key: &str) -> Option<ObjectValue> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    fn insert(&self, key: String, value: ObjectValue) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, value);
+    }
+
+    fn remove(&self, key: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key);
+    }
+}
+
+/// Result of a share pull pass, including discovered device heads for reuse by push.
+pub struct SharePullOutcome {
+    pub progress: Vec<ReceiveProgress>,
+    pub discovered_heads: BTreeMap<DevicePrefix, Head>,
+    pub library_verified: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -653,6 +749,13 @@ pub struct BaseCutRequest<'a, M: SyncModel> {
 
 /// Export and commit one base while holding the same prefix writer as journal publication.
 pub async fn cut_base<M: SyncModel>(request: BaseCutRequest<'_, M>) -> SharePushResult<Head> {
+    cut_base_in_pass(request, false).await
+}
+
+pub(crate) async fn cut_base_in_pass<M: SyncModel>(
+    request: BaseCutRequest<'_, M>,
+    library_verified_in_pass: bool,
+) -> SharePushResult<Head> {
     let BaseCutRequest {
         db,
         state,
@@ -672,7 +775,13 @@ pub async fn cut_base<M: SyncModel>(request: BaseCutRequest<'_, M>) -> SharePush
         stream: state.stream,
         generation: state.generation,
     };
-    validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true).await?;
+    if !library_verified_in_pass
+        || creation_unconfirmed(db, state.library_id)
+            .await
+            .map_err(|error| SharePushError::Failed(error.to_string()))?
+    {
+        validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true).await?;
+    }
     let latest = match current_head {
         Some(expected) => {
             let latest = refresh_own_head(store, &prefix).await?;
@@ -863,14 +972,15 @@ pub(crate) async fn collect_own_prefix(
         return Err(SharePushError::StaleHead);
     }
     let now_ms = Ord::max(Utc::now().timestamp_millis(), 0) as u64;
-    state.normalize_future_times(now_ms as i64);
+    let mut state_dirty = state.normalize_future_times(now_ms as i64);
     let listed = store
-        .list_prefix(&format!("devices/{prefix}/"))
+        .list_prefix_entries(&format!("devices/{prefix}/"))
         .await
         .map_err(push_store_error)?;
     // What observing each listed manifest and segment found, for reading them below.
     let mut listed_reads = BTreeMap::new();
-    for key in &listed {
+    for entry in &listed {
+        let key = &entry.key;
         let parsed = parse_key(key).map_err(|error| SharePushError::Failed(error.to_string()))?;
         let object_prefix = match &parsed {
             ObjectKey::Head { prefix, .. }
@@ -889,16 +999,27 @@ pub(crate) async fn collect_own_prefix(
                 "own-prefix listing returned a foreign object".into(),
             ));
         }
-        let read =
-            observe_own_object(store, state, &parsed, key, capabilities, now_ms as i64).await?;
+        let (read, changed) = observe_own_object(
+            store,
+            state,
+            &parsed,
+            key,
+            entry.tag.clone(),
+            capabilities,
+            now_ms as i64,
+        )
+        .await?;
+        state_dirty |= changed;
         if matches!(parsed, ObjectKey::Base { .. } | ObjectKey::Segment { .. }) {
             listed_reads.insert(parsed, read);
         }
     }
     // Records are kept only for the objects in the folder.
+    let own_objects_before = state.own_objects.len();
     state
         .own_objects
         .retain(|object, _| listed_reads.contains_key(object));
+    state_dirty |= state.own_objects.len() != own_objects_before;
 
     let mut manifests = Vec::new();
     let mut own_bases = Vec::new();
@@ -909,13 +1030,19 @@ pub(crate) async fn collect_own_prefix(
             prefix: prefix.clone(),
             base_id: base.base_id.clone(),
         };
+        let had_resolved_record = has_resolved_record(state, &object_key);
+        let listed_read = listed_reads.remove(&object_key);
+        let will_record = !matches!(
+            listed_read,
+            Some(OwnObjectRead::Unchanged | OwnObjectRead::TagOnly)
+        ) || !had_resolved_record;
         // A base of the head must be there and decode, or the collection plans nothing.
         let referenced_chunks = match own_contents::<RuneModel>(
             store,
             state,
             &object_key,
             &key,
-            listed_reads.remove(&object_key),
+            listed_read,
             capabilities,
             now_ms as i64,
         )
@@ -924,6 +1051,7 @@ pub(crate) async fn collect_own_prefix(
             Some(OwnContents::Manifest { chunks, .. }) => chunks,
             _ => return Err(SharePushError::MissingObject),
         };
+        state_dirty |= will_record;
         let superseded = latest.bases.iter().any(|candidate| {
             candidate.base_id != base.base_id && covers_at_least(&candidate.covers, &base.covers)
         });
@@ -937,12 +1065,16 @@ pub(crate) async fn collect_own_prefix(
                     observed.gc_state = ObjectGcState::Superseded {
                         since_ms: now_ms as i64,
                     };
+                    state_dirty = true;
                     now_ms as i64
                 }
             };
             SupersededSince::Since(Ord::max(since, 0) as u64)
         } else {
-            observed.gc_state = ObjectGcState::Current;
+            if observed.gc_state != ObjectGcState::Current {
+                observed.gc_state = ObjectGcState::Current;
+                state_dirty = true;
+            }
             SupersededSince::Current
         };
         manifests.push(RetainedManifest {
@@ -970,7 +1102,8 @@ pub(crate) async fn collect_own_prefix(
     }
 
     let mut segments = Vec::new();
-    for key in &listed {
+    for entry in &listed {
+        let key = &entry.key;
         let ObjectKey::Segment {
             prefix: object_prefix,
             first,
@@ -1004,16 +1137,23 @@ pub(crate) async fn collect_own_prefix(
                     && let Ok(contents) = OwnContents::decode::<RuneModel>(&parsed, &value.bytes)
                 {
                     state.record(parsed.clone(), value.tag, contents);
+                    state_dirty = true;
                 }
                 reference.clone()
             } else {
                 // A segment that left the head, after a roll-up or a base cut.
+                let had_resolved_record = has_resolved_record(state, &parsed);
+                let listed_read = listed_reads.remove(&parsed);
+                let will_record = !matches!(
+                    listed_read,
+                    Some(OwnObjectRead::Unchanged | OwnObjectRead::TagOnly)
+                ) || !had_resolved_record;
                 match own_contents::<RuneModel>(
                     store,
                     state,
                     &parsed,
                     key,
-                    listed_reads.remove(&parsed),
+                    listed_read,
                     capabilities,
                     now_ms as i64,
                 )
@@ -1024,15 +1164,18 @@ pub(crate) async fn collect_own_prefix(
                         last_anchor,
                         bytes,
                         ..
-                    }) => SegmentRef {
-                        level: 0,
-                        first,
-                        last,
-                        prev_anchor,
-                        last_anchor,
-                        name: hash16,
-                        bytes,
-                    },
+                    }) => {
+                        state_dirty |= will_record;
+                        SegmentRef {
+                            level: 0,
+                            first,
+                            last,
+                            prev_anchor,
+                            last_anchor,
+                            name: hash16,
+                            bytes,
+                        }
+                    }
                     // Gone since the listing.
                     _ => continue,
                 }
@@ -1048,7 +1191,8 @@ pub(crate) async fn collect_own_prefix(
         .flat_map(|manifest| manifest.referenced_chunks.iter().cloned())
         .collect();
     let mut chunks = Vec::new();
-    for key in &listed {
+    for entry in &listed {
+        let key = &entry.key;
         let ObjectKey::Chunk {
             prefix: object_prefix,
             digest,
@@ -1069,7 +1213,10 @@ pub(crate) async fn collect_own_prefix(
                 SharePushError::Failed("chunk observation disappeared during collection".into())
             })?;
         if referenced.contains(&digest) {
-            observation.gc_state = ObjectGcState::Current;
+            if observation.gc_state != ObjectGcState::Current {
+                observation.gc_state = ObjectGcState::Current;
+                state_dirty = true;
+            }
             continue;
         }
         let (first, second_observation) = match observation.gc_state {
@@ -1088,10 +1235,14 @@ pub(crate) async fn collect_own_prefix(
             }
             _ => (now_ms as i64, GcObservation::NotObserved),
         };
-        observation.gc_state = ObjectGcState::Unreferenced {
+        let next_gc_state = ObjectGcState::Unreferenced {
             first_seen_ms: first,
             second_observation,
         };
+        if observation.gc_state != next_gc_state {
+            observation.gc_state = next_gc_state;
+            state_dirty = true;
+        }
         chunks.push(OwnChunk {
             name: digest,
             key: key.clone(),
@@ -1193,8 +1344,11 @@ pub(crate) async fn collect_own_prefix(
         .await?;
     }
     let final_head = if head_changed { next } else { latest.clone() };
-    state.head_counter = final_head.counter;
-    state.local_cursor = final_head.local_cursor;
+    if state.head_counter != final_head.counter || state.local_cursor != final_head.local_cursor {
+        state.head_counter = final_head.counter;
+        state.local_cursor = final_head.local_cursor;
+        state_dirty = true;
+    }
     for key in decision
         .delete_segments
         .iter()
@@ -1235,11 +1389,17 @@ pub(crate) async fn collect_own_prefix(
         }
     }
     for (retirement, begun) in retirements {
+        let cleanup_len_before = state.retirement_cleanups.len();
         delete_retired_prefix(db, state, store, &retirement, begun.as_ref()).await?;
+        if state.retirement_cleanups.len() != cleanup_len_before {
+            state_dirty = true;
+        }
     }
-    save_state(db, state)
-        .await
-        .map_err(|error| SharePushError::Failed(error.to_string()))?;
+    if state_dirty {
+        save_state(db, state)
+            .await
+            .map_err(|error| SharePushError::Failed(error.to_string()))?;
+    }
     Ok(final_head)
 }
 
@@ -1698,10 +1858,163 @@ async fn record_library_binding(db: &DatabaseConnection, library_id: Uuid) -> Sh
     Ok(())
 }
 
+const HEAD_FETCH_CONCURRENCY: usize = 4;
+
+async fn fetch_head_slot(
+    store: &dyn ObjectStore,
+    key: &str,
+    capabilities: ShareCapabilities,
+    head_cache: Option<&ShareHeadCache>,
+) -> SharePullResult<Option<ObjectValue>> {
+    if capabilities.conditional_get
+        && let Some(cache) = head_cache
+        && let Some(cached) = cache.get(key)
+    {
+        return match store.get_if_none_match(key, &cached.tag).await {
+            Ok(ConditionalGet::NotModified) => Ok(Some(cached)),
+            Ok(ConditionalGet::Modified(fresh)) => {
+                cache.insert(key.to_owned(), fresh.clone());
+                Ok(Some(fresh))
+            }
+            Err(StoreError::NotFound) => {
+                cache.remove(key);
+                Ok(None)
+            }
+            Err(error) => Err(store_error(error)),
+        };
+    }
+    match store.get(key).await {
+        Ok(value) => {
+            if capabilities.conditional_get
+                && let Some(cache) = head_cache
+            {
+                cache.insert(key.to_owned(), value.clone());
+            }
+            Ok(Some(value))
+        }
+        Err(StoreError::NotFound) => {
+            if let Some(cache) = head_cache {
+                cache.remove(key);
+            }
+            Ok(None)
+        }
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+/// Discovers device heads using a shallow depth-1 listing under `devices/` and bounded-concurrency
+/// fetches of `head.0.json` and `head.1.json`.
+pub(crate) async fn discover_device_heads(
+    store: &dyn ObjectStore,
+    library_id: Uuid,
+    capabilities: ShareCapabilities,
+    head_cache: Option<&ShareHeadCache>,
+) -> SharePullResult<(BTreeMap<DevicePrefix, Head>, Vec<(ObjectKey, ObjectTag)>)> {
+    let children = store.list_children("devices/").await.map_err(store_error)?;
+    let mut prefixes = BTreeSet::<DevicePrefix>::new();
+    for child in children {
+        let Some(remainder) = child.strip_prefix("devices/") else {
+            continue;
+        };
+        let Some(prefix_str) = remainder.strip_suffix('/') else {
+            // Ignore non-directory entries such as probe files under devices/.
+            continue;
+        };
+        if prefix_str.is_empty() || prefix_str.contains('/') {
+            return Err(SharePullError::Invalid(format!(
+                "malformed device prefix directory {child}"
+            )));
+        }
+        let prefix = match DevicePrefix::from_str(prefix_str) {
+            Ok(prefix) => prefix,
+            Err(error) => {
+                // Probe folders (such as the Add Library guide's devices/<uuid>.1/) hold no head
+                // files and are skipped; malformed folders carrying a head slot remain an error.
+                let nested = store.list_children(&child).await.map_err(store_error)?;
+                let has_head = nested.iter().any(|entry| {
+                    entry.ends_with("/head.0.json") || entry.ends_with("/head.1.json")
+                });
+                if has_head {
+                    return Err(SharePullError::Invalid(error.to_string()));
+                }
+                continue;
+            }
+        };
+        prefixes.insert(prefix);
+    }
+
+    let slot_requests = prefixes
+        .into_iter()
+        .flat_map(|prefix| [(prefix.clone(), 0u8), (prefix, 1u8)])
+        .collect::<Vec<_>>();
+
+    let fetched = stream::iter(slot_requests)
+        .map(|(prefix, slot)| async move {
+            let key = head_key(&prefix.to_string(), slot)
+                .map_err(|error| SharePullError::Invalid(error.to_string()))?;
+            let value = fetch_head_slot(store, &key, capabilities, head_cache).await?;
+            Ok::<_, SharePullError>((prefix, slot, value))
+        })
+        .buffer_unordered(HEAD_FETCH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+
+    let mut per_prefix = BTreeMap::<DevicePrefix, (Vec<Head>, bool, bool)>::new();
+    let mut observed_tags = Vec::new();
+    for item in fetched {
+        let (prefix, slot, value) = item?;
+        let entry = per_prefix.entry(prefix.clone()).or_default();
+        if let Some(value) = value {
+            entry.1 = true;
+            match decode_head(&value.bytes) {
+                Ok(head) => {
+                    if head.stream != prefix.stream || head.generation != prefix.generation {
+                        return Err(SharePullError::Invalid(
+                            "head identity does not match its object key".into(),
+                        ));
+                    }
+                    validate_head_covers(&head)?;
+                    observed_tags.push((ObjectKey::Head { prefix, slot }, value.tag));
+                    entry.0.push(head);
+                }
+                Err(FormatError::Checksum) => entry.2 = true,
+                Err(error) => return Err(SharePullError::Invalid(error.to_string())),
+            }
+        }
+    }
+
+    let mut discovered = BTreeMap::new();
+    for (prefix, (valid, saw_any, checksum_failure)) in per_prefix {
+        if !saw_any {
+            continue;
+        }
+        let Some(head) = valid.into_iter().max_by_key(|head| head.counter) else {
+            return Err(SharePullError::Invalid(if checksum_failure {
+                "both listed share head slots are invalid".into()
+            } else {
+                "listed share head is missing".into()
+            }));
+        };
+        if head.library_id != library_id {
+            continue;
+        }
+        discovered.insert(prefix, head);
+    }
+    Ok((discovered, observed_tags))
+}
+
 /// Pull each stream through the normal Coordinator, reading journal segments on demand.
 pub async fn pull<M: SyncModel>(
     request: SharePullRequest<'_, M>,
 ) -> SharePullResult<Vec<ReceiveProgress>> {
+    Ok(pull_with_outcome(request, None).await?.progress)
+}
+
+/// Pull each stream and return discovered heads and library verification state for reuse by push.
+pub async fn pull_with_outcome<M: SyncModel>(
+    request: SharePullRequest<'_, M>,
+    head_cache: Option<&ShareHeadCache>,
+) -> SharePullResult<SharePullOutcome> {
     let SharePullRequest {
         db,
         local,
@@ -1722,69 +2035,16 @@ pub async fn pull<M: SyncModel>(
         .map_err(|error| SharePullError::Store(error.to_string()))?;
     let scope_id =
         sync::scope_id(&scope).map_err(|error| SharePullError::Invalid(error.to_string()))?;
-    let listed = store.list_prefix("devices/").await.map_err(store_error)?;
-    let mut head_keys = BTreeMap::<DevicePrefix, BTreeSet<u8>>::new();
-    for key in listed {
-        match parse_key(&key) {
-            Ok(ObjectKey::Head { prefix, slot }) => {
-                head_keys.entry(prefix).or_default().insert(slot);
-            }
-            Ok(_) => (),
-            Err(error) => return Err(SharePullError::Invalid(error.to_string())),
-        }
-    }
+    let (discovered_heads, observed_tags) =
+        discover_device_heads(&*store, library_id, capabilities, head_cache).await?;
 
     let mut newest = BTreeMap::<Uuid, (DevicePrefix, Head)>::new();
-    let mut observed_tags = Vec::new();
-    for (prefix, slots) in head_keys {
-        let mut valid = Vec::new();
-        let mut checksum_failure = false;
-        for slot in slots {
-            let key = head_key(&prefix.to_string(), slot)
-                .map_err(|error| SharePullError::Invalid(error.to_string()))?;
-            match store.get(&key).await {
-                Ok(value) => match decode_head(&value.bytes) {
-                    Ok(head) => {
-                        if head.stream != prefix.stream || head.generation != prefix.generation {
-                            return Err(SharePullError::Invalid(
-                                "head identity does not match its object key".into(),
-                            ));
-                        }
-                        validate_head_covers(&head)?;
-                        observed_tags.push((
-                            ObjectKey::Head {
-                                prefix: prefix.clone(),
-                                slot,
-                            },
-                            value.tag,
-                        ));
-                        valid.push(head);
-                    }
-                    Err(FormatError::Checksum) => checksum_failure = true,
-                    Err(error) => return Err(SharePullError::Invalid(error.to_string())),
-                },
-                Err(StoreError::NotFound) => checksum_failure = true,
-                Err(error) => return Err(store_error(error)),
-            }
-        }
-        let head = valid
-            .into_iter()
-            .max_by_key(|head| head.counter)
-            .ok_or_else(|| {
-                SharePullError::Invalid(if checksum_failure {
-                    "both listed share head slots are invalid".into()
-                } else {
-                    "listed share head is missing".into()
-                })
-            })?;
-        if head.library_id != library_id {
-            continue;
-        }
+    for (prefix, head) in &discovered_heads {
         if newest
             .get(&head.stream)
             .is_none_or(|(_, current)| head.updated_ms > current.updated_ms)
         {
-            newest.insert(head.stream, (prefix, head));
+            newest.insert(head.stream, (prefix.clone(), head.clone()));
         }
     }
 
@@ -1801,6 +2061,7 @@ pub async fn pull<M: SyncModel>(
     )
     .await
     .map_err(internal_error)?;
+    let mut state_dirty = false;
     let own_prefix = DevicePrefix {
         stream: local_state.stream,
         generation: local_state.generation,
@@ -1810,10 +2071,11 @@ pub async fn pull<M: SyncModel>(
         .any(|(_, head)| head.retired.contains(&own_prefix.to_string()))
     {
         local_state.rotate_generation();
+        state_dirty = true;
     }
     let now_ms = Utc::now().timestamp_millis();
     for (key, tag) in observed_tags {
-        local_state.observe_tag(key, tag, now_ms);
+        state_dirty |= local_state.observe_tag(key, tag, now_ms);
     }
 
     let mut progress = Vec::new();
@@ -1828,9 +2090,11 @@ pub async fn pull<M: SyncModel>(
             if head.generation == local_state.generation {
                 if head.writer_session != local_state.writer_session {
                     local_state.rotate_generation();
+                    state_dirty = true;
                 }
             } else if head.writer_session != local_state.writer_session {
                 local_state.rotate_generation();
+                state_dirty = true;
             }
             continue;
         }
@@ -1843,6 +2107,7 @@ pub async fn pull<M: SyncModel>(
             .await
             .map_err(|error| SharePullError::Store(error.to_string()))?;
         let mut unavailable_bases = BTreeSet::new();
+        let mut use_seeded_head = true;
         let (done, selected_base) = 'selection: loop {
             let applied = local
                 .checkpoint(&checkpoint)
@@ -1876,6 +2141,11 @@ pub async fn pull<M: SyncModel>(
                 ),
             }
             .map_err(|error| SharePullError::Invalid(error.to_string()))?;
+            let peer = if use_seeded_head && selected_base.is_none() {
+                peer.with_seeded_head(head.clone(), true)
+            } else {
+                peer
+            };
             if let Some(genesis) = peer.genesis_checkpoint().await.map_err(sync_error)? {
                 let tx = db.begin().await.map_err(internal_error)?;
                 adopt_checkpoint_on(&tx, &checkpoint, &genesis)
@@ -1911,6 +2181,7 @@ pub async fn pull<M: SyncModel>(
                                 .await?;
                             unavailable_bases
                                 .insert((base.owner_prefix.clone(), base.base_id.clone()));
+                            use_seeded_head = false;
                             continue 'selection;
                         }
                         if let Some(flag) = committed
@@ -1940,8 +2211,14 @@ pub async fn pull<M: SyncModel>(
             adopt_manifest_covers(db, &local_identity, &base.manifest, &scope).await?;
         }
     }
-    save_state(db, &local_state).await.map_err(internal_error)?;
-    Ok(progress)
+    if state_dirty {
+        save_state(db, &local_state).await.map_err(internal_error)?;
+    }
+    Ok(SharePullOutcome {
+        progress,
+        discovered_heads,
+        library_verified: true,
+    })
 }
 
 /// Drives a coordinator that the pull gives up on through its abort path. That cancels its
@@ -1975,6 +2252,13 @@ async fn abort_coordinator<M: SyncModel>(
 pub async fn publish_journal<M: SyncModel>(
     request: PublishJournalRequest<'_, M>,
 ) -> SharePushResult<Option<Head>> {
+    publish_journal_in_pass(request, false).await
+}
+
+pub(crate) async fn publish_journal_in_pass<M: SyncModel>(
+    request: PublishJournalRequest<'_, M>,
+    library_verified_in_pass: bool,
+) -> SharePushResult<Option<Head>> {
     let PublishJournalRequest {
         db,
         state,
@@ -1994,7 +2278,13 @@ pub async fn publish_journal<M: SyncModel>(
     let expected_counter = current_head.counter;
     let expected_writer_session = current_head.writer_session;
     let writer_guard = writer.lock().await;
-    validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true).await?;
+    if !library_verified_in_pass
+        || creation_unconfirmed(db, state.library_id)
+            .await
+            .map_err(|error| SharePushError::Failed(error.to_string()))?
+    {
+        validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true).await?;
+    }
     let own_prefix = DevicePrefix {
         stream: state.stream,
         generation: state.generation,
@@ -2324,32 +2614,40 @@ async fn write_head_retry(
     _writer: &MutexGuard<'_, ()>,
     capabilities: ShareCapabilities,
 ) -> SharePushResult<Head> {
+    let key_0 = head_key(prefix, 0).map_err(|error| SharePushError::Failed(error.to_string()))?;
+    let key_1 = head_key(prefix, 1).map_err(|error| SharePushError::Failed(error.to_string()))?;
+    let mut slot_reads = tokio::join!(store.get(&key_0), store.get(&key_1));
     let mut current_slot = None;
-    for slot in 0..=1 {
-        let key =
-            head_key(prefix, slot).map_err(|error| SharePushError::Failed(error.to_string()))?;
-        match store.get(&key).await {
+    for (slot, read) in [&slot_reads.0, &slot_reads.1].into_iter().enumerate() {
+        match read {
             Ok(value) => match decode_head(&value.bytes) {
-                Ok(head) if head == *expected => current_slot = Some(slot),
+                Ok(head) if head == *expected => current_slot = Some(slot as u8),
                 Ok(_) | Err(FormatError::Checksum) => (),
                 Err(error) => return Err(SharePushError::Failed(error.to_string())),
             },
             Err(StoreError::NotFound) => (),
-            Err(error) => return Err(push_store_error(error)),
+            Err(error) => return Err(push_store_error(error.clone())),
         }
     }
     let slot = current_slot
         .map(|slot| 1 - slot)
         .ok_or(SharePushError::StaleHead)?;
-    let key = head_key(prefix, slot).map_err(|error| SharePushError::Failed(error.to_string()))?;
+    let key = if slot == 0 { &key_0 } else { &key_1 };
     let bytes = encode_head(next).map_err(|error| SharePushError::Failed(error.to_string()))?;
-    for _ in 0..3 {
-        let current = match store.get(&key).await {
+    for attempt in 0..3 {
+        if attempt > 0 {
+            slot_reads = tokio::join!(store.get(&key_0), store.get(&key_1));
+        }
+        let current = match if slot == 0 {
+            &slot_reads.0
+        } else {
+            &slot_reads.1
+        } {
             Ok(value) => Some(value),
             Err(StoreError::NotFound) => None,
-            Err(error) => return Err(push_store_error(error)),
+            Err(error) => return Err(push_store_error(error.clone())),
         };
-        if let Some(value) = &current {
+        if let Some(value) = current {
             match decode_head(&value.bytes) {
                 Ok(head) if head == *next => return Ok(head),
                 Ok(_) | Err(FormatError::Checksum) => (),
@@ -2357,17 +2655,15 @@ async fn write_head_retry(
             }
         }
         let mut observed = Vec::new();
-        for candidate_slot in 0..=1 {
-            let candidate_key = head_key(prefix, candidate_slot)
-                .map_err(|error| SharePushError::Failed(error.to_string()))?;
-            match store.get(&candidate_key).await {
+        for read in [&slot_reads.0, &slot_reads.1] {
+            match read {
                 Ok(value) => match decode_head(&value.bytes) {
                     Ok(head) => observed.push(head),
                     Err(FormatError::Checksum) => (),
                     Err(error) => return Err(SharePushError::Failed(error.to_string())),
                 },
                 Err(StoreError::NotFound) => (),
-                Err(error) => return Err(push_store_error(error)),
+                Err(error) => return Err(push_store_error(error.clone())),
             }
         }
         let latest = observed.into_iter().max_by_key(|head| head.counter);
@@ -2378,10 +2674,10 @@ async fn write_head_retry(
         }
         let result = match current {
             Some(value) if capabilities.conditional_head_write => {
-                store.put_if_match(&key, &value.tag, &bytes).await
+                store.put_if_match(key, &value.tag, &bytes).await
             }
-            None if capabilities.conditional_head_write => store.create(&key, &bytes).await,
-            _ => store.put(&key, &bytes).await,
+            None if capabilities.conditional_head_write => store.create(key, &bytes).await,
+            _ => store.put(key, &bytes).await,
         };
         match result {
             Ok(_) => return Ok(next.clone()),
@@ -2476,25 +2772,59 @@ async fn write_immutable_object(
 enum OwnObjectRead {
     /// The store confirmed the tag recorded for the object, so nothing was downloaded.
     Unchanged,
+    /// The store reported the object's current tag via listing or stat without downloading its body.
+    TagOnly,
     /// The object was downloaded: no tag was recorded for it, its tag changed, or the store has
-    /// no conditional GET.
+    /// no conditional GET, list_etag, or stat_etag.
     Downloaded(ObjectValue),
     /// The object is no longer in the store.
     Missing,
 }
 
-/// Observes the tag of an object in this device's prefix. A tag recorded earlier, from this
-/// device's own write or an earlier observation, is confirmed with a conditional GET where the
-/// store supports one, so an object that has not changed is not downloaded again. A different tag
-/// is recorded like any other observation, which restarts the object's retention timers.
+fn has_resolved_record(state: &ShareState, object: &ObjectKey) -> bool {
+    state.recorded(object).is_some_and(|contents| {
+        !matches!(
+            contents,
+            OwnContents::Manifest {
+                has_candidates: None,
+                ..
+            } | OwnContents::Segment {
+                has_candidates: None,
+                ..
+            }
+        )
+    })
+}
+
+/// Observes the tag of an object in this device's prefix, preferring listing ETags and
+/// metadata-only stat before conditional GET or full GET. Returns the observation outcome and
+/// whether `state` changed.
 async fn observe_own_object(
     store: &dyn ObjectStore,
     state: &mut ShareState,
     object: &ObjectKey,
     key: &str,
+    listed_tag: Option<ObjectTag>,
     capabilities: ShareCapabilities,
     now_ms: i64,
-) -> SharePushResult<OwnObjectRead> {
+) -> SharePushResult<(OwnObjectRead, bool)> {
+    if capabilities.list_etag
+        && let Some(tag) = listed_tag
+    {
+        let changed = state.observe_tag(object.clone(), tag.clone(), now_ms);
+        return Ok((OwnObjectRead::TagOnly, changed));
+    }
+    if capabilities.stat_etag {
+        match store.stat_tag(key).await {
+            Ok(Some(tag)) => {
+                let changed = state.observe_tag(object.clone(), tag.clone(), now_ms);
+                return Ok((OwnObjectRead::TagOnly, changed));
+            }
+            Err(StoreError::NotFound) => return Ok((OwnObjectRead::Missing, false)),
+            Ok(None) => (),
+            Err(error) => return Err(push_store_error(error)),
+        }
+    }
     let recorded = state
         .observed_objects
         .get(object)
@@ -2511,12 +2841,12 @@ async fn observe_own_object(
         None => store.get(key).await.map(Some),
     };
     match read {
-        Ok(None) => Ok(OwnObjectRead::Unchanged),
+        Ok(None) => Ok((OwnObjectRead::Unchanged, false)),
         Ok(Some(value)) => {
-            state.observe_tag(object.clone(), value.tag.clone(), now_ms);
-            Ok(OwnObjectRead::Downloaded(value))
+            let changed = state.observe_tag(object.clone(), value.tag.clone(), now_ms);
+            Ok((OwnObjectRead::Downloaded(value), changed))
         }
-        Err(StoreError::NotFound) => Ok(OwnObjectRead::Missing),
+        Err(StoreError::NotFound) => Ok((OwnObjectRead::Missing, false)),
         Err(error) => Err(push_store_error(error)),
     }
 }
@@ -2538,12 +2868,16 @@ async fn own_contents<M: SyncModel>(
 ) -> SharePushResult<Option<OwnContents>> {
     let observed = match observed {
         Some(observed) => observed,
-        None => observe_own_object(store, state, object, key, capabilities, now_ms).await?,
+        None => {
+            observe_own_object(store, state, object, key, None, capabilities, now_ms)
+                .await?
+                .0
+        }
     };
     let value = match observed {
         OwnObjectRead::Missing => return Ok(None),
         OwnObjectRead::Downloaded(value) => value,
-        OwnObjectRead::Unchanged => {
+        OwnObjectRead::Unchanged | OwnObjectRead::TagOnly => {
             if let Some(contents) = state.recorded(object) {
                 let resolved = !matches!(
                     contents,
@@ -3052,8 +3386,7 @@ mod tests {
             id,
             ShareCapabilities {
                 conditional_create: true,
-                conditional_head_write: false,
-                conditional_get: false,
+                ..ShareCapabilities::default()
             },
         )
         .await
@@ -3102,8 +3435,7 @@ mod tests {
             Uuid::new_v4(),
             ShareCapabilities {
                 conditional_create: true,
-                conditional_head_write: false,
-                conditional_get: false,
+                ..ShareCapabilities::default()
             },
         )
         .await;
@@ -3185,8 +3517,7 @@ mod tests {
             id,
             ShareCapabilities {
                 conditional_create: true,
-                conditional_head_write: false,
-                conditional_get: false,
+                ..ShareCapabilities::default()
             },
         )
         .await?;
@@ -3333,6 +3664,27 @@ mod tests {
             prefix: &'a str,
         ) -> protocol::BoxFuture<'a, Vec<String>, StoreError> {
             self.store.list_prefix(prefix)
+        }
+
+        fn list_prefix_entries<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> protocol::BoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+            self.store.list_prefix_entries(prefix)
+        }
+
+        fn list_children<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> protocol::BoxFuture<'a, Vec<String>, StoreError> {
+            self.store.list_children(prefix)
+        }
+
+        fn stat_tag<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> protocol::BoxFuture<'a, Option<ObjectTag>, StoreError> {
+            self.store.stat_tag(key)
         }
     }
 

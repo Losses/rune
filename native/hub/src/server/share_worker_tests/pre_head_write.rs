@@ -1,8 +1,8 @@
 use super::*;
 use std::{env, slice};
 use sync::share::{
-    FORMAT_VERSION, LibraryFile, chunk_key, decode_chunk, decode_manifest, decode_segment,
-    encode_library, library_key, parse_key,
+    FORMAT_VERSION, LibraryFile, ObjectEntry, chunk_key, decode_chunk, decode_manifest,
+    decode_segment, encode_library, library_key, parse_key,
 };
 use tokio::time::timeout;
 
@@ -116,6 +116,40 @@ impl ObjectStore for ObservedStore {
                 self.trace
                     .record(format!("{} list {prefix}: {result:?}", self.name));
             }
+            result
+        })
+    }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> SyncBoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        Box::pin(async move {
+            let result = self.inner.list_prefix_entries(prefix).await;
+            if prefix == "devices/" || prefix.starts_with("devices/") {
+                self.trace
+                    .record(format!("{} list {prefix}: {result:?}", self.name));
+            }
+            result
+        })
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> SyncBoxFuture<'a, Vec<String>, StoreError> {
+        Box::pin(async move {
+            let result = self.inner.list_children(prefix).await;
+            if prefix == "devices/" || prefix.starts_with("devices/") {
+                self.trace
+                    .record(format!("{} list_children {prefix}: {result:?}", self.name));
+            }
+            result
+        })
+    }
+
+    fn stat_tag<'a>(&'a self, key: &'a str) -> SyncBoxFuture<'a, Option<ObjectTag>, StoreError> {
+        Box::pin(async move {
+            let result = self.inner.stat_tag(key).await;
+            self.trace
+                .record_key(self.name, "stat", key, result.is_ok());
             result
         })
     }
@@ -238,6 +272,21 @@ impl ObjectStore for StoreGate {
 
     fn list_prefix<'a>(&'a self, prefix: &'a str) -> SyncBoxFuture<'a, Vec<String>, StoreError> {
         self.inner.list_prefix(prefix)
+    }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> SyncBoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        self.inner.list_prefix_entries(prefix)
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> SyncBoxFuture<'a, Vec<String>, StoreError> {
+        self.inner.list_children(prefix)
+    }
+
+    fn stat_tag<'a>(&'a self, key: &'a str) -> SyncBoxFuture<'a, Option<ObjectTag>, StoreError> {
+        self.inner.stat_tag(key)
     }
 }
 

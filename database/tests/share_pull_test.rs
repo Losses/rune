@@ -26,9 +26,9 @@ use std::sync::{
 use support::SqlLibrary;
 use sync::share::{
     BaseRef, Checkpoint, ConditionalGet, DevicePrefix, FloorBase, GcObservation, Head, LibraryFile,
-    MemoryObjectStore, ObjectGcState, ObjectKey as ShareObjectKey, ObjectStore, ObjectTag,
-    ObjectValue, Segment, SegmentLink, SegmentRef, StoreError, StoreObjectKind, StoreOperation,
-    parse_key,
+    MemoryObjectStore, ObjectEntry, ObjectGcState, ObjectKey as ShareObjectKey, ObjectStore,
+    ObjectTag, ObjectValue, Segment, SegmentLink, SegmentRef, StoreError, StoreObjectKind,
+    StoreOperation, parse_key,
 };
 use sync::{self as p, SyncModel, SyncPeer, SyncStore, share};
 use sync_orm::base_exporter::{BaseExportOptions, export_base};
@@ -449,6 +449,21 @@ impl ObjectStore for StaleConditionalPutOnce {
     fn list_prefix<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
         Box::pin(async move { self.inner.list_prefix(prefix).await })
     }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> p::BoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        Box::pin(async move { self.inner.list_prefix_entries(prefix).await })
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
+        Box::pin(async move { self.inner.list_children(prefix).await })
+    }
+
+    fn stat_tag<'a>(&'a self, key: &'a str) -> p::BoxFuture<'a, Option<ObjectTag>, StoreError> {
+        Box::pin(async move { self.inner.stat_tag(key).await })
+    }
 }
 
 impl FailAtRead {
@@ -797,6 +812,8 @@ async fn push_pass_pulls_before_reading_and_publishing_the_local_tail() -> Resul
                 conditional_create: true,
                 conditional_head_write: true,
                 conditional_get: true,
+                list_etag: false,
+                stat_etag: false,
             },
         )
         .await
@@ -2178,6 +2195,21 @@ impl ObjectStore for UploadGate {
     fn list_prefix<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
         self.inner.list_prefix(prefix)
     }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> p::BoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        self.inner.list_prefix_entries(prefix)
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
+        self.inner.list_children(prefix)
+    }
+
+    fn stat_tag<'a>(&'a self, key: &'a str) -> p::BoxFuture<'a, Option<ObjectTag>, StoreError> {
+        self.inner.stat_tag(key)
+    }
 }
 
 /// Runs a base cut of the retired device over its covered head through `cut_base`, as its push
@@ -2454,6 +2486,8 @@ async fn push_entries(
             conditional_create: true,
             conditional_head_write: true,
             conditional_get: true,
+            list_etag: false,
+            stat_etag: false,
         },
         max_events_per_segment: 100,
     })
@@ -4348,6 +4382,21 @@ impl ObjectStore for DownloadCounter {
     fn list_prefix<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
         self.inner.list_prefix(prefix)
     }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> p::BoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        self.inner.list_prefix_entries(prefix)
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
+        self.inner.list_children(prefix)
+    }
+
+    fn stat_tag<'a>(&'a self, key: &'a str) -> p::BoxFuture<'a, Option<ObjectTag>, StoreError> {
+        self.inner.stat_tag(key)
+    }
 }
 
 /// What a probe finds on the memory store, or, with `conditional_get` false, on a store that
@@ -4357,6 +4406,8 @@ fn memory_store_capabilities(conditional_get: bool) -> ShareCapabilities {
         conditional_create: true,
         conditional_head_write: true,
         conditional_get,
+        list_etag: false,
+        stat_etag: false,
     }
 }
 
@@ -4730,6 +4781,21 @@ impl ObjectStore for OtherWriteTags {
 
     fn list_prefix<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
         self.inner.list_prefix(prefix)
+    }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> p::BoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        self.inner.list_prefix_entries(prefix)
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
+        self.inner.list_children(prefix)
+    }
+
+    fn stat_tag<'a>(&'a self, key: &'a str) -> p::BoxFuture<'a, Option<ObjectTag>, StoreError> {
+        self.inner.stat_tag(key)
     }
 }
 
@@ -5947,5 +6013,326 @@ async fn a_deleted_schema_folder_or_share_is_reported_and_not_recreated() -> Res
         );
         assert!(store.list_prefix(&removed).await.unwrap().is_empty());
     }
+    Ok(())
+}
+
+/// Wrapper that records `list_children("devices/")` and `list_prefix("devices/")` counts,
+/// and optionally tracks `stat_tag` calls.
+struct DiscoveryAndStatCounter {
+    inner: Arc<MemoryObjectStore>,
+    list_children_devices: AtomicUsize,
+    list_prefix_devices: AtomicUsize,
+    stat_calls: AtomicUsize,
+    chunk_body_gets: Mutex<Vec<String>>,
+}
+
+impl DiscoveryAndStatCounter {
+    fn new(inner: Arc<MemoryObjectStore>) -> Self {
+        Self {
+            inner,
+            list_children_devices: AtomicUsize::new(0),
+            list_prefix_devices: AtomicUsize::new(0),
+            stat_calls: AtomicUsize::new(0),
+            chunk_body_gets: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_chunk_body_gets(&self) -> Vec<String> {
+        std::mem::take(&mut *self.chunk_body_gets.lock().unwrap())
+    }
+}
+
+impl ObjectStore for DiscoveryAndStatCounter {
+    fn get<'a>(&'a self, key: &'a str) -> p::BoxFuture<'a, ObjectValue, StoreError> {
+        Box::pin(async move {
+            let value = self.inner.get(key).await?;
+            if matches!(parse_key(key), Ok(ShareObjectKey::Chunk { .. })) {
+                self.chunk_body_gets.lock().unwrap().push(key.to_owned());
+            }
+            Ok(value)
+        })
+    }
+
+    fn get_if_none_match<'a>(
+        &'a self,
+        key: &'a str,
+        tag: &'a ObjectTag,
+    ) -> p::BoxFuture<'a, ConditionalGet, StoreError> {
+        Box::pin(async move {
+            let result = self.inner.get_if_none_match(key, tag).await?;
+            if matches!(result, ConditionalGet::Modified(_))
+                && matches!(parse_key(key), Ok(ShareObjectKey::Chunk { .. }))
+            {
+                self.chunk_body_gets.lock().unwrap().push(key.to_owned());
+            }
+            Ok(result)
+        })
+    }
+
+    fn put<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> p::BoxFuture<'a, ObjectTag, StoreError> {
+        self.inner.put(key, bytes)
+    }
+
+    fn create<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: &'a [u8],
+    ) -> p::BoxFuture<'a, ObjectTag, StoreError> {
+        self.inner.create(key, bytes)
+    }
+
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        tag: &'a ObjectTag,
+        bytes: &'a [u8],
+    ) -> p::BoxFuture<'a, ObjectTag, StoreError> {
+        self.inner.put_if_match(key, tag, bytes)
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> p::BoxFuture<'a, (), StoreError> {
+        self.inner.delete(key)
+    }
+
+    fn list_prefix<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
+        if prefix == "devices/" {
+            self.list_prefix_devices.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.list_prefix(prefix)
+    }
+
+    fn list_prefix_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> p::BoxFuture<'a, Vec<ObjectEntry>, StoreError> {
+        self.inner.list_prefix_entries(prefix)
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
+        if prefix == "devices/" {
+            self.list_children_devices.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.list_children(prefix)
+    }
+
+    fn stat_tag<'a>(&'a self, key: &'a str) -> p::BoxFuture<'a, Option<ObjectTag>, StoreError> {
+        self.stat_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.stat_tag(key)
+    }
+}
+
+async fn verify_metadata_first_push_mode(list_etag: bool, stat_etag: bool) -> Result<()> {
+    let caps = ShareCapabilities {
+        conditional_create: true,
+        conditional_head_write: true,
+        conditional_get: false,
+        list_etag,
+        stat_etag,
+    };
+    let namespace = Uuid::new_v4();
+    let raw = Arc::new(MemoryObjectStore::default());
+    raw.set_list_etag(list_etag);
+    raw.set_stat_etag(stat_etag);
+    let store = Arc::new(DiscoveryAndStatCounter::new(raw.clone()));
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let identity = device.sync_store.identity().await?;
+    let mut rng = StdRng::seed_from_u64(4242);
+    for id in 1..=20u128 {
+        add_playlist(&device, id, &random_name(&mut rng, 2048)).await?;
+    }
+
+    // Pass 1: cuts base and collects own prefix using metadata-only tag checks.
+    let head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), caps)
+        .await
+        .map_err(|error| anyhow::anyhow!("initial push: {error:?}"))?
+        .context("initial push produced no head")?;
+
+    let prefix = device.sync_store.share_prefix(cache_path()).await?;
+    let chunk_downloads = store.take_chunk_body_gets();
+    assert!(
+        chunk_downloads.is_empty(),
+        "expected 0 chunk body downloads with list_etag={list_etag}, stat_etag={stat_etag}, got {chunk_downloads:?}"
+    );
+
+    // If stat_etag is enabled without list_etag, stat_tag must be called.
+    if !list_etag && stat_etag {
+        let _ = device
+            .sync_store
+            .push_share(store.clone(), namespace, cache_path(), caps)
+            .await
+            .map_err(|error| anyhow::anyhow!("stat push: {error:?}"))?;
+        assert!(
+            store.stat_calls.load(Ordering::SeqCst) > 0,
+            "expected stat_tag calls when list_etag=false and stat_etag=true"
+        );
+    }
+
+    // Verify tag drift resets the GC grace timer.
+    let chunk_key_name = share_prefix_keys(&raw, &prefix)
+        .await?
+        .into_iter()
+        .find(|key| matches!(parse_key(key), Ok(ShareObjectKey::Chunk { .. })))
+        .context("expected at least one chunk object")?;
+    let parsed_chunk = parse_key(&chunk_key_name)?;
+    let mut state = load_or_create_state(
+        &device.db,
+        identity.replica,
+        namespace,
+        cache_path(),
+        Utc::now().timestamp_millis(),
+    )
+    .await?;
+    let old_change_ms = 1_000_i64;
+    if let Some(obs) = state.observed_objects.get_mut(&parsed_chunk) {
+        obs.last_change_ms = old_change_ms;
+        obs.gc_state = ObjectGcState::Unreferenced {
+            first_seen_ms: old_change_ms,
+            second_observation: GcObservation::ObservedAt(old_change_ms as u64 + 1),
+        };
+    }
+    save_state(&device.db, &state).await?;
+
+    // Rewrite the chunk with modified bytes so its content-hashed store ETag changes.
+    let mut chunk_bytes = raw
+        .get(&chunk_key_name)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?
+        .bytes;
+    chunk_bytes.push(0x42);
+    raw.put(&chunk_key_name, &chunk_bytes)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+
+    let _ = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), caps)
+        .await
+        .map_err(|error| anyhow::anyhow!("drift push: {error:?}"))?;
+    let reloaded = load_or_create_state(
+        &device.db,
+        identity.replica,
+        namespace,
+        cache_path(),
+        Utc::now().timestamp_millis(),
+    )
+    .await?;
+    let drifted = reloaded
+        .observed_objects
+        .get(&parsed_chunk)
+        .context("missing chunk observation")?;
+    assert!(
+        drifted.last_change_ms > old_change_ms,
+        "tag drift must advance last_change_ms and reset GC timer"
+    );
+    assert_eq!(
+        drifted.gc_state,
+        ObjectGcState::Current,
+        "tag drift must reset gc_state to Current"
+    );
+
+    // Tampered base manifest must still abort GC with MissingObject.
+    let base_id = head.bases.last().context("no base")?.base_id.clone();
+    let manifest_key = share::base_key(&prefix, &base_id)?;
+    raw.put(&manifest_key, b"corrupted-manifest")
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let err = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), caps)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SharePushError::MissingObject | SharePushError::Failed(_)
+        ),
+        "tampered base manifest must abort GC, got {err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_etag_push_avoids_chunk_downloads_resets_gc_timer_and_aborts_on_tampered_manifest()
+-> Result<()> {
+    verify_metadata_first_push_mode(true, false).await
+}
+
+#[tokio::test]
+async fn stat_etag_push_avoids_chunk_downloads_resets_gc_timer_and_aborts_on_tampered_manifest()
+-> Result<()> {
+    verify_metadata_first_push_mode(false, true).await
+}
+
+#[tokio::test]
+async fn push_share_uses_shallow_list_children_and_discovers_devices_once() -> Result<()> {
+    let caps = ShareCapabilities {
+        conditional_create: true,
+        conditional_head_write: true,
+        conditional_get: true,
+        list_etag: true,
+        stat_etag: true,
+    };
+    let namespace = Uuid::new_v4();
+    let raw = Arc::new(MemoryObjectStore::default());
+    let store = Arc::new(DiscoveryAndStatCounter::new(raw));
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    add_playlist(&device, 1, "shallow discovery").await?;
+
+    device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), caps)
+        .await
+        .map_err(|error| anyhow::anyhow!("push_share: {error:?}"))?;
+
+    assert_eq!(
+        store.list_children_devices.load(Ordering::SeqCst),
+        1,
+        "push_share must call list_children(\"devices/\") exactly once"
+    );
+    assert_eq!(
+        store.list_prefix_devices.load(Ordering::SeqCst),
+        0,
+        "push_share must not call recursive list_prefix(\"devices/\")"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_write_tags_with_list_and_stat_etag_downloads_zero_chunks() -> Result<()> {
+    let caps = ShareCapabilities {
+        conditional_create: true,
+        conditional_head_write: true,
+        conditional_get: false,
+        list_etag: true,
+        stat_etag: true,
+    };
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(OtherWriteTags::default());
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let mut rng = StdRng::seed_from_u64(909);
+    for id in 1..=20u128 {
+        add_playlist(&device, id, &random_name(&mut rng, 2048)).await?;
+    }
+    for pass in 0..=2u128 {
+        if pass > 0 {
+            add_playlist(&device, 500 + pass, "delta").await?;
+        }
+        device
+            .sync_store
+            .push_share(store.clone(), namespace, cache_path(), caps)
+            .await
+            .map_err(|error| anyhow::anyhow!("push pass {pass}: {error:?}"))?;
+    }
+    let chunk_downloads = bodies_since(&store.inner, &device, &BTreeMap::new())
+        .await?
+        .into_iter()
+        .filter(|(key, _)| matches!(parse_key(key), Ok(ShareObjectKey::Chunk { .. })))
+        .collect::<BTreeMap<_, _>>();
+    assert!(
+        chunk_downloads.is_empty(),
+        "expected 0 chunk downloads with list_etag and stat_etag even under OtherWriteTags, got {chunk_downloads:?}"
+    );
     Ok(())
 }

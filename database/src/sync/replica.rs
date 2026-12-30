@@ -4,11 +4,11 @@ use super::model::Collection;
 use super::model::{ObjectKey, Payload, Record, RuneModel};
 use super::references::collect;
 use super::share::{
-    BaseCutRequest, LostCreation, PublishJournalRequest, ShareCapabilities, SharePullError,
-    SharePullRequest, SharePullResult, SharePushError, SharePushResult, ShareWriter,
-    base_gzip_sizes, collect_own_prefix, cut_base, discard_lost_creation, event_has_candidates,
-    load_or_create_state, open_share_folder, publish_journal, pull, push_store_error,
-    segments_have_candidates,
+    BaseCutRequest, LostCreation, PublishJournalRequest, ShareCapabilities, ShareHeadCache,
+    SharePullError, SharePullOutcome, SharePullRequest, SharePullResult, SharePushError,
+    SharePushResult, ShareWriter, base_gzip_sizes, collect_own_prefix, cut_base_in_pass,
+    discard_lost_creation, event_has_candidates, load_or_create_state, open_share_folder,
+    publish_journal_in_pass, pull_with_outcome, segments_have_candidates,
 };
 use crate::sync::{import, legacy};
 use anyhow::{Result, ensure};
@@ -17,7 +17,7 @@ use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, TransactionTrait,
     sea_query::{Alias, Expr, Query},
 };
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -28,10 +28,9 @@ use sync::{
     Revision, StoreIdentity, SyncModel, SyncPeer, SyncStore, candidate_bytes_digest,
     candidate_digest, candidate_rank, canonical_candidate, decode_candidate, initial_anchor,
     share::{
-        BaseSize, Checkpoint, DevicePrefix, ExportCursorStatus, FormatError, Head, JournalEvent,
-        KeeperDecision, NewestBase, ObjectKey as ShareObjectKey, ObjectStore, PublishDecision,
-        PublishInput, StoreError, StreamActivity, decode_head, head_key, parse_key, plan_keeper,
-        plan_publish,
+        BaseSize, Checkpoint, DevicePrefix, ExportCursorStatus, Head, JournalEvent, KeeperDecision,
+        NewestBase, ObjectKey as ShareObjectKey, ObjectStore, PublishDecision, PublishInput,
+        StreamActivity, plan_keeper, plan_publish,
     },
 };
 use sync_orm::body_codec;
@@ -806,11 +805,32 @@ impl LibrarySyncStore {
         capabilities: ShareCapabilities,
         committed: Option<&AtomicBool>,
     ) -> SharePullResult<Vec<sync::ReceiveProgress>> {
+        self.pull_share_with_cache(store, library_id, cache_path, capabilities, committed, None)
+            .await
+    }
+    pub async fn pull_share_with_cache(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        library_id: Uuid,
+        cache_path: PathBuf,
+        capabilities: ShareCapabilities,
+        committed: Option<&AtomicBool>,
+        head_cache: Option<&ShareHeadCache>,
+    ) -> SharePullResult<Vec<sync::ReceiveProgress>> {
         let store = self
             .open_share(store, library_id, cache_path.clone())
             .await?;
-        self.pull_share_pass(store, library_id, cache_path, capabilities, committed)
-            .await
+        Ok(self
+            .pull_share_pass_with_outcome(
+                store,
+                library_id,
+                cache_path,
+                capabilities,
+                committed,
+                head_cache,
+            )
+            .await?
+            .progress)
     }
     /// The store for the folder of the share that this build syncs through.
     async fn open_share(
@@ -832,29 +852,33 @@ impl LibrarySyncStore {
         )
         .await
     }
-    async fn pull_share_pass(
+    async fn pull_share_pass_with_outcome(
         &self,
         store: Arc<dyn ObjectStore>,
         library_id: Uuid,
         cache_path: PathBuf,
         capabilities: ShareCapabilities,
         committed: Option<&AtomicBool>,
-    ) -> SharePullResult<Vec<sync::ReceiveProgress>> {
-        let result = pull::<RuneModel>(SharePullRequest {
-            db: &self.db,
-            local: &self.endpoint,
-            sink: &self.endpoint,
-            local_source: &self.endpoint,
-            store: store.clone(),
-            library_id,
-            scope: sync::Scope {
-                collections: RuneModel::collections().into_iter().collect(),
+        head_cache: Option<&ShareHeadCache>,
+    ) -> SharePullResult<SharePullOutcome> {
+        let result = pull_with_outcome::<RuneModel>(
+            SharePullRequest {
+                db: &self.db,
+                local: &self.endpoint,
+                sink: &self.endpoint,
+                local_source: &self.endpoint,
+                store: store.clone(),
+                library_id,
+                scope: sync::Scope {
+                    collections: RuneModel::collections().into_iter().collect(),
+                },
+                limits: super::session_limits(),
+                cache_path,
+                capabilities,
+                committed,
             },
-            limits: super::session_limits(),
-            cache_path,
-            capabilities,
-            committed,
-        })
+            head_cache,
+        )
         .await;
         if matches!(result, Err(SharePullError::ShareChanged)) {
             self.discard_lost_share_creation(&*store, library_id).await;
@@ -880,6 +904,28 @@ impl LibrarySyncStore {
         capabilities: ShareCapabilities,
         committed: Option<&AtomicBool>,
     ) -> SharePushResult<Option<Head>> {
+        self.push_share_with_cache(
+            store,
+            library_id,
+            cache_path,
+            capabilities,
+            committed,
+            None,
+            None,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn push_share_with_cache(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        library_id: Uuid,
+        cache_path: PathBuf,
+        capabilities: ShareCapabilities,
+        committed: Option<&AtomicBool>,
+        pull_succeeded: Option<&AtomicBool>,
+        head_cache: Option<&ShareHeadCache>,
+    ) -> SharePushResult<Option<Head>> {
         let store = self
             .open_share(store, library_id, cache_path.clone())
             .await?;
@@ -890,6 +936,8 @@ impl LibrarySyncStore {
                 cache_path,
                 capabilities,
                 committed,
+                pull_succeeded,
+                head_cache,
             )
             .await;
         if matches!(result, Err(SharePushError::ShareChanged)) {
@@ -910,6 +958,7 @@ impl LibrarySyncStore {
             ),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn push_share_pass(
         &self,
         store: Arc<dyn ObjectStore>,
@@ -917,15 +966,22 @@ impl LibrarySyncStore {
         cache_path: PathBuf,
         capabilities: ShareCapabilities,
         committed: Option<&AtomicBool>,
+        pull_succeeded: Option<&AtomicBool>,
+        head_cache: Option<&ShareHeadCache>,
     ) -> SharePushResult<Option<Head>> {
-        self.pull_share_pass(
-            store.clone(),
-            library_id,
-            cache_path.clone(),
-            capabilities,
-            committed,
-        )
-        .await?;
+        let outcome = self
+            .pull_share_pass_with_outcome(
+                store.clone(),
+                library_id,
+                cache_path.clone(),
+                capabilities,
+                committed,
+                head_cache,
+            )
+            .await?;
+        if let Some(flag) = pull_succeeded {
+            flag.store(true, Ordering::Release);
+        }
 
         let identity = SyncPeer::identity(&self.endpoint)
             .await
@@ -940,44 +996,8 @@ impl LibrarySyncStore {
         .await
         .map_err(|error| SharePushError::Failed(error.to_string()))?;
 
-        let listed = store
-            .list_prefix("devices/")
-            .await
-            .map_err(push_store_error)?;
-        let mut heads = BTreeMap::<DevicePrefix, Head>::new();
-        for key in listed {
-            let ShareObjectKey::Head { prefix, slot } =
-                parse_key(&key).map_err(|error| SharePushError::Failed(error.to_string()))?
-            else {
-                continue;
-            };
-            let key = head_key(&prefix.to_string(), slot)
-                .map_err(|error| SharePushError::Failed(error.to_string()))?;
-            let value = match store.get(&key).await {
-                Ok(value) => value,
-                Err(StoreError::NotFound) => continue,
-                Err(error) => return Err(push_store_error(error)),
-            };
-            let head = match decode_head(&value.bytes) {
-                Ok(head) => head,
-                Err(FormatError::Checksum) => continue,
-                Err(error) => return Err(SharePushError::Failed(error.to_string())),
-            };
-            if head.stream != prefix.stream || head.generation != prefix.generation {
-                return Err(SharePushError::Failed(
-                    "head identity does not match its object key".into(),
-                ));
-            }
-            if head.library_id != library_id {
-                continue;
-            }
-            if heads
-                .get(&prefix)
-                .is_none_or(|existing| head.counter > existing.counter)
-            {
-                heads.insert(prefix, head);
-            }
-        }
+        let heads = outcome.discovered_heads;
+        let library_verified_in_pass = outcome.library_verified;
         let own_prefix = DevicePrefix {
             stream: state.stream,
             generation: state.generation,
@@ -1011,17 +1031,20 @@ impl LibrarySyncStore {
                     );
                 }
             }
-            let head = cut_base(BaseCutRequest {
-                db: &self.db,
-                state: &mut state,
-                writer: &self.share_writer,
-                store: &*store,
-                identity: &identity,
-                source: &self.endpoint,
-                current_head: None,
-                covers,
-                capabilities,
-            })
+            let head = cut_base_in_pass(
+                BaseCutRequest {
+                    db: &self.db,
+                    state: &mut state,
+                    writer: &self.share_writer,
+                    store: &*store,
+                    identity: &identity,
+                    source: &self.endpoint,
+                    current_head: None,
+                    covers,
+                    capabilities,
+                },
+                library_verified_in_pass,
+            )
             .await?;
             let head = collect_own_prefix(
                 &self.db,
@@ -1296,17 +1319,20 @@ impl LibrarySyncStore {
                     );
                 }
             }
-            let head = cut_base(BaseCutRequest {
-                db: &self.db,
-                state: &mut state,
-                writer: &self.share_writer,
-                store: &*store,
-                identity: &identity,
-                source: &self.endpoint,
-                current_head: Some(&current_head),
-                covers,
-                capabilities,
-            })
+            let head = cut_base_in_pass(
+                BaseCutRequest {
+                    db: &self.db,
+                    state: &mut state,
+                    writer: &self.share_writer,
+                    store: &*store,
+                    identity: &identity,
+                    source: &self.endpoint,
+                    current_head: Some(&current_head),
+                    covers,
+                    capabilities,
+                },
+                library_verified_in_pass,
+            )
             .await?;
             let head = collect_own_prefix(
                 &self.db,
@@ -1320,22 +1346,25 @@ impl LibrarySyncStore {
             .await?;
             return Ok(Some(head));
         }
-        let published = publish_journal(PublishJournalRequest {
-            db: &self.db,
-            state: &mut state,
-            writer: &self.share_writer,
-            store: &*store,
-            identity: &identity,
-            current_head: &current_head,
-            entries: &entries,
-            acknowledgements: &acknowledgements,
-            share_stream_ids: &share_stream_ids,
-            share_local_replicas: &share_local_replicas,
-            newest_base,
-            cursor_status,
-            capabilities,
-            max_events_per_segment: 100,
-        })
+        let published = publish_journal_in_pass(
+            PublishJournalRequest {
+                db: &self.db,
+                state: &mut state,
+                writer: &self.share_writer,
+                store: &*store,
+                identity: &identity,
+                current_head: &current_head,
+                entries: &entries,
+                acknowledgements: &acknowledgements,
+                share_stream_ids: &share_stream_ids,
+                share_local_replicas: &share_local_replicas,
+                newest_base,
+                cursor_status,
+                capabilities,
+                max_events_per_segment: 100,
+            },
+            library_verified_in_pass,
+        )
         .await?;
         let gc_head = collect_own_prefix(
             &self.db,

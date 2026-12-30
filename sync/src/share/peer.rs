@@ -14,14 +14,57 @@ use crate::protocol::{
 };
 use std::marker;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fmt::Display,
     marker::PhantomData,
     path::PathBuf,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 use uuid::Uuid;
+
+const MAX_FRAGMENT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FRAGMENT_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct FragmentCache {
+    order: VecDeque<Digest>,
+    entries: BTreeMap<Digest, Arc<Vec<u8>>>,
+    total_bytes: usize,
+}
+
+impl FragmentCache {
+    fn get(&self, digest: &Digest) -> Option<Arc<Vec<u8>>> {
+        self.entries.get(digest).cloned()
+    }
+
+    fn insert(&mut self, digest: Digest, bytes: Arc<Vec<u8>>) {
+        let size = bytes.len();
+        if size > MAX_FRAGMENT_ENTRY_BYTES {
+            return;
+        }
+        if self.entries.contains_key(&digest) {
+            return;
+        }
+        while self.total_bytes.saturating_add(size) > MAX_FRAGMENT_CACHE_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.order.push_back(digest);
+        self.entries.insert(digest, bytes);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
 
 /// Reads the journal published under one `devices/<stream>.<generation>/` prefix.
 pub struct SharePeer<M: SyncModel> {
@@ -31,6 +74,9 @@ pub struct SharePeer<M: SyncModel> {
     pub(super) generation: Uuid,
     pub(super) prefix: String,
     pub(super) selected_base: Option<SelectedBase<M>>,
+    pub(super) library_verified: bool,
+    pub(super) cached_head: Mutex<Option<Head>>,
+    pub(super) fragment_cache: Mutex<FragmentCache>,
     pub(super) cache_dir: PathBuf,
     pub(super) cache_tracker: Arc<Mutex<CacheBudgetTracker>>,
     pub(super) snapshots: Mutex<BTreeMap<Uuid, SnapshotBinding<M>>>,
@@ -69,12 +115,27 @@ impl<M: SyncModel> SharePeer<M> {
             generation,
             prefix,
             selected_base: None,
+            library_verified: false,
+            cached_head: Mutex::new(None),
+            fragment_cache: Mutex::new(FragmentCache::default()),
             cache_dir: cache_dir.into(),
             cache_tracker: Arc::new(Mutex::new(CacheBudgetTracker::default())),
             snapshots: Mutex::new(BTreeMap::new()),
             works: Mutex::new(BTreeMap::new()),
             marker: marker::PhantomData,
         })
+    }
+
+    /// Seeds a pre-fetched head and optional library verification flag to avoid
+    /// redundant GET requests during initial identity, head, history, and page reads.
+    /// Fresh-head checks (`read_base`, `below_floor_after_refresh`) always bypass this seed.
+    pub fn with_seeded_head(mut self, head: Head, library_verified: bool) -> Self {
+        self.library_verified = library_verified;
+        *self
+            .cached_head
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(head);
+        self
     }
 
     /// Creates a read peer that reconciles from a caller-selected, verified live base.
@@ -115,20 +176,35 @@ impl<M: SyncModel> SharePeer<M> {
     }
 
     pub(super) async fn read_head(&self) -> ProtocolResult<Head> {
-        let library_object = self.store.get(&library_key()).await.map_err(store_error)?;
-        let library = decode_library(&library_object.bytes).map_err(permanent_format)?;
-        if library.library_id != self.library_id
-            || library.model != M::model_id()
-            || library.schema != M::schema_id()
+        if let Some(head) = self
+            .cached_head
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
         {
-            return Err(SyncError::IncompatibleModel);
+            return Ok(head);
         }
-        let keys = [head_key(&self.prefix, 0), head_key(&self.prefix, 1)];
+        self.read_head_fresh().await
+    }
+
+    pub(super) async fn read_head_fresh(&self) -> ProtocolResult<Head> {
+        if !self.library_verified {
+            let library_object = self.store.get(&library_key()).await.map_err(store_error)?;
+            let library = decode_library(&library_object.bytes).map_err(permanent_format)?;
+            if library.library_id != self.library_id
+                || library.model != M::model_id()
+                || library.schema != M::schema_id()
+            {
+                return Err(SyncError::IncompatibleModel);
+            }
+        }
+        let key0 = head_key(&self.prefix, 0).map_err(permanent_format)?;
+        let key1 = head_key(&self.prefix, 1).map_err(permanent_format)?;
+        let (res0, res1) = tokio::join!(self.store.get(&key0), self.store.get(&key1));
         let mut valid = Vec::new();
         let mut checksum_failure = false;
-        for key in keys {
-            let key = key.map_err(permanent_format)?;
-            match self.store.get(&key).await {
+        for result in [res0, res1] {
+            match result {
                 Ok(value) => match decode_head(&value.bytes) {
                     Ok(head) => valid.push(head),
                     Err(FormatError::Checksum) => checksum_failure = true,
@@ -153,6 +229,13 @@ impl<M: SyncModel> SharePeer<M> {
             || head.generation != self.generation
         {
             return Err(SyncError::IncompatibleModel);
+        }
+        let mut cached = self
+            .cached_head
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cached.is_some() {
+            *cached = Some(head.clone());
         }
         Ok(head)
     }
@@ -231,8 +314,11 @@ impl<M: SyncModel> SharePeer<M> {
         Ok(None)
     }
 
-    async fn below_floor_after_refresh(&self, head: &Head) -> ProtocolResult<HistoryStatus> {
-        let latest = self.read_head().await?;
+    pub(super) async fn below_floor_after_refresh(
+        &self,
+        head: &Head,
+    ) -> ProtocolResult<HistoryStatus> {
+        let latest = self.read_head_fresh().await?;
         let floor = if latest.counter >= head.counter {
             &latest.floor
         } else {
@@ -381,6 +467,7 @@ impl<M: SyncModel> SharePeer<M> {
                         + added;
                     if page_bytes > request.limits.max_bytes {
                         if links.is_empty() && is_in_scope {
+                            let canonical_bytes = canonical_event(&link.event)?;
                             let manifest = event_manifest(&link.event, request.limits.max_bytes)?;
                             let limit = request.limits.max_bytes;
                             let result = PageRead::FragmentNeeded {
@@ -388,12 +475,16 @@ impl<M: SyncModel> SharePeer<M> {
                                 sequence: link.seq,
                                 collection: link.collection,
                                 event_digest: digest,
-                                manifest,
+                                manifest: manifest.clone(),
                             };
                             let size = serialized_json_len(&result).map_err(storage_error)?;
                             if size > limit {
                                 return Err(SyncError::LimitTooSmall { required: size });
                             }
+                            self.fragment_cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(manifest.manifest_digest, Arc::new(canonical_bytes));
                             return Ok(result);
                         }
                         if links.is_empty() {
@@ -513,46 +604,65 @@ impl<M: SyncModel> SyncPeer<M> for SharePeer<M> {
                 return Err(SyncError::Invalid("invalid fragment limit".into()));
             }
             let expected_manifest_digest = manifest_digest(&manifest)?;
-            let head = self.read_head().await?;
-            let mut found: Option<Vec<u8>> = None;
-            for reference in &head.segments {
-                let segment = match self.load_segment(reference).await {
-                    Ok(segment) => segment,
-                    Err(SyncError::Storage(message))
-                        if message.contains("digest mismatch")
-                            || message.contains("reference mismatch")
-                            || message.contains("referenced share object is missing") =>
-                    {
-                        return Err(SyncError::NeedsReconciliation(
-                            self.below_floor_after_refresh(&head).await?,
-                        ));
-                    }
-                    Err(error) => return Err(error),
-                };
-                for link in segment.links {
-                    let kind = match &link.event {
-                        Event::Key(_) => ManifestKind::KeyEvent,
-                        Event::Merge(_) => ManifestKind::MergeEvent,
+            if expected_manifest_digest != manifest.manifest_digest {
+                return Err(SyncError::Invalid(
+                    "fragment manifest digest mismatch".into(),
+                ));
+            }
+            let cached = self
+                .fragment_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&manifest.manifest_digest);
+            let bytes = if let Some(bytes) = cached {
+                bytes
+            } else {
+                let head = self.read_head().await?;
+                let mut found: Option<Vec<u8>> = None;
+                for reference in &head.segments {
+                    let segment = match self.load_segment(reference).await {
+                        Ok(segment) => segment,
+                        Err(SyncError::Storage(message))
+                            if message.contains("digest mismatch")
+                                || message.contains("reference mismatch")
+                                || message.contains("referenced share object is missing") =>
+                        {
+                            return Err(SyncError::NeedsReconciliation(
+                                self.below_floor_after_refresh(&head).await?,
+                            ));
+                        }
+                        Err(error) => return Err(error),
                     };
-                    if manifest.kind != kind {
-                        continue;
+                    for link in segment.links {
+                        let kind = match &link.event {
+                            Event::Key(_) => ManifestKind::KeyEvent,
+                            Event::Merge(_) => ManifestKind::MergeEvent,
+                        };
+                        if manifest.kind != kind {
+                            continue;
+                        }
+                        let bytes = canonical_event(&link.event)?;
+                        if manifest.encoded_bytes == bytes.len() as u64
+                            && manifest.item_count == 1
+                            && manifest.content_digest == content_digest(&bytes)?
+                        {
+                            found = Some(bytes);
+                            break;
+                        }
                     }
-                    let bytes = canonical_event(&link.event)?;
-                    if manifest.encoded_bytes == bytes.len() as u64
-                        && manifest.item_count == 1
-                        && manifest.content_digest == content_digest(&bytes)?
-                        && expected_manifest_digest == manifest.manifest_digest
-                    {
-                        found = Some(bytes);
+                    if found.is_some() {
                         break;
                     }
                 }
-                if found.is_some() {
-                    break;
-                }
-            }
-            let bytes = found
-                .ok_or_else(|| SyncError::Storage("fragment event is no longer retained".into()))?;
+                let bytes = Arc::new(found.ok_or_else(|| {
+                    SyncError::Storage("fragment event is no longer retained".into())
+                })?);
+                self.fragment_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(manifest.manifest_digest, Arc::clone(&bytes));
+                bytes
+            };
             fragment_response_bytes(&manifest, ordinal, max_bytes)?;
             let (start, end) = fragment_bounds(&manifest, ordinal)?;
             let start = usize::try_from(start).map_err(|_| SyncError::LogicalLimit)?;

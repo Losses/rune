@@ -165,12 +165,15 @@ async fn sync_pass(
     session: &ShareStoreSession,
 ) -> Result<(), ShareSyncFailure> {
     let cache = env::temp_dir().join(format!("hub-share-{}", Uuid::new_v4()));
+    let pull_succeeded = AtomicBool::new(false);
     share_sync_pass(
         library,
         library_id,
         cache,
         session,
         SharePass::PullAndPush,
+        None,
+        &pull_succeeded,
         || {},
     )
     .await
@@ -285,6 +288,8 @@ async fn opendal_share_session(config: OpenDalConfig) -> ShareStoreSession {
             conditional_create: capabilities.conditional_create,
             conditional_head_write: capabilities.conditional_put,
             conditional_get: capabilities.conditional_get,
+            list_etag: capabilities.list_etag,
+            stat_etag: capabilities.stat_etag,
         },
     }
 }
@@ -2686,6 +2691,7 @@ async fn cancellation_drops_an_in_flight_share_pass() -> Result<()> {
     let session = session.clone();
     let task_cancel = cancel.clone();
     let task = tokio::spawn(async move {
+        let pull_succeeded = AtomicBool::new(false);
         select_share_cancellation(
             task_cancel,
             share_sync_pass(
@@ -2694,6 +2700,8 @@ async fn cancellation_drops_an_in_flight_share_pass() -> Result<()> {
                 cache,
                 &session,
                 SharePass::PullAndPush,
+                None,
+                &pull_succeeded,
                 || {},
             ),
         )
@@ -3644,12 +3652,15 @@ async fn share_sync_pass_notifies_when_earlier_stream_commits_before_later_strea
 
     let notifications = Arc::new(AtomicUsize::new(0));
     let cache = env::temp_dir().join(format!("hub-share-{}", Uuid::new_v4()));
+    let pull_succeeded = AtomicBool::new(false);
     let result = share_sync_pass(
         &reader.sync_store,
         namespace,
         cache,
         &session,
         SharePass::PullOnly,
+        None,
+        &pull_succeeded,
         {
             let notifications = notifications.clone();
             move || {
@@ -4083,6 +4094,163 @@ async fn worker_broadcasts_store_unavailable_at_threshold_and_recovers_on_health
     assert_eq!(
         err_count, 1,
         "expected exactly one StoreUnavailable broadcast at threshold=3, got: {statuses:?}"
+    );
+    Ok(())
+}
+
+/// Wrapper allowing reads while rejecting all writes with `PermissionDenied` and counting
+/// `list_children("devices/")` invocations.
+struct ReadOnlyCountingStore {
+    inner: Arc<MemoryObjectStore>,
+    list_children_devices: AtomicUsize,
+}
+
+impl ObjectStore for ReadOnlyCountingStore {
+    fn get<'a>(&'a self, key: &'a str) -> SyncBoxFuture<'a, ObjectValue, StoreError> {
+        self.inner.get(key)
+    }
+
+    fn get_if_none_match<'a>(
+        &'a self,
+        key: &'a str,
+        tag: &'a ObjectTag,
+    ) -> SyncBoxFuture<'a, ConditionalGet, StoreError> {
+        self.inner.get_if_none_match(key, tag)
+    }
+
+    fn put<'a>(
+        &'a self,
+        _key: &'a str,
+        _bytes: &'a [u8],
+    ) -> SyncBoxFuture<'a, ObjectTag, StoreError> {
+        Box::pin(async { Err(StoreError::PermissionDenied) })
+    }
+
+    fn create<'a>(
+        &'a self,
+        _key: &'a str,
+        _bytes: &'a [u8],
+    ) -> SyncBoxFuture<'a, ObjectTag, StoreError> {
+        Box::pin(async { Err(StoreError::PermissionDenied) })
+    }
+
+    fn put_if_match<'a>(
+        &'a self,
+        _key: &'a str,
+        _tag: &'a ObjectTag,
+        _bytes: &'a [u8],
+    ) -> SyncBoxFuture<'a, ObjectTag, StoreError> {
+        Box::pin(async { Err(StoreError::PermissionDenied) })
+    }
+
+    fn delete<'a>(&'a self, _key: &'a str) -> SyncBoxFuture<'a, (), StoreError> {
+        Box::pin(async { Err(StoreError::PermissionDenied) })
+    }
+
+    fn list_prefix<'a>(&'a self, prefix: &'a str) -> SyncBoxFuture<'a, Vec<String>, StoreError> {
+        self.inner.list_prefix(prefix)
+    }
+
+    fn list_children<'a>(&'a self, prefix: &'a str) -> SyncBoxFuture<'a, Vec<String>, StoreError> {
+        if prefix == "devices/" {
+            self.list_children_devices.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.list_children(prefix)
+    }
+}
+
+#[tokio::test]
+async fn unified_pull_and_push_on_read_only_share_notifies_and_updates_last_pull() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let raw = Arc::new(MemoryObjectStore::default());
+    let writer = support::SqlLibrary::new_persistent(namespace, Uuid::new_v4()).await?;
+    writer
+        .sync_store
+        .write_local(
+            support::key(Collection::Playlists, Uuid::new_v4()),
+            support::playlist("from writable peer"),
+        )
+        .await?;
+    writer
+        .sync_store
+        .push_share(
+            raw.clone(),
+            namespace,
+            PathBuf::from("share-cache"),
+            ShareCapabilities {
+                conditional_create: true,
+                conditional_head_write: true,
+                conditional_get: true,
+                list_etag: true,
+                stat_etag: true,
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("writer push: {error:?}"))?;
+
+    let read_only = Arc::new(ReadOnlyCountingStore {
+        inner: raw,
+        list_children_devices: AtomicUsize::new(0),
+    });
+    let session = ShareStoreSession {
+        store: read_only.clone(),
+        capabilities: ShareCapabilities {
+            conditional_create: true,
+            conditional_head_write: true,
+            conditional_get: true,
+            list_etag: true,
+            stat_etag: true,
+        },
+    };
+    let reader = support::SqlLibrary::new_persistent(namespace, Uuid::new_v4()).await?;
+    let hub = worker_hub_on_share_prepared(namespace, session, reader).await?;
+    let mut state = ShareWorkerState::default();
+    let notified = Arc::new(AtomicUsize::new(0));
+    let notify: Arc<dyn Fn(Uuid) + Send + Sync> = {
+        let notified = notified.clone();
+        Arc::new(move |_| {
+            notified.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+
+    let result = share_library_pass(
+        &hub.node,
+        namespace,
+        None,
+        &mut state,
+        &*hub.factory,
+        &hub.timers,
+        &notify,
+        true,
+    )
+    .await;
+
+    assert_eq!(result, Err(ShareSyncFailure::ReadOnlyShare));
+    wait_until(
+        "fallback LibraryContentChanged broadcast after pull committed before ReadOnlyShare push",
+        || async {
+            let fired = hub
+                .broadcaster
+                .messages
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .any(|message| message == "LibraryContentChanged");
+            Ok(fired.then_some(()))
+        },
+    )
+    .await?;
+    assert!(
+        state
+            .schedules
+            .get(&namespace)
+            .is_some_and(|schedule| schedule.last_pull.is_some()),
+        "schedule.last_pull must be updated when pull succeeded before push failed"
+    );
+    assert_eq!(
+        read_only.list_children_devices.load(Ordering::SeqCst),
+        1,
+        "unified PullAndPush must discover devices only once"
     );
     Ok(())
 }
