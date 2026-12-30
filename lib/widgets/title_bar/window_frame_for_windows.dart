@@ -152,6 +152,10 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
                         ),
                       if (!fullScreen.isFullScreen)
                         WindowIconButton(
+                          hoverColor: const Color(0xFFE81123),
+                          pressedColor: const Color(0xFFF1707A),
+                          hoverIconColor: Colors.white,
+                          pressedIconColor: Colors.white,
                           onPressed: () {
                             appWindow.close();
                           },
@@ -164,10 +168,6 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
                                   ),
                                 ),
                         ),
-                      if (!fullScreen.isFullScreen)
-                        appWindow.isMaximized
-                            ? SizedBox(width: 2)
-                            : SizedBox(width: 7),
                     ],
                   ),
                 );
