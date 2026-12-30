@@ -342,6 +342,7 @@
   "@save": {
     "description": "An action button in the modal that saves changes when pressed."
   },
+  "saving": "保存中",
   "create": "作成",
   "@create": {
     "description": "An action button in the modal that creates a new entry when pressed."
@@ -2064,7 +2065,7 @@
   "@databaseMaintenanceRun": {
     "description": "データベースメンテナンス処理を開始するボタン。"
   },
-  "databaseMaintenanceRunning": "保守を実行中…",
+  "databaseMaintenanceRunning": "保守を実行中",
   "@databaseMaintenanceRunning": {
     "description": "データベースメンテナンス実行中に表示される進行テキスト。"
   },

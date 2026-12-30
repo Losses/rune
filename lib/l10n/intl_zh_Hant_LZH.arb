@@ -304,6 +304,7 @@
   "@save": {
     "description": "An action button in the modal that saves changes when pressed."
   },
+  "saving": "方儲",
   "create": "立",
   "@create": {
     "description": "An action button in the modal that creates a new entry when pressed."

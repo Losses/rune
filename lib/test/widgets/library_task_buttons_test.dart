@@ -10,6 +10,7 @@ import 'package:rune/providers/library_manager.dart';
 import 'package:rune/providers/library_open_state.dart';
 import 'package:rune/providers/library_registry.dart';
 import 'package:rune/providers/local_folder_picker.dart';
+import 'package:rune/screens/settings_library/widgets/progress_button.dart';
 import 'package:rune/utils/api/request_failure.dart';
 import 'package:rune/widgets/library_task_button.dart';
 
@@ -395,6 +396,12 @@ void main() {
         tester.widget<ProgressRing>(find.byType(ProgressRing)).value,
         isNull,
       );
+      final progressButton = tester.widget<ProgressButton>(
+        find.byType(ProgressButton),
+      );
+      expect(progressButton.onPressed, isNull);
+      expect(progressButton.title, isNot(contains('...')));
+      expect(progressButton.title, isNot(contains('…')));
     });
   }
 
@@ -402,12 +409,24 @@ void main() {
     await _pumpTaskButtons(tester, analysisRunning: true);
 
     expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, 25);
+    expect(
+      tester.widget<ProgressButton>(find.byType(ProgressButton)).onPressed,
+      isNull,
+    );
   });
 
   testWidgets('a running scan shows the share it has done', (tester) async {
     await _pumpTaskButtons(tester, scanCounts: (25, 100));
 
     expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, 25);
+    expect(
+      tester.widget<ProgressButton>(find.byType(ProgressButton)).onPressed,
+      isNull,
+    );
+    expect(
+      tester.widget<ProgressButton>(find.byType(ProgressButton)).title,
+      'Scanning',
+    );
   });
 
   testWidgets('Scan shows an indeterminate ring before its total is known', (

@@ -101,7 +101,7 @@ class ExportCoverWallDialogState extends State<ExportCoverWallDialog> {
               isLoading
                   ? ProgressButton(
                       onPressed: null,
-                      title: S.of(context).save,
+                      title: S.of(context).saving,
                       progress: progress,
                       filled: true,
                     )

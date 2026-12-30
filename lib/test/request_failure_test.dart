@@ -304,7 +304,7 @@ void main() {
           ),
         ),
       ),
-      "Scanning...: This action isn't available.",
+      "Scanning: This action isn't available.",
     );
   });
 

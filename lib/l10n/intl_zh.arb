@@ -332,6 +332,7 @@
   "@save": {
     "description": "模態框中的一個操作按鈕，按下時保存更改。"
   },
+  "saving": "正在保存",
   "create": "創建",
   "@create": {
     "description": "模態框中的一個操作按鈕，按下時創建一個新條目。"
@@ -2014,7 +2015,7 @@
   "@databaseMaintenanceRun": {
     "description": "啟動資料庫維護程序的按鈕。"
   },
-  "databaseMaintenanceRunning": "正在執行維護...",
+  "databaseMaintenanceRunning": "正在執行維護",
   "@databaseMaintenanceRunning": {
     "description": "資料庫維護執行期間顯示的進度文字。"
   },

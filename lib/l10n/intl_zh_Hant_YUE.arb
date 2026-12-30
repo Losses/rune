@@ -304,6 +304,7 @@
   "@save": {
     "description": "視窗入面嘅動作掣，撳下去就會儲存更改。"
   },
+  "saving": "儲存緊",
   "create": "新增",
   "@create": {
     "description": "視窗入面嘅動作掣，撳下去就會新增項目。"
@@ -1861,7 +1862,7 @@
   "@databaseMaintenanceRun": {
     "description": "開始資料庫維護嘅掣。"
   },
-  "databaseMaintenanceRunning": "維護做緊...",
+  "databaseMaintenanceRunning": "維護做緊",
   "@databaseMaintenanceRunning": {
     "description": "資料庫維護做緊嗰陣顯示嘅進度文字。"
   },

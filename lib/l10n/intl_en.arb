@@ -440,6 +440,10 @@
   "@save": {
     "description": "Dialog button label that saves edits."
   },
+  "saving": "Saving",
+  "@saving": {
+    "description": "In-progress dialog button label shown while saving."
+  },
   "create": "Create",
   "@create": {
     "description": "Dialog button label that creates a new item."
@@ -632,7 +636,7 @@
   "@scan": {
     "description": "Short settings button label to start a library scan."
   },
-  "scanning": "Scanning...",
+  "scanning": "Scanning",
   "@scanning": {
     "description": "In-progress settings button label shown while the library is scanning."
   },
@@ -640,7 +644,7 @@
   "@analyze": {
     "description": "Short settings button label to start audio analysis."
   },
-  "analyzing": "Analyzing...",
+  "analyzing": "Analyzing",
   "@analyzing": {
     "description": "In-progress settings button label shown while tracks are being analyzed."
   },
@@ -1594,7 +1598,7 @@
   "@slightlySimilar": {
     "description": "Lowest audio similarity threshold option for duplicate detection."
   },
-  "deduplicating": "Deduplicating...",
+  "deduplicating": "Deduplicating",
   "@deduplicating": {
     "description": "Progress label shown while duplicate tracks are being removed."
   },
@@ -2793,7 +2797,7 @@
   "@addingToPlaylist": {
     "description": "Title of the progress dialog while adding tracks to a playlist."
   },
-  "addingToPlaylistPreparing": "Preparing...",
+  "addingToPlaylistPreparing": "Preparing",
   "@addingToPlaylistPreparing": {
     "description": "Status label while collecting tracks to add to a playlist."
   },
@@ -3133,7 +3137,7 @@
   "@databaseMaintenanceRun": {
     "description": "Button label that starts database maintenance."
   },
-  "databaseMaintenanceRunning": "Running maintenance...",
+  "databaseMaintenanceRunning": "Running maintenance",
   "@databaseMaintenanceRunning": {
     "description": "Progress label shown while database maintenance is running."
   },
@@ -3933,16 +3937,24 @@
   "@historyPeakEarlier": {
     "description": "Change in the busiest listening hour, using the shortest distance around midnight.",
     "placeholders": {
-      "hours": { "type": "int" },
-      "time": { "type": "String" }
+      "hours": {
+        "type": "int"
+      },
+      "time": {
+        "type": "String"
+      }
     }
   },
   "historyPeakLater": "{hours, plural, =1{1 hour later} other{{hours} hours later}} than last period ({time})",
   "@historyPeakLater": {
     "description": "Change in the busiest listening hour, using the shortest distance around midnight.",
     "placeholders": {
-      "hours": { "type": "int" },
-      "time": { "type": "String" }
+      "hours": {
+        "type": "int"
+      },
+      "time": {
+        "type": "String"
+      }
     }
   },
   "historyPickHour": "Choose an hour to explore its sound.",
@@ -4107,7 +4119,9 @@
   "historyComparedWith": "vs {period}",
   "@historyComparedWith": {
     "placeholders": {
-      "period": { "type": "String" }
+      "period": {
+        "type": "String"
+      }
     }
   },
   "historyInspectChart": "Adjust or use the arrow keys to explore.",

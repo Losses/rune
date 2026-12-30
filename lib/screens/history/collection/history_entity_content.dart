@@ -431,7 +431,7 @@ class _Actions extends StatelessWidget {
             busy: busy,
             text: s.play,
             label: '${busy ? s.historyLoading : s.play}, $track',
-            onPressed: onPlay!,
+            onPressed: busy ? null : onPlay!,
           ),
         if (canLocate)
           _CircleButton(
@@ -463,7 +463,7 @@ class _CircleButton extends StatelessWidget {
   final String? text;
   final Color? foreground;
   final FocusNode? focusNode;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
   final bool busy;
 
   @override

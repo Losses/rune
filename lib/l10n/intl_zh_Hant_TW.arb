@@ -182,6 +182,7 @@
   "@group": {},
   "save": "儲存",
   "@save": {},
+  "saving": "儲存中",
   "create": "建立",
   "@create": {},
   "cancel": "取消",
@@ -1597,7 +1598,7 @@
   "@databaseMaintenanceRun": {
     "description": "啟動資料庫維護程序的按鈕。"
   },
-  "databaseMaintenanceRunning": "正在執行維護...",
+  "databaseMaintenanceRunning": "正在執行維護",
   "@databaseMaintenanceRunning": {
     "description": "資料庫維護執行期間顯示的進度文字。"
   },

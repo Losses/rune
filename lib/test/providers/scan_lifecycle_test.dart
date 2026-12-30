@@ -238,7 +238,7 @@ void main() {
     );
     await tester.pump();
     expect(
-      find.text("Scanning...: This action isn't available."),
+      find.text("Scanning: This action isn't available."),
       findsOneWidget,
     );
     expect(find.byType(FilledButton), findsOneWidget);

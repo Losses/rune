@@ -342,6 +342,7 @@
   "@save": {
     "description": "モーダル内のアクションボタンで、押すと変更をセーブします。"
   },
+  "saving": "セービング",
   "create": "クリエイト",
   "@create": {
     "description": "モーダル内のアクションボタンで、押すと新しいエントリを作成します。"
@@ -2067,7 +2068,7 @@
   "@databaseMaintenanceRun": {
     "description": "データベースメンテナンスショリヲカイシスルボタン。"
   },
-  "databaseMaintenanceRunning": "メンテナンスをランニング…",
+  "databaseMaintenanceRunning": "メンテナンスをランニング",
   "@databaseMaintenanceRunning": {
     "description": "データベースメンテナンスジッコウチュウニヒョウジサレルシンコウテキスト。"
   },

@@ -144,7 +144,7 @@ class _LibraryTaskButtonState extends State<LibraryTaskButton> {
             )
         ? ProgressButton(
             title: widget.progressTitle,
-            onPressed: () => widget.onPressedCancel(libraryManager, recordId),
+            onPressed: null,
             progress: widget.progress,
             filled: false,
           )
