@@ -25,6 +25,7 @@ RustSignalPack<PlaybackStatus> _status(
     playbackMode: mode,
     coverArtPath: coverArtPath,
     ready: true,
+    buffering: false,
     libPath: '/music',
   ),
   Uint8List(0),
@@ -154,6 +155,147 @@ void main() {
       await binding.delayed(wait + const Duration(milliseconds: 5));
       await tester.pump();
       expect(notifications2, 0);
+    },
+  );
+
+  testWidgets(
+    'buffering-only change notifies and stopped with same libPath clears buffering',
+    (tester) async {
+      final messages = StreamController<RustSignalPack<PlaybackStatus>>(
+        sync: true,
+      );
+      addTearDown(messages.close);
+      final provider = PlaybackStatusProvider(statusStream: messages.stream);
+      addTearDown(provider.dispose);
+      var notifications = 0;
+      provider.addListener(() => notifications++);
+
+      messages.add(
+        RustSignalPack(
+          PlaybackStatus(
+            sessionId: 'local',
+            state: PlaybackState.playing,
+            progressSeconds: 10,
+            progressPercentage: 0.1,
+            duration: 100,
+            playbackMode: PlaybackMode.sequential,
+            ready: true,
+            buffering: false,
+            libPath: '/music',
+          ),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      expect(notifications, 1);
+      expect(provider.playbackStatus.buffering, isFalse);
+
+      // Buffering-only flip triggers notifyListeners().
+      messages.add(
+        RustSignalPack(
+          PlaybackStatus(
+            sessionId: 'local',
+            state: PlaybackState.playing,
+            progressSeconds: 10,
+            progressPercentage: 0.1,
+            duration: 100,
+            playbackMode: PlaybackMode.sequential,
+            ready: true,
+            buffering: true,
+            libPath: '/music',
+          ),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      expect(notifications, 2);
+      expect(provider.playbackStatus.buffering, isTrue);
+
+      // Transitioning to stopped on the same libPath clears buffering to false.
+      messages.add(
+        RustSignalPack(
+          PlaybackStatus(
+            sessionId: 'local',
+            state: PlaybackState.stopped,
+            progressSeconds: 10,
+            progressPercentage: 0.1,
+            duration: 100,
+            playbackMode: PlaybackMode.sequential,
+            ready: true,
+            buffering: false,
+            libPath: '/music',
+          ),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      expect(notifications, 3);
+      expect(provider.playbackStatus.state, PlaybackState.stopped);
+      expect(provider.playbackStatus.buffering, isFalse);
+
+      // Repeated stopped status with same libPath must not emit spurious notifications.
+      messages.add(
+        RustSignalPack(
+          PlaybackStatus(
+            sessionId: 'local',
+            state: PlaybackState.stopped,
+            progressSeconds: 10,
+            progressPercentage: 0.1,
+            duration: 100,
+            playbackMode: PlaybackMode.sequential,
+            ready: true,
+            buffering: false,
+            libPath: '/music',
+          ),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      expect(notifications, 3);
+
+      // Repeated stopped status with buffering: true and same libPath must not notify.
+      messages.add(
+        RustSignalPack(
+          PlaybackStatus(
+            sessionId: 'local',
+            state: PlaybackState.stopped,
+            progressSeconds: 10,
+            progressPercentage: 0.1,
+            duration: 100,
+            playbackMode: PlaybackMode.sequential,
+            ready: true,
+            buffering: true,
+            libPath: '/music',
+          ),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      expect(notifications, 3);
+      expect(provider.playbackStatus.buffering, isFalse);
+
+      // Stopped status with buffering: true and a different libPath still clamps buffering to false.
+      messages.add(
+        RustSignalPack(
+          PlaybackStatus(
+            sessionId: 'local',
+            state: PlaybackState.stopped,
+            progressSeconds: 10,
+            progressPercentage: 0.1,
+            duration: 100,
+            playbackMode: PlaybackMode.sequential,
+            ready: true,
+            buffering: true,
+            libPath: '/other-music',
+          ),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      expect(notifications, 4);
+      expect(provider.playbackStatus.state, PlaybackState.stopped);
+      expect(provider.playbackStatus.libPath, '/other-music');
+      expect(provider.playbackStatus.buffering, isFalse);
     },
   );
 }

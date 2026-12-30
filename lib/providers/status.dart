@@ -14,6 +14,7 @@ import '../constants/configurations.dart';
 class PlaybackStatusState {
   PlaybackState state;
   bool ready;
+  bool buffering;
   double progressSeconds;
   double progressPercentage;
   String? artist;
@@ -32,6 +33,7 @@ class PlaybackStatusState {
   PlaybackStatusState({
     this.state = PlaybackState.stopped,
     this.ready = false,
+    this.buffering = false,
     this.progressSeconds = 0,
     this.progressPercentage = 0,
     this.artist,
@@ -48,6 +50,7 @@ class PlaybackStatusState {
   PlaybackStatusState.from(PlaybackStatusState other)
     : state = other.state,
       ready = other.ready,
+      buffering = other.buffering,
       progressSeconds = other.progressSeconds,
       progressPercentage = other.progressPercentage,
       artist = other.artist,
@@ -64,6 +67,7 @@ class PlaybackStatusState {
   void updateFrom(PlaybackStatus newStatus) {
     state = newStatus.state;
     ready = newStatus.ready;
+    buffering = newStatus.buffering;
     progressSeconds = newStatus.progressSeconds;
     progressPercentage = newStatus.progressPercentage;
     artist = newStatus.artist;
@@ -84,6 +88,7 @@ class PlaybackStatusState {
 
     return state == other.state &&
         ready == other.ready &&
+        buffering == other.buffering &&
         progressSeconds == other.progressSeconds &&
         progressPercentage == other.progressPercentage &&
         artist == other.artist &&
@@ -101,6 +106,7 @@ class PlaybackStatusState {
   int get hashCode => Object.hash(
     state,
     ready,
+    buffering,
     progressSeconds,
     progressPercentage,
     artist,
@@ -277,9 +283,13 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
     }
   }
 
-  bool _nonPositionFieldsChanged(PlaybackStatus newStatus) {
+  bool _nonPositionFieldsChanged(
+    PlaybackStatus newStatus,
+    bool effectiveBuffering,
+  ) {
     return _playbackStatusState.state != newStatus.state ||
         _playbackStatusState.ready != newStatus.ready ||
+        _playbackStatusState.buffering != effectiveBuffering ||
         _playbackStatusState.artist != newStatus.artist ||
         _playbackStatusState.album != newStatus.album ||
         _playbackStatusState.title != newStatus.title ||
@@ -294,7 +304,13 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
   void _updatePlaybackStatus(RustSignalPack<PlaybackStatus> signal) {
     if (_disposed) return;
     final newStatus = signal.message;
-    final nonPositionChanged = _nonPositionFieldsChanged(newStatus);
+    final effectiveBuffering = newStatus.state == PlaybackState.stopped
+        ? false
+        : newStatus.buffering;
+    final nonPositionChanged = _nonPositionFieldsChanged(
+      newStatus,
+      effectiveBuffering,
+    );
     final positionChanged =
         _playbackStatusState.progressSeconds != newStatus.progressSeconds ||
         _playbackStatusState.progressPercentage != newStatus.progressPercentage;
@@ -305,6 +321,7 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
     final positionOnly = !nonPositionChanged;
 
     _playbackStatusState.state = newStatus.state;
+    _playbackStatusState.buffering = effectiveBuffering;
 
     if (newStatus.state != PlaybackState.stopped ||
         _playbackStatusState.libPath != newStatus.libPath) {
@@ -318,6 +335,7 @@ class PlaybackStatusProvider with ChangeNotifier, WidgetsBindingObserver {
       _playbackStatusState.item = newStatus.item;
       _playbackStatusState.playbackMode = newStatus.playbackMode;
       _playbackStatusState.ready = newStatus.ready;
+      _playbackStatusState.buffering = effectiveBuffering;
       _playbackStatusState.coverArtPath = newStatus.coverArtPath;
       _playbackStatusState.libPath = newStatus.libPath;
 

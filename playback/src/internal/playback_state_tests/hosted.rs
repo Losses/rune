@@ -3768,7 +3768,7 @@ async fn the_status_says_while_a_hosted_track_buffers() -> Result<()> {
 
     // The host loads the track's audio: the track plays, and stands still.
     player.deliver_host_event(buffering(1, 10_000));
-    let shown = status_until(&statuses, |shown| shown.host_buffering).await?;
+    let shown = status_until(&statuses, |shown| shown.buffering).await?;
     assert_eq!(
         (shown.state, shown.position),
         (PlaybackState::Playing, Duration::from_secs(10))
@@ -3776,15 +3776,15 @@ async fn the_status_says_while_a_hosted_track_buffers() -> Result<()> {
 
     // It moves on.
     player.deliver_host_event(status(1, true, 10_000));
-    let shown = status_until(&statuses, |shown| !shown.host_buffering).await?;
+    let shown = status_until(&statuses, |shown| !shown.buffering).await?;
     assert_eq!(shown.state, PlaybackState::Playing);
 
     // A pause buffers nothing.
     player.deliver_host_event(buffering(1, 12_000));
-    status_until(&statuses, |shown| shown.host_buffering).await?;
+    status_until(&statuses, |shown| shown.buffering).await?;
     player.pause();
     let shown = status_until(&statuses, |shown| shown.state == PlaybackState::Paused).await?;
-    assert!(!shown.host_buffering);
+    assert!(!shown.buffering);
 
     player.terminate();
     let _ = std::fs::remove_file(wav_path);

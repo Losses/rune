@@ -13,6 +13,7 @@ import '../../providers/responsive_providers.dart';
 import '../../providers/status.dart';
 import '../../providers/visualizer_lab.dart';
 import '../../screens/cover_wall/widgets/cover_art_page_progress_bar.dart';
+import '../../widgets/playback_controller/conrtoller_progress_bar.dart';
 import '../../widgets/playback_controller/constants/controller_items.dart';
 
 class _Controller extends ChangeNotifier implements PlaybackControllerProvider {
@@ -99,6 +100,7 @@ void main() {
               duration: duration,
               playbackMode: PlaybackMode.sequential,
               ready: true,
+              buffering: false,
               libPath: '/music',
             ),
             Uint8List(0),
@@ -159,6 +161,77 @@ void main() {
         ),
         findsNothing,
       );
+    },
+  );
+
+  testWidgets(
+    'CoverArtPageProgressBar forwards isBuffering and bufferingLabel',
+    (tester) async {
+      final messages = StreamController<RustSignalPack<PlaybackStatus>>(
+        sync: true,
+      );
+      addTearDown(messages.close);
+      final provider = PlaybackStatusProvider(statusStream: messages.stream);
+      addTearDown(provider.dispose);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: provider),
+            ChangeNotifierProvider<ResponsiveProvider>(
+              create: (_) => _Responsive(),
+            ),
+            ChangeNotifierProvider<PlaybackControllerProvider>(
+              create: (_) => _Controller(),
+            ),
+            ChangeNotifierProvider<VisualizerLabProvider>(
+              create: (_) => _Lab(),
+            ),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: const Center(
+              child: SizedBox(
+                width: 360,
+                height: 120,
+                child: CoverArtPageProgressBar(
+                  shadows: [Shadow(blurRadius: 12)],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      messages.add(
+        RustSignalPack(
+          PlaybackStatus(
+            sessionId: 'local',
+            state: PlaybackState.playing,
+            progressSeconds: 12.0,
+            progressPercentage: 0.2,
+            duration: 60.0,
+            playbackMode: PlaybackMode.sequential,
+            ready: true,
+            buffering: true,
+            libPath: '/music',
+          ),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+
+      final slider = tester.widget<ControllerProgressSlider>(
+        find.byType(ControllerProgressSlider),
+      );
+      expect(slider.isBuffering, isTrue);
+
+      final semantics = tester.widget<ProgressSliderSemantics>(
+        find.byType(ProgressSliderSemantics),
+      );
+      expect(semantics.isBuffering, isTrue);
+      expect(semantics.bufferingLabel, isNotEmpty);
     },
   );
 }

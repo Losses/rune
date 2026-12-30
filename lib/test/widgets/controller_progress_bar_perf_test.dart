@@ -120,6 +120,7 @@ void main() {
                 duration: 200,
                 playbackMode: PlaybackMode.sequential,
                 ready: true,
+                buffering: false,
                 libPath: '/music',
               ),
               Uint8List(0),

@@ -3055,5 +3055,6 @@
   "historySubsecond": "不到一秒",
   "@historySubsecond": {
     "description": "Spoken equivalent of a listening duration below one second."
-  }
+  },
+  "playbackBuffering": "缓冲中"
 }

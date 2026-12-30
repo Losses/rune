@@ -4758,5 +4758,9 @@
   "historySubsecond": "less than a second",
   "@historySubsecond": {
     "description": "Spoken equivalent of a listening duration below one second."
+  },
+  "playbackBuffering": "Buffering",
+  "@playbackBuffering": {
+    "description": "Status label announced by screen readers when audio playback stalls waiting for buffered data."
   }
 }

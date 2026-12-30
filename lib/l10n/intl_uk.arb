@@ -771,5 +771,6 @@
   "libraryHomeSubtitle": "Виберіть розділи для головної сторінки та перетягніть їх, щоб змінити порядок.",
   "settingsLayoutGroup": "Макет",
   "visualizerPreparing": "Підготовка візуалізатора…",
-  "visualizerPreparingProgress": "Підготовка візуалізатора ({completed}/{total})…"
+  "visualizerPreparingProgress": "Підготовка візуалізатора ({completed}/{total})…",
+  "playbackBuffering": "Буферизація"
 }

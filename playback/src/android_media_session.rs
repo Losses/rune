@@ -220,7 +220,8 @@ impl Session {
     }
 
     /// Takes a report of the player's playback at `now`, and returns the write it needs, if any.
-    /// `buffering` says that a platform host's track that is to play does not move on yet.
+    /// `buffering` says that active playback is currently stalled (either on a local buffer
+    /// underrun or while a platform host's player loads the audio).
     fn report(&mut self, playback: &MediaPlayback, buffering: bool, now: Instant) -> Option<Info> {
         let state = match playback {
             MediaPlayback::Playing { .. } if buffering => State::Buffering,

@@ -3640,5 +3640,6 @@
   "historySubsecond": "レスザンアセカンド",
   "@historySubsecond": {
     "description": "Spoken equivalent of a listening duration below one second."
-  }
+  },
+  "playbackBuffering": "バッファリングちゅう"
 }

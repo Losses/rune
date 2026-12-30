@@ -1163,6 +1163,7 @@ mod loss_tests {
             item_request: None,
             playback_mode: PlaybackMode::Sequential,
             ready: true,
+            buffering: false,
             cover_art_path: None,
             lib_path: String::new(),
         };

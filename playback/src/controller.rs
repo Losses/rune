@@ -179,23 +179,21 @@ impl MediaControlManager {
         Ok(())
     }
 
-    /// Shows the player's playback. `buffering` says that the player is to play a platform
-    /// host's track that does not move on yet, as while the host's player loads the audio. On
-    /// Android, where the media controls show a host's track as Rune's own, they show it as
-    /// buffering, standing still; elsewhere the hosts' players show their tracks themselves, and
-    /// nothing changes.
+    /// Shows the player's playback. `buffering` says that playback is currently stalled (either
+    /// on a local buffer underrun or while a platform host's player loads the audio) so that
+    /// `position` stands still. Media controls freeze their elapsed time while buffering and
+    /// resume when it clears.
     pub fn set_playback(&mut self, playback: MediaPlayback, buffering: bool) -> Result<()> {
         #[cfg(target_os = "android")]
         let result = self.controls.set_playback(playback, buffering);
         #[cfg(target_os = "ios")]
-        let result = {
-            let _ = buffering;
-            self.controls.set_playback(playback)
-        };
+        let result = self.controls.set_playback(playback, buffering);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let result = {
-            let _ = buffering;
-            if !self.shown_playback.report(&playback, Instant::now()) {
+            if !self
+                .shown_playback
+                .report_with_buffering(&playback, buffering, Instant::now())
+            {
                 return Ok(());
             }
             self.controls.set_playback(playback)

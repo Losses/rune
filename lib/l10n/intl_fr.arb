@@ -771,5 +771,6 @@
   "libraryHomeSubtitle": "Choisissez les sections affichées sur l’écran d’accueil et faites-les glisser pour les réorganiser.",
   "settingsLayoutGroup": "Disposition",
   "visualizerPreparing": "Préparation du visualiseur...",
-  "visualizerPreparingProgress": "Préparation du visualiseur ({completed}/{total})..."
+  "visualizerPreparingProgress": "Préparation du visualiseur ({completed}/{total})...",
+  "playbackBuffering": "Mise en mémoire tampon"
 }

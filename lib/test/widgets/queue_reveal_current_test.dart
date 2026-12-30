@@ -78,6 +78,7 @@ void main() {
             itemRequest: PlayingItemRefIndependentFile(path: 'p$index'),
             playbackMode: PlaybackMode.sequential,
             ready: true,
+            buffering: false,
             libPath: '',
           ),
           Uint8List(0),

@@ -771,5 +771,6 @@
   "libraryHomeSubtitle": "Elektu, kiuj sekcioj aperas en la ĉefekrano, kaj trenu por reordigi.",
   "settingsLayoutGroup": "Aranĝo",
   "visualizerPreparing": "Preparado de la vidigilo…",
-  "visualizerPreparingProgress": "Preparado de la vidigilo ({completed}/{total})…"
+  "visualizerPreparingProgress": "Preparado de la vidigilo ({completed}/{total})…",
+  "playbackBuffering": "Bufrado"
 }

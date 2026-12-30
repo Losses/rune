@@ -771,5 +771,6 @@
   "libraryHomeSubtitle": "Scegli quali sezioni appaiono nella schermata Home e trascina per riordinarle.",
   "settingsLayoutGroup": "Layout",
   "visualizerPreparing": "Preparazione del visualizzatore...",
-  "visualizerPreparingProgress": "Preparazione del visualizzatore ({completed}/{total})..."
+  "visualizerPreparingProgress": "Preparazione del visualizzatore ({completed}/{total})...",
+  "playbackBuffering": "Memorizzazione nel buffer"
 }

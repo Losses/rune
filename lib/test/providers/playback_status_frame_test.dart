@@ -17,6 +17,7 @@ PlaybackStatus _status(PlaybackState state, {double progress = 0}) =>
       duration: 10,
       playbackMode: PlaybackMode.sequential,
       ready: true,
+      buffering: false,
       libPath: '',
     );
 

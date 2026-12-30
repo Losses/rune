@@ -1871,6 +1871,7 @@ fn playback_status_eq(a: &PlaybackStatus, b: &PlaybackStatus) -> bool {
         && a.item_request == b.item_request
         && a.playback_mode == b.playback_mode
         && a.ready == b.ready
+        && a.buffering == b.buffering
         && a.cover_art_path == b.cover_art_path
         && a.lib_path == b.lib_path
 }
@@ -1903,10 +1904,12 @@ fn emit_status_from_cache_if_changed(
             let next_state: crate::messages::PlaybackState = status.state.into();
             let next_index = status.index.map(|i| i as i32);
             let next_mode: crate::messages::PlaybackMode = status.playback_mode.into();
+            let next_buffering = status.state == PlaybackState::Playing && status.buffering;
             let non_progress_changed = prev.state != next_state
                 || prev.index != next_index
                 || prev.playback_mode != next_mode
-                || prev.ready != status.ready;
+                || prev.ready != status.ready
+                || prev.buffering != next_buffering;
             let progress_changed = prev.progress_seconds != progress_seconds
                 || prev.progress_percentage != progress_percentage;
             if !non_progress_changed && !progress_changed {
@@ -1918,6 +1921,7 @@ fn emit_status_from_cache_if_changed(
             prev.index = next_index;
             prev.playback_mode = next_mode;
             prev.ready = status.ready;
+            prev.buffering = next_buffering;
             if suppress_progress_broadcast && !non_progress_changed {
                 return false;
             }
@@ -2847,7 +2851,7 @@ fn now_playing_playback(status: &PlayerStatus, metadata_found: bool) -> (MediaPl
         PlaybackState::Paused => MediaPlayback::Paused { progress },
         PlaybackState::Stopped => MediaPlayback::Stopped,
     };
-    let buffering = status.state == PlaybackState::Playing && status.host_buffering;
+    let buffering = status.state == PlaybackState::Playing && status.buffering;
     (playback, buffering)
 }
 
@@ -3486,6 +3490,7 @@ fn format_status_from_cache(
         item_request: cached.item_request.clone(),
         playback_mode: status.playback_mode.into(),
         ready: status.ready,
+        buffering: status.state == PlaybackState::Playing && status.buffering,
         cover_art_path: cached.cover_art_path.clone(),
         lib_path: cached.root.clone(),
     }
@@ -3713,7 +3718,7 @@ mod system_now_playing_tests {
             volume: 1.0,
             hosted_by: host.map(|(host, _)| host.to_owned()),
             host_shows_in_media_controls: host.is_some_and(|(_, shows)| shows),
-            host_buffering: false,
+            buffering: false,
         }
     }
 
@@ -4048,6 +4053,7 @@ mod status_dedup_tests {
             item_request: None,
             playback_mode: crate::messages::PlaybackMode::Sequential,
             ready: true,
+            buffering: false,
             cover_art_path: None,
             lib_path: String::new(),
         }
@@ -4125,7 +4131,7 @@ mod status_dedup_tests {
             volume: 1.0,
             hosted_by: None,
             host_shows_in_media_controls: false,
-            host_buffering: false,
+            buffering: false,
         };
         let formatted = format_status_from_cache(&status, &cached, "sess-1");
         assert_eq!(formatted.artist.as_deref(), Some("Artist"));
@@ -4166,7 +4172,7 @@ mod status_dedup_tests {
             volume: 1.0,
             hosted_by: None,
             host_shows_in_media_controls: false,
-            host_buffering: false,
+            buffering: false,
         };
         let mut last_emitted = None;
 
@@ -4232,5 +4238,62 @@ mod status_dedup_tests {
             true,
         ));
         assert_eq!(broadcaster.count.load(Ordering::SeqCst), 4);
+
+        // Buffering flip while Playing wakes hidden UI immediately, and clears when Paused.
+        status.state = PlaybackState::Playing;
+        status.buffering = false;
+        assert!(emit_status_from_cache_if_changed(
+            &mut last_emitted,
+            &broadcaster,
+            &status,
+            &cached,
+            "sess-1",
+            true,
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 5);
+        assert!(!last_emitted.as_ref().unwrap().buffering);
+
+        status.buffering = true;
+        assert!(emit_status_from_cache_if_changed(
+            &mut last_emitted,
+            &broadcaster,
+            &status,
+            &cached,
+            "sess-1",
+            true,
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 6);
+        assert!(last_emitted.as_ref().unwrap().buffering);
+
+        // Repeated identical buffering status while hidden is suppressed.
+        assert!(!emit_status_from_cache_if_changed(
+            &mut last_emitted,
+            &broadcaster,
+            &status,
+            &cached,
+            "sess-1",
+            true,
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 6);
+
+        // playback_status_eq treats buffering difference as non-equal.
+        let mut flipped = last_emitted.as_ref().unwrap().clone();
+        flipped.buffering = false;
+        assert!(!playback_status_eq(
+            last_emitted.as_ref().unwrap(),
+            &flipped
+        ));
+
+        // Transitioning to Paused gates reported buffering to false.
+        status.state = PlaybackState::Paused;
+        assert!(emit_status_from_cache_if_changed(
+            &mut last_emitted,
+            &broadcaster,
+            &status,
+            &cached,
+            "sess-1",
+            true,
+        ));
+        assert!(!last_emitted.as_ref().unwrap().buffering);
     }
 }

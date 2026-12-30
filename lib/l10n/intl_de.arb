@@ -771,5 +771,6 @@
   "libraryHomeSubtitle": "Wählen Sie aus, welche Bereiche auf der Startseite angezeigt werden, und ziehen Sie sie, um die Reihenfolge zu ändern.",
   "settingsLayoutGroup": "Layout",
   "visualizerPreparing": "Visualisierung wird vorbereitet...",
-  "visualizerPreparingProgress": "Visualisierung wird vorbereitet ({completed}/{total})..."
+  "visualizerPreparingProgress": "Visualisierung wird vorbereitet ({completed}/{total})...",
+  "playbackBuffering": "Wird gepuffert"
 }

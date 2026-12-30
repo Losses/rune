@@ -7315,6 +7315,7 @@ mod lifecycle_tests {
             item_request: None,
             playback_mode: PlaybackMode::Sequential,
             ready: true,
+            buffering: false,
             cover_art_path: None,
             lib_path: a.global_params.test_library().media_root.clone(),
         });

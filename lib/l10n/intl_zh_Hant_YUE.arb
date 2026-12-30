@@ -1892,5 +1892,6 @@
     "description": "冇行 VACUUM 嗰陣加落維護結果嘅文字。"
   },
   "visualizerPreparing": "準備緊視覺化效果...",
-  "visualizerPreparingProgress": "準備緊視覺化效果 ({completed}/{total})..."
+  "visualizerPreparingProgress": "準備緊視覺化效果 ({completed}/{total})...",
+  "playbackBuffering": "緩衝緊"
 }

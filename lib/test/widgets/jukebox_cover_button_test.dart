@@ -23,6 +23,7 @@ PlaybackStatus _jukeboxStatus({String? coverArtPath}) => PlaybackStatus(
   duration: 10,
   playbackMode: PlaybackMode.sequential,
   ready: true,
+  buffering: false,
   coverArtPath: coverArtPath,
   libPath: '',
 );

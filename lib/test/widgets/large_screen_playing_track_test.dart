@@ -28,6 +28,7 @@ RustSignalPack<PlaybackStatus> _playingStatus({
     item: 'in_library:1',
     playbackMode: PlaybackMode.sequential,
     ready: true,
+    buffering: false,
     coverArtPath: '',
     libPath: '/music',
   ),

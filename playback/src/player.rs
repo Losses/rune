@@ -157,11 +157,11 @@ pub struct PlayerStatus {
     /// when it started. A host that said nothing of it does. False when no host plays the track.
     /// Not sent over the network.
     pub host_shows_in_media_controls: bool,
-    /// Whether the track of the host in `hosted_by` is to play but does not move on yet, as
-    /// while the host's player loads the audio, so that `position` stands still. Progress reports
-    /// say so, and any other report of the track's state, or a change of host, makes it false
-    /// until the next one. Not sent over the network.
-    pub host_buffering: bool,
+    /// Whether active playback is currently stalled (either on a local buffer underrun or while
+    /// the host in `hosted_by` loads the audio) so that `position` stands still. Progress reports
+    /// set this flag, and any other state report or host change clears it until the next progress
+    /// report. Not sent over the network.
+    pub buffering: bool,
 }
 
 /// Origin context and optional entity UUID for a queued or played track.
@@ -237,7 +237,7 @@ fn can_coalesce_playback_event(existing: &PlaybackEvent, incoming: &PlaybackEven
         && prev.volume.to_bits() == next.volume.to_bits()
         && prev.hosted_by == next.hosted_by
         && prev.host_shows_in_media_controls == next.host_shows_in_media_controls
-        && prev.host_buffering == next.host_buffering
+        && prev.buffering == next.buffering
         && Arc::ptr_eq(&prev.playlist, &next.playlist)
         && Arc::ptr_eq(&prev.unavailable, &next.unavailable)
         && Arc::ptr_eq(&prev.unavailable_reasons, &next.unavailable_reasons)
@@ -922,7 +922,7 @@ impl Player {
             volume: 1.0,
             hosted_by: None,
             host_shows_in_media_controls: false,
-            host_buffering: false,
+            buffering: false,
         }));
 
         let pcm_tap = PcmTap::new();
@@ -1045,7 +1045,7 @@ impl Player {
                                 status.position = position;
                                 status.ready = true;
                                 status.state = PlaybackState::Paused;
-                                status.host_buffering = false;
+                                status.buffering = false;
                             }
                             PlayerEvent::Playing {
                                 item,
@@ -1061,7 +1061,7 @@ impl Player {
                                 status.position = position;
                                 status.ready = true;
                                 status.state = PlaybackState::Playing;
-                                status.host_buffering = false;
+                                status.buffering = false;
                             }
                             PlayerEvent::Paused {
                                 item,
@@ -1077,7 +1077,7 @@ impl Player {
                                 status.position = position;
                                 status.ready = true;
                                 status.state = PlaybackState::Paused;
-                                status.host_buffering = false;
+                                status.buffering = false;
                             }
                             PlayerEvent::Stopped => {
                                 status.item = None;
@@ -1085,7 +1085,7 @@ impl Player {
                                 status.path = None;
                                 status.position = Duration::new(0, 0);
                                 status.state = PlaybackState::Stopped;
-                                status.host_buffering = false;
+                                status.buffering = false;
                             }
                             PlayerEvent::Progress {
                                 item,
@@ -1102,7 +1102,7 @@ impl Player {
                                 status.playback_mode = playback_mode;
                                 status.position = position;
                                 status.ready = ready;
-                                status.host_buffering = buffering;
+                                status.buffering = buffering;
                             }
                             PlayerEvent::EndOfPlaylist => {
                                 status.item = None;
@@ -1110,7 +1110,7 @@ impl Player {
                                 status.path = None;
                                 status.position = Duration::new(0, 0);
                                 status.state = PlaybackState::Stopped;
-                                status.host_buffering = false;
+                                status.buffering = false;
                             }
                             PlayerEvent::EndOfTrack {
                                 item,
@@ -1239,7 +1239,7 @@ impl Player {
                                 status.host_shows_in_media_controls =
                                     host_shows(&hosts_unshown, host.as_ref());
                                 status.hosted_by = host;
-                                status.host_buffering = false;
+                                status.buffering = false;
                             }
                             PlayerEvent::HostMediaControls {
                                 host,
@@ -1833,7 +1833,7 @@ impl Playable for MockPlayer {
             volume: 1.0,
             hosted_by: None,
             host_shows_in_media_controls: false,
-            host_buffering: false,
+            buffering: false,
         }
     }
     fn status_after_pending(&self) -> BoxFuture<'static, PlayerStatus> {
@@ -2075,7 +2075,7 @@ mod unavailable_reason_tests {
                     volume: 1.0,
                     hosted_by: None,
                     host_shows_in_media_controls: false,
-                    host_buffering: false,
+                    buffering: false,
                 }
             }
             fn status_after_pending(&self) -> BoxFuture<'static, PlayerStatus> {

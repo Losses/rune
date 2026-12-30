@@ -2151,5 +2151,6 @@
   "libraryHomeSubtitle": "選擇主畫面顯示的區塊，並拖曳調整順序。",
   "settingsLayoutGroup": "版面配置",
   "visualizerPreparing": "正在準備視覺化...",
-  "visualizerPreparingProgress": "正在準備視覺化 ({completed}/{total})..."
+  "visualizerPreparingProgress": "正在準備視覺化 ({completed}/{total})...",
+  "playbackBuffering": "緩衝中"
 }

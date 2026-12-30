@@ -84,7 +84,7 @@ async fn now_playing_waits_for_each_tracks_first_start() -> Result<()> {
                 volume: 1.0,
                 hosted_by: None,
                 host_shows_in_media_controls: false,
-                host_buffering: false,
+                buffering: false,
             },
             &mut item_state,
             &None,
@@ -134,7 +134,7 @@ fn the_position_of_an_item_waits_for_its_name_and_its_state_does_not() {
         volume: 1.0,
         hosted_by: None,
         host_shows_in_media_controls: false,
-        host_buffering: false,
+        buffering: false,
     };
     let at_seven = |progress: Option<MediaPosition>| {
         progress.is_some_and(|position| position.0 == Duration::from_secs(7))
@@ -185,7 +185,7 @@ fn a_hosts_track_that_buffers_goes_out_as_buffering_where_it_stands() {
         volume: 1.0,
         hosted_by: Some("host".to_owned()),
         host_shows_in_media_controls: false,
-        host_buffering: true,
+        buffering: true,
     };
     assert!(matches!(
         now_playing_playback(&status(Playing), true),
@@ -491,7 +491,7 @@ async fn a_late_name_comes_from_the_binding_that_looked_it_up() -> Result<()> {
             volume: 1.0,
             hosted_by: None,
             host_shows_in_media_controls: false,
-            host_buffering: false,
+            buffering: false,
         },
         &mut item_state,
         &None,
@@ -633,7 +633,7 @@ async fn a_track_named_late_goes_to_runes_scrobblers_unless_its_service_counts_i
                 volume: 1.0,
                 hosted_by: None,
                 host_shows_in_media_controls: false,
-                host_buffering: false,
+                buffering: false,
             },
             &mut item_state,
             &None,
@@ -949,7 +949,7 @@ impl ScriptedSession {
             volume: 1.0,
             hosted_by: None,
             host_shows_in_media_controls: false,
-            host_buffering: false,
+            buffering: false,
         }
     }
 
@@ -1142,7 +1142,7 @@ async fn what_the_item_supports_is_told_once_it_can_be() -> Result<()> {
         volume: 1.0,
         hosted_by: None,
         host_shows_in_media_controls: false,
-        host_buffering: false,
+        buffering: false,
     };
     let registry = dir.path().join("libraries.json");
     let _ = fs::remove_file(&registry);
@@ -1361,7 +1361,7 @@ impl ReportingPlayback {
             volume: 1.0,
             hosted_by: None,
             host_shows_in_media_controls: false,
-            host_buffering: false,
+            buffering: false,
         }
     }
 

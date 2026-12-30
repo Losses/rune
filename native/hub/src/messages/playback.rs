@@ -29,6 +29,8 @@ pub struct PlaybackStatus {
     pub ready: bool,
     pub cover_art_path: Option<String>,
     pub lib_path: String,
+    #[serde(default)]
+    pub buffering: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]

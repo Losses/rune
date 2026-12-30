@@ -13278,6 +13278,7 @@ async fn rr_library_routes_gui_edits_events_and_lifecycle_between_real_nodes() -
         item_request: None,
         playback_mode: WirePlaybackMode::Sequential,
         ready: true,
+        buffering: false,
         cover_art_path: None,
         lib_path: String::new(),
     });

@@ -350,6 +350,7 @@ fn jukebox_playback_status(
         }),
         playback_mode: PlaybackMode::Sequential,
         ready: current.is_some(),
+        buffering: false,
         cover_art_path,
         lib_path: String::new(),
     }
@@ -2601,6 +2602,7 @@ mod visualizer_feed_tests {
             }),
             playback_mode: PlaybackMode::Shuffle,
             ready: false,
+            buffering: false,
             cover_art_path: Some("/feed/cover".into()),
             lib_path: "/feed/library".into(),
         }
@@ -3182,6 +3184,7 @@ mod visualizer_feed_tests {
             }),
             playback_mode: PlaybackMode::Shuffle,
             ready: false,
+            buffering: false,
             cover_art_path: Some("/third-party/cover".into()),
             lib_path: "/third-party/library".into(),
         };

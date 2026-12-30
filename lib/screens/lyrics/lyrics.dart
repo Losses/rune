@@ -232,7 +232,7 @@ class _LyricsPageState extends State<LyricsPage>
   void _syncInterpolatedTime() {
     final status = playbackStatus.playbackStatus;
     final position = status.progressSeconds * 1000;
-    final playing = status.state == PlaybackState.playing;
+    final playing = status.state == PlaybackState.playing && !status.buffering;
     _durationMs = status.duration * 1000;
 
     if (position == _anchorMs && playing == _isPlaying) return;

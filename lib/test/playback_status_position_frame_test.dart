@@ -21,6 +21,7 @@ RustSignalPack<PlaybackStatus> _status(
     duration: 100,
     playbackMode: PlaybackMode.sequential,
     ready: true,
+    buffering: false,
     libPath: '/music',
   ),
   Uint8List(0),

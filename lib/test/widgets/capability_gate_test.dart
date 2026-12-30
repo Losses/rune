@@ -991,5 +991,6 @@ PlaybackStatus _playbackStatus(PlaybackState state) => PlaybackStatus(
   duration: 10,
   playbackMode: PlaybackMode.sequential,
   ready: true,
+  buffering: false,
   libPath: '',
 );

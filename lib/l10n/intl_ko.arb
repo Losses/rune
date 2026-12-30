@@ -771,5 +771,6 @@
   "libraryHomeSubtitle": "홈 화면에 표시할 섹션을 선택하고 끌어다 놓아 순서를 변경하세요.",
   "settingsLayoutGroup": "레이아웃",
   "visualizerPreparing": "비주얼라이저 준비 중...",
-  "visualizerPreparingProgress": "비주얼라이저 준비 중 ({completed}/{total})..."
+  "visualizerPreparingProgress": "비주얼라이저 준비 중 ({completed}/{total})...",
+  "playbackBuffering": "버퍼링 중"
 }

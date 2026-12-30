@@ -88,6 +88,7 @@ PlaybackStatus _track({
   duration: 10,
   playbackMode: PlaybackMode.sequential,
   ready: true,
+  buffering: false,
   libPath: '/music',
   item: item,
   title: title,

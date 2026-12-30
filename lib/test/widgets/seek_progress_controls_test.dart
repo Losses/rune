@@ -115,6 +115,7 @@ void registerSeekProgressControlsTest({
             duration: 10,
             playbackMode: PlaybackMode.sequential,
             ready: ready,
+            buffering: false,
             libPath: '/music',
           ),
           Uint8List(0),

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show ValueListenable, clampDouble;
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../l10n/app_localizations.dart';
 import '../../providers/status.dart';
 import '../../utils/format_time.dart';
 import '../../utils/playing_item.dart';
@@ -51,12 +52,15 @@ class ControllerProgressBar extends StatelessWidget {
       required double duration,
       required double progressPercentage,
       required bool canSeek,
+      required bool isBuffering,
       required PlaybackStatusState? seekStatus,
       ValueListenable<({double progressSeconds, double progressPercentage})>?
       progressNotifier,
     }) {
       final sliderValue = progressPercentage * 100;
       final canAdjust = canSeek && seekStatus != null;
+      final bufferingLabel =
+          AppLocalizations.of(controlContext)?.playbackBuffering ?? 'Buffering';
       final bar = ExcludeSemantics(
         child: withLabMarkers(
           controlContext,
@@ -64,6 +68,7 @@ class ControllerProgressBar extends StatelessWidget {
           slider: ControllerProgressSlider(
             value: sliderValue,
             progressNotifier: progressNotifier,
+            isBuffering: isBuffering,
             onChanged: canAdjust ? (value) => seek(value, seekStatus) : null,
           ),
         ),
@@ -76,6 +81,8 @@ class ControllerProgressBar extends StatelessWidget {
             progressNotifier: progressNotifier,
             canAdjust: canAdjust,
             seekStatus: seekStatus,
+            isBuffering: isBuffering,
+            bufferingLabel: bufferingLabel,
             child: bar,
           ),
         ),
@@ -144,6 +151,7 @@ class ControllerProgressBar extends StatelessWidget {
                       duration: status!.duration,
                       progressPercentage: status!.progressPercentage,
                       canSeek: status!.canSeek,
+                      isBuffering: status!.buffering,
                       seekStatus: status,
                     ),
                     buildTimeLabels(
@@ -163,11 +171,15 @@ class ControllerProgressBar extends StatelessWidget {
                       children: [
                         Selector<
                           PlaybackStatusProvider,
-                          ({double duration, bool canSeek})
+                          ({double duration, bool canSeek, bool buffering})
                         >(
                           selector: (_, p) {
                             final s = p.playbackStatus;
-                            return (duration: s.duration, canSeek: s.canSeek);
+                            return (
+                              duration: s.duration,
+                              canSeek: s.canSeek,
+                              buffering: s.buffering,
+                            );
                           },
                           builder: (selectorContext, meta, _) => buildSlider(
                             selectorContext,
@@ -178,6 +190,7 @@ class ControllerProgressBar extends StatelessWidget {
                                     .value
                                     .progressPercentage,
                             canSeek: meta.canSeek,
+                            isBuffering: meta.buffering,
                             seekStatus: provider.playbackStatus,
                             progressNotifier: provider.progressNotifier,
                           ),
@@ -222,6 +235,7 @@ class ControllerProgressSlider extends StatefulWidget {
     this.max = 100.0,
     this.style,
     this.mouseCursor = MouseCursor.defer,
+    this.isBuffering = false,
   });
 
   final double value;
@@ -234,6 +248,7 @@ class ControllerProgressSlider extends StatefulWidget {
   final double max;
   final SliderThemeData? style;
   final MouseCursor mouseCursor;
+  final bool isBuffering;
 
   static const double trackSidePadding = 10.0;
   static const double additionalActiveTrackHeight = 2.0;
@@ -241,6 +256,9 @@ class ControllerProgressSlider extends StatefulWidget {
   static const double defaultThumbRadius = 10.0;
   static const double thumbHalfHeight = 6.0;
   static const double thumbStrokeWidth = 8.0;
+  static const Duration bufferingMarqueeDuration = Duration(milliseconds: 1000);
+  static const double bufferingStripePeriod = 12.0;
+  static const double bufferingStripeWidth = 4.5;
 
   @override
   State<ControllerProgressSlider> createState() =>
@@ -248,12 +266,46 @@ class ControllerProgressSlider extends StatefulWidget {
 }
 
 class _ControllerProgressSliderState extends State<ControllerProgressSlider>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   final GlobalKey _paintKey = GlobalKey();
   late final ValueNotifier<double> _fractionNotifier;
   late final AnimationController _activationController;
+  late final AnimationController _bufferingController;
+  late final Listenable _idleRepaint;
+  late final Listenable _bufferingRepaint;
+  final Paint _leftPaint = Paint();
+  final Paint _rightPaint = Paint();
+  final Paint _thumbPaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeJoin = StrokeJoin.round
+    ..strokeCap = StrokeCap.round
+    ..strokeWidth = ControllerProgressSlider.thumbStrokeWidth;
+  final Paint _stripePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = ControllerProgressSlider.bufferingStripeWidth
+    ..isAntiAlias = true;
   bool _hovered = false;
   bool _dragging = false;
+  bool _reduceMotion = false;
+  bool _tickerEnabled = true;
+
+  bool get _shouldAnimateBuffering =>
+      widget.isBuffering && !_reduceMotion && _tickerEnabled;
+
+  void _syncBufferingAnimation() {
+    if (_shouldAnimateBuffering) {
+      if (!_bufferingController.isAnimating) {
+        _bufferingController.repeat();
+      }
+    } else {
+      if (_bufferingController.isAnimating) {
+        _bufferingController.stop();
+      }
+      if (_bufferingController.value != 0.0) {
+        _bufferingController.value = 0.0;
+      }
+    }
+  }
 
   double? _currentTrackBoxWidth() {
     final renderObject = _paintKey.currentContext?.findRenderObject();
@@ -317,7 +369,28 @@ class _ControllerProgressSliderState extends State<ControllerProgressSlider>
       duration: const Duration(milliseconds: 100),
       value: 0.0,
     );
+    _bufferingController = AnimationController(
+      vsync: this,
+      duration: ControllerProgressSlider.bufferingMarqueeDuration,
+      value: 0.0,
+    );
+    _idleRepaint = Listenable.merge([_fractionNotifier, _activationController]);
+    _bufferingRepaint = Listenable.merge([
+      _fractionNotifier,
+      _activationController,
+      _bufferingController,
+    ]);
     widget.progressNotifier?.addListener(_onExternalProgress);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context);
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    _syncBufferingAnimation();
   }
 
   @override
@@ -342,11 +415,15 @@ class _ControllerProgressSliderState extends State<ControllerProgressSlider>
       _hovered = false;
       _activationController.reverse();
     }
+    if (oldWidget.isBuffering != widget.isBuffering) {
+      _syncBufferingAnimation();
+    }
   }
 
   @override
   void dispose() {
     widget.progressNotifier?.removeListener(_onExternalProgress);
+    _bufferingController.dispose();
     _activationController.dispose();
     _fractionNotifier.dispose();
     super.dispose();
@@ -434,6 +511,21 @@ class _ControllerProgressSliderState extends State<ControllerProgressSlider>
         (enabled
             ? theme.resources.controlStrongFillColorDefault
             : theme.resources.controlStrongFillColorDisabled);
+    final Color bufferingStripeColor;
+    if (widget.isBuffering) {
+      final highContrast = MediaQuery.highContrastOf(context);
+      final effectiveInactive = Color.alphaBlend(
+        inactiveColor,
+        theme.scaffoldBackgroundColor,
+      );
+      final darkInactive = effectiveInactive.computeLuminance() < 0.5;
+      bufferingStripeColor = darkInactive
+          ? Colors.white.withValues(alpha: highContrast ? 0.42 : 0.24)
+          : Colors.black.withValues(alpha: highContrast ? 0.35 : 0.16);
+    } else {
+      bufferingStripeColor = Colors.transparent;
+    }
+    final shouldAnimate = _shouldAnimateBuffering;
     final thumbColor = style.thumbColor?.resolve(states) ?? activeColor;
     final trackHeight =
         style.trackHeight?.resolve(states) ??
@@ -508,6 +600,11 @@ class _ControllerProgressSliderState extends State<ControllerProgressSlider>
             child: CustomPaint(
               key: _paintKey,
               painter: _ProgressBarPainter(
+                repaint: shouldAnimate ? _bufferingRepaint : _idleRepaint,
+                leftPaint: _leftPaint,
+                rightPaint: _rightPaint,
+                thumbPaint: _thumbPaint,
+                stripePaint: _stripePaint,
                 fraction: _fractionNotifier,
                 activation: _activationController,
                 activeColor: activeColor,
@@ -515,6 +612,9 @@ class _ControllerProgressSliderState extends State<ControllerProgressSlider>
                 thumbColor: thumbColor,
                 trackHeight: trackHeight,
                 textDirection: direction,
+                isBuffering: widget.isBuffering,
+                bufferingPhase: widget.isBuffering ? _bufferingController : null,
+                bufferingStripeColor: bufferingStripeColor,
               ),
             ),
           ),
@@ -526,6 +626,11 @@ class _ControllerProgressSliderState extends State<ControllerProgressSlider>
 
 class _ProgressBarPainter extends CustomPainter {
   _ProgressBarPainter({
+    required Listenable repaint,
+    required this.leftPaint,
+    required this.rightPaint,
+    required this.thumbPaint,
+    required this.stripePaint,
     required this.fraction,
     required this.activation,
     required this.activeColor,
@@ -533,8 +638,15 @@ class _ProgressBarPainter extends CustomPainter {
     required this.thumbColor,
     required this.trackHeight,
     required this.textDirection,
-  }) : super(repaint: Listenable.merge([fraction, activation]));
+    required this.isBuffering,
+    required this.bufferingPhase,
+    required this.bufferingStripeColor,
+  }) : super(repaint: repaint);
 
+  final Paint leftPaint;
+  final Paint rightPaint;
+  final Paint thumbPaint;
+  final Paint stripePaint;
   final ValueListenable<double> fraction;
   final Animation<double> activation;
   final Color activeColor;
@@ -542,6 +654,47 @@ class _ProgressBarPainter extends CustomPainter {
   final Color thumbColor;
   final double trackHeight;
   final TextDirection textDirection;
+  final bool isBuffering;
+  final Animation<double>? bufferingPhase;
+  final Color bufferingStripeColor;
+
+  void _paintBufferingStripes(
+    Canvas canvas,
+    RRect inactiveRRect,
+    double trackTop,
+    double trackBottom,
+    bool isLTR,
+  ) {
+    const period = ControllerProgressSlider.bufferingStripePeriod;
+    final height = trackBottom - trackTop;
+    final phase = bufferingPhase?.value ?? 0.0;
+    final offset = (isLTR ? phase : -phase) * period;
+
+    stripePaint.color = bufferingStripeColor;
+
+    canvas.save();
+    canvas.clipRRect(inactiveRRect);
+    final startX = inactiveRRect.left - height - period;
+    final endX = inactiveRRect.right + height + period;
+    for (var x = startX; x <= endX; x += period) {
+      final dx = x + offset;
+      // Mirror the diagonal slant across text directions: `/` in LTR, `\` in RTL.
+      if (isLTR) {
+        canvas.drawLine(
+          Offset(dx, trackBottom + 1.0),
+          Offset(dx + height + 2.0, trackTop - 1.0),
+          stripePaint,
+        );
+      } else {
+        canvas.drawLine(
+          Offset(dx, trackTop - 1.0),
+          Offset(dx + height + 2.0, trackBottom + 1.0),
+          stripePaint,
+        );
+      }
+    }
+    canvas.restore();
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -566,57 +719,57 @@ class _ProgressBarPainter extends CustomPainter {
     final activeTrackRadius = Radius.circular((trackHeight + extraActive) / 2);
     final isLTR = textDirection == TextDirection.ltr;
 
-    final leftPaint = Paint()..color = isLTR ? activeColor : inactiveColor;
-    final rightPaint = Paint()..color = isLTR ? inactiveColor : activeColor;
+    leftPaint.color = isLTR ? activeColor : inactiveColor;
+    rightPaint.color = isLTR ? inactiveColor : activeColor;
 
     if (thumbX > trackLeft) {
       final leftTop = isLTR ? trackTop - extraActive / 2 : trackTop;
       final leftBottom = isLTR ? trackBottom + extraActive / 2 : trackBottom;
       final leftRadius = isLTR ? activeTrackRadius : trackRadius;
-      canvas.drawRRect(
-        RRect.fromLTRBAndCorners(
-          trackLeft,
-          leftTop,
-          thumbX,
-          leftBottom,
-          topLeft: leftRadius,
-          bottomLeft: leftRadius,
-        ),
-        leftPaint,
+      final leftRRect = RRect.fromLTRBAndCorners(
+        trackLeft,
+        leftTop,
+        thumbX,
+        leftBottom,
+        topLeft: leftRadius,
+        bottomLeft: leftRadius,
       );
+      canvas.drawRRect(leftRRect, leftPaint);
+      if (isBuffering && !isLTR) {
+        _paintBufferingStripes(canvas, leftRRect, leftTop, leftBottom, false);
+      }
     }
 
     if (thumbX < trackRight) {
       final rightTop = isLTR ? trackTop : trackTop - extraActive / 2;
       final rightBottom = isLTR ? trackBottom : trackBottom + extraActive / 2;
       final rightRadius = isLTR ? trackRadius : activeTrackRadius;
-      canvas.drawRRect(
-        RRect.fromLTRBAndCorners(
-          thumbX,
-          rightTop,
-          trackRight,
-          rightBottom,
-          topRight: rightRadius,
-          bottomRight: rightRadius,
-        ),
-        rightPaint,
+      final rightRRect = RRect.fromLTRBAndCorners(
+        thumbX,
+        rightTop,
+        trackRight,
+        rightBottom,
+        topRight: rightRadius,
+        bottomRight: rightRadius,
       );
+      canvas.drawRRect(rightRRect, rightPaint);
+      if (isBuffering && isLTR) {
+        _paintBufferingStripes(canvas, rightRRect, rightTop, rightBottom, true);
+      }
     }
 
     final activationValue = activation.value;
     if (activationValue > 0.0) {
       final thumbCenter = Offset(thumbX, centerY);
+      thumbPaint.color = thumbColor.withValues(
+        alpha: thumbColor.a * activationValue,
+      );
       canvas.drawLine(
         thumbCenter -
             const Offset(0, ControllerProgressSlider.thumbHalfHeight),
         thumbCenter +
             const Offset(0, ControllerProgressSlider.thumbHalfHeight),
-        Paint()
-          ..color = thumbColor.withValues(alpha: thumbColor.a * activationValue)
-          ..style = PaintingStyle.stroke
-          ..strokeJoin = StrokeJoin.round
-          ..strokeCap = StrokeCap.round
-          ..strokeWidth = ControllerProgressSlider.thumbStrokeWidth,
+        thumbPaint,
       );
     }
   }
@@ -629,7 +782,10 @@ class _ProgressBarPainter extends CustomPainter {
         oldDelegate.inactiveColor != inactiveColor ||
         oldDelegate.thumbColor != thumbColor ||
         oldDelegate.trackHeight != trackHeight ||
-        oldDelegate.textDirection != textDirection;
+        oldDelegate.textDirection != textDirection ||
+        oldDelegate.isBuffering != isBuffering ||
+        oldDelegate.bufferingPhase != bufferingPhase ||
+        oldDelegate.bufferingStripeColor != bufferingStripeColor;
   }
 
   @override
@@ -733,6 +889,8 @@ class ProgressSliderSemantics extends StatefulWidget {
   progressNotifier;
   final bool canAdjust;
   final PlaybackStatusState? seekStatus;
+  final bool isBuffering;
+  final String? bufferingLabel;
   final Widget child;
 
   const ProgressSliderSemantics({
@@ -741,6 +899,8 @@ class ProgressSliderSemantics extends StatefulWidget {
     this.progressNotifier,
     required this.canAdjust,
     required this.seekStatus,
+    this.isBuffering = false,
+    this.bufferingLabel,
     required this.child,
   });
 
@@ -806,10 +966,17 @@ class _ProgressSliderSemanticsState extends State<ProgressSliderSemantics> {
   @override
   Widget build(BuildContext context) {
     final roundedPercent = _roundedPercent;
+    final bufferingLabel = widget.bufferingLabel;
+    final valueText =
+        widget.isBuffering &&
+            bufferingLabel != null &&
+            bufferingLabel.isNotEmpty
+        ? '$roundedPercent%, $bufferingLabel'
+        : '$roundedPercent%';
     return Semantics(
       slider: true,
       enabled: widget.canAdjust,
-      value: '$roundedPercent%',
+      value: valueText,
       increasedValue: '${(roundedPercent + 5).clamp(0, 100)}%',
       decreasedValue: '${(roundedPercent - 5).clamp(0, 100)}%',
       onIncrease: widget.canAdjust ? _handleIncrease : null,

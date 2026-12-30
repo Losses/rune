@@ -3051,7 +3051,7 @@ mod handoff_confirmation_tests {
             volume: 1.0,
             hosted_by: None,
             host_shows_in_media_controls: false,
-            host_buffering: false,
+            buffering: false,
         };
 
         let snapshot = session_snapshot_from_status(status, 7, &HashSet::new())?;
@@ -3100,6 +3100,7 @@ mod handoff_confirmation_tests {
             item_request: Some(item),
             playback_mode: PlaybackMode::Sequential,
             ready: true,
+            buffering: false,
             cover_art_path: None,
             lib_path: String::new(),
         }

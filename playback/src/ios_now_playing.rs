@@ -277,10 +277,17 @@ mod ios {
         }
 
         /// Shows the player's playback, if it is not what the lock screen shows already.
-        pub fn set_playback(&mut self, playback: MediaPlayback) -> Result<(), Error> {
+        pub fn set_playback(
+            &mut self,
+            playback: MediaPlayback,
+            buffering: bool,
+        ) -> Result<(), Error> {
             let now = Instant::now();
             let mut state = lock(&self.state);
-            if state.playback.report(&playback, now) {
+            if state
+                .playback
+                .report_with_buffering(&playback, buffering, now)
+            {
                 write(&self.main, &mut state, now);
             }
             Ok(())

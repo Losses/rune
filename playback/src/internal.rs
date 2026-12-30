@@ -1015,6 +1015,40 @@ fn offset_ms(position: Duration) -> u64 {
 
 /// The place a seek asks for, in seconds. A place before the start is the start, and a value
 /// that names no place, such as NaN or infinity, is none.
+fn adjusted_position(
+    health: Option<&crate::buffered_source::BufferHealth>,
+    read_sink_pos: impl FnOnce() -> Duration,
+    last_reported: Option<Duration>,
+    monotonic: bool,
+) -> Duration {
+    let Some(health) = health else {
+        return read_sink_pos();
+    };
+    if health.is_buffering()
+        && let Some(frozen) = last_reported
+    {
+        return frozen;
+    }
+    // Read underrun duration before sink position so a concurrent audio callback cannot advance
+    // the sink ahead of the observed underrun counter and produce backward jitter.
+    let underrun = health.underrun_duration();
+    let raw = read_sink_pos();
+    let adjusted = raw.saturating_sub(underrun);
+    match last_reported {
+        Some(prev) if monotonic && adjusted < prev => prev,
+        _ => adjusted,
+    }
+}
+
+fn adjusted_sink_position(
+    sink: &Player,
+    health: Option<&crate::buffered_source::BufferHealth>,
+    last_reported: Option<Duration>,
+    monotonic: bool,
+) -> Duration {
+    adjusted_position(health, || sink.get_pos(), last_reported, monotonic)
+}
+
 fn seek_position(seconds: f64) -> Option<Duration> {
     if seconds.is_nan() {
         return None;
@@ -1069,6 +1103,8 @@ pub(crate) struct PlayerInternal {
     current_track_mapped: bool,
     current_track_path: Option<PathBuf>,
     active_stream_failure: Option<Arc<Mutex<Option<UnavailableReason>>>>,
+    active_buffer_health: Option<crate::buffered_source::BufferHealth>,
+    last_reported_position: std::cell::Cell<Option<Duration>>,
     sink: Option<Player>,
     _stream: Option<RuneOutputStream>,
     output_handle: Option<RuneOutputStreamHandle>,
@@ -1204,6 +1240,8 @@ impl PlayerInternal {
             current_track_mapped: false,
             current_track_path: None,
             active_stream_failure: None,
+            active_buffer_health: None,
+            last_reported_position: std::cell::Cell::new(None),
             sink: None,
             _stream: None,
             output_handle: None,
@@ -2562,6 +2600,7 @@ impl PlayerInternal {
         } else {
             crate::buffered_source::BufferedDecoderSource::new(source)
         };
+        let buffer_health = buffered.health();
         // The visualizer's ring takes one source at a time.
         #[cfg(any(test, target_os = "macos"))]
         self.hosted_capture.close();
@@ -2574,11 +2613,15 @@ impl PlayerInternal {
         // Drop the previous track's sink before starting the new one so both never overlap when
         // sharing the reused output mixer.
         self.sink = None;
+        self.active_buffer_health = None;
+        self.last_reported_position.set(None);
         sink.play();
         self.realtime_fft.set_playback_active(true);
-        let position = sink.get_pos();
+        let position = adjusted_sink_position(&sink, Some(&buffer_health), None, false);
+        self.last_reported_position.set(Some(position));
 
         self.sink = Some(sink);
+        self.active_buffer_health = Some(buffer_health);
         if let Some((stream, stream_handle)) = new_output {
             self._stream = Some(stream);
             self.output_handle = Some(stream_handle);
@@ -2707,6 +2750,8 @@ impl PlayerInternal {
         self._stream = None;
         self.output_handle = None;
         self.active_stream_failure = None;
+        self.active_buffer_health = None;
+        self.last_reported_position.set(None);
         self.output_stale = true;
         self.restore_position = Some(position);
         self.pending_seek = None;
@@ -3127,6 +3172,8 @@ impl PlayerInternal {
         self.current_track_duration = Duration::ZERO;
         self.current_track_origin = None;
         self.active_stream_failure = None;
+        self.active_buffer_health = None;
+        self.last_reported_position.set(None);
         self.output_stale = false;
         self.resume_after_interruption = false;
         self.restore_position = None;
@@ -3220,6 +3267,17 @@ impl PlayerInternal {
         Ok(())
     }
 
+    fn sink_position(&self, sink: &Player) -> Duration {
+        let pos = adjusted_sink_position(
+            sink,
+            self.active_buffer_health.as_ref(),
+            self.last_reported_position.get(),
+            self.state == InternalPlaybackState::Playing,
+        );
+        self.last_reported_position.set(Some(pos));
+        pos
+    }
+
     // Where the current track stands: where a seek put it while its output was stopped, where it
     // starts once an output opens while it has none that plays, or else where its sink is.
     fn current_position(&self) -> Option<Duration> {
@@ -3235,7 +3293,7 @@ impl PlayerInternal {
             return Some(position);
         }
         match &self.sink {
-            Some(sink) => Some(sink.get_pos()),
+            Some(sink) => Some(self.sink_position(sink)),
             None if self.output_stale => Some(Duration::ZERO),
             None => None,
         }
@@ -3319,7 +3377,7 @@ impl PlayerInternal {
             warn!("Seek command received but no track is loaded");
             return Ok(SeekOutcome::CannotApply);
         };
-        let before = sink.get_pos();
+        let before = self.sink_position(sink);
         let playing = self.state == InternalPlaybackState::Playing;
         let observed_at = Instant::now();
         self.listen.update(before, playing, observed_at);
@@ -3331,7 +3389,9 @@ impl PlayerInternal {
             return Ok(SeekOutcome::CannotApply);
         }
         info!("Seeking to position: {seconds} s");
-        let position = sink.get_pos();
+        let position =
+            adjusted_sink_position(sink, self.active_buffer_health.as_ref(), None, false);
+        self.last_reported_position.set(Some(position));
         self.listen.rebase(position, playing, Instant::now());
         if emit_state {
             self.send_track_state(playing, position)?;
@@ -3591,6 +3651,8 @@ impl PlayerInternal {
         self.current_track_duration = Duration::ZERO;
         self.current_track_origin = None;
         self.active_stream_failure = None;
+        self.active_buffer_health = None;
+        self.last_reported_position.set(None);
         self.pending_load = None;
         self.restore_position = None;
         self.pending_seek = None;
@@ -3862,7 +3924,12 @@ impl PlayerInternal {
                     self.next()?;
                 }
             } else {
-                self.report_current_progress(index, position, playback_mode, true, false)?;
+                let buffering = self.state == InternalPlaybackState::Playing
+                    && self
+                        .active_buffer_health
+                        .as_ref()
+                        .is_some_and(crate::buffered_source::BufferHealth::is_buffering);
+                self.report_current_progress(index, position, playback_mode, true, buffering)?;
             }
         } else {
             // A track without an output that plays is still ready, where it starts.
@@ -4226,6 +4293,8 @@ impl PlayerInternal {
         self._stream = None;
         self.output_handle = None;
         self.active_stream_failure = None;
+        self.active_buffer_health = None;
+        self.last_reported_position.set(None);
         self.output_stale = false;
         self.restore_position = None;
         self.pending_seek = None;
@@ -11160,7 +11229,7 @@ mod playback_state_tests {
                                         volume: 1.0,
                                         hosted_by: None,
                                         host_shows_in_media_controls: false,
-                                        host_buffering: false,
+                                        buffering: false,
                                     });
                                     break;
                                 }
@@ -11676,6 +11745,186 @@ mod playback_state_tests {
             Ok(PlayerEvent::VolumeUpdate(v)) if v == 0.0
         ));
         Ok(())
+    }
+
+    #[test]
+    fn adjusted_position_subtracts_underrun_and_freezes_monotonic() {
+        use rodio::source::SeekError;
+        use std::cell::Cell;
+        use std::num::NonZero;
+        use std::sync::{Condvar, Mutex, PoisonError};
+
+        struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for GateGuard {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.0;
+                let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                *open = true;
+                cv.notify_all();
+            }
+        }
+
+        struct GatedTwoStageSource {
+            gate1: Arc<(Mutex<bool>, Condvar)>,
+            gate2: Arc<(Mutex<bool>, Condvar)>,
+            index: usize,
+        }
+        impl Iterator for GatedTwoStageSource {
+            type Item = f32;
+            fn next(&mut self) -> Option<Self::Item> {
+                match self.index {
+                    0 => {
+                        let (lock, cv) = &*self.gate1;
+                        let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !*open {
+                            open = cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        self.index += 1;
+                        Some(0.25)
+                    }
+                    1..=3 => {
+                        self.index += 1;
+                        Some(0.25)
+                    }
+                    4 => {
+                        let (lock, cv) = &*self.gate2;
+                        let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !*open {
+                            open = cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        self.index += 1;
+                        None
+                    }
+                    _ => None,
+                }
+            }
+        }
+        impl Source for GatedTwoStageSource {
+            fn current_span_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> rodio::ChannelCount {
+                NonZero::new(2).expect("non-zero")
+            }
+            fn sample_rate(&self) -> rodio::SampleRate {
+                NonZero::new(1_000).expect("non-zero")
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                Some(Duration::from_secs(300))
+            }
+            fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+                Ok(())
+            }
+        }
+
+        let gate1 = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mut src = crate::buffered_source::BufferedDecoderSource::with_capacity(
+            GatedTwoStageSource {
+                gate1: Arc::clone(&gate1),
+                gate2: Arc::clone(&gate2),
+                index: 0,
+            },
+            4,
+        );
+        // Declare guards after `src` so Rust drops them first (opening both gates) before
+        // `BufferedDecoderSource::drop` joins the decoder thread.
+        let _guard1 = GateGuard(Arc::clone(&gate1));
+        let _guard2 = GateGuard(Arc::clone(&gate2));
+        let health = src.health();
+
+        // Without health, returns raw position directly.
+        let pos_no_health = adjusted_position(None, || Duration::from_secs(3), None, true);
+        assert_eq!(pos_no_health, Duration::from_secs(3));
+
+        // Drive a sub-threshold underrun (100 samples at 2,000 samples/sec = 50 ms).
+        for _ in 0..100 {
+            assert_eq!(src.next(), Some(0.0));
+        }
+        assert!(!health.is_buffering());
+
+        // Open gate1 so a single real sample recovers and flushes the 50 ms underrun.
+        {
+            let (lock, cv) = &*gate1;
+            let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *open = true;
+            cv.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !src.has_buffered_samples() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "post-gate1 sample did not arrive"
+            );
+            std::thread::yield_now();
+        }
+        for _ in 0..4 {
+            assert_eq!(src.next(), Some(0.25));
+        }
+        assert!(!health.is_buffering());
+        assert_eq!(health.underrun_duration(), Duration::from_millis(50));
+
+        // (a) Non-buffering with non-zero underrun: adjusted < prev with monotonic: true returns prev.
+        let prev = Duration::from_millis(1_000);
+        assert_eq!(
+            adjusted_position(
+                Some(&health),
+                || Duration::from_millis(1_020),
+                Some(prev),
+                true
+            ),
+            prev
+        );
+        // (b) Non-buffering with non-zero underrun: adjusted >= prev returns raw - underrun.
+        assert_eq!(
+            adjusted_position(
+                Some(&health),
+                || Duration::from_millis(1_150),
+                Some(prev),
+                true
+            ),
+            Duration::from_millis(1_100)
+        );
+        // (c) Non-buffering with non-zero underrun: adjusted < prev with monotonic: false returns adjusted.
+        assert_eq!(
+            adjusted_position(
+                Some(&health),
+                || Duration::from_millis(1_020),
+                Some(prev),
+                false
+            ),
+            Duration::from_millis(970)
+        );
+
+        // (d) Cell<Option<Duration>> advances from 0:00 to 2:30 during normal playback...
+        let last_reported = Cell::new(Some(Duration::ZERO));
+        let advance = |raw: Duration| -> Duration {
+            let pos = adjusted_position(Some(&health), || raw, last_reported.get(), true);
+            last_reported.set(Some(pos));
+            pos
+        };
+        assert_eq!(
+            advance(Duration::from_secs(150) + Duration::from_millis(50)),
+            Duration::from_secs(150)
+        );
+        assert_eq!(last_reported.get(), Some(Duration::from_secs(150)));
+
+        // Drive 200 underrun samples at 2,000 samples/sec = 100 ms -> buffering true (total 150 ms).
+        for _ in 0..200 {
+            assert_eq!(src.next(), Some(0.0));
+        }
+        assert!(health.is_buffering());
+        assert_eq!(health.underrun_duration(), Duration::from_millis(150));
+
+        // ...and freezes at 2:30 (not 0:00) when buffering starts even if raw sink advances.
+        assert_eq!(advance(Duration::from_secs(155)), Duration::from_secs(150));
+        assert_eq!(last_reported.get(), Some(Duration::from_secs(150)));
+
+        // Without last_reported (e.g. post-seek / post-load), subtracts cumulative underrun duration.
+        let post_seek =
+            adjusted_position(Some(&health), || Duration::from_millis(500), None, false);
+        assert_eq!(post_seek, Duration::from_millis(350));
     }
 
     // Hosted tracks, which a platform host plays. The fake host records the batches it is sent

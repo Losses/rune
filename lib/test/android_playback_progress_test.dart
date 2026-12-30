@@ -56,6 +56,7 @@ void main() {
     itemRequest: item,
     playbackMode: PlaybackMode.sequential,
     ready: ready,
+    buffering: false,
     libPath: '',
   );
 

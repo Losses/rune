@@ -6,7 +6,7 @@
 //! through a companion SPSC span-marker ring so [`Source::current_span_len`], [`Source::channels`],
 //! and [`Source::sample_rate`] switch at the exact sample offset.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -22,6 +22,48 @@ const UNPARK_CHECK_INTERVAL: usize = 2048;
 const SMALL_BUFFER_UNPARK_THRESHOLD: usize = 512;
 const PRODUCER_CHUNK_SIZE: usize = 512;
 const CONSUMER_SCRATCH_SIZE: usize = 256;
+const BUFFERING_THRESHOLD_NS: u64 = 100_000_000;
+const BUFFERING_EXIT_THRESHOLD_NS: u64 = 50_000_000;
+const UNDERRUN_PUBLISH_INTERVAL: u32 = 256;
+const NS_PER_SEC: u128 = 1_000_000_000;
+
+struct BufferHealthState {
+    buffering: AtomicBool,
+    underrun_ns: AtomicU64,
+}
+
+/// Lock-free handle reporting whether a [`BufferedDecoderSource`] is currently stalled on
+/// network/decoder starvation and how much injected silence has elapsed since the last seek.
+#[derive(Clone)]
+pub struct BufferHealth(Arc<BufferHealthState>);
+
+impl BufferHealth {
+    fn new() -> Self {
+        Self(Arc::new(BufferHealthState {
+            buffering: AtomicBool::new(false),
+            underrun_ns: AtomicU64::new(0),
+        }))
+    }
+
+    /// Returns `true` when the ring buffer has been continuously starved past the
+    /// anti-flicker threshold before EOF.
+    #[inline]
+    pub fn is_buffering(&self) -> bool {
+        self.0.buffering.load(Ordering::Acquire)
+    }
+
+    /// Returns the total duration of injected silence emitted due to underruns since
+    /// track start or the last successful seek.
+    #[inline]
+    pub fn underrun_duration(&self) -> Duration {
+        Duration::from_nanos(self.0.underrun_ns.load(Ordering::Acquire))
+    }
+
+    fn reset(&self) {
+        self.0.underrun_ns.store(0, Ordering::Release);
+        self.0.buffering.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SpanMarker {
@@ -87,8 +129,32 @@ pub struct BufferedDecoderSource {
     scratch: [Sample; CONSUMER_SCRATCH_SIZE],
     scratch_pos: usize,
     scratch_len: usize,
+    health: BufferHealth,
+    samples_per_sec: u64,
+    ns_per_sample_int: u64,
+    ns_per_sample_rem: u64,
+    underrun_ns_total: u64,
+    underrun_rem_num: u64,
+    underrun_samples_since_publish: u32,
+    consecutive_underrun_ns: u64,
+    consecutive_underrun_rem_num: u64,
+    consecutive_real_ns: u64,
+    consecutive_real_rem_num: u64,
+    is_buffering_local: bool,
     shared: Arc<SharedState>,
     decoder_handle: Option<JoinHandle<()>>,
+}
+
+#[inline]
+fn compute_ns_per_sample(channels: ChannelCount, sample_rate: SampleRate) -> (u64, u64, u64) {
+    let samples_per_sec = u64::from(channels.get()) * u64::from(sample_rate.get());
+    if samples_per_sec == 0 {
+        return (0, 0, 0);
+    }
+    let denom = u128::from(samples_per_sec);
+    let ns_int = (NS_PER_SEC / denom) as u64;
+    let ns_rem = (NS_PER_SEC % denom) as u64;
+    (samples_per_sec, ns_int, ns_rem)
 }
 
 impl BufferedDecoderSource {
@@ -103,6 +169,12 @@ impl BufferedDecoderSource {
         let capacity = (usize::from(channels.get()) * sample_rate.get() as usize * 2)
             .clamp(MIN_BUFFER_SAMPLES, MAX_BUFFER_SAMPLES);
         Self::with_capacity(source, capacity)
+    }
+
+    /// Returns a lock-free [`BufferHealth`] handle observing this source's buffering state and
+    /// cumulative underrun duration.
+    pub fn health(&self) -> BufferHealth {
+        self.health.clone()
     }
 
     /// Spawns a decoder thread for `source` with an explicit sample ring buffer capacity.
@@ -134,6 +206,9 @@ impl BufferedDecoderSource {
             })
             .expect("failed to spawn audio decoder thread");
 
+        let (samples_per_sec, ns_per_sample_int, ns_per_sample_rem) =
+            compute_ns_per_sample(channels, sample_rate);
+
         Self {
             samples_rx,
             spans_rx,
@@ -147,6 +222,18 @@ impl BufferedDecoderSource {
             scratch: [0.0; CONSUMER_SCRATCH_SIZE],
             scratch_pos: 0,
             scratch_len: 0,
+            health: BufferHealth::new(),
+            samples_per_sec,
+            ns_per_sample_int,
+            ns_per_sample_rem,
+            underrun_ns_total: 0,
+            underrun_rem_num: 0,
+            underrun_samples_since_publish: 0,
+            consecutive_underrun_ns: 0,
+            consecutive_underrun_rem_num: 0,
+            consecutive_real_ns: 0,
+            consecutive_real_rem_num: 0,
+            is_buffering_local: false,
             shared,
             decoder_handle: Some(decoder_handle),
         }
@@ -175,7 +262,7 @@ impl BufferedDecoderSource {
 
     #[cfg(test)]
     #[inline]
-    fn has_buffered_samples(&self) -> bool {
+    pub(crate) fn has_buffered_samples(&self) -> bool {
         self.scratch_pos < self.scratch_len || !self.samples_rx.is_empty()
     }
 
@@ -190,12 +277,115 @@ impl BufferedDecoderSource {
     fn apply_due_spans(&mut self) {
         while let Some(marker) = self.next_span {
             if self.consumed_samples >= marker.sample_offset {
-                self.channels = marker.channels;
-                self.sample_rate = marker.sample_rate;
+                if self.channels != marker.channels || self.sample_rate != marker.sample_rate {
+                    self.channels = marker.channels;
+                    self.sample_rate = marker.sample_rate;
+                    let (sps, ns_int, ns_rem) =
+                        compute_ns_per_sample(marker.channels, marker.sample_rate);
+                    self.samples_per_sec = sps;
+                    self.ns_per_sample_int = ns_int;
+                    self.ns_per_sample_rem = ns_rem;
+                    self.underrun_rem_num = 0;
+                    self.consecutive_underrun_rem_num = 0;
+                    self.consecutive_real_rem_num = 0;
+                }
                 self.next_span = self.spans_rx.pop().ok();
             } else {
                 break;
             }
+        }
+    }
+
+    #[inline]
+    fn step_sample_ns(&self, ns: &mut u64, rem: &mut u64) {
+        let mut next_rem = *rem + self.ns_per_sample_rem;
+        let mut add = self.ns_per_sample_int;
+        if next_rem >= self.samples_per_sec {
+            next_rem -= self.samples_per_sec;
+            add += 1;
+        }
+        *rem = next_rem;
+        *ns = ns.saturating_add(add);
+    }
+
+    #[inline]
+    fn publish_underrun_ns(&mut self) {
+        self.underrun_samples_since_publish = 0;
+        self.health
+            .0
+            .underrun_ns
+            .store(self.underrun_ns_total, Ordering::Release);
+    }
+
+    #[inline]
+    fn record_underrun_sample(&mut self) {
+        if self.samples_per_sec == 0 {
+            return;
+        }
+
+        // Any underrun breaks the real-sample exit hysteresis run.
+        self.consecutive_real_ns = 0;
+        self.consecutive_real_rem_num = 0;
+
+        let mut total_ns = self.underrun_ns_total;
+        let mut total_rem = self.underrun_rem_num;
+        self.step_sample_ns(&mut total_ns, &mut total_rem);
+        self.underrun_ns_total = total_ns;
+        self.underrun_rem_num = total_rem;
+
+        let mut consec_ns = self.consecutive_underrun_ns;
+        let mut consec_rem = self.consecutive_underrun_rem_num;
+        self.step_sample_ns(&mut consec_ns, &mut consec_rem);
+        self.consecutive_underrun_ns = consec_ns;
+        self.consecutive_underrun_rem_num = consec_rem;
+
+        self.underrun_samples_since_publish = self.underrun_samples_since_publish.saturating_add(1);
+        let enter_buffering =
+            self.consecutive_underrun_ns >= BUFFERING_THRESHOLD_NS && !self.is_buffering_local;
+        if enter_buffering {
+            self.publish_underrun_ns();
+            self.is_buffering_local = true;
+            self.health.0.buffering.store(true, Ordering::Release);
+        } else if self.underrun_samples_since_publish >= UNDERRUN_PUBLISH_INTERVAL {
+            self.publish_underrun_ns();
+        }
+    }
+
+    #[inline]
+    fn clear_consecutive_underrun(&mut self) {
+        if self.consecutive_underrun_ns > 0 || self.consecutive_underrun_rem_num > 0 {
+            self.consecutive_underrun_ns = 0;
+            self.consecutive_underrun_rem_num = 0;
+        }
+        if self.underrun_samples_since_publish > 0 {
+            self.publish_underrun_ns();
+        }
+        if self.is_buffering_local {
+            if self.samples_per_sec == 0 {
+                self.exit_buffering();
+                return;
+            }
+            let mut real_ns = self.consecutive_real_ns;
+            let mut real_rem = self.consecutive_real_rem_num;
+            self.step_sample_ns(&mut real_ns, &mut real_rem);
+            self.consecutive_real_ns = real_ns;
+            self.consecutive_real_rem_num = real_rem;
+            if self.consecutive_real_ns >= BUFFERING_EXIT_THRESHOLD_NS {
+                self.exit_buffering();
+            }
+        }
+    }
+
+    #[inline]
+    fn exit_buffering(&mut self) {
+        self.consecutive_real_ns = 0;
+        self.consecutive_real_rem_num = 0;
+        if self.underrun_samples_since_publish > 0 {
+            self.publish_underrun_ns();
+        }
+        if self.is_buffering_local {
+            self.is_buffering_local = false;
+            self.health.0.buffering.store(false, Ordering::Release);
         }
     }
 
@@ -496,6 +686,7 @@ impl Iterator for BufferedDecoderSource {
             self.scratch_pos += 1;
             self.consumed_samples += 1;
             self.samples_since_unpark_check += 1;
+            self.clear_consecutive_underrun();
             self.maybe_unpark_decoder(false);
             if self.next_span.is_some() || self.samples_since_unpark_check == 0 {
                 self.sync_spans();
@@ -504,8 +695,12 @@ impl Iterator for BufferedDecoderSource {
         } else {
             self.sync_spans();
             if self.shared.eof.load(Ordering::Acquire) && self.samples_rx.is_empty() {
+                self.consecutive_underrun_ns = 0;
+                self.consecutive_underrun_rem_num = 0;
+                self.exit_buffering();
                 None
             } else {
+                self.record_underrun_sample();
                 self.maybe_unpark_decoder(true);
                 Some(0.0)
             }
@@ -576,6 +771,19 @@ impl Source for BufferedDecoderSource {
                 self.next_span = None;
                 self.channels = ch;
                 self.sample_rate = sr;
+                let (sps, ns_int, ns_rem) = compute_ns_per_sample(ch, sr);
+                self.samples_per_sec = sps;
+                self.ns_per_sample_int = ns_int;
+                self.ns_per_sample_rem = ns_rem;
+                self.underrun_ns_total = 0;
+                self.underrun_rem_num = 0;
+                self.underrun_samples_since_publish = 0;
+                self.consecutive_underrun_ns = 0;
+                self.consecutive_underrun_rem_num = 0;
+                self.consecutive_real_ns = 0;
+                self.consecutive_real_rem_num = 0;
+                self.is_buffering_local = false;
+                self.health.reset();
                 self.shared.eof.store(false, Ordering::Release);
                 Ok(())
             }
@@ -1179,7 +1387,9 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             assert!(std::time::Instant::now() < deadline, "hoisted timed out");
-            if !hoisted_buf.has_buffered_samples() && !hoisted_buf.shared.eof.load(Ordering::Acquire) {
+            if !hoisted_buf.has_buffered_samples()
+                && !hoisted_buf.shared.eof.load(Ordering::Acquire)
+            {
                 hoisted_buf.maybe_unpark_decoder(true);
                 thread::yield_now();
                 continue;
@@ -1241,5 +1451,315 @@ mod tests {
         assert_eq!(hoisted_formats[split - 2], (nz_u16(2), nz_u32(44_100)));
         assert_eq!(hoisted_formats[split - 1], (nz_u16(1), nz_u32(48_000)));
         assert_eq!(hoisted_formats[split], (nz_u16(1), nz_u32(48_000)));
+    }
+
+    struct GateSource {
+        channels: ChannelCount,
+        sample_rate: SampleRate,
+        total_samples: usize,
+        index: usize,
+        gate_at: usize,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Iterator for GateSource {
+        type Item = Sample;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.index == self.gate_at {
+                let (lock, cv) = &*self.gate;
+                let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*open {
+                    open = cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            if self.index >= self.total_samples {
+                return None;
+            }
+            let sample = (self.index + 1) as f32;
+            self.index += 1;
+            Some(sample)
+        }
+    }
+
+    impl Source for GateSource {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> ChannelCount {
+            self.channels
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            self.sample_rate
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            Some(Duration::from_secs(10))
+        }
+
+        fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+            self.index = 0;
+            Ok(())
+        }
+    }
+
+    struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *open = true;
+            cv.notify_all();
+        }
+    }
+
+    #[test]
+    fn buffer_health_tracks_stall_recovery_and_seek_reset() {
+        let ch = nz_u16(2);
+        let sr = nz_u32(1_000); // 2,000 samples/sec => 200 samples = 100 ms.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _gate_guard = GateGuard(Arc::clone(&gate));
+        let src = GateSource {
+            channels: ch,
+            sample_rate: sr,
+            total_samples: 10,
+            index: 0,
+            gate_at: 4,
+            gate: Arc::clone(&gate),
+        };
+        // Capacity 4 ensures samples 0..4 commit to the ring buffer before sample 4 blocks.
+        let mut buffered = BufferedDecoderSource::with_capacity(src, 4);
+        let health = buffered.health();
+
+        // Wait for the initial 4 decoded samples to arrive before draining.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while buffered.samples_rx.slots() < 4 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pre-gate samples missing"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(!health.is_buffering());
+        assert_eq!(health.underrun_duration(), Duration::ZERO);
+        for expected in [1.0, 2.0, 3.0, 4.0] {
+            assert_eq!(buffered.next(), Some(expected));
+        }
+
+        // Inject 199 starved samples (99.5 ms): local total is exact, atomic publish is
+        // throttled until UNDERRUN_PUBLISH_INTERVAL (256) or buffering transition.
+        for _ in 0..199 {
+            assert_eq!(buffered.next(), Some(0.0));
+        }
+        assert!(!health.is_buffering());
+        assert_eq!(buffered.underrun_ns_total, 99_500_000);
+        assert_eq!(health.underrun_duration(), Duration::ZERO);
+
+        // 200th starved sample reaches 100 ms threshold -> buffering flips true and flushes.
+        assert_eq!(buffered.next(), Some(0.0));
+        assert!(health.is_buffering());
+        assert_eq!(health.underrun_duration(), Duration::from_millis(100));
+
+        // Open the gate so real decoded samples resume.
+        {
+            let (lock, cv) = &*gate;
+            let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *open = true;
+            cv.notify_all();
+        }
+        let resume_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !buffered.has_buffered_samples() {
+            assert!(
+                std::time::Instant::now() < resume_deadline,
+                "post-gate samples did not arrive"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // First real sample resets consecutive underrun counter, but exit hysteresis keeps
+        // buffering true until 50 ms (100 samples at 2,000 samples/sec) of real audio play.
+        assert_eq!(buffered.next(), Some(5.0));
+        assert!(health.is_buffering());
+        assert_eq!(health.underrun_duration(), Duration::from_millis(100));
+
+        // EOF clears buffering even if fewer than 50 ms of real audio arrived after the stall.
+        for expected in [6.0, 7.0, 8.0, 9.0, 10.0] {
+            let sample_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !buffered.has_buffered_samples() {
+                assert!(
+                    std::time::Instant::now() < sample_deadline,
+                    "missing sample {expected}"
+                );
+                buffered.maybe_unpark_decoder(true);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(buffered.next(), Some(expected));
+        }
+        let eof_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !buffered.shared.eof.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < eof_deadline,
+                "did not reach eof"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(buffered.next(), None);
+        assert!(!health.is_buffering());
+        assert_eq!(health.underrun_duration(), Duration::from_millis(100));
+
+        // try_seek resets both buffering flag and cumulative underrun duration.
+        buffered
+            .try_seek(Duration::ZERO)
+            .expect("seek should succeed");
+        assert!(!health.is_buffering());
+        assert_eq!(health.underrun_duration(), Duration::ZERO);
+    }
+
+    #[test]
+    fn buffer_health_exit_hysteresis_and_44100hz_span_change() {
+        let ch = nz_u16(2);
+        let sr_44k = nz_u32(44_100);
+        let sr_1k = nz_u32(1_000);
+        // 88,200 samples/sec => 100 ms stall = 8,820 samples, 50 ms recovery = 4,410 samples.
+        let mut data = Vec::with_capacity(4_600);
+        for i in 0..4_410 {
+            data.push((i as f32 * 0.001, ch, sr_44k));
+        }
+        for i in 0..10 {
+            data.push((i as f32 * 0.01, ch, sr_1k));
+        }
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _gate_guard = GateGuard(Arc::clone(&gate));
+
+        struct DelayedSpanSource {
+            data: Vec<(Sample, ChannelCount, SampleRate)>,
+            index: usize,
+            channels: ChannelCount,
+            sample_rate: SampleRate,
+            gate_at: usize,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Iterator for DelayedSpanSource {
+            type Item = Sample;
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.index == self.gate_at {
+                    let (lock, cv) = &*self.gate;
+                    let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*open {
+                        open = cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+                let &(sample, ch, sr) = self.data.get(self.index)?;
+                self.index += 1;
+                self.channels = ch;
+                self.sample_rate = sr;
+                Some(sample)
+            }
+        }
+
+        impl Source for DelayedSpanSource {
+            fn current_span_len(&self) -> Option<usize> {
+                let mut count = 0;
+                for &(_, ch, sr) in &self.data[self.index..] {
+                    if ch == self.channels && sr == self.sample_rate {
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                (count > 0).then_some(count)
+            }
+            fn channels(&self) -> ChannelCount {
+                self.channels
+            }
+            fn sample_rate(&self) -> SampleRate {
+                self.sample_rate
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                Some(Duration::from_secs(10))
+            }
+            fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+                Ok(())
+            }
+        }
+
+        let src = DelayedSpanSource {
+            data,
+            index: 0,
+            channels: ch,
+            sample_rate: sr_44k,
+            gate_at: 0,
+            gate: Arc::clone(&gate),
+        };
+        let mut buffered = BufferedDecoderSource::with_capacity(src, 8_192);
+        let health = buffered.health();
+
+        // Trigger 100 ms buffering stall at 44,100 Hz stereo (8,820 underrun samples).
+        for _ in 0..8_819 {
+            assert_eq!(buffered.next(), Some(0.0));
+        }
+        assert!(!health.is_buffering());
+        assert_eq!(buffered.next(), Some(0.0));
+        assert!(health.is_buffering());
+        assert_eq!(health.underrun_duration(), Duration::from_millis(100));
+
+        // Open gate and wait for buffered real samples.
+        {
+            let (lock, cv) = &*gate;
+            let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *open = true;
+            cv.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !buffered.has_buffered_samples() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "samples did not arrive"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let wait_for_real_sample = |buffered: &mut BufferedDecoderSource| {
+            let sample_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !buffered.has_buffered_samples() {
+                assert!(
+                    std::time::Instant::now() < sample_deadline,
+                    "real samples did not arrive in time"
+                );
+                buffered.maybe_unpark_decoder(true);
+                thread::yield_now();
+            }
+        };
+
+        // First 4,409 real samples (< 50 ms) keep buffering true.
+        for _ in 0..4_409 {
+            wait_for_real_sample(&mut buffered);
+            assert!(buffered.next().is_some());
+        }
+        assert!(health.is_buffering());
+        // 4,410th real sample hits 50 ms exit hysteresis -> buffering clears.
+        wait_for_real_sample(&mut buffered);
+        assert!(buffered.next().is_some());
+        assert!(!health.is_buffering());
+
+        // Drain the remaining 10 samples at 1,000 Hz stereo and verify span change updated rate.
+        let eof_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !buffered.shared.eof.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < eof_deadline,
+                "did not reach eof"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        while buffered.next().is_some() {}
+        assert_eq!(buffered.sample_rate(), sr_1k);
+        assert_eq!(buffered.ns_per_sample_int, 500_000);
+        assert_eq!(buffered.ns_per_sample_rem, 0);
+        assert!(!health.is_buffering());
     }
 }

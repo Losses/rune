@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../../l10n/app_localizations.dart';
 import '../../../utils/format_time.dart';
 import '../../../utils/api/seek.dart';
 import '../../../providers/status.dart';
@@ -39,17 +40,24 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
               capability: seekCapability,
               child: Selector<
                 PlaybackStatusProvider,
-                ({double duration, bool canSeek})
+                ({double duration, bool canSeek, bool buffering})
               >(
                 selector: (_, p) {
                   final s = p.playbackStatus;
-                  return (duration: s.duration, canSeek: s.canSeek);
+                  return (
+                    duration: s.duration,
+                    canSeek: s.canSeek,
+                    buffering: s.buffering,
+                  );
                 },
                 builder: (selectorContext, meta, _) {
                   final canAdjust = meta.canSeek;
                   final seekStatus = provider.playbackStatus;
                   final sliderValue =
                       provider.progressNotifier.value.progressPercentage * 100;
+                  final bufferingLabel =
+                      AppLocalizations.of(selectorContext)?.playbackBuffering ??
+                      'Buffering';
                   final bar = ExcludeSemantics(
                     child: withLabMarkers(
                       selectorContext,
@@ -57,6 +65,7 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
                       slider: ControllerProgressSlider(
                         value: sliderValue,
                         progressNotifier: provider.progressNotifier,
+                        isBuffering: meta.buffering,
                         onChanged: canAdjust
                             ? (v) => seek(v, provider.playbackStatus)
                             : null,
@@ -68,6 +77,8 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
                     progressNotifier: provider.progressNotifier,
                     canAdjust: canAdjust,
                     seekStatus: seekStatus,
+                    isBuffering: meta.buffering,
+                    bufferingLabel: bufferingLabel,
                     child: bar,
                   );
                 },

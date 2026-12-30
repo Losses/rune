@@ -61,11 +61,25 @@ impl ShownPlayback {
     /// Takes a report of the player's playback at `now`, and returns whether the system needs it.
     /// One that it needs becomes what the system shows. A report without a position, or one of a
     /// stopped player, keeps the elapsed time where the system has it.
+    #[cfg(any(test, target_os = "android"))]
     pub(crate) fn report(&mut self, playback: &MediaPlayback, now: Instant) -> bool {
+        self.report_with_buffering(playback, false, now)
+    }
+
+    /// Same as [`Self::report`], except when `buffering` is `true` during `Playing` the
+    /// tracked playback rate is held at `0.0` so elapsed time stays frozen until buffering ends.
+    pub(crate) fn report_with_buffering(
+        &mut self,
+        playback: &MediaPlayback,
+        buffering: bool,
+        now: Instant,
+    ) -> bool {
         let (kind, rate, progress) = match playback {
-            MediaPlayback::Playing { progress } => {
-                (PlaybackKind::Playing, 1.0, progress.map(|p| p.0))
-            }
+            MediaPlayback::Playing { progress } => (
+                PlaybackKind::Playing,
+                if buffering { 0.0 } else { 1.0 },
+                progress.map(|p| p.0),
+            ),
             MediaPlayback::Paused { progress } => {
                 (PlaybackKind::Paused, 0.0, progress.map(|p| p.0))
             }
@@ -228,5 +242,26 @@ mod tests {
         let resumed = MediaPlayback::Playing { progress: None };
         assert!(shown.report(&resumed, after(start, 5.0)));
         assert_eq!(shown.elapsed_at(after(start, 7.0)), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn buffering_freezes_elapsed_time_and_resumes_when_cleared() {
+        let start = Instant::now();
+        let mut shown = ShownPlayback::new(start);
+        assert!(shown.report_with_buffering(&playing(10.0), false, start));
+        // Entering buffering emits immediately and freezes rate at 0.0.
+        assert!(shown.report_with_buffering(&playing(10.0), true, after(start, 0.2)));
+        assert_eq!(
+            shown.write_at(after(start, 5.0)),
+            (0.0, Duration::from_secs(10))
+        );
+        // Staying buffered does not emit redundant updates or drift elapsed time.
+        assert!(!shown.report_with_buffering(&playing(10.0), true, after(start, 6.0)));
+        // Clearing buffering emits immediately and resumes advancing at 1.0x.
+        assert!(shown.report_with_buffering(&playing(10.0), false, after(start, 6.5)));
+        assert_eq!(
+            shown.write_at(after(start, 8.5)),
+            (1.0, Duration::from_secs(12))
+        );
     }
 }

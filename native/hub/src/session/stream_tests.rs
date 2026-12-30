@@ -30,7 +30,7 @@ fn status(item: &PlayingItem, path: &str) -> PlayerStatus {
         volume: 1.0,
         hosted_by: None,
         host_shows_in_media_controls: false,
-        host_buffering: false,
+        buffering: false,
     }
 }
 
