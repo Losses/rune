@@ -349,6 +349,29 @@ pub enum MetadataLinkRelation {
 #[serde(rename_all = "snake_case")]
 pub enum AlbumExtraResourceType {
     Scans,
+    Art,
+    Artwork,
+    Extras,
+}
+
+impl AlbumExtraResourceType {
+    /// Stable directory name used as the metadata qualifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scans => "scans",
+            Self::Art => "art",
+            Self::Artwork => "artwork",
+            Self::Extras => "extras",
+        }
+    }
+
+    /// Recognize an immediate album attachment directory.
+    pub fn from_label(name: &str) -> Option<Self> {
+        let name = name.trim();
+        [Self::Scans, Self::Art, Self::Artwork, Self::Extras]
+            .into_iter()
+            .find(|kind| name.eq_ignore_ascii_case(kind.as_str()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

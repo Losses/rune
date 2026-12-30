@@ -31,9 +31,15 @@ const DISC_TITLE_KEYS: &[&str] = &[
 
 use crate::credit_parser::{canonical_roles, structured_credits};
 
-static DISC_FOLDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:cd|disc|disque|disk)[ _.-]*(0*[1-9][0-9]*)(?:[ _.-]+(.+))?$")
-        .expect("valid disc directory pattern")
+// Both folder names and tagged titles use the same positive disc marker.
+const DISC_MARKER: &str = r"(?:cd|disc|disque|disk)[ _.-]*(0*[1-9][0-9]*)";
+static INITIAL_DISC_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?i)^{DISC_MARKER}(?:[\s:._\-–]+(.+))?$"))
+        .expect("valid initial disc marker")
+});
+static FINAL_DISC_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?i)^(.*?)[\s,._\-–(\[]+{DISC_MARKER}[)\]]?$"))
+        .expect("valid final disc marker")
 });
 static TRACK_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:([1-9][0-9]*)[-_.])?([0-9]+)[ _.-]+(.+)$")
@@ -285,14 +291,14 @@ fn nonempty(value: String) -> Option<String> {
 
 #[derive(Clone)]
 struct CachedDirectoryResources {
-    scans: Vec<AlbumExtraResource>,
+    attachments: Vec<AlbumExtraResource>,
     artwork: Vec<Artwork>,
 }
 
 /// Maximum number of directory resource lookup results kept in [`DirectoryResourceCache`].
 const MAX_DIRECTORY_RESOURCE_ENTRIES: usize = 1024;
 
-/// Scan-scoped cache of directory listings, `scans/` attachment folders, and
+/// Scan-scoped cache of directory listings, attachment folders, and
 /// probed sidecar artwork metadata keyed by directory path.
 #[derive(Default)]
 pub struct DirectoryResourceCache {
@@ -342,20 +348,27 @@ impl DirectoryResourceCache {
                 let raw = fsio.read_dir(&dir).await.ok()?;
                 cover_cache.insert_dir_listing(&dir, raw)
             };
-            let scans = entries
+            // Record attachment directories without changing audio discovery.
+            let attachments = entries
                 .iter()
-                .filter(|entry| entry.is_dir && entry.filename.trim().eq_ignore_ascii_case("scans"))
-                .map(|entry| AlbumExtraResource {
-                    kind: AlbumExtraResourceType::Scans,
-                    path: entry.path.to_string_lossy().into_owned(),
+                .filter(|entry| entry.is_dir)
+                .filter_map(|entry| {
+                    Some(AlbumExtraResource {
+                        kind: AlbumExtraResourceType::from_label(&entry.filename)?,
+                        path: entry.path.to_string_lossy().into_owned(),
+                    })
                 })
                 .collect();
+
             // Remote FsIo streams must be opened off the async runtime.
             let artwork =
                 tokio::task::spawn_blocking(move || sidecar_artwork(&fsio, &entries, &cover_cache))
                     .await
                     .unwrap_or_default();
-            Some(CachedDirectoryResources { scans, artwork })
+            Some(CachedDirectoryResources {
+                attachments,
+                artwork,
+            })
         })
         .await
         .clone()
@@ -381,15 +394,15 @@ impl LocalMetadata {
             return;
         };
         if let Some(resources) = cache.get_or_load(fsio, Path::new(directory_path)).await {
-            if !resources.scans.is_empty() {
+            if !resources.attachments.is_empty() {
                 let evidence = resources
-                    .scans
+                    .attachments
                     .iter()
-                    .map(|scan| {
+                    .map(|resource| {
                         source(
                             MetadataSourceKind::Directory,
-                            &scan.path,
-                            Some("scans-folder"),
+                            &resource.path,
+                            Some(&format!("{}-folder", resource.kind.as_str())),
                         )
                     })
                     .collect();
@@ -398,7 +411,7 @@ impl LocalMetadata {
                     .provenance
                     .get_or_insert_default()
                     .insert("extra_resources".into(), evidence);
-                self.album.extra_resources = Some(resources.scans);
+                self.album.extra_resources = Some(resources.attachments);
             }
             apply_discovered_artwork(resources.artwork, &mut self.album.base);
         }
@@ -579,6 +592,23 @@ fn read_location(
     Ok(resolved)
 }
 
+/// Strip a leading or trailing disc marker only when it matches the known disc.
+pub fn title_without_disc(title: &str, number: u32) -> &str {
+    // A bare marker must not erase the entire title.
+    for (pattern, title_group, number_group) in
+        [(&*FINAL_DISC_MARKER, 1, 2), (&*INITIAL_DISC_MARKER, 2, 1)]
+    {
+        if let Some(parts) = pattern.captures(title.trim())
+            && positive(&parts[number_group]) == Some(number)
+            && let Some(name) = parts.get(title_group).map(|part| part.as_str().trim())
+            && !name.is_empty()
+        {
+            return name;
+        }
+    }
+    title
+}
+
 pub(crate) fn folder_layout<'a>(
     path: &'a Path,
     root: &'a Path,
@@ -587,7 +617,7 @@ pub(crate) fn folder_layout<'a>(
     let matching = parent
         .file_name()
         .and_then(|name| name.to_str())
-        .and_then(|name| DISC_FOLDER.captures(name));
+        .and_then(|name| INITIAL_DISC_MARKER.captures(name));
     if parent != root
         && let Some(parts) = matching
         && let Some(number) = positive(&parts[1])
@@ -882,7 +912,12 @@ fn album(tags: &mut Tags<'_>, directory: &str) -> AlbumMetadata {
         &[
             (
                 "musicbrainz:release",
-                &["MUSICBRAINZ_ALBUMID", "MUSICBRAINZ ALBUM ID"],
+                &[
+                    "MUSICBRAINZ_ALBUMID",
+                    "MUSICBRAINZ ALBUM ID",
+                    "MUSICBRAINZ_RELEASEID",
+                    "MUSICBRAINZ RELEASE ID",
+                ],
             ),
             (
                 "musicbrainz:release-group",

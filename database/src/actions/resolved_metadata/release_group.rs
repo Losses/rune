@@ -18,7 +18,6 @@ use metadata::{
     model::{AlbumSource, MetadataBase, MetadataSourceKind},
     resolve::LocalMetadata,
 };
-use regex::Regex;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, TransactionTrait,
 };
@@ -40,19 +39,38 @@ const RELEASE: &str = "release";
 const CATALOG: &str = "catalog";
 const MEDIUM_PREFIX: &str = "medium.";
 
-static FINAL_DISC_MARKER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(.*?)[\s,._\-–(\[]+(?:cd|disc|disque|disk)[ _.-]*([0-9]+)[)\]]?$")
-        .expect("valid final disc marker")
-});
-static INITIAL_DISC_MARKER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:cd|disc|disque|disk)[ _.-]*([0-9]+)[\s:._\-–]+(.+)$")
-        .expect("valid initial disc marker")
-});
-
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ReleaseKeys(BTreeMap<String, String>);
 
+// Read once so every batch in the process uses the same grouping policy.
+static SPLIT_BY_FOLDER: LazyLock<bool> = LazyLock::new(|| {
+    !matches!(
+        std::env::var("RUNE_SPLIT_ALBUMS_BY_FOLDER").as_deref(),
+        Ok("0" | "false")
+    )
+});
+
+pub(super) fn directory_scope(directory: &str, key: Option<&str>) -> String {
+    key.map_or_else(|| directory.to_owned(), |key| format!("managed:{key}"))
+}
+
 impl ReleaseKeys {
+    pub(super) fn local_key(&mut self) -> Option<String> {
+        // A release UUID identifies one edition even across artist directories.
+        let key = if let Some(id) = self.0.get(RELEASE) {
+            format!("local:mbid:{id}")
+        } else if *SPLIT_BY_FOLDER {
+            return None;
+        } else {
+            let title = self.0.get(TITLE)?;
+            format!("local:title:{title}")
+        };
+
+        // Physical disc paths are only comparable within a single directory.
+        self.0.retain(|field, _| !field.starts_with(MEDIUM_PREFIX));
+        Some(key)
+    }
+
     pub(super) fn from_track(track: &LocalMetadata) -> Self {
         let mut keys = Self::default();
         let album = &track.album;
@@ -125,7 +143,7 @@ pub(super) fn album_title(track: &LocalMetadata) -> &str {
     if has_tag(&track.album.base, TITLE)
         && (track.disc.directory_path.is_some() || track.audio.disc_number.is_some())
     {
-        title_without_disc(title, track.disc.disc_number)
+        metadata::resolve::title_without_disc(title, track.disc.disc_number)
     } else {
         title
     }
@@ -154,31 +172,13 @@ fn release_id(base: &MetadataBase) -> Option<String> {
         .get("musicbrainz:release")?
         .iter()
         .filter_map(|id| Uuid::parse_str(id.trim()).ok())
+        .filter(|id| !id.is_nil())
         .collect();
     if ids.len() == 1 {
         ids.first().map(Uuid::to_string)
     } else {
         None
     }
-}
-
-fn title_without_disc(title: &str, number: u32) -> &str {
-    // Strip only a marker that agrees with the actual medium number.
-    for (pattern, title_group, number_group) in
-        [(&*FINAL_DISC_MARKER, 1, 2), (&*INITIAL_DISC_MARKER, 2, 1)]
-    {
-        if let Some(parts) = pattern.captures(title.trim())
-            && parts
-                .get(number_group)
-                .and_then(|number| number.as_str().parse::<u32>().ok())
-                == Some(number)
-            && let Some(title) = parts.get(title_group).map(|title| title.as_str().trim())
-            && !title.is_empty()
-        {
-            return title;
-        }
-    }
-    title
 }
 
 type StoredKeys = BTreeMap<String, BTreeSet<String>>;
@@ -215,24 +215,24 @@ pub(super) async fn album_id(
                 .and_where(orm_audio::Column::FileId.eq(file_id)),
         )
         .await?;
-    let scope = managed_key.map_or_else(|| directory.to_owned(), |key| format!("managed:{key}"));
+    // Local overrides must follow tag edits and folder policy changes.
+    let managed = managed_key.is_some_and(|key| !key.starts_with("local:"));
+    let scope = directory_scope(directory, managed_key);
     if let Some(previous) = previous {
         let old: String = previous.try_get("", "directory_path")?;
         let old_scope: String = previous.try_get("", "directory_scope")?;
         let id = super::uuid(&previous, "id")?;
-        if old_scope == scope || managed_key.is_some() {
+        if old_scope == scope || managed {
             return Ok(id);
         }
-        if moved_from == Some(old.as_str()) {
+        if managed_key.is_none() && old_scope == old && moved_from == Some(old.as_str()) {
             relocate(db, id, directory, None).await?;
             return Ok(id);
         }
         queue(db, &old_scope).await?;
     }
 
-    if managed_key.is_some()
-        && let Some(album) = managed_album(db, incoming).await?
-    {
+    if managed && let Some(album) = managed_album(db, incoming).await? {
         return Ok(album);
     }
 
@@ -434,7 +434,7 @@ fn match_rank(stored: &StoredKeys, incoming: &ReleaseKeys) -> Option<(u8, bool)>
             continue;
         };
         if !values.contains(value) {
-            if same_release && matches!(kind.as_str(), TITLE | ARTIST | CATALOG) {
+            if same_release && matches!(kind.as_str(), TITLE | ARTIST | CATALOG | VERSION) {
                 exact = false;
                 continue;
             }
