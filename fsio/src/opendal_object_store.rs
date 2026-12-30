@@ -174,57 +174,31 @@ impl OpenDalObjectStore {
         let prefix = validate_device_prefix(own_prefix)?;
         let scratch_key = |object: ProbeObject| format!("{prefix}{}", object.name(Uuid::new_v4()));
         let name = scratch_key(ProbeObject::Roundtrip);
-        let bytes = b"probe-etag-alpha";
-        let bytes_b = b"probe-etag-bravo";
-        debug_assert_eq!(bytes.len(), bytes_b.len());
+        let bytes = b"rune object-store probe";
         let mut caps = ObjectStoreCapabilities::default();
         let probe_result = async {
             self.put(&name, bytes).await?;
-            let get_a = self.get(&name).await?;
-            if get_a.bytes != bytes {
+            let value = self.get(&name).await?;
+            if value.bytes != bytes {
                 return Err(StoreError::Permanent(
                     "object-store probe returned different bytes".into(),
                 ));
             }
-            let listed_a = self.list_prefix_entries(&prefix).await?;
-            let list_entry_a = listed_a.iter().find(|entry| entry.key == name);
-            let Some(list_entry_a) = list_entry_a else {
+            let listed = self.list_prefix(&prefix).await?;
+            if !listed.iter().any(|key| key == &name) {
                 return Err(StoreError::Permanent(
                     "object-store probe object is absent from LIST".into(),
                 ));
-            };
-            let list_a = list_entry_a.tag.clone();
-            let stat_a = self.stat_tag(&name).await.ok().flatten();
-
-            self.put(&name, bytes_b).await?;
-            let get_b = self.get(&name).await?;
-            if get_b.bytes != bytes_b {
-                return Err(StoreError::Permanent(
-                    "object-store probe overwrite returned different bytes".into(),
-                ));
             }
-            let list_b = self
-                .list_prefix_entries(&prefix)
-                .await
-                .ok()
-                .and_then(|entries| entries.into_iter().find(|entry| entry.key == name))
-                .and_then(|entry| entry.tag);
-            let stat_b = self.stat_tag(&name).await.ok().flatten();
-
-            let strong_distinct =
-                is_strong_etag(&get_a.tag) && is_strong_etag(&get_b.tag) && get_a.tag != get_b.tag;
-            caps.list_etag = strong_distinct
-                && list_a.as_ref() == Some(&get_a.tag)
-                && list_b.as_ref() == Some(&get_b.tag);
-            caps.stat_etag = strong_distinct
-                && stat_a.as_ref() == Some(&get_a.tag)
-                && stat_b.as_ref() == Some(&get_b.tag);
-
             self.delete(&name).await?;
-            if !matches!(self.get(&name).await, Err(StoreError::NotFound)) {
-                return Err(StoreError::Permanent(
-                    "object-store probe DELETE did not remove object".into(),
-                ));
+            match self.get(&name).await {
+                Err(StoreError::NotFound) => {}
+                Err(err) => return Err(err),
+                Ok(_) => {
+                    return Err(StoreError::Permanent(
+                        "object-store probe DELETE did not remove object".into(),
+                    ));
+                }
             }
             Ok(())
         }
@@ -234,6 +208,11 @@ impl OpenDalObjectStore {
             return Err(error);
         }
         caps.write_probe = true;
+
+        let etag_key = scratch_key(ProbeObject::Roundtrip);
+        let (list_etag, stat_etag) = self.probe_etag_capabilities(&prefix, &etag_key).await;
+        caps.list_etag = list_etag;
+        caps.stat_etag = stat_etag;
 
         let create_key = scratch_key(ProbeObject::ConditionalCreate);
         if self.create(&create_key, bytes).await.is_ok() {
@@ -282,6 +261,56 @@ impl OpenDalObjectStore {
             let _ = self.delete(&get_key).await;
         }
         Ok(caps)
+    }
+
+    /// Probes whether LIST and STAT report strong ETags that match GET and change when an object
+    /// is overwritten with different bytes of the same length. Failures are non-fatal and leave
+    /// both flags disabled.
+    async fn probe_etag_capabilities(&self, prefix: &str, key: &str) -> (bool, bool) {
+        let bytes_a = b"probe-etag-alpha";
+        let bytes_b = b"probe-etag-bravo";
+        debug_assert_eq!(bytes_a.len(), bytes_b.len());
+        let result = async {
+            self.put(key, bytes_a).await?;
+            let get_a = self.get(key).await?;
+            if get_a.bytes != bytes_a || !is_strong_etag(&get_a.tag) {
+                return Ok((false, false));
+            }
+            let list_a_matches = self
+                .list_prefix_entries(prefix)
+                .await
+                .ok()
+                .and_then(|entries| entries.into_iter().find(|entry| entry.key == key))
+                .and_then(|entry| entry.tag)
+                .as_ref()
+                == Some(&get_a.tag);
+            let stat_a_matches =
+                self.stat_tag(key).await.ok().flatten().as_ref() == Some(&get_a.tag);
+            if !list_a_matches && !stat_a_matches {
+                return Ok((false, false));
+            }
+
+            self.put(key, bytes_b).await?;
+            let get_b = self.get(key).await?;
+            if get_b.bytes != bytes_b || !is_strong_etag(&get_b.tag) || get_a.tag == get_b.tag {
+                return Ok((false, false));
+            }
+            let list_etag = list_a_matches
+                && self
+                    .list_prefix_entries(prefix)
+                    .await
+                    .ok()
+                    .and_then(|entries| entries.into_iter().find(|entry| entry.key == key))
+                    .and_then(|entry| entry.tag)
+                    .as_ref()
+                    == Some(&get_b.tag);
+            let stat_etag = stat_a_matches
+                && self.stat_tag(key).await.ok().flatten().as_ref() == Some(&get_b.tag);
+            Ok::<(bool, bool), StoreError>((list_etag, stat_etag))
+        }
+        .await;
+        let _ = self.delete(key).await;
+        result.unwrap_or((false, false))
     }
 }
 
@@ -929,7 +958,7 @@ mod tests {
 
     use super::{OpenDalObjectStore, RetryPolicy};
     use crate::OpenDalConfig;
-    use std::collections::VecDeque;
+    use std::collections::{BTreeMap, VecDeque};
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -1315,6 +1344,283 @@ mod tests {
         let keys = store.list_prefix("devices/a.b").await.unwrap();
         assert_eq!(keys, vec!["devices/a.b/head.0".to_owned()]);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = head.lines();
+        let request_line = lines.next()?;
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next()?.to_owned();
+        let target = parts.next()?.to_owned();
+        let content_length = lines
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = buf[header_end..buf.len().min(header_end + content_length)].to_vec();
+        Some((method, target, body))
+    }
+
+    async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        status: u16,
+        reason: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) {
+        let mut head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+        let _ = stream.flush().await;
+    }
+
+    #[tokio::test]
+    async fn probe_propagates_transient_error_from_post_delete_get() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let objects: Arc<Mutex<BTreeMap<String, (Vec<u8>, String)>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let deleted = Arc::new(AtomicUsize::new(0));
+        let server_objects = objects.clone();
+        let server_deleted = deleted.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((method, target, body)) = read_http_request(&mut stream).await else {
+                    continue;
+                };
+                let path = target.split('?').next().unwrap_or(&target).to_owned();
+                match method.as_str() {
+                    "PUT" => {
+                        let tag = "\"probe-etag\"".to_owned();
+                        server_objects
+                            .lock()
+                            .unwrap()
+                            .insert(path, (body, tag.clone()));
+                        write_http_response(&mut stream, 200, "OK", &[("ETag", &tag)], &[]).await;
+                    }
+                    "GET" if target.contains("list-type=2") => {
+                        let contents: String = server_objects
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(key, (bytes, tag))| {
+                                let s3_key = key.strip_prefix("/bucket/").unwrap_or(key);
+                                format!(
+                                    "<Contents><Key>{s3_key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>{tag}</ETag><Size>{}</Size></Contents>",
+                                    bytes.len()
+                                )
+                            })
+                            .collect();
+                        let xml = format!(
+                            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bucket</Name><Prefix>library/.rune/sync/devices/a.b/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"#
+                        );
+                        write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            &[("Content-Type", "application/xml")],
+                            xml.as_bytes(),
+                        )
+                        .await;
+                    }
+                    "GET" => {
+                        if server_deleted.load(Ordering::SeqCst) > 0 {
+                            write_http_response(
+                                &mut stream,
+                                503,
+                                "Service Unavailable",
+                                &[],
+                                b"busy",
+                            )
+                            .await;
+                        } else {
+                            let entry = server_objects.lock().unwrap().get(&path).cloned();
+                            if let Some((bytes, tag)) = entry {
+                                write_http_response(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    &[("ETag", &tag)],
+                                    &bytes,
+                                )
+                                .await;
+                            } else {
+                                write_http_response(&mut stream, 404, "Not Found", &[], b"").await;
+                            }
+                        }
+                    }
+                    "DELETE" => {
+                        server_deleted.fetch_add(1, Ordering::SeqCst);
+                        server_objects.lock().unwrap().remove(&path);
+                        write_http_response(&mut stream, 204, "No Content", &[], &[]).await;
+                    }
+                    _ => {
+                        write_http_response(&mut stream, 404, "Not Found", &[], b"").await;
+                    }
+                }
+            }
+        });
+
+        let store = fast_s3_store(format!("http://{addr}"));
+        let result = store.probe("devices/a.b").await;
+        assert!(
+            matches!(result, Err(StoreError::Transient(_))),
+            "expected Transient error from post-DELETE GET 503, got {result:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_writes_roundtrip_object_once_and_uses_separate_etag_probe_object() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let objects: Arc<Mutex<BTreeMap<String, (Vec<u8>, String)>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let puts: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_objects = objects.clone();
+        let server_puts = puts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((method, target, body)) = read_http_request(&mut stream).await else {
+                    continue;
+                };
+                let path = target.split('?').next().unwrap_or(&target).to_owned();
+                match method.as_str() {
+                    "PUT" => {
+                        let tag = format!("\"{}\"", blake3::hash(&body).to_hex());
+                        server_puts
+                            .lock()
+                            .unwrap()
+                            .push((path.clone(), body.clone()));
+                        server_objects
+                            .lock()
+                            .unwrap()
+                            .insert(path, (body, tag.clone()));
+                        write_http_response(&mut stream, 200, "OK", &[("ETag", &tag)], &[]).await;
+                    }
+                    "GET" if target.contains("list-type=2") => {
+                        let contents: String = server_objects
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(key, (bytes, tag))| {
+                                let s3_key = key.strip_prefix("/bucket/").unwrap_or(key);
+                                format!(
+                                    "<Contents><Key>{s3_key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>{tag}</ETag><Size>{}</Size></Contents>",
+                                    bytes.len()
+                                )
+                            })
+                            .collect();
+                        let count = server_objects.lock().unwrap().len();
+                        let xml = format!(
+                            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bucket</Name><Prefix>library/.rune/sync/devices/a.b/</Prefix><KeyCount>{count}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"#
+                        );
+                        write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            &[("Content-Type", "application/xml")],
+                            xml.as_bytes(),
+                        )
+                        .await;
+                    }
+                    "GET" => {
+                        let entry = server_objects.lock().unwrap().get(&path).cloned();
+                        if let Some((bytes, tag)) = entry {
+                            write_http_response(&mut stream, 200, "OK", &[("ETag", &tag)], &bytes)
+                                .await;
+                        } else {
+                            write_http_response(&mut stream, 404, "Not Found", &[], b"").await;
+                        }
+                    }
+                    "HEAD" => {
+                        let entry = server_objects.lock().unwrap().get(&path).cloned();
+                        if let Some((bytes, tag)) = entry {
+                            let len = bytes.len().to_string();
+                            write_http_response(
+                                &mut stream,
+                                200,
+                                "OK",
+                                &[("ETag", &tag), ("Content-Length", &len)],
+                                &[],
+                            )
+                            .await;
+                        } else {
+                            write_http_response(&mut stream, 404, "Not Found", &[], b"").await;
+                        }
+                    }
+                    "DELETE" => {
+                        server_objects.lock().unwrap().remove(&path);
+                        write_http_response(&mut stream, 204, "No Content", &[], &[]).await;
+                    }
+                    _ => {
+                        write_http_response(&mut stream, 404, "Not Found", &[], b"").await;
+                    }
+                }
+            }
+        });
+
+        let store = fast_s3_store(format!("http://{addr}"));
+        let caps = store.probe("devices/a.b").await.unwrap();
+        assert!(caps.write_probe);
+        assert!(caps.list_etag);
+        assert!(caps.stat_etag);
+
+        let recorded_puts = puts.lock().unwrap();
+        let probe_puts: Vec<&(String, Vec<u8>)> = recorded_puts
+            .iter()
+            .filter(|(path, _)| path.contains("/.probe-"))
+            .collect();
+        assert_eq!(
+            probe_puts.len(),
+            3,
+            "expected 1 roundtrip PUT + 2 ETag probe PUTs"
+        );
+        let roundtrip_key = &probe_puts[0].0;
+        assert_eq!(probe_puts[0].1, b"rune object-store probe");
+        assert_ne!(&probe_puts[1].0, roundtrip_key);
+        assert_eq!(&probe_puts[1].0, &probe_puts[2].0);
+        assert_eq!(probe_puts[1].1, b"probe-etag-alpha");
+        assert_eq!(probe_puts[2].1, b"probe-etag-bravo");
         server.abort();
     }
 }
