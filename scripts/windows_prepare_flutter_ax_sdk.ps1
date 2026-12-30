@@ -1,4 +1,5 @@
-# Create a private Flutter 3.50.1 SDK with Flutter PR #193372 applied.
+# Create a private Flutter 3.50.4 SDK with the Windows IME geometry patch applied.
+# Flutter PR #193372 is already included upstream in Flutter 3.50.4.
 # This never edits the source SDK or global Git/Flutter configuration.
 param(
   [Parameter(Mandatory)][string]$SourceSdk,
@@ -31,7 +32,6 @@ $destination = Join-Path ([RuneAxSdkPaths]::LongPath((Resolve-Path -LiteralPath 
 if (Test-Path -LiteralPath $destination) { throw 'Destination must not already exist.' }
 if ($destination.StartsWith($source + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Destination cannot be inside source SDK.' }
 $patches = @(
-    @{ Path = (Join-Path $PSScriptRoot 'patches\flutter-193372.patch'); Hash = 'ba4b9bdc82199388cb05905d2c3770d585de53d3148df1e06c5000d79cf66b48' },
     @{ Path = (Join-Path $PSScriptRoot 'patches\flutter-windows-ime-geometry.patch'); Hash = '0f7d9424414429e9ead93a2f524c39c3a11715b37cd0b5f7fb830474264cec3a' }
 )
 foreach ($patch in $patches) {
@@ -40,8 +40,10 @@ foreach ($patch in $patches) {
 if (-not (Test-Path -LiteralPath (Join-Path $source 'bin\flutter.bat'))) { throw 'Source is not a Flutter SDK.' }
 $gitSource = $source.Replace('\', '/')
 $revision = (& git -c "safe.directory=$gitSource" -C $source rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0 -or $revision -ne 'ae9b586f34a8443573f82ef57c3bf914a908cbf7') { throw "Expected Flutter 3.50.1 revision; got $revision." }
-& git -c "safe.directory=$gitSource" -C $source diff --quiet HEAD -- packages/flutter/lib/src/semantics/semantics.dart packages/flutter/test/semantics/semantics_update_test.dart packages/flutter/lib/src/services/text_input.dart
+if ($LASTEXITCODE -ne 0 -or $revision -ne 'fd84ba6db81a704a5cc59ea539c3ecc244c930b3') { throw "Expected Flutter 3.50.4 revision; got $revision." }
+$semanticsSource = Get-Content -LiteralPath (Join-Path $source 'packages\flutter\lib\src\semantics\semantics.dart') -Raw
+if (-not $semanticsSource.Contains('_isSkippedInHitTestTree')) { throw 'Source SDK is missing the upstream Flutter PR #193372 semantics fix.' }
+& git -c "safe.directory=$gitSource" -C $source diff --quiet HEAD -- packages/flutter/lib/src/services/text_input.dart
 if ($LASTEXITCODE -ne 0) { throw 'Source SDK already has modifications to the patch target files.' }
 if (Test-Path -LiteralPath (Join-Path $source 'packages/flutter/test/widgets/windows_ime_geometry_compat_test.dart')) { throw 'Source SDK already contains the IME regression test.' }
 if ($CheckOnly) { Write-Output "SDK preconditions passed: $source -> $destination"; exit 0 }

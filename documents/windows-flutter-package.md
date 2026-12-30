@@ -4,14 +4,14 @@ Use this guide to select the Flutter SDK, change its Nix package, or diagnose SD
 
 ## Framework compatibility
 
-The project Nix package uses Flutter 3.50.1. Use `nix/platforms/windows/flutter.nix` to prepare it. The launcher applies `flutter-193372.patch` for semantics updates and `flutter-windows-ime-geometry.patch` for Windows composing rectangles to a writable framework copy.
+The project Nix package uses Flutter 3.50.4. Use `nix/platforms/windows/flutter.nix` to prepare it. Flutter 3.50.4 already includes `flutter-193372.patch` upstream, so the launcher applies only `flutter-windows-ime-geometry.patch` for Windows composing rectangles to a writable framework copy.
 
-You can also prepare a separate Flutter 3.50.1 installation with `scripts/windows_prepare_flutter_ax_sdk.ps1`. This script applies the same patches.
+You can also prepare a separate Flutter 3.50.4 installation with `scripts/windows_prepare_flutter_ax_sdk.ps1`. This script applies `flutter-windows-ime-geometry.patch` and verifies that the upstream semantics fix is present.
 
-For a separate SDK, use official Flutter 3.50.1 at revision `ae9b586f34a8443573f82ef57c3bf914a908cbf7`. Choose a new destination on the development drive:
+For a separate SDK, use official Flutter 3.50.4 at revision `fd84ba6db81a704a5cc59ea539c3ecc244c930b3`. Choose a new destination on the development drive:
 
 ```powershell
-.\scripts\windows_prepare_flutter_ax_sdk.ps1 -SourceSdk D:\SDKs\flutter-3.50.1 -DestinationSdk D:\SDKs\flutter-rune
+.\scripts\windows_prepare_flutter_ax_sdk.ps1 -SourceSdk D:\SDKs\flutter-3.50.4 -DestinationSdk D:\SDKs\flutter-rune
 $env:PATH = "D:\SDKs\flutter-rune\bin;$env:PATH"
 flutter pub get
 . .\scripts\windows_verify_flutter_framework.ps1
