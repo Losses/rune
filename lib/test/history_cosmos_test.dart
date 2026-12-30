@@ -3863,6 +3863,213 @@ void main() {
       tester.view.resetDevicePixelRatio();
     },
   );
+
+  testWidgets(
+    'focusTrackKey-only enter tracks async resolve mid-flight without jump',
+    (tester) async {
+      final library = _Library()..pendingResolve = Completer<Map<String, int>>();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await _Library().map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      const targetFileId = 42;
+      const targetTrackKey = 'uuid-42';
+      final navKey = GlobalKey<NavigatorState>();
+      const viewportSize = Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = viewportSize;
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      final heroController = HeroController();
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              key: navKey,
+              observers: [heroController, FlyoutRouteObserver()],
+              onGenerateRoute: (settings) {
+                if (settings.name == historyCosmosRoute) {
+                  return RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => HistoryCosmosPage(
+                      library: library,
+                      parameter: const HistoryCosmosParameter(
+                        focusTrackKey: targetTrackKey,
+                      ),
+                    ),
+                    transitionDuration: const Duration(milliseconds: 680),
+                    reverseTransitionDuration: const Duration(
+                      milliseconds: 520,
+                    ),
+                  );
+                }
+                return RuneContentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => Align(
+                    alignment: Alignment.topLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 40, top: 60),
+                      child: SizedBox(
+                        width: 380,
+                        height: 270,
+                        child: HistoryCosmosPreview(
+                          scope: _scope,
+                          todayLocalDate: today,
+                          tracks: const [],
+                          library: library,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      ({CosmosCameraPose pose, double opacity})? findShuttle() {
+        for (final element in find.byType(AnimatedBuilder).evaluate()) {
+          final widget = element.widget;
+          if (widget is! AnimatedBuilder) continue;
+          try {
+            final built = widget.builder(element, widget.child);
+            final pose = debugCosmosShuttlePose(built);
+            if (pose != null) {
+              return (
+                pose: pose,
+                opacity: debugCosmosShuttleOpacity(built) ?? 1.0,
+              );
+            }
+          } catch (_) {
+            // Skip builders that require ancestor context not needed here.
+          }
+        }
+        return null;
+      }
+
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pump();
+
+      final frames =
+          <({int ms, double shuttleFocusX, double skyFocusX, double opacity})>[];
+      CosmosCameraPose? lastShuttlePose;
+      var maxStep = 0.0;
+      for (var ms = 0; ms <= 680; ms += 34) {
+        if (ms > 0) await tester.pump(const Duration(milliseconds: 34));
+        if (ms == 68 && !library.pendingResolve!.isCompleted) {
+          library.pendingResolve!.complete({targetTrackKey: targetFileId});
+        }
+        final shuttle = findShuttle();
+        final skyFinder = find.byType(CosmosSky);
+        final skyFocusX = skyFinder.evaluate().isEmpty
+            ? double.nan
+            : tester.state<CosmosSkyState>(skyFinder).debugPose.focus.x;
+        if (shuttle != null) {
+          if (lastShuttlePose != null) {
+            final step = (shuttle.pose.focus.x - lastShuttlePose.focus.x).abs();
+            if (step > maxStep) maxStep = step;
+          }
+          lastShuttlePose = shuttle.pose;
+          frames.add((
+            ms: ms,
+            shuttleFocusX: shuttle.pose.focus.x,
+            skyFocusX: skyFocusX,
+            opacity: shuttle.opacity,
+          ));
+        }
+      }
+
+      await tester.pump(const Duration(milliseconds: 34));
+      final skyState = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final finalSkyFocusX = skyState.debugPose.focus.x;
+      final brightestFocusX = CosmosCamera.computeInitialPose(
+        [
+          fullMap.position(fullMap.brightest),
+          if (fullMap.nearby(fullMap.brightest).isNotEmpty)
+            fullMap.position(fullMap.nearby(fullMap.brightest).first),
+        ],
+        viewportSize,
+      ).focus.x;
+
+      expect(library.resolvedKeys, contains(targetTrackKey));
+      expect(lastShuttlePose, isNotNull);
+      // Confirm the resolved track actually differs from brightest.
+      expect(
+        (finalSkyFocusX - brightestFocusX).abs(),
+        greaterThan(0.05),
+        reason: 'Test target must move camera away from brightest star',
+      );
+      // Shuttle must converge smoothly to the live resolved sky pose.
+      expect(
+        (lastShuttlePose!.focus.x - finalSkyFocusX).abs(),
+        lessThan(0.02),
+        reason:
+            'Shuttle must land on resolved track pose '
+            '(shuttle=${lastShuttlePose.focus.x}, sky=$finalSkyFocusX)',
+      );
+      // Confirm no discontinuous jump on any frame (including resolve frame).
+      expect(
+        maxStep,
+        lessThan(0.15),
+        reason: 'Shuttle focusX jumped discontinuously: maxStep=$maxStep',
+      );
+      final midFade = frames.where(
+        (f) => f.opacity > 0.01 && f.opacity < 0.99,
+      );
+      expect(
+        midFade,
+        isNotEmpty,
+        reason: 'Push shuttle must crossfade smoothly (0 < opacity < 1)',
+      );
+
+      // ignore: avoid_print
+      print(
+        '[DIAG FOCUS_KEY] target=$targetTrackKey '
+        'brightestFocusX=${brightestFocusX.toStringAsFixed(4)} '
+        'shuttleEndFocusX=${lastShuttlePose.focus.x.toStringAsFixed(4)} '
+        'skyEndFocusX=${finalSkyFocusX.toStringAsFixed(4)} '
+        'diff=${(lastShuttlePose.focus.x - finalSkyFocusX).abs().toStringAsFixed(4)} '
+        'maxStep=${maxStep.toStringAsFixed(4)} '
+        'midFade=${midFade.length}',
+      );
+      // ignore: avoid_print
+      for (final f in frames) {
+        // ignore: avoid_print
+        print(
+          '  ms=${f.ms.toString().padLeft(3)} '
+          'shuttleX=${f.shuttleFocusX.toStringAsFixed(4)} '
+          'skyX=${f.skyFocusX.isNaN ? 'nan' : f.skyFocusX.toStringAsFixed(4)} '
+          'opacity=${f.opacity.toStringAsFixed(3)}',
+        );
+      }
+
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+      heroController.dispose();
+      history.dispose();
+      responsive.dispose();
+      screen.dispose();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
 }
 
 class _DelayedMetadataLibrary extends _Library {

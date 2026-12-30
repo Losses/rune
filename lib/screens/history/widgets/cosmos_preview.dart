@@ -274,7 +274,8 @@ Widget cosmosHeroFlightShuttle(
       ? stageSurface
       : tileSurface;
   final tilePose = tileSurface?.resolvePose() ?? kCosmosPreviewPose;
-  final stagePose = stageSurface?.resolvePose() ?? kCosmosStagePose;
+  var trackedStagePose = stageSurface?.resolvePose() ?? kCosmosStagePose;
+  var lastRawT = animation.value;
   final tileShift = tileSurface?.parallaxShift?.value ?? 0.0;
   final fromHero = fromHeroContext.widget;
   final toHero = toHeroContext.widget;
@@ -288,6 +289,32 @@ Widget cosmosHeroFlightShuttle(
     builder: (context, _) {
       final t = curved.value;
       final rawT = animation.value;
+      final liveStageSurface = (isPush && toHeroContext.mounted)
+          ? (_extractHeroSurface(toHeroContext) ?? stageSurface)
+          : stageSurface;
+      if (isPush) {
+        final liveStagePose = liveStageSurface?.resolvePose();
+        final deltaT = (rawT - lastRawT).clamp(0.0, 1.0);
+        if (liveStagePose != null && liveStagePose != trackedStagePose) {
+          final blend = rawT >= 0.99
+              ? 1.0
+              : (deltaT > 0 ? 1.0 - math.exp(-9.5 * deltaT) : 0.0);
+          if (blend >= 1.0) {
+            trackedStagePose = liveStagePose;
+          } else if (blend > 0) {
+            trackedStagePose = CosmosCameraPose.lerp(
+              trackedStagePose,
+              liveStagePose,
+              blend,
+            );
+          }
+        }
+        lastRawT = rawT;
+      }
+      final activeSurface = (liveStageSurface != null &&
+              liveStageSurface.data.stars.isNotEmpty)
+          ? liveStageSurface
+          : surface;
       // Crossfade the unhighlighted shuttle with the real CosmosSky over the
       // final portion of push and initial portion of pop so highlights,
       // beacon, labels, and HUD transition smoothly instead of snapping.
@@ -305,8 +332,8 @@ Widget cosmosHeroFlightShuttle(
         t,
       )!;
       final Widget shuttleContent;
-      if (surface != null) {
-        final pose = CosmosCameraPose.lerp(tilePose, stagePose, t);
+      if (activeSurface != null) {
+        final pose = CosmosCameraPose.lerp(tilePose, trackedStagePose, t);
         final currentShift = lerpDouble(tileShift, 0.0, t)!;
         shuttleContent = ClipRRect(
           borderRadius: radius,
@@ -315,12 +342,12 @@ Widget cosmosHeroFlightShuttle(
             child: RepaintBoundary(
               child: CustomPaint(
                 painter: _PreviewPainter(
-                  surface.data,
+                  activeSurface.data,
                   null,
-                  surface.ink,
-                  surface.accent,
+                  activeSurface.ink,
+                  activeSurface.accent,
                   false,
-                  highContrast: surface.highContrast,
+                  highContrast: activeSurface.highContrast,
                   pose: pose,
                   staticShift: currentShift,
                 ),
