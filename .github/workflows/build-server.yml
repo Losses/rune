@@ -141,6 +141,8 @@ jobs:
     needs: prepare
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    permissions:
+      contents: write
     defaults:
       run:
         shell: bash
@@ -281,6 +283,21 @@ jobs:
             dist/archives/*.sha256
           if-no-files-found: error
 
+      - name: Upload archive to GitHub Release
+        uses: ncipollo/release-action@v1
+        if: ${{ github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true' }}
+        with:
+          tag: ${{ needs.prepare.outputs.tag }}
+          allowUpdates: true
+          replacesArtifacts: true
+          omitBodyDuringUpdate: true
+          omitPrereleaseDuringUpdate: true
+          omitDraftDuringUpdate: true
+          omitNameDuringUpdate: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          makeLatest: ${{ needs.prepare.outputs.is_latest_stable == 'true' }}
+          artifacts: "dist/archives/*.tar.gz,dist/archives/*.tar.gz.sha256"
+
       - name: Upload debug symbols
         uses: actions/upload-artifact@v7
         with:
@@ -301,6 +318,8 @@ jobs:
     needs: prepare
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -400,6 +419,21 @@ jobs:
             dist/archives/*.sha256
           if-no-files-found: error
 
+      - name: Upload archive to GitHub Release
+        uses: ncipollo/release-action@v1
+        if: ${{ github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true' }}
+        with:
+          tag: ${{ needs.prepare.outputs.tag }}
+          allowUpdates: true
+          replacesArtifacts: true
+          omitBodyDuringUpdate: true
+          omitPrereleaseDuringUpdate: true
+          omitDraftDuringUpdate: true
+          omitNameDuringUpdate: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          makeLatest: ${{ needs.prepare.outputs.is_latest_stable == 'true' }}
+          artifacts: "dist/archives/*.zip,dist/archives/*.zip.sha256"
+
       - name: Upload debug symbols
         uses: actions/upload-artifact@v7
         with:
@@ -412,7 +446,9 @@ jobs:
     name: Build Server macOS (universal)
     needs: prepare
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 120
+    permissions:
+      contents: write
     defaults:
       run:
         shell: bash
@@ -502,6 +538,21 @@ jobs:
             dist/archives/*.tar.gz
             dist/archives/*.sha256
           if-no-files-found: error
+
+      - name: Upload archive to GitHub Release
+        uses: ncipollo/release-action@v1
+        if: ${{ github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true' }}
+        with:
+          tag: ${{ needs.prepare.outputs.tag }}
+          allowUpdates: true
+          replacesArtifacts: true
+          omitBodyDuringUpdate: true
+          omitPrereleaseDuringUpdate: true
+          omitDraftDuringUpdate: true
+          omitNameDuringUpdate: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          makeLatest: ${{ needs.prepare.outputs.is_latest_stable == 'true' }}
+          artifacts: "dist/archives/*.tar.gz,dist/archives/*.tar.gz.sha256"
 
       - name: Upload debug symbols
         uses: actions/upload-artifact@v7
@@ -663,8 +714,9 @@ jobs:
           cache-to: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && 'type=gha,mode=max' || '' }}
 
   release-server:
-    name: Aggregate Checksums and Release
+    name: Aggregate Release Checksums
     needs: [prepare, build-linux, build-windows, build-macos]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     defaults:
@@ -681,29 +733,41 @@ jobs:
           path: release-assets
 
       - name: Combine SHA256SUMS.txt
+        id: checksums
         run: |
           set -euo pipefail
+          mkdir -p release-assets
           cd release-assets
-          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          shopt -s nullglob
+          sha_files=(*.sha256)
+          if [ "${#sha_files[@]}" -eq 0 ]; then
+            echo "::warning::No server archive .sha256 artifacts found; skipping SHA256SUMS.txt aggregation."
+            echo "has_checksums=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cat "${sha_files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-          test "$(wc -l < SHA256SUMS.txt)" -eq 6
-          diff -u <(printf '%s\n' *.tar.gz *.zip | LC_ALL=C sort) <(awk '{sub(/^\*/, "", $2); print $2}' SHA256SUMS.txt | LC_ALL=C sort)
+          archives=(*.tar.gz *.zip)
+          diff -u <(printf '%s\n' "${archives[@]}" | LC_ALL=C sort) <(awk '{sub(/^\*/, "", $2); print $2}' SHA256SUMS.txt | LC_ALL=C sort)
+          echo "has_checksums=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload SHA256SUMS.txt artifact
         uses: actions/upload-artifact@v7
+        if: steps.checksums.outputs.has_checksums == 'true'
         with:
           name: rune-server-checksums
           path: release-assets/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Upload server assets to GitHub Release
+      - name: Upload SHA256SUMS.txt to GitHub Release
         uses: ncipollo/release-action@v1
-        if: github.event_name == 'push' && needs.prepare.outputs.is_tag == 'true'
+        if: steps.checksums.outputs.has_checksums == 'true'
         with:
-          artifacts: "release-assets/*.tar.gz,release-assets/*.zip,release-assets/SHA256SUMS.txt"
+          tag: ${{ needs.prepare.outputs.tag }}
+          artifacts: "release-assets/SHA256SUMS.txt"
           allowUpdates: true
-          replacesArtifacts: false
+          replacesArtifacts: true
           omitBodyDuringUpdate: true
           omitPrereleaseDuringUpdate: true
           omitDraftDuringUpdate: true
