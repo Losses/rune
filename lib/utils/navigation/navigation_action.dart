@@ -11,8 +11,14 @@ class NavigationAction extends Action<NavigationIntent> {
 
   @override
   void invoke(covariant NavigationIntent intent) {
-    if (!$hasLibraryNavigator || $history.hasModal) return;
+    if (!$hasLibraryNavigator ||
+        $history.hasPendingModal ||
+        $history.hasModal) {
+      return;
+    }
 
+    // A flyout on top of the stack prevents $popTo from reusing a page.
+    $closeContextMenus();
     final currentPath = $router.path;
     if (intent.path == currentPath) {
       return;

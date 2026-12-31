@@ -189,6 +189,10 @@ class NavigationHistory {
   }
 
   BaseRouteEntry? get current => history.isNotEmpty ? history.last : null;
+
+  /// Whether a named dialog is pending, even before it enters [history].
+  bool get hasPendingModal => _pendingModalNames.isNotEmpty;
+
   bool get hasModal => history.any((entry) => entry is ModalRouteEntry);
   bool hasModalNamed(String name) =>
       _pendingModalNames.contains(name) ||
