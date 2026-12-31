@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use playback::pcm_tap::PcmTap;
 use rtrb::{Producer, RingBuffer};
+use visualizer::lyrics::SongLyrics;
 use visualizer::{
     DeviceTier, FrameSnapshot, LabCommand, Location, PcmInput, RUNTIME_TOML, Transport, Visualizer,
     VisualizerInputs,
@@ -237,6 +238,26 @@ fn paused_viewport_change_wakes_the_worker_and_redraws_at_the_new_size() {
         snapshots.lock().unwrap().len() <= count + 2,
         "the paused worker kept drawing after the resize"
     );
+    let _ = visualizer.stop();
+}
+
+#[test]
+fn lyrics_that_come_while_the_music_is_paused_are_drawn() {
+    let (visualizer, mut feeder, snapshots) = start();
+    wait_for_frames(&mut feeder, &snapshots, 2);
+    visualizer.set_playing(false);
+    // Let the worker draw its one still frame and fall asleep.
+    thread::sleep(Duration::from_millis(150));
+    for lyrics in [Some(SongLyrics::default()), None] {
+        snapshots.lock().unwrap().clear();
+        visualizer.set_lyrics(lyrics);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while snapshots.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the still was not drawn anew");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
     let _ = visualizer.stop();
 }
 

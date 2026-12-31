@@ -670,6 +670,7 @@ impl Visualizer {
     /// Let scenes that can draw the lyrics of the song that plays draw these; `None` for none.
     pub fn set_lyrics(&self, lyrics: Option<lyrics::SongLyrics>) {
         *lock(&self.shared.lyrics) = lyrics.map(Arc::new);
+        self.redraw_still();
     }
 
     /// Update the viewport pixel dimensions, tier quality (`0.0..=1.0`) and device tier for
@@ -692,12 +693,16 @@ impl Visualizer {
             || old_height != height
             || old_quality != quality_bits
             || old_tier != tier_index;
-        // A paused worker sleeps in `recv_timeout` and would not see the new
-        // viewport until its poll times out; wake it so the still frame is
-        // redrawn at once. While playing, the loop reads the viewport on its
-        // own next frame, and a command would cut its deadline wait short.
-        if changed
-            && !self.shared.playing.load(Ordering::Relaxed)
+        if changed {
+            self.redraw_still();
+        }
+    }
+
+    /// Draw the still frame of a paused worker anew. The worker sleeps in `recv_timeout` and
+    /// would not see the change until its poll times out, if at all. While playing, the loop
+    /// reads everything on its own next frame, and a command would cut its deadline wait short.
+    fn redraw_still(&self) {
+        if !self.shared.playing.load(Ordering::Relaxed)
             && self.shared.visible.load(Ordering::Relaxed)
         {
             let _ = self.send(Command::Wake);
