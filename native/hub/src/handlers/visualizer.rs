@@ -262,7 +262,7 @@ impl Signal for SetVisualizerLyricsRequest {
     }
 }
 
-/// The lyrics of `request` as the visualizer takes them; none without a line.
+/// The lyrics of `request` as the visualizer takes them; none without a line that has a time.
 fn song_lyrics(request: &SetVisualizerLyricsRequest) -> Option<SongLyrics> {
     let seconds = |ms: i32| ms as f32 / 1000.0;
     let lines: Vec<LyricLine> = request
@@ -282,7 +282,8 @@ fn song_lyrics(request: &SetVisualizerLyricsRequest) -> Option<SongLyrics> {
                 .collect(),
         })
         .collect();
-    (!lines.is_empty()).then_some(SongLyrics {
+    let timed = lines.iter().any(|l| l.start > 0.0 || l.end > 0.0);
+    timed.then_some(SongLyrics {
         style: if request.standing {
             LyricStyle::Standing
         } else {
@@ -1093,6 +1094,7 @@ mod tests {
 
     use crate::Signal;
     use crate::messages::{
+        LyricContentLine, LyricContentLineSection, SetVisualizerLyricsRequest,
         VisualizerDeviceTier, VisualizerLabColumnGroup, VisualizerLabColumnKind,
         VisualizerLabColumnPlan, VisualizerMomentStrength, VisualizerRuntimeStatus,
         VisualizerSectionTier, VisualizerShotSize, VisualizerSupport, VisualizerTransport,
@@ -1100,7 +1102,37 @@ mod tests {
     use crate::node::NodeContext;
 
     use super::Arc;
-    use super::{VisualizerStatusRequest, message_runtime_status, message_support};
+    use super::{LyricStyle, VisualizerStatusRequest, message_runtime_status, message_support};
+
+    #[test]
+    fn lyrics_are_taken_in_seconds_and_only_with_times() {
+        let line = |start_time, end_time| LyricContentLine {
+            start_time,
+            end_time,
+            sections: vec![LyricContentLineSection {
+                start_time,
+                end_time,
+                content: "words".into(),
+            }],
+        };
+        let taken = |lines, standing| {
+            super::song_lyrics(&SetVisualizerLyricsRequest {
+                lines,
+                standing,
+                call_id: None,
+            })
+        };
+        let lyrics = taken(vec![line(0, 1500), line(1500, 2250)], true).unwrap();
+        assert_eq!(lyrics.style, LyricStyle::Standing);
+        assert_eq!((lyrics.lines[1].start, lyrics.lines[1].end), (1.5, 2.25));
+        assert_eq!(lyrics.lines[1].words[0].text, "words");
+        assert_eq!(
+            taken(vec![line(10, 20)], false).unwrap().style,
+            LyricStyle::Projected
+        );
+        assert!(taken(Vec::new(), false).is_none());
+        assert!(taken(vec![line(0, 0), line(0, 0)], false).is_none());
+    }
 
     #[test]
     fn visualizer_support_handler_encodes_each_case() {
