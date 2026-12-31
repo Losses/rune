@@ -87,9 +87,20 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   bool _hasEntered = false;
 
   GlobalKey<_StageState> _keyForMap(CosmosMap map) {
-    if (!identical(_stageMap, map)) {
+    if (_stageMap == null) {
       _stageMap = map;
-      _stageKey = GlobalKey<_StageState>();
+    } else if (!identical(_stageMap, map)) {
+      final status = _routeAnimation?.status;
+      final animating =
+          status != null &&
+          status != AnimationStatus.completed &&
+          status != AnimationStatus.dismissed;
+      _stageMap = map;
+      if (!animating) {
+        // Keep the live Stage (and its Hero/CosmosSky GlobalKey) mounted
+        // while a Hero flight is active so the shuttle never loses its host.
+        _stageKey = GlobalKey<_StageState>();
+      }
     }
     return _stageKey;
   }
@@ -961,6 +972,10 @@ class _StageState extends State<_Stage> {
         ? _play
         : null;
     final error = _c.missing || _c.canRetryMap;
+    final selectionLabel = cosmosSelection(context, _c);
+    final skyTitle = _c.title(
+      _c.stops.isEmpty ? _c.map.id(_c.selected) : _c.stops[_c.stop].fileId,
+    );
     Widget buildSky({
       CosmosCameraPose? flightPose,
       double highlightBlend = 1.0,
@@ -993,10 +1008,8 @@ class _StageState extends State<_Stage> {
       flightPose: flightPose,
       highlightBlend: highlightBlend,
       lineReveal: lineReveal,
-      label: cosmosSelection(context, _c),
-      title: _c.title(
-        _c.stops.isEmpty ? _c.map.id(_c.selected) : _c.stops[_c.stop].fileId,
-      ),
+      label: selectionLabel,
+      title: skyTitle,
       hoverTitle: _c.hoverLabel,
       onSelect: _c.select,
       onSelectStop: (stop) {
