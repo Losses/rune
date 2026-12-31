@@ -352,6 +352,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         if (_disposed) return;
         _problems.handleShaderError(_renderer);
       },
+      onUploadErrorChanged: () {
+        if (_disposed) return;
+        _problems.handleShaderError(_renderer);
+      },
       loadProgram: widget.debugLoadProgram,
     );
     _controller.livePainter = _renderer.paint;

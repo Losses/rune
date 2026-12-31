@@ -165,6 +165,7 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
     // A surface that begins waits in the dark for the scene it resumes.
     if (wanted != _hasSurface) {
       _showing = wanted;
+      _failing = false;
       _scene = context.read<VisualizerScenesProvider>().lastScene;
     }
     _hasSurface = wanted;

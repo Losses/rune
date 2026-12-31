@@ -95,16 +95,26 @@ class PixelSurfaceRenderer {
     required this.onFrameReady,
     required this.onPerfStats,
     this.onShaderError,
+    this.onUploadErrorChanged,
     this.shaderLoadTimeout = kDefaultShaderLoadTimeout,
     this.loadProgram,
+    this.decodeSurface = _decodeRgba8,
     TierFramePace? pace,
   }) : _pace = pace ?? TierFramePace.shared;
 
   final void Function(double aspect) onFrameReady;
   final void Function(VisualizerPerfStats stats) onPerfStats;
   final void Function(String assetPath, String message)? onShaderError;
+
+  /// Called when [sceneError] begins or ends because of an upload.
+  final void Function()? onUploadErrorChanged;
   final Duration shaderLoadTimeout;
   final Future<ui.FragmentProgram> Function(String assetPath)? loadProgram;
+  final Future<ui.Image> Function(Uint8List bytes, int width, int height)
+  decodeSurface;
+
+  /// How often one picture is tried: while the music is paused, no other comes.
+  static const _uploadAttempts = 3;
 
   final SceneUniforms _sceneUniforms = SceneUniforms();
   final TierFramePace _pace;
@@ -112,6 +122,7 @@ class PixelSurfaceRenderer {
   ui.FragmentProgram? _program;
   bool _loadingProgram = false;
   String? _programError;
+  String? _uploadError;
   ui.FragmentShader? _surfaceShader;
   ui.FragmentShader? _previewShader;
 
@@ -149,10 +160,11 @@ class PixelSurfaceRenderer {
   String? get debugSceneId => _currentSceneId;
 
   /// Returns the error message if [kPixelSurfaceShaderAsset] failed to load
-  /// for a CPU-surface [spec], or `null` otherwise.
+  /// for a CPU-surface [spec] or its latest picture could not be uploaded, or
+  /// `null` otherwise.
   String? sceneError(SceneSpec spec) {
     if (!spec.isCpuSurface) return null;
-    return _programError;
+    return _programError ?? _uploadError;
   }
 
   /// Preloads [kPixelSurfaceShaderAsset] for a CPU-surface scene.
@@ -197,8 +209,8 @@ class PixelSurfaceRenderer {
     final (width, height) = visualizerPhysicalSize(size, devicePixelRatio);
     if (width < 2 || height < 2) return;
 
-    final nowUs = frameTime?.inMicroseconds ??
-        DateTime.now().microsecondsSinceEpoch;
+    final nowUs =
+        frameTime?.inMicroseconds ?? DateTime.now().microsecondsSinceEpoch;
     final drawTime = frameTime ?? Duration(microseconds: nowUs);
     if (!_pace.due(drawTime, profile.targetFps)) {
       return;
@@ -491,11 +503,21 @@ class PixelSurfaceRenderer {
   ) async {
     ui.Image? nextSurface;
     try {
-      nextSurface = await _decodeRgba8(
-        surfaceBytes,
-        surfaceWidth,
-        surfaceHeight,
-      );
+      for (var attempt = 1; nextSurface == null; attempt++) {
+        try {
+          nextSurface = await decodeSurface(
+            surfaceBytes,
+            surfaceWidth,
+            surfaceHeight,
+          );
+        } catch (_) {
+          final outdated =
+              _disposed ||
+              generation != _uploadGeneration ||
+              _pendingSurfaceBytes != null;
+          if (attempt == _uploadAttempts || outdated) rethrow;
+        }
+      }
       if (_disposed || generation != _uploadGeneration) {
         nextSurface.dispose();
         return;
@@ -506,10 +528,11 @@ class PixelSurfaceRenderer {
       _currentSceneId = sceneId;
       prevSurface?.dispose();
       debugSurfaceUploads++;
+      _setUploadError(null);
     } catch (err) {
-      debugPrint(
-        'PixelSurfaceRenderer: surface upload failed for $sceneId: $err',
-      );
+      if (!_disposed && generation == _uploadGeneration) {
+        _setUploadError('Failed to show the picture of $sceneId: $err');
+      }
     } finally {
       _uploading = false;
       final pendingBytes = _pendingSurfaceBytes;
@@ -529,6 +552,14 @@ class PixelSurfaceRenderer {
         _beginUpload(pendingBytes, w, h, pendingUniforms, pendingSceneId);
       }
     }
+  }
+
+  void _setUploadError(String? error) {
+    final changed = (error == null) != (_uploadError == null);
+    _uploadError = error;
+    if (!changed) return;
+    if (error != null) warn$(error);
+    onUploadErrorChanged?.call();
   }
 
   Future<void> _ensureProgram() async {
@@ -578,6 +609,7 @@ class PixelSurfaceRenderer {
     _drawnKey = null;
     _uploadedFrameIndex = null;
     _uploadedSceneId = null;
+    _uploadError = null;
   }
 
   void dispose() {

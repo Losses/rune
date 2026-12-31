@@ -239,6 +239,55 @@ void main() {
     );
   });
 
+  test('a picture that cannot be uploaded is tried again, then reported', () async {
+    var failing = 2;
+    var tries = 0;
+    final errors = <String?>[];
+    late final PixelSurfaceRenderer renderer;
+    renderer = PixelSurfaceRenderer(
+      onFrameReady: (_) {},
+      onPerfStats: (_) {},
+      onUploadErrorChanged: () =>
+          errors.add(renderer.sceneError(SceneRegistry.cityCraft)),
+      decodeSurface: (bytes, width, height) async {
+        tries++;
+        if (failing-- > 0) throw StateError('no memory');
+        final recorder = ui.PictureRecorder();
+        ui.Canvas(recorder);
+        return recorder.endRecording().toImage(1, 1);
+      },
+      pace: TierFramePace(),
+    );
+    addTearDown(renderer.dispose);
+    await renderer.prepareScene(SceneRegistry.cityCraft);
+    Future<void> show(int index) async {
+      renderer.renderFrame(
+        spec: SceneRegistry.cityCraft,
+        frame: _frame(index: index, state: _state(fracX: 0, fracY: 0)),
+        surfaceBytes: _artSurface(),
+        size: const ui.Size(320, 240),
+        devicePixelRatio: 1.0,
+        profile: TierProfile.forTier(VisualizerTier.values.first),
+        frameTime: Duration(milliseconds: index * 100),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+    }
+
+    // One picture, as while the music is paused.
+    await show(0);
+    expect((tries, renderer.debugSurfaceUploads), (3, 1));
+    expect(errors, isEmpty);
+
+    failing = 3;
+    await show(1);
+    expect((tries, renderer.debugSurfaceUploads), (6, 1));
+    expect(errors, [contains('no memory')]);
+
+    await show(2);
+    expect(renderer.debugSurfaceUploads, 2);
+    expect(errors, [contains('no memory'), null]);
+  });
+
   test('City Craft uploads one CPU surface per frame with no state texture', () async {
     final renderer = PixelSurfaceRenderer(
       onFrameReady: (_) {},
