@@ -18,7 +18,6 @@ use metadata::{
     model::{AlbumSource, MetadataBase, MetadataSourceKind},
     resolve::LocalMetadata,
 };
-use regex::Regex;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, TransactionTrait,
 };
@@ -33,6 +32,8 @@ use crate::entities::{
 use super::column;
 use super::lifecycle::BrowseKind;
 
+const LOCAL_MBID_SCOPE: &str = "managed:local:mbid:";
+const FOLDER: &str = "source_folder";
 const TITLE: &str = "title";
 const ARTIST: &str = "artist";
 const VERSION: &str = "version";
@@ -40,19 +41,52 @@ const RELEASE: &str = "release";
 const CATALOG: &str = "catalog";
 const MEDIUM_PREFIX: &str = "medium.";
 
-static FINAL_DISC_MARKER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(.*?)[\s,._\-–(\[]+(?:cd|disc|disque|disk)[ _.-]*([0-9]+)[)\]]?$")
-        .expect("valid final disc marker")
-});
-static INITIAL_DISC_MARKER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:cd|disc|disque|disk)[ _.-]*([0-9]+)[\s:._\-–]+(.+)$")
-        .expect("valid initial disc marker")
-});
-
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ReleaseKeys(BTreeMap<String, String>);
 
+// Read once so every batch in the process uses the same grouping policy.
+static SPLIT_BY_FOLDER: LazyLock<bool> = LazyLock::new(|| {
+    !matches!(
+        std::env::var("RUNE_SPLIT_ALBUMS_BY_FOLDER").as_deref(),
+        Ok("0" | "false")
+    )
+});
+
+pub(super) fn directory_scope(directory: &str, key: Option<&str>) -> String {
+    key.map_or_else(|| directory.to_owned(), |key| format!("managed:{key}"))
+}
+
 impl ReleaseKeys {
+    // The scope already identifies a tagged release. Keep full evidence for storage.
+    pub(super) fn cache_key(&self) -> Self {
+        if self.0.contains_key(RELEASE) {
+            Self::default()
+        } else {
+            self.clone()
+        }
+    }
+
+    pub(super) fn local_key(&mut self, directory: &str) -> Option<String> {
+        self.0.insert(FOLDER.to_owned(), directory.to_owned());
+        self.scope_key()
+    }
+
+    fn scope_key(&mut self) -> Option<String> {
+        // A release UUID identifies one edition even across artist directories.
+        let key = if let Some(id) = self.0.get(RELEASE) {
+            format!("local:mbid:{id}")
+        } else if *SPLIT_BY_FOLDER {
+            return None;
+        } else {
+            let title = self.0.get(TITLE)?;
+            format!("local:title:{title}")
+        };
+
+        // Physical disc paths are only comparable within a single directory.
+        self.0.retain(|field, _| !field.starts_with(MEDIUM_PREFIX));
+        Some(key)
+    }
+
     pub(super) fn from_track(track: &LocalMetadata) -> Self {
         let mut keys = Self::default();
         let album = &track.album;
@@ -102,6 +136,15 @@ impl ReleaseKeys {
         keys
     }
 
+    fn extend_evidence(&self, stored: &mut StoredKeys) {
+        for (kind, value) in &self.0 {
+            stored
+                .entry(kind.clone())
+                .or_default()
+                .insert(value.clone());
+        }
+    }
+
     fn add(&mut self, key: &str, value: Option<&str>) {
         if let Some(value) = value.map(normalize).filter(|value| !value.is_empty()) {
             self.0.insert(key.to_owned(), value);
@@ -125,7 +168,7 @@ pub(super) fn album_title(track: &LocalMetadata) -> &str {
     if has_tag(&track.album.base, TITLE)
         && (track.disc.directory_path.is_some() || track.audio.disc_number.is_some())
     {
-        title_without_disc(title, track.disc.disc_number)
+        metadata::resolve::title_without_disc(title, track.disc.disc_number)
     } else {
         title
     }
@@ -154,31 +197,13 @@ fn release_id(base: &MetadataBase) -> Option<String> {
         .get("musicbrainz:release")?
         .iter()
         .filter_map(|id| Uuid::parse_str(id.trim()).ok())
+        .filter(|id| !id.is_nil())
         .collect();
     if ids.len() == 1 {
         ids.first().map(Uuid::to_string)
     } else {
         None
     }
-}
-
-fn title_without_disc(title: &str, number: u32) -> &str {
-    // Strip only a marker that agrees with the actual medium number.
-    for (pattern, title_group, number_group) in
-        [(&*FINAL_DISC_MARKER, 1, 2), (&*INITIAL_DISC_MARKER, 2, 1)]
-    {
-        if let Some(parts) = pattern.captures(title.trim())
-            && parts
-                .get(number_group)
-                .and_then(|number| number.as_str().parse::<u32>().ok())
-                == Some(number)
-            && let Some(title) = parts.get(title_group).map(|title| title.as_str().trim())
-            && !title.is_empty()
-        {
-            return title;
-        }
-    }
-    title
 }
 
 type StoredKeys = BTreeMap<String, BTreeSet<String>>;
@@ -215,27 +240,41 @@ pub(super) async fn album_id(
                 .and_where(orm_audio::Column::FileId.eq(file_id)),
         )
         .await?;
-    let scope = managed_key.map_or_else(|| directory.to_owned(), |key| format!("managed:{key}"));
+    // Local overrides must follow tag edits and folder policy changes.
+    let managed = managed_key.is_some_and(|key| !key.starts_with("local:"));
+    let scope = directory_scope(directory, managed_key);
     if let Some(previous) = previous {
         let old: String = previous.try_get("", "directory_path")?;
         let old_scope: String = previous.try_get("", "directory_scope")?;
         let id = super::uuid(&previous, "id")?;
-        if old_scope == scope || managed_key.is_some() {
+        // Only a confirmed missing album directory warrants moving the shared path.
+        if !managed && old_scope == scope && moved_from == Some(old.as_str()) {
+            relocate(db, id, directory, managed_key).await?;
+        }
+        if old_scope == scope || managed {
             return Ok(id);
         }
-        if moved_from == Some(old.as_str()) {
+        if managed_key.is_none() && old_scope == old && moved_from == Some(old.as_str()) {
             relocate(db, id, directory, None).await?;
             return Ok(id);
         }
         queue(db, &old_scope).await?;
     }
 
-    if managed_key.is_some()
-        && let Some(album) = managed_album(db, incoming).await?
-    {
+    if managed && let Some(album) = managed_album(db, incoming).await? {
         return Ok(album);
     }
 
+    find_or_create(db, directory, managed_key, incoming).await
+}
+
+async fn find_or_create(
+    db: &DatabaseTransaction,
+    directory: &str,
+    managed_key: Option<&str>,
+    incoming: &ReleaseKeys,
+) -> Result<Uuid> {
+    let scope = directory_scope(directory, managed_key);
     // Read distinct keys instead of loading every track on each import.
     let rows = db
         .query_all(
@@ -425,16 +464,36 @@ fn match_rank(stored: &StoredKeys, incoming: &ReleaseKeys) -> Option<(u8, bool)>
         .0
         .get(RELEASE)
         .is_some_and(|id| stored.get(RELEASE).is_some_and(|ids| ids.contains(id)));
+    // A title alone cannot bridge missing artist credits across folders.
+    let cross_folder = incoming.0.get(FOLDER).is_some_and(|path| {
+        stored
+            .get(FOLDER)
+            .is_some_and(|paths| !paths.contains(path))
+    });
+    if cross_folder
+        && !same_release
+        && stored.contains_key(ARTIST) != incoming.0.contains_key(ARTIST)
+        && !incoming
+            .0
+            .get(CATALOG)
+            .is_some_and(|v| stored.get(CATALOG).is_some_and(|ids| ids.contains(v)))
+    {
+        return None;
+    }
+
     let mut score = 0;
     let mut exact = true;
     for (kind, values) in stored {
+        if kind == FOLDER {
+            continue;
+        }
         // Other media in the same release are compatible with the incoming disc.
         let Some(value) = incoming.0.get(kind) else {
             exact &= kind.starts_with(MEDIUM_PREFIX);
             continue;
         };
         if !values.contains(value) {
-            if same_release && matches!(kind.as_str(), TITLE | ARTIST | CATALOG) {
+            if same_release && matches!(kind.as_str(), TITLE | ARTIST | CATALOG | VERSION) {
                 exact = false;
                 continue;
             }
@@ -448,6 +507,7 @@ fn match_rank(stored: &StoredKeys, incoming: &ReleaseKeys) -> Option<(u8, bool)>
 
 fn key_weight(kind: &str) -> u8 {
     match kind {
+        FOLDER => 0,
         RELEASE => 16,
         CATALOG | VERSION => 4,
         TITLE | ARTIST => 2,
@@ -467,9 +527,11 @@ pub(super) async fn queue(db: &impl ConnectionTrait, directory: &str) -> Result<
     Ok(())
 }
 
+#[derive(Clone)]
 struct Candidate {
     file_id: i32,
     album: Uuid,
+    scope: String,
     disc: u32,
     keys: ReleaseKeys,
 }
@@ -545,8 +607,100 @@ pub(super) async fn refresh_scope(db: &DatabaseTransaction, scope: &str) -> Resu
     Ok(())
 }
 
+// Evaluate only explicit IDs in this folder. An inferred member must never
+// become evidence for attaching another file or another directory.
+async fn reconcile_folder(
+    db: &DatabaseTransaction,
+    folder: &str,
+    tracks: &[Candidate],
+) -> Result<bool> {
+    // Restrict each candidate's evidence to the originating album directory.
+    let mut releases = BTreeMap::<(Uuid, &str), StoredKeys>::new();
+    for track in tracks {
+        if track.keys.0.contains_key(RELEASE) {
+            track.keys.extend_evidence(
+                releases
+                    .entry((track.album, track.scope.as_str()))
+                    .or_default(),
+            );
+        }
+    }
+
+    // Move only on a unique match. A later conflicting ID can undo an inference.
+    let mut changed = false;
+    for track in tracks {
+        if track.keys.0.contains_key(RELEASE) {
+            continue;
+        }
+        let (target, scope) = match best_release(&releases, &track.keys) {
+            BestMatch::Unique((album, _)) if album == track.album => continue,
+            BestMatch::Unique((album, scope)) => (album, scope.to_owned()),
+            _ if track.scope.starts_with(LOCAL_MBID_SCOPE) => {
+                let key = track.keys.clone().scope_key();
+                let album = find_or_create(db, folder, key.as_deref(), &track.keys).await?;
+                (album, directory_scope(folder, key.as_deref()))
+            }
+            _ => continue,
+        };
+
+        // Moving a file changes both album summaries and their track layouts.
+        if target != track.album {
+            queue(db, &track.scope).await?;
+            queue(db, &scope).await?;
+            assign_track(db, target, track.clone()).await?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 async fn reconcile_directory(db: &DatabaseTransaction, directory: &str) -> Result<()> {
-    let mut tracks = directory_candidates(db, directory).await?;
+    let filter = || column(orm_albums::Column::DirectoryScope).eq(directory);
+    let mut tracks = candidates(db, filter()).await?;
+
+    // Fetch all folders of a compilation in bounded batches, regardless of
+    // whether an explicit ID or a missing ID caused the scope to be queued.
+    use orm_track_release_keys::Column as K;
+    let folders: BTreeSet<_> = tracks
+        .iter()
+        .filter_map(|track| track.keys.0.get(FOLDER).map(String::as_str))
+        .collect();
+    let mut changed = false;
+    for batch in folders.into_iter().collect::<Vec<_>>().chunks(256) {
+        let files = Query::select()
+            .column(K::FileId)
+            .from(orm_track_release_keys::Entity)
+            .and_where(K::Field.eq(FOLDER))
+            .and_where(K::Value.is_in(batch.iter().copied()))
+            .to_owned();
+
+        // Each folder votes independently, including secondary disc directories.
+        let filter = column(orm_audio::Column::FileId).in_subquery(files);
+        let mut by_folder = BTreeMap::<String, Vec<Candidate>>::new();
+        for track in candidates(db, filter).await? {
+            if let Some(path) = track.keys.0.get(FOLDER) {
+                by_folder.entry(path.clone()).or_default().push(track);
+            }
+        }
+        for (folder, members) in by_folder {
+            changed |= reconcile_folder(db, &folder, &members).await?;
+        }
+    }
+    if changed {
+        tracks = candidates(db, filter()).await?;
+    }
+
+    // Folder inference has already validated untagged members. Keep a single
+    // release together even if those members disagree on optional tags.
+    if directory.starts_with(LOCAL_MBID_SCOPE) {
+        if let Some(album) = retained_album(&tracks, &BTreeSet::new()) {
+            for track in tracks.into_iter().filter(|track| track.album != album) {
+                assign_track(db, album, track).await?;
+            }
+        }
+        return Ok(());
+    }
+
     // Seed editions with stronger evidence. Equal evidence has the same ordering on every walk.
     tracks.sort_by(|left, right| {
         right
@@ -571,13 +725,9 @@ async fn reconcile_directory(db: &DatabaseTransaction, directory: &str) -> Resul
             }),
         };
         if !groups[group].0 {
-            let stored = evidence.entry(group).or_default();
-            for (kind, value) in &track.keys.0 {
-                stored
-                    .entry(kind.clone())
-                    .or_default()
-                    .insert(value.clone());
-            }
+            track
+                .keys
+                .extend_evidence(evidence.entry(group).or_default());
         }
         groups[group].1.push(track);
     }
@@ -641,7 +791,7 @@ fn retained_album(group: &[Candidate], reserved: &BTreeSet<Uuid>) -> Option<Uuid
         .map(|(id, _)| id)
 }
 
-async fn directory_candidates(db: &DatabaseTransaction, directory: &str) -> Result<Vec<Candidate>> {
+async fn candidates(db: &DatabaseTransaction, filter: Expr) -> Result<Vec<Candidate>> {
     use orm_albums::Column as A;
     use orm_audio::Column as T;
     use orm_track_release_keys::Column as K;
@@ -649,6 +799,7 @@ async fn directory_candidates(db: &DatabaseTransaction, directory: &str) -> Resu
         .query_all(
             Query::select()
                 .column(T::FileId.as_column_ref())
+                .column(A::DirectoryScope.as_column_ref())
                 .column(A::Id.as_column_ref())
                 .column(discs::Column::DiscNumber.as_column_ref())
                 .columns([K::Field, K::Value].map(|c| c.as_column_ref()))
@@ -665,7 +816,7 @@ async fn directory_candidates(db: &DatabaseTransaction, directory: &str) -> Resu
                     orm_track_release_keys::Entity,
                     column(K::FileId).eq(column(T::FileId)),
                 )
-                .and_where(A::DirectoryScope.eq(directory))
+                .and_where(filter)
                 .order_by(T::FileId.as_column_ref(), Order::Asc),
         )
         .await?;
@@ -678,6 +829,7 @@ async fn directory_candidates(db: &DatabaseTransaction, directory: &str) -> Resu
             tracks.push(Candidate {
                 file_id,
                 album: super::uuid(&row, "id")?,
+                scope: row.try_get("", "directory_scope")?,
                 disc: u32::try_from(row.try_get::<i64>("", "disc_number")?)?,
                 keys: ReleaseKeys::default(),
             });

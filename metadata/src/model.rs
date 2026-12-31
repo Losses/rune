@@ -347,8 +347,36 @@ pub enum MetadataLinkRelation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Attachment directories discovered beside a local album.
 pub enum AlbumExtraResourceType {
+    /// Scanned booklets and packaging in a Scans directory.
     Scans,
+    /// Artwork in an Art directory.
+    Art,
+    /// Artwork in an Artwork directory.
+    Artwork,
+    /// Supplementary material in an Extras directory.
+    Extras,
+}
+
+impl AlbumExtraResourceType {
+    /// Stable directory name used as the metadata qualifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scans => "scans",
+            Self::Art => "art",
+            Self::Artwork => "artwork",
+            Self::Extras => "extras",
+        }
+    }
+
+    /// Recognize an immediate album attachment directory.
+    pub fn from_label(name: &str) -> Option<Self> {
+        let name = name.trim();
+        [Self::Scans, Self::Art, Self::Artwork, Self::Extras]
+            .into_iter()
+            .find(|kind| name.eq_ignore_ascii_case(kind.as_str()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

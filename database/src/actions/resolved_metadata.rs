@@ -308,13 +308,22 @@ pub(super) async fn store_fresh_batch(
         let AlbumSource::Local { directory_path } = &album.source else {
             anyhow::bail!("expected local album source");
         };
-        let keys = release_group::ReleaseKeys::from_track(metadata);
-        let edition_key = (directory_path.clone(), keys.clone());
+        let mut keys = release_group::ReleaseKeys::from_track(metadata);
+        let local_key = keys.local_key(directory_path);
+        let scope = release_group::directory_scope(directory_path, local_key.as_deref());
+        let edition_key = (scope.clone(), keys.cache_key());
         let album_id = match cache.editions.get(&edition_key) {
             Some(&id) => id,
             None => {
-                let id =
-                    release_group::album_id(db, directory_path, None, file_id, &keys, None).await?;
+                let id = release_group::album_id(
+                    db,
+                    directory_path,
+                    local_key.as_deref(),
+                    file_id,
+                    &keys,
+                    None,
+                )
+                .await?;
                 cache.editions.insert(edition_key, id);
                 id
             }
@@ -328,9 +337,9 @@ pub(super) async fn store_fresh_batch(
             cache.ensured_discs.insert(disc_key);
             id
         };
-        if !cache.queued_scopes.contains(directory_path) {
-            release_group::queue(db, directory_path).await?;
-            cache.queued_scopes.insert(directory_path.clone());
+        if !cache.queued_scopes.contains(&scope) {
+            release_group::queue(db, &scope).await?;
+            cache.queued_scopes.insert(scope);
         }
         let ids = metadata::model::RecordingIdentifiers {
             musicbrainz_id: external_uuid(&audio.base, "musicbrainz:recording"),
@@ -442,16 +451,17 @@ async fn store_on(
     let AlbumSource::Local { directory_path } = &album.source else {
         anyhow::bail!("expected local album source");
     };
-    let keys = release_group::ReleaseKeys::from_track(metadata);
-    // A fresh file has no previous audio row, so its edition depends only on the
-    // directory and its release keys; an identical earlier file already resolved it.
-    let edition_key = (!managed && moved_from.is_none() && is_new_file)
-        .then(|| (directory_path.clone(), keys.clone()));
+    let mut keys = release_group::ReleaseKeys::from_track(metadata);
     let managed_key = if managed {
         Some(release_group::managed_key(db, source_uuid, &keys).await?)
     } else {
-        None
+        keys.local_key(directory_path)
     };
+
+    // Only new local files can reuse a match without checking previous membership.
+    let local_scope = release_group::directory_scope(directory_path, managed_key.as_deref());
+    let edition_key = (!managed && moved_from.is_none() && is_new_file)
+        .then(|| (local_scope.clone(), keys.cache_key()));
     let album_id = match edition_key.as_ref().and_then(|key| cache.editions.get(key)) {
         Some(&id) => id,
         None => {
@@ -477,7 +487,7 @@ async fn store_on(
         .ok_or_else(|| anyhow::anyhow!("indexed edition disappeared"))?
         .try_get::<String>("", "directory_scope")?
     } else {
-        directory_path.clone()
+        local_scope
     };
     let disc_key = (album_id, disc.disc_number as i32);
     let disc_cached = cache.ensured_discs.contains(&disc_key);

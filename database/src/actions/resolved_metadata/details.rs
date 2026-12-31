@@ -132,15 +132,31 @@ struct Values<'a> {
 }
 
 impl Values<'_> {
+    fn push(&mut self, field: &str, qualifier: &str, position: usize, value: &str) {
+        self.rows.push(vec![
+            self.scope.into(),
+            field.to_owned().into(),
+            qualifier.to_owned().into(),
+            (position as i64).into(),
+            value.to_owned().into(),
+        ]);
+    }
+
     fn add<'a>(&mut self, field: &str, qualifier: &str, values: impl IntoIterator<Item = &'a str>) {
         for (position, value) in values.into_iter().enumerate() {
-            self.rows.push(vec![
-                self.scope.into(),
-                field.to_owned().into(),
-                qualifier.to_owned().into(),
-                (position as i64).into(),
-                value.to_owned().into(),
-            ]);
+            self.push(field, qualifier, position, value);
+        }
+    }
+
+    // Preserve distinct paths even if two directories differ only in case.
+    fn attachments(&mut self, resources: Option<&[AlbumExtraResource]>) {
+        for (position, resource) in resources.unwrap_or_default().iter().enumerate() {
+            self.push(
+                "extra_resources",
+                resource.kind.as_str(),
+                position,
+                &resource.path,
+            );
         }
     }
 
@@ -190,16 +206,7 @@ pub(super) async fn store(
                 [if enabled { "1" } else { "0" }],
             );
         }
-        values.add(
-            "extra_resources",
-            "scans",
-            metadata
-                .album
-                .extra_resources
-                .iter()
-                .flatten()
-                .map(|resource| resource.path.as_str()),
-        );
+        values.attachments(metadata.album.extra_resources.as_deref());
     }
     for (algorithm, value) in metadata.audio.fingerprints.iter().flatten() {
         Values {
@@ -333,16 +340,7 @@ pub(super) async fn store_fresh_batch(
                     [if enabled { "1" } else { "0" }],
                 );
             }
-            values.add(
-                "extra_resources",
-                "scans",
-                metadata
-                    .album
-                    .extra_resources
-                    .iter()
-                    .flatten()
-                    .map(|resource| resource.path.as_str()),
-            );
+            values.attachments(metadata.album.extra_resources.as_deref());
         }
         for (algorithm, value) in metadata.audio.fingerprints.iter().flatten() {
             Values {
@@ -612,7 +610,8 @@ fn add_value(
         "extra_resources" => push(
             lists.album.extra_resources.get_or_insert_default(),
             AlbumExtraResource {
-                kind: AlbumExtraResourceType::Scans,
+                kind: AlbumExtraResourceType::from_label(&key)
+                    .ok_or_else(|| anyhow::anyhow!("unknown album resource type {key}"))?,
                 path: value,
             },
         ),
