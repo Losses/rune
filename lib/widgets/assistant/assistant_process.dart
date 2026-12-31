@@ -240,6 +240,7 @@ class AssistantWindowProcess {
     if (figure is HawkinFigure) {
       figure.leeway = _leeway;
       figure.onWalk = _walkBy;
+      figure.onInputChanged = _syncHawkinInput;
     }
     _figure = figure;
     _layout = _layOut();
@@ -708,6 +709,19 @@ class AssistantWindowProcess {
         if (bubble != null) bubble,
       ]),
     );
+  }
+
+  /// Push Hawkin's current input mask immediately so moving frames never get
+  /// clipped waiting for the 250 ms polling interval.
+  void _syncHawkinInput() {
+    if (_shuttingDown || !_wasVisible) return;
+    final figure = _figure;
+    if (figure is! HawkinFigure) return;
+    final canvas = figure.canvasInBox(_layout.characterBox);
+    _maskGeneration++;
+    _figureInput = figure.currentInputRuns(canvas.size);
+    _turnFull = false;
+    _syncInput();
   }
 
   /// Rasterize the sheep's silhouette into input runs, a few times a second:

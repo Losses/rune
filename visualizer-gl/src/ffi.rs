@@ -507,10 +507,7 @@ pub unsafe extern "C" fn rune_gl_lyrics_upload_line(
 /// # Safety
 /// `ctx` must be a valid renderer handle returned by [`rune_gl_create`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rune_gl_lyrics_remove_line(
-    ctx: *mut RuneGlRenderer,
-    line_id: u32,
-) -> i32 {
+pub unsafe extern "C" fn rune_gl_lyrics_remove_line(ctx: *mut RuneGlRenderer, line_id: u32) -> i32 {
     if ctx.is_null() {
         return -1;
     }
@@ -891,7 +888,10 @@ mod tests {
     fn cover_wall_and_lyrics_overlay_ffi_validate_arguments_and_update_state() {
         unsafe {
             assert_eq!(rune_gl_lyrics_set_overlay_enabled(ptr::null_mut(), 1), -1);
-            assert_eq!(rune_gl_cover_wall_set_params(ptr::null_mut(), ptr::null()), -1);
+            assert_eq!(
+                rune_gl_cover_wall_set_params(ptr::null_mut(), ptr::null()),
+                -1
+            );
             assert_eq!(
                 rune_gl_cover_wall_upload_texture(ptr::null_mut(), 2, 2, ptr::null(), 0),
                 -1
@@ -944,8 +944,13 @@ mod tests {
                 _reserved: [0; 2],
             };
             assert_eq!(rune_gl_cover_wall_set_params(handle, &params), 0);
-            assert_eq!((*handle).inner.cover_wall().params().time_override, Some(1.25));
-            assert!(((*handle).inner.cover_wall().params().scrim_from - 170.0 / 255.0).abs() < 1e-6);
+            assert_eq!(
+                (*handle).inner.cover_wall().params().time_override,
+                Some(1.25)
+            );
+            assert!(
+                ((*handle).inner.cover_wall().params().scrim_from - 170.0 / 255.0).abs() < 1e-6
+            );
 
             // Bad RGBA length returns -2.
             let bad = [0u8; 5];

@@ -246,8 +246,8 @@ fn scrim_inv_half_radius(scrim_radius: f32) -> f32 {
 /// Exact normalized Perlin gradient at lattice point `(x, y, z)` matching
 /// `gradientAt` in `lib/widgets/cover_wall_background/gradient_noise.dart`.
 pub fn gradient_at(x: i32, y: i32, z: i32) -> [f32; 3] {
-    let hash = permute(permute(permute(mod289(x as f64)) + mod289(y as f64)) + mod289(z as f64))
-        as f32;
+    let hash =
+        permute(permute(permute(mod289(x as f64)) + mod289(y as f64)) + mod289(z as f64)) as f32;
     let seventh: f32 = 1.0_f32 / 7.0_f32;
     let q = hash * seventh;
     let mut gx = fract32(q);
@@ -1095,10 +1095,9 @@ impl CoverWallGlRenderer {
 
         let mut action = self.choose_bg_cache_action(now_secs, width, height, flip_y);
         if action == BgCacheAction::BlitCached {
-            let cache_missing = self
-                .gpu
-                .as_ref()
-                .is_none_or(|gpu| gpu.bg_cache_fbo.is_none() || gpu.bg_cache_w != width || gpu.bg_cache_h != height);
+            let cache_missing = self.gpu.as_ref().is_none_or(|gpu| {
+                gpu.bg_cache_fbo.is_none() || gpu.bg_cache_w != width || gpu.bg_cache_h != height
+            });
             if cache_missing {
                 action = BgCacheAction::DirectDraw;
             }

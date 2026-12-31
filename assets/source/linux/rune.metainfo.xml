@@ -57,6 +57,31 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.33" date="2026-12-31">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Animate Cosmos highlight connecting lines when opening and closing the view.</li>
+          <li>Show an indeterminate progress indicator and freeze the playback timeline during buffer stalls.</li>
+          <li>Speed up WebDAV shared library syncing.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Smooth out Cosmos opening and closing transitions and keep highlights aligned with the selected track.</li>
+          <li>Restore redirected libraries and preserve Windows paths during library upgrades.</li>
+          <li>Prevent startup timeouts while initializing music libraries.</li>
+          <li>Retry transient storage errors and reduce repeated share unavailability notices.</li>
+          <li>Fix WebDAV storage compatibility checks on servers with limited header support.</li>
+          <li>Fix upside-down visualizer rendering on Windows.</li>
+          <li>Align the Windows 10 title bar close button hover color and margin.</li>
+          <li>Keep loading buttons disabled with consistent labels across dialogs.</li>
+        </ul>
+        <p>Security</p>
+        <ul>
+          <li>Bump minimatch from 11.0.10 to 11.0.31 in the web panel by @dependabot[bot] in https://github.com/Losses/rune/pull/1112.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.32" date="2026-12-29">
       <description>
         <p>Features</p>

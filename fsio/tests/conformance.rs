@@ -463,12 +463,11 @@ async fn default_read_dir_details_derives_from_nodes() {
     assert_eq!(details.modified, None);
 
     let fsio = FsIo::new_noop();
-    assert!(
-        fsio.read_dir_details(Path::new("any"))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(fsio
+        .read_dir_details(Path::new("any"))
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]

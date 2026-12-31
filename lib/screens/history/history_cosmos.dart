@@ -33,9 +33,11 @@ import 'widgets/cosmos_preview.dart'
     show
         CosmosHeroSurface,
         CosmosPreviewData,
+        CosmosSkyHeroBridge,
         cosmosHeroFlightShuttle,
         kCosmosBackdropColor,
-        kCosmosHeroTag;
+        kCosmosHeroTag,
+        kCosmosStagePose;
 import 'widgets/cosmos_sidebar.dart';
 import 'widgets/history_metro.dart';
 import 'widgets/history_raw_widgets.dart';
@@ -61,10 +63,10 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     with
         SingleTickerProviderStateMixin,
         HistoryScopedLoaderMixin<HistoryCosmosPage, CosmosMap> {
-  static const _lineRevealDuration = Duration(milliseconds: 280);
+  static const _lineRevealDuration = Duration(milliseconds: 520);
   static const _lineRevealCurve = Curves.easeOutCubic;
   static const _lineRetractInterval = Interval(
-    0.65,
+    0.75,
     1.0,
     curve: Curves.easeInCubic,
   );
@@ -85,9 +87,20 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   bool _hasEntered = false;
 
   GlobalKey<_StageState> _keyForMap(CosmosMap map) {
-    if (!identical(_stageMap, map)) {
+    if (_stageMap == null) {
       _stageMap = map;
-      _stageKey = GlobalKey<_StageState>();
+    } else if (!identical(_stageMap, map)) {
+      final status = _routeAnimation?.status;
+      final animating =
+          status != null &&
+          status != AnimationStatus.completed &&
+          status != AnimationStatus.dismissed;
+      _stageMap = map;
+      if (!animating) {
+        // Keep the live Stage (and its Hero/CosmosSky GlobalKey) mounted
+        // while a Hero flight is active so the shuttle never loses its host.
+        _stageKey = GlobalKey<_StageState>();
+      }
     }
     return _stageKey;
   }
@@ -110,8 +123,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
           MediaQuery.accessibleNavigationOf(context);
       if (reduced) {
         _lineRevealController.value = 1.0;
-      } else {
-        unawaited(_lineRevealController.forward());
+      } else if (_lineRevealController.value < 1.0) {
+        unawaited(_lineRevealController.forward(from: 0.0));
       }
     } else if (status == AnimationStatus.forward &&
         ((_routeAnimation?.value ?? 0.0) == 0.0 || !_hasEntered)) {
@@ -272,8 +285,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     final reduced =
         MediaQuery.disableAnimationsOf(context) ||
         MediaQuery.accessibleNavigationOf(context);
-    final hasMap = map != null && map.length > 0;
-    final effectiveMap = map ?? _cachedMap;
+    final effectiveMap = (map != null && map.length > 0) ? map : _cachedMap;
+    final hasMap = effectiveMap != null && effectiveMap.length > 0;
     final heroData = _resolvePreviewData(effectiveMap);
     final hasPreview = heroData.stars.isNotEmpty;
     // On full layouts the pane reaches above the pivot. Rune's smaller
@@ -309,12 +322,10 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
             showStars: showStars,
             starOpacity: starOpacity,
           );
-          return ColoredBox(
-            color: kCosmosBackdropColor,
-            child: PageContentFrame(
-              top: !overPivot,
-              bottom: false,
-              builder: (context) {
+          final pageContent = PageContentFrame(
+            top: !overPivot,
+            bottom: false,
+            builder: (context) {
                 final chrome = pageChromeOf(context);
                 final mediaPadding = MediaQuery.paddingOf(context);
                 final bottomInset = chrome.controller + mediaPadding.bottom;
@@ -393,7 +404,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                           bottomInset: targetBottomInset,
                         );
                         Widget buildContent({
-                          double skyOpacity = 1.0,
                           double lineReveal = 1.0,
                           double hudOpacity = 1.0,
                           double sidebarProgress = 1.0,
@@ -429,10 +439,10 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                       ),
                                     ))
                             : _Stage(
-                                key: _keyForMap(map),
+                                key: _keyForMap(effectiveMap),
                                 header: overPivot ? chrome.header : 0,
                                 bottomInset: bottomInset,
-                                map: map,
+                                map: effectiveMap,
                                 parameter: _parameter,
                                 library: widget.library,
                                 scope: activeScope!,
@@ -440,8 +450,10 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 access: access,
                                 initialPose: targetPose,
                                 poseNotifier: _livePose,
-                                skyOpacity: skyOpacity,
+                                useHero: !reduced && routeAnimation != null,
                                 lineReveal: lineReveal,
+                                lineRevealResolver: () => _lineRevealCurve
+                                    .transform(_lineRevealController.value),
                                 hudOpacity: hudOpacity,
                                 sidebarProgress: sidebarProgress,
                                 sidebarOpacity: sidebarOpacity,
@@ -451,6 +463,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 controlsOpacity: controlsOpacity,
                               );
                         if (reduced || routeAnimation == null) {
+                          if (hasMap) return buildContent();
                           return Stack(
                             fit: StackFit.expand,
                             children: [
@@ -459,7 +472,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 child: IgnorePointer(
                                   child: reduced
                                       ? buildBackdrop(
-                                          !hasMap && hasPreview,
+                                          hasPreview,
                                           pose: targetPose,
                                         )
                                       : ValueListenableBuilder<
@@ -477,7 +490,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                                           size: size,
                                                         ),
                                                 child: buildBackdrop(
-                                                  !hasMap && hasPreview,
+                                                  hasPreview,
                                                   pose: livePose ?? targetPose,
                                                 ),
                                               ),
@@ -517,52 +530,38 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                             _lineRetractInterval.transform(t),
                                           ))
                                     .clamp(0.0, 1.0);
-                            final skyOpacity = hasMap
-                                ? (reversing
-                                          ? const Interval(
-                                              0.0,
-                                              0.65,
-                                              curve: Curves.easeIn,
-                                            ).transform(t)
-                                          : const Interval(
-                                              0.0,
-                                              0.65,
-                                              curve: Curves.easeOut,
-                                            ).transform(t))
-                                      .clamp(0.0, 1.0)
-                                : 0.0;
                             final sidebarProgress = (reversing
                                     ? const Interval(
-                                        0.42,
+                                        0.82,
                                         1.0,
                                         curve: Curves.easeInCubic,
                                       ).transform(t)
                                     : const Interval(
-                                        0.28,
+                                        0.85,
                                         1.0,
                                         curve: Curves.easeOutCubic,
                                       ).transform(t))
                                 .clamp(0.0, 1.0);
                             final sidebarOpacity = (reversing
                                     ? const Interval(
-                                        0.42,
+                                        0.82,
                                         1.0,
                                         curve: Curves.easeInCubic,
                                       ).transform(t)
                                     : const Interval(
-                                        0.28,
                                         0.85,
+                                        1.0,
                                         curve: Curves.easeOut,
                                       ).transform(t))
                                 .clamp(0.0, 1.0);
                             final hudProgress = (reversing
                                     ? const Interval(
-                                        0.42,
+                                        0.82,
                                         1.0,
                                         curve: Curves.easeInCubic,
                                       ).transform(t)
                                     : const Interval(
-                                        0.32,
+                                        0.85,
                                         1.0,
                                         curve: Curves.easeOutCubic,
                                       ).transform(t))
@@ -570,8 +569,18 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                             final clampedHudOpacity = hasMap
                                 ? hudProgress
                                 : 1.0;
-                            final showHeroStars =
-                                hasPreview && (!hasMap || skyOpacity < 1.0);
+                            if (hasMap) {
+                              return buildContent(
+                                lineReveal: lineReveal,
+                                hudOpacity: clampedHudOpacity,
+                                sidebarProgress: sidebarProgress,
+                                sidebarOpacity: sidebarOpacity,
+                                identityProgress: hudProgress,
+                                identityOpacity: hudProgress,
+                                controlsProgress: hudProgress,
+                                controlsOpacity: hudProgress,
+                              );
+                            }
                             return Stack(
                               fit: StackFit.expand,
                               children: [
@@ -589,9 +598,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                         placeholderBuilder: (_, size, _) =>
                                             SizedBox.fromSize(size: size),
                                         child: buildBackdrop(
-                                          showHeroStars,
-                                          starOpacity:
-                                              showHeroStars ? 1.0 : 0.0,
+                                          hasPreview,
+                                          starOpacity: hasPreview ? 1.0 : 0.0,
                                           pose: livePose ?? targetPose,
                                         ),
                                       ),
@@ -599,7 +607,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                   ),
                                 ),
                                 buildContent(
-                                  skyOpacity: skyOpacity,
                                   lineReveal: lineReveal,
                                   hudOpacity: clampedHudOpacity,
                                   sidebarProgress: sidebarProgress,
@@ -618,7 +625,25 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                   ),
                 );
               },
-            ),
+          );
+          if (reduced || routeAnimation == null) {
+            return ColoredBox(
+              color: kCosmosBackdropColor,
+              child: pageContent,
+            );
+          }
+          return AnimatedBuilder(
+            animation: routeAnimation,
+            child: pageContent,
+            builder: (context, child) {
+              final settled =
+                  routeAnimation.status == AnimationStatus.completed &&
+                  routeAnimation.value >= 1.0;
+              return ColoredBox(
+                color: settled ? kCosmosBackdropColor : Colors.transparent,
+                child: child,
+              );
+            },
           );
         },
       ),
@@ -639,8 +664,9 @@ class _Stage extends StatefulWidget {
     required this.access,
     this.initialPose,
     required this.poseNotifier,
-    this.skyOpacity = 1.0,
+    this.useHero = false,
     this.lineReveal = 1.0,
+    this.lineRevealResolver,
     this.hudOpacity = 1.0,
     this.sidebarProgress = 1.0,
     this.sidebarOpacity = 1.0,
@@ -660,8 +686,9 @@ class _Stage extends StatefulWidget {
   final CosmosAccess access;
   final CosmosCameraPose? initialPose;
   final ValueNotifier<CosmosCameraPose?> poseNotifier;
-  final double skyOpacity;
+  final bool useHero;
   final double lineReveal;
+  final double Function()? lineRevealResolver;
   final double hudOpacity;
   final double sidebarProgress;
   final double sidebarOpacity;
@@ -961,56 +988,93 @@ class _StageState extends State<_Stage> {
         ? _play
         : null;
     final error = _c.missing || _c.canRetryMap;
-    final sky = Opacity(
-      opacity: widget.skyOpacity,
-      child: CosmosSky(
-        key: _sky,
-        map: _c.map,
-        lens: _c.lens,
-        selected: _c.selected,
-        inspecting: _c.inspecting,
-        nearby: _c.nearby,
-        awaitingNeighbors: _c.awaitingNeighbors,
-        suppressInitialNearbyRefit: _c.suppressInitialNearbyRefit,
-        stops: _c.stops,
-        stop: _c.stop,
-        pathId: _c.pathId,
-        categoryRevision: _sidebar.categoryRevision,
-        drawerOpen: _sidebar.isPanelOpen,
-        drill: _sidebar.mode != CosmosSidebarMode.nearby,
-        journey: _sidebar.mode == CosmosSidebarMode.journeys,
-        hudInset: inset,
-        railWidth: layout.rail,
-        topInset: titleSpace > 0 ? 0.0 : topInset,
-        bottomInset: bottomInset,
-        yaw: _yaw,
-        initialPose: widget.initialPose,
-        poseNotifier: widget.poseNotifier,
-        lineReveal: widget.lineReveal,
-        label: cosmosSelection(context, _c),
-        title: _c.title(
-          _c.stops.isEmpty
-              ? _c.map.id(_c.selected)
-              : _c.stops[_c.stop].fileId,
-        ),
-        hoverTitle: _c.hoverLabel,
-        onSelect: _c.select,
-        onSelectStop: (stop) {
-          _c.selectStop(stop);
-          if (_c.pathId case final id?) {
-            if (drillDown && _c.twoColumns) {
-              _sidebar.openDetail(id);
-            } else if (!_sidebar.isPanelOpen || _sidebar.showingHome) {
-              _sidebar.openPanel(_sidebar.mode);
-            }
-          }
-        },
-        onMove: _c.move,
-        onActivate: open,
-        autofocus: !_sidebar.isPanelOpen,
-        focusNode: _mapFocus,
-      ),
+    final selectionLabel = cosmosSelection(context, _c);
+    final skyTitle = _c.title(
+      _c.stops.isEmpty ? _c.map.id(_c.selected) : _c.stops[_c.stop].fileId,
     );
+    Widget buildSky({
+      CosmosCameraPose? flightPose,
+      double highlightBlend = 1.0,
+      required double lineReveal,
+      double? railWidthOverride,
+    }) => CosmosSky(
+      key: _sky,
+      map: _c.map,
+      lens: _c.lens,
+      selected: _c.selected,
+      inspecting: _c.inspecting,
+      nearby: _c.nearby,
+      awaitingNeighbors: _c.awaitingNeighbors,
+      suppressInitialNearbyRefit: _c.suppressInitialNearbyRefit,
+      stops: _c.stops,
+      stop: _c.stop,
+      pathId: _c.pathId,
+      categoryRevision: _sidebar.categoryRevision,
+      drawerOpen: _sidebar.isPanelOpen,
+      drill: _sidebar.mode != CosmosSidebarMode.nearby,
+      journey: _sidebar.mode == CosmosSidebarMode.journeys,
+      hudInset: inset,
+      railWidth: layout.rail,
+      railWidthOverride: railWidthOverride,
+      topInset: titleSpace > 0 ? 0.0 : topInset,
+      bottomInset: bottomInset,
+      yaw: _yaw,
+      initialPose: widget.initialPose,
+      poseNotifier: widget.poseNotifier,
+      flightPose: flightPose,
+      highlightBlend: highlightBlend,
+      lineReveal: lineReveal,
+      label: selectionLabel,
+      title: skyTitle,
+      hoverTitle: _c.hoverLabel,
+      onSelect: _c.select,
+      onSelectStop: (stop) {
+        _c.selectStop(stop);
+        if (_c.pathId case final id?) {
+          if (drillDown && _c.twoColumns) {
+            _sidebar.openDetail(id);
+          } else if (!_sidebar.isPanelOpen || _sidebar.showingHome) {
+            _sidebar.openPanel(_sidebar.mode);
+          }
+        }
+      },
+      onMove: _c.move,
+      onActivate: open,
+      autofocus: !_sidebar.isPanelOpen,
+      focusNode: _mapFocus,
+    );
+    final stationarySky = buildSky(lineReveal: widget.lineReveal);
+    final sky = widget.useHero
+        ? Hero(
+            tag: kCosmosHeroTag,
+            flightShuttleBuilder: cosmosHeroFlightShuttle,
+            placeholderBuilder: (_, size, _) => SizedBox.fromSize(size: size),
+            child: CosmosSkyHeroBridge(
+              buildFlightSky: ({
+                required CosmosCameraPose flightPose,
+                required double highlightBlend,
+                required double lineReveal,
+                required double railWidth,
+              }) => buildSky(
+                flightPose: flightPose,
+                highlightBlend: highlightBlend,
+                lineReveal: lineReveal,
+                railWidthOverride: railWidth,
+              ),
+              poseResolver: () =>
+                  _sky.currentState?.currentPose ??
+                  widget.poseNotifier.value ??
+                  widget.initialPose ??
+                  kCosmosStagePose,
+              railWidth: layout.rail,
+              lineRevealResolver:
+                  widget.lineRevealResolver ?? () => widget.lineReveal,
+              theme: FluentTheme.of(context),
+              textDirection: Directionality.of(context),
+              child: stationarySky,
+            ),
+          )
+        : stationarySky;
     return Stack(
       fit: StackFit.expand,
       children: [

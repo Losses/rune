@@ -2961,9 +2961,8 @@ void main() {
       expectPoseClose(debugCosmosShuttlePose(pushAt0)!, kCosmosPreviewPose);
       controller.value = 1.0;
       final pushAt1 = pushShuttle.builder(stageKey.currentContext!, null);
-      expect(pushAt1, isA<Opacity>());
-      expect(debugCosmosShuttleOpacity(pushAt1), 0.0);
-      expect((pushAt1 as Opacity).child, isA<ClipRRect>());
+      expect(pushAt1, isA<ClipRRect>());
+      expect(debugCosmosShuttleOpacity(pushAt1), 1.0);
       expectPoseClose(debugCosmosShuttlePose(pushAt1)!, popPose);
 
       // Pop: Flutter swaps heroes (fromHero = stage, toHero = tile, 1.0 -> 0.0).
@@ -2981,9 +2980,8 @@ void main() {
         stageKey.currentContext!,
         null,
       );
-      expect(popAt1, isA<Opacity>());
-      expect(debugCosmosShuttleOpacity(popAt1), 0.0);
-      expect((popAt1 as Opacity).child, isA<ClipRRect>());
+      expect(popAt1, isA<ClipRRect>());
+      expect(debugCosmosShuttleOpacity(popAt1), 1.0);
       expectPoseClose(debugCosmosShuttlePose(popAt1)!, popPose);
       controller.value = 0.0;
       final popAt0 = popShuttle.builder(tileKey.currentContext!, null);
@@ -3646,7 +3644,8 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      ({CosmosCameraPose pose, double opacity})? findShuttle() {
+      ({CosmosCameraPose pose, double opacity, double? highlightBlend})?
+      findShuttle() {
         for (final element in find.byType(AnimatedBuilder).evaluate()) {
           final widget = element.widget;
           if (widget is! AnimatedBuilder) continue;
@@ -3657,6 +3656,7 @@ void main() {
               return (
                 pose: pose,
                 opacity: debugCosmosShuttleOpacity(built) ?? 1.0,
+                highlightBlend: debugCosmosShuttleHighlightBlend(built),
               );
             }
           } catch (_) {
@@ -3669,16 +3669,34 @@ void main() {
       unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
       await tester.pump();
 
-      final pushOpacities = <({int ms, double opacity, double focusX})>[];
+      final pushSamples =
+          <({int ms, double opacity, double? highlightBlend, double focusX})>[];
       CosmosCameraPose? lastShuttlePose;
+      CosmosSkyState? stateDuringPush;
       for (var ms = 0; ms <= 680; ms += 34) {
         if (ms > 0) await tester.pump(const Duration(milliseconds: 34));
+        final skyFinder = find.byType(CosmosSky);
+        if (skyFinder.evaluate().length == 1) {
+          final currentState = tester.state<CosmosSkyState>(skyFinder);
+          stateDuringPush ??= currentState;
+          expect(
+            identical(currentState, stateDuringPush),
+            isTrue,
+            reason: 'CosmosSkyState instance changed during push flight',
+          );
+        }
         final shuttle = findShuttle();
         if (shuttle != null) {
           lastShuttlePose = shuttle.pose;
-          pushOpacities.add((
+          expect(
+            shuttle.opacity,
+            1.0,
+            reason: 'Single-instance Hero shuttle must remain opaque on push',
+          );
+          pushSamples.add((
             ms: ms,
             opacity: shuttle.opacity,
+            highlightBlend: shuttle.highlightBlend,
             focusX: shuttle.pose.focus.x,
           ));
         }
@@ -3689,6 +3707,14 @@ void main() {
       final skyState = tester.state<CosmosSkyState>(find.byType(CosmosSky));
       final skyFocusX = skyState.debugPose.focus.x;
 
+      expect(stateDuringPush, isNotNull);
+      expect(
+        identical(stateDuringPush, skyState),
+        isTrue,
+        reason:
+            'CosmosSkyState during push Hero flight must be the exact same '
+            'instance as after landing',
+      );
       expect(lastShuttlePose, isNotNull);
       expect(
         (lastShuttlePose!.focus.x - skyFocusX).abs(),
@@ -3697,51 +3723,79 @@ void main() {
             'Shuttle must land on the highlighted track pose '
             '(shuttle=${lastShuttlePose.focus.x}, sky=$skyFocusX)',
       );
-      // Shuttle must fade out smoothly before t = 1.0.
-      final midFade = pushOpacities.where(
-        (s) => s.opacity > 0.01 && s.opacity < 0.99,
+      // highlightBlend must interpolate smoothly from 0 -> 1 inside the single surface.
+      final midBlend = pushSamples.where(
+        (s) =>
+            s.highlightBlend != null &&
+            s.highlightBlend! > 0.01 &&
+            s.highlightBlend! < 0.99,
       );
       expect(
-        midFade,
+        midBlend,
         isNotEmpty,
-        reason: 'Push shuttle must crossfade smoothly (0 < opacity < 1)',
+        reason:
+            'Push highlightBlend must interpolate smoothly (0 < blend < 1); '
+            'samples=$pushSamples',
       );
 
-      // Verify exit crossfade starts transparent instead of snapping opaque.
+      // Verify exit keeps the exact same opaque CosmosSkyState instance.
       await tester.pumpAndSettle();
+      final stateBeforePop = tester.state<CosmosSkyState>(
+        find.byType(CosmosSky),
+      );
+      expect(identical(stateBeforePop, skyState), isTrue);
       navKey.currentState!.pop();
       await tester.pump();
 
-      final popOpacities = <({int ms, double opacity})>[];
+      final popSamples = <({int ms, double opacity, double? highlightBlend})>[];
       for (var ms = 0; ms <= 520; ms += 26) {
         if (ms > 0) await tester.pump(const Duration(milliseconds: 26));
+        final skyFinder = find.byType(CosmosSky);
+        if (skyFinder.evaluate().length == 1) {
+          final currentState = tester.state<CosmosSkyState>(skyFinder);
+          expect(
+            identical(currentState, stateBeforePop),
+            isTrue,
+            reason:
+                'CosmosSkyState during pop Hero flight must be the exact same '
+                'instance as before pop',
+          );
+        }
         final shuttle = findShuttle();
         if (shuttle != null) {
-          popOpacities.add((ms: ms, opacity: shuttle.opacity));
+          expect(
+            shuttle.opacity,
+            1.0,
+            reason: 'Single-instance Hero shuttle must remain opaque on pop',
+          );
+          popSamples.add((
+            ms: ms,
+            opacity: shuttle.opacity,
+            highlightBlend: shuttle.highlightBlend,
+          ));
         }
       }
-      expect(popOpacities, isNotEmpty);
+      expect(popSamples, isNotEmpty);
       expect(
-        popOpacities.first.opacity,
-        lessThan(0.5),
-        reason:
-            'Pop shuttle must fade in smoothly from the highlighted sky '
-            'instead of occluding it at full opacity on frame 1',
-      );
-      expect(
-        popOpacities.last.opacity,
-        closeTo(1.0, 0.01),
-        reason: 'Pop shuttle must reach full opacity while returning to tile',
+        popSamples.any(
+          (s) =>
+              s.highlightBlend != null &&
+              s.highlightBlend! > 0.01 &&
+              s.highlightBlend! < 0.99,
+        ),
+        isTrue,
+        reason: 'Pop highlightBlend must interpolate smoothly (1 -> 0)',
       );
 
       // ignore: avoid_print
       print(
-        '[DIAG 1A/1B] targetFileId=$targetFileId '
+        '[DIAG SINGLE-INSTANCE] targetFileId=$targetFileId '
+        'samePush=${identical(stateDuringPush, skyState)} '
+        'samePop=${identical(stateBeforePop, skyState)} '
         'shuttleEndFocusX=${lastShuttlePose.focus.x.toStringAsFixed(4)} '
         'skyFocusX=${skyFocusX.toStringAsFixed(4)} '
-        'pushMidFadeCount=${midFade.length} '
-        'popFirstOpacity=${popOpacities.first.opacity.toStringAsFixed(3)} '
-        'popLastOpacity=${popOpacities.last.opacity.toStringAsFixed(3)}',
+        'pushMidBlendCount=${midBlend.length} '
+        'popSamples=${popSamples.length}',
       );
 
       await tester.pumpAndSettle();
@@ -3944,7 +3998,8 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      ({CosmosCameraPose pose, double opacity})? findShuttle() {
+      ({CosmosCameraPose pose, double opacity, double? highlightBlend})?
+      findShuttle() {
         for (final element in find.byType(AnimatedBuilder).evaluate()) {
           final widget = element.widget;
           if (widget is! AnimatedBuilder) continue;
@@ -3955,6 +4010,7 @@ void main() {
               return (
                 pose: pose,
                 opacity: debugCosmosShuttleOpacity(built) ?? 1.0,
+                highlightBlend: debugCosmosShuttleHighlightBlend(built),
               );
             }
           } catch (_) {
@@ -3968,7 +4024,13 @@ void main() {
       await tester.pump();
 
       final frames =
-          <({int ms, double shuttleFocusX, double skyFocusX, double opacity})>[];
+          <({
+            int ms,
+            double shuttleFocusX,
+            double skyFocusX,
+            double opacity,
+            double? highlightBlend,
+          })>[];
       CosmosCameraPose? lastShuttlePose;
       var maxStep = 0.0;
       for (var ms = 0; ms <= 680; ms += 34) {
@@ -3982,6 +4044,7 @@ void main() {
             ? double.nan
             : tester.state<CosmosSkyState>(skyFinder).debugPose.focus.x;
         if (shuttle != null) {
+          expect(shuttle.opacity, 1.0);
           if (lastShuttlePose != null) {
             final step = (shuttle.pose.focus.x - lastShuttlePose.focus.x).abs();
             if (step > maxStep) maxStep = step;
@@ -3992,6 +4055,7 @@ void main() {
             shuttleFocusX: shuttle.pose.focus.x,
             skyFocusX: skyFocusX,
             opacity: shuttle.opacity,
+            highlightBlend: shuttle.highlightBlend,
           ));
         }
       }
@@ -4030,13 +4094,16 @@ void main() {
         lessThan(0.15),
         reason: 'Shuttle focusX jumped discontinuously: maxStep=$maxStep',
       );
-      final midFade = frames.where(
-        (f) => f.opacity > 0.01 && f.opacity < 0.99,
+      final midBlend = frames.where(
+        (f) =>
+            f.highlightBlend != null &&
+            f.highlightBlend! > 0.01 &&
+            f.highlightBlend! < 0.99,
       );
       expect(
-        midFade,
+        midBlend,
         isNotEmpty,
-        reason: 'Push shuttle must crossfade smoothly (0 < opacity < 1)',
+        reason: 'Push highlightBlend must interpolate smoothly (0 < blend < 1)',
       );
 
       // ignore: avoid_print
@@ -4047,7 +4114,7 @@ void main() {
         'skyEndFocusX=${finalSkyFocusX.toStringAsFixed(4)} '
         'diff=${(lastShuttlePose.focus.x - finalSkyFocusX).abs().toStringAsFixed(4)} '
         'maxStep=${maxStep.toStringAsFixed(4)} '
-        'midFade=${midFade.length}',
+        'midBlend=${midBlend.length}',
       );
       // ignore: avoid_print
       for (final f in frames) {
@@ -4157,10 +4224,34 @@ void main() {
       await tester.pump();
       final routeAnimation = (pushedRoute as ModalRoute<void>).animation!;
 
-      // Push flight: lineReveal must stay 0.0 across all Hero flight frames.
+      Color? outerBackdropColor() {
+        final page = find.byType(HistoryCosmosPage);
+        final colored = find.descendant(
+          of: page,
+          matching: find.byType(ColoredBox),
+        );
+        if (colored.evaluate().isEmpty) return null;
+        return tester.widget<ColoredBox>(colored.first).color;
+      }
+
+      // Push flight: lineReveal must stay 0.0 and outer backdrop must stay
+      // transparent across all Hero flight frames so the underlying route
+      // remains visible outside the expanding Hero card.
       final pushFrames = <({int ms, double t, String status, double reveal})>[];
+      var pushTransparentFrames = 0;
       var elapsed = 0;
       while (routeAnimation.status != AnimationStatus.completed) {
+        final backdrop = outerBackdropColor();
+        if (backdrop != null) {
+          expect(
+            backdrop,
+            Colors.transparent,
+            reason:
+                'Outer cosmos backdrop must be transparent during Hero push at '
+                '${elapsed}ms (t=${routeAnimation.value.toStringAsFixed(3)})',
+          );
+          pushTransparentFrames++;
+        }
         final reveal = currentLineReveal();
         if (reveal != null) {
           expect(
@@ -4180,11 +4271,21 @@ void main() {
         await tester.pump(const Duration(milliseconds: 40));
         elapsed += 40;
       }
+      expect(
+        pushTransparentFrames,
+        greaterThan(0),
+        reason: 'Expected to observe transparent outer backdrop during push',
+      );
+      expect(
+        outerBackdropColor(),
+        kCosmosBackdropColor,
+        reason: 'Outer cosmos backdrop must become solid once push settles',
+      );
 
       // Post-Hero draw-on: lineReveal must increase monotonically from 0 -> 1.
       final drawFrames = <({int afterMs, double reveal})>[];
       var lastReveal = 0.0;
-      for (var afterMs = 0; afterMs <= 360; afterMs += 40) {
+      for (var afterMs = 0; afterMs <= 560; afterMs += 40) {
         final reveal = currentLineReveal()!;
         expect(
           reveal,
@@ -4203,14 +4304,27 @@ void main() {
       );
 
       // Pop flight: lineReveal must retract monotonically from 1 -> 0 over
-      // rawT 1.0 -> 0.65 and remain 0.0 for the rest of the shrink-back flight.
+      // rawT 1.0 -> 0.75 and remain 0.0 for the rest of the shrink-back flight,
+      // while the outer backdrop stays transparent.
       navKey.currentState!.pop();
       await tester.pump();
       final popFrames = <({int ms, double t, double reveal})>[];
+      var popTransparentFrames = 0;
       var lastPopReveal = 1.0;
       var popMs = 0;
       while (routeAnimation.status != AnimationStatus.dismissed &&
           popMs <= 600) {
+        final backdrop = outerBackdropColor();
+        if (backdrop != null) {
+          expect(
+            backdrop,
+            Colors.transparent,
+            reason:
+                'Outer cosmos backdrop must be transparent during Hero pop at '
+                '${popMs}ms (t=${routeAnimation.value.toStringAsFixed(3)})',
+          );
+          popTransparentFrames++;
+        }
         final reveal = currentLineReveal();
         if (reveal != null) {
           expect(
@@ -4218,13 +4332,13 @@ void main() {
             lessThanOrEqualTo(lastPopReveal + 1e-9),
             reason: 'lineReveal must retract monotonically during pop',
           );
-          if (routeAnimation.value <= 0.65) {
+          if (routeAnimation.value <= 0.75) {
             expect(
               reveal,
               0.0,
               reason:
-                  'Highlight lines must be 0.0 once shuttle reaches full '
-                  'opacity (t=${routeAnimation.value.toStringAsFixed(3)})',
+                  'Highlight lines must be 0.0 after initial pop retract '
+                  '(t=${routeAnimation.value.toStringAsFixed(3)})',
             );
           }
           popFrames.add((
@@ -4237,6 +4351,11 @@ void main() {
         await tester.pump(const Duration(milliseconds: 32));
         popMs += 32;
       }
+      expect(
+        popTransparentFrames,
+        greaterThan(0),
+        reason: 'Expected to observe transparent outer backdrop during pop',
+      );
       expect(
         popFrames.any((f) => f.reveal > 0.0 && f.reveal < 1.0),
         isTrue,
@@ -4275,6 +4394,139 @@ void main() {
       }
 
       await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+      heroController.dispose();
+      history.dispose();
+      responsive.dispose();
+      screen.dispose();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+
+  testWidgets(
+    'HUD stays hidden until Hero covers viewport and CosmosControls has no nested HistoryEntrance',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      final navKey = GlobalKey<NavigatorState>();
+      Route<void>? pushedRoute;
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      final heroController = HeroController();
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              key: navKey,
+              observers: [heroController, FlyoutRouteObserver()],
+              onGenerateRoute: (settings) {
+                if (settings.name == historyCosmosRoute) {
+                  final route = RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => HistoryCosmosPage(library: library),
+                    transitionDuration: const Duration(milliseconds: 680),
+                    reverseTransitionDuration: const Duration(
+                      milliseconds: 520,
+                    ),
+                  );
+                  pushedRoute = route;
+                  return route;
+                }
+                return RuneContentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => Align(
+                    alignment: Alignment.topLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 40, top: 60),
+                      child: SizedBox(
+                        width: 380,
+                        height: 270,
+                        child: HistoryCosmosPreview(
+                          scope: _scope,
+                          todayLocalDate: today,
+                          tracks: const [],
+                          library: library,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pump();
+      final routeAnimation = (pushedRoute as ModalRoute<void>).animation!;
+
+      double? ancestorOpacity(Finder finder) {
+        if (finder.evaluate().isEmpty) return null;
+        final opacityFinder = find.ancestor(
+          of: finder.first,
+          matching: find.byType(Opacity),
+        );
+        if (opacityFinder.evaluate().isEmpty) return null;
+        return tester.widget<Opacity>(opacityFinder.first).opacity;
+      }
+
+      while (routeAnimation.value < 0.80) {
+        final identityOpacity = ancestorOpacity(find.byType(CosmosIdentity));
+        if (identityOpacity != null) {
+          expect(
+            identityOpacity,
+            0.0,
+            reason:
+                'CosmosIdentity leaked at t=${routeAnimation.value.toStringAsFixed(3)}',
+          );
+        }
+        final controlsOpacity = ancestorOpacity(find.byType(CosmosControls));
+        if (controlsOpacity != null) {
+          expect(
+            controlsOpacity,
+            0.0,
+            reason:
+                'CosmosControls leaked at t=${routeAnimation.value.toStringAsFixed(3)}',
+          );
+        }
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+
+      await tester.pumpAndSettle();
+      expect(ancestorOpacity(find.byType(CosmosIdentity)), 1.0);
+      expect(ancestorOpacity(find.byType(CosmosControls)), 1.0);
+      expect(
+        find.descendant(
+          of: find.byType(CosmosControls),
+          matching: find.byType(HistoryEntrance),
+        ),
+        findsNothing,
+        reason: 'CosmosControls must not wrap items in nested HistoryEntrance',
+      );
+
       await tester.pumpWidget(const SizedBox.shrink());
       heroController.dispose();
       history.dispose();

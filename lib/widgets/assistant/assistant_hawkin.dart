@@ -78,14 +78,18 @@ class HawkinFigure implements AssistantFigure {
 
   final ValueNotifier<HandImage?> _image = ValueNotifier(null);
 
-  /// The pictures that wait to be shown, and when each was asked for. Every
-  /// refresh shows one of them, so that they come as evenly as they were drawn.
-  final Queue<(HandImage?, Stopwatch)> _ready = Queue();
+  /// The pictures that wait to be shown, when each was asked for, and its
+  /// frame number. Every refresh shows one of them, so that they come as
+  /// evenly as they were drawn.
+  final Queue<(HandImage?, Stopwatch, int)> _ready = Queue();
 
   /// The numbers of the last picture that was asked for and of the last one that
   /// got ready. The GPU may finish a later one first.
   int _asked = 0;
   int _newest = 0;
+  int _newestTaken = 0;
+  int _lastMovingNumber = 0;
+  int _presentedNumber = 0;
 
   /// What was drawn last, the size of its whole picture, and what is on its way
   /// to the GPU.
@@ -109,15 +113,45 @@ class HawkinFigure implements AssistantFigure {
   /// How many seconds a picture takes from its drawing to the screen, on average.
   double _shownAfter = _displayFrame;
   static const double _displayFrame = 1 / 60;
+
+  /// Outward padding added around the active hand bounds while moving, in
+  /// logical pixels, so fast swings stay inside the click-through mask.
+  static const double _motionPad = 48.0;
+
+  /// Inner headroom required inside [_motionEnvelope] before expanding it, in
+  /// logical pixels, giving the compositor lookahead before the hand paints.
+  static const double _motionHeadroom = 16.0;
+
+  /// Time after motion stops before collapsing back to tight resting runs.
+  static const double _settleSeconds = 0.4;
+
+  /// Interval between periodic shrink checks while continuously moving.
+  static const double _shrinkWindowSeconds = 2.0;
+
+  /// Minimum inward shift on any edge before shrinking [_motionEnvelope].
+  static const double _shrinkThreshold = 24.0;
+
+  /// Allowed drift from [_restingAnchor] before refreshing tight resting runs.
+  static const double _restingDrift = 4.0;
+
   bool _disposed = false;
   double _travel = 0;
   bool _moving = false;
+  double _elapsed = 0;
+  Rect? _motionEnvelope;
+  Rect? _recentBounds;
+  double _recentWindowStart = 0;
+  double _lastMovedAt = 0;
+  Rect? _restingAnchor;
 
   /// How far the window may go to the left and to the right, in logical pixels.
   (double, double) Function()? leeway;
 
   /// The hand walked: the window goes along by so many logical pixels.
   void Function(double pixels)? onWalk;
+
+  /// The input mask changed and should be pushed to the window immediately.
+  VoidCallback? onInputChanged;
 
   HawkinFigure({HandDancer Function()? createEngine})
     : _createEngine = createEngine ?? HandWorker.new;
@@ -190,6 +224,7 @@ class HawkinFigure implements AssistantFigure {
     final hand = _hand;
     if (hand == null) return;
     _present();
+    _elapsed += seconds;
     _waited += seconds;
     if (_drawing >= _most) return;
     final (left, right) = leeway?.call() ?? (0.0, 0.0);
@@ -220,7 +255,7 @@ class HawkinFigure implements AssistantFigure {
       return;
     }
     _newest = number;
-    _ready.add((picture, watch));
+    _ready.add((picture, watch, number));
   }
 
   /// Show the picture whose turn it is.
@@ -229,7 +264,8 @@ class HawkinFigure implements AssistantFigure {
       _ready.removeFirst().$1?.dispose();
     }
     if (_ready.isEmpty) return;
-    final (picture, watch) = _ready.removeFirst();
+    final (picture, watch, number) = _ready.removeFirst();
+    _presentedNumber = number;
     final took =
         watch.elapsedMicroseconds / Duration.microsecondsPerSecond +
         _displayFrame;
@@ -266,12 +302,150 @@ class HawkinFigure implements AssistantFigure {
     _pixelWidth = moment.width;
     _pixelHeight = moment.height;
     if (old != null) _letGo(old);
+    Rect? patchRect;
+    if (patch != null && _pixelWidth > 0 && _pixelHeight > 0) {
+      final clipped = _patchRectInBox(
+        patch,
+        _pixelWidth,
+        _pixelHeight,
+      ).intersect(Offset.zero & boxSize);
+      if (!clipped.isEmpty) patchRect = clipped;
+    }
+    if (number >= _newestTaken) {
+      _newestTaken = number;
+      _updateInputMask(patchRect, number);
+    }
     if (patch == null) {
       _add(null, number, watch);
       return;
     }
     // The hand goes on while the GPU is behind. Then this picture is left out.
     if (_uploading < _most) unawaited(_upload(patch, moment, number, watch));
+  }
+
+  Rect _scaleRect(Rect rect, Size from, Size to) {
+    if (from == to || from.isEmpty) return rect;
+    final sx = to.width / from.width;
+    final sy = to.height / from.height;
+    return Rect.fromLTRB(
+      rect.left * sx,
+      rect.top * sy,
+      rect.right * sx,
+      rect.bottom * sy,
+    );
+  }
+
+  Rect _patchRectInBox(HandPatch patch, int pixelWidth, int pixelHeight) =>
+      Rect.fromLTRB(
+        patch.left * boxSize.width / pixelWidth,
+        patch.top * boxSize.height / pixelHeight,
+        (patch.left + patch.width) * boxSize.width / pixelWidth,
+        (patch.top + patch.height) * boxSize.height / pixelHeight,
+      );
+
+  Rect? _normalizedPlaceInBox(Rect place) {
+    final clipped = Rect.fromLTRB(
+      place.left * boxSize.width,
+      place.top * boxSize.height,
+      place.right * boxSize.width,
+      place.bottom * boxSize.height,
+    ).intersect(Offset.zero & boxSize);
+    return clipped.isEmpty ? null : clipped;
+  }
+
+  Rect _activeUnion(Rect patchRect) {
+    var union = patchRect;
+    final displayed = _image.value;
+    if (displayed != null) {
+      final rect = _normalizedPlaceInBox(displayed.place);
+      if (rect != null) union = union.expandToInclude(rect);
+    }
+    for (final (queued, _, _) in _ready) {
+      if (queued != null) {
+        final rect = _normalizedPlaceInBox(queued.place);
+        if (rect != null) union = union.expandToInclude(rect);
+      }
+    }
+    return union;
+  }
+
+  static bool _containsRect(Rect outer, Rect inner) =>
+      inner.left >= outer.left &&
+      inner.top >= outer.top &&
+      inner.right <= outer.right &&
+      inner.bottom <= outer.bottom;
+
+  /// Update the click-through mask state from an incoming [patchRect] in
+  /// [boxSize] coordinates before the frame is uploaded or presented.
+  void _updateInputMask(Rect? patchRect, int number) {
+    final fullBox = Offset.zero & boxSize;
+    if (_moving) {
+      _lastMovingNumber = number;
+      _lastMovedAt = _elapsed;
+      if (patchRect == null) return;
+      _recentBounds = _recentBounds == null
+          ? patchRect
+          : _recentBounds!.expandToInclude(patchRect);
+      final needed = patchRect.inflate(_motionHeadroom).intersect(fullBox);
+      final env = _motionEnvelope;
+      if (env == null || !_containsRect(env, needed)) {
+        final grown = _activeUnion(
+          patchRect,
+        ).inflate(_motionPad).intersect(fullBox);
+        _motionEnvelope = env == null ? grown : env.expandToInclude(grown);
+        _restingAnchor = null;
+        _recentWindowStart = _elapsed;
+        _recentBounds = patchRect;
+        onInputChanged?.call();
+      } else if (_elapsed - _recentWindowStart >= _shrinkWindowSeconds) {
+        final shrunk = _activeUnion(
+          _recentBounds ?? patchRect,
+        ).inflate(_motionPad).intersect(fullBox);
+        if (shrunk.left - env.left >= _shrinkThreshold ||
+            shrunk.top - env.top >= _shrinkThreshold ||
+            env.right - shrunk.right >= _shrinkThreshold ||
+            env.bottom - shrunk.bottom >= _shrinkThreshold) {
+          _motionEnvelope = shrunk;
+          onInputChanged?.call();
+        }
+        _recentWindowStart = _elapsed;
+        _recentBounds = patchRect;
+      }
+      return;
+    }
+
+    final env = _motionEnvelope;
+    if (env != null) {
+      var changed = false;
+      if (patchRect != null) {
+        final needed = patchRect.inflate(_motionHeadroom).intersect(fullBox);
+        if (!_containsRect(env, needed)) {
+          final grown = _activeUnion(
+            patchRect,
+          ).inflate(_motionPad).intersect(fullBox);
+          _motionEnvelope = env.expandToInclude(grown);
+          changed = true;
+        }
+      }
+      if (_elapsed - _lastMovedAt >= _settleSeconds &&
+          _presentedNumber > _lastMovingNumber) {
+        _motionEnvelope = null;
+        _recentBounds = null;
+        _restingAnchor = patchRect;
+        onInputChanged?.call();
+        return;
+      }
+      if (changed) onInputChanged?.call();
+      return;
+    }
+
+    if (patchRect == null) return;
+    final anchor = _restingAnchor;
+    if (anchor == null ||
+        !_containsRect(anchor.inflate(_restingDrift), patchRect)) {
+      _restingAnchor = patchRect;
+      onInputChanged?.call();
+    }
   }
 
   /// The memory of [patch] is free once it is neither the last picture nor being
@@ -289,46 +463,73 @@ class HawkinFigure implements AssistantFigure {
   ) async {
     _uploading++;
     _copied.add(patch);
-    final HandPatch(:left, :top, :width, :height) = patch;
-    final buffer = await ui.ImmutableBuffer.fromUint8List(patch.pixels);
-    _copied.remove(patch);
-    if (!_disposed) _letGo(patch);
-    final descriptor = ui.ImageDescriptor.raw(
-      buffer,
-      width: width,
-      height: height,
-      pixelFormat: ui.PixelFormat.rgba8888,
-    );
-    final codec = await descriptor.instantiateCodec();
-    final frame = await codec.getNextFrame();
-    codec.dispose();
-    descriptor.dispose();
-    buffer.dispose();
-    _uploading--;
-    final place = Rect.fromLTWH(
-      left / moment.width,
-      top / moment.height,
-      width / moment.width,
-      height / moment.height,
-    );
-    _add(HandImage(frame.image, place), number, watch);
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      final HandPatch(:left, :top, :width, :height) = patch;
+      buffer = await ui.ImmutableBuffer.fromUint8List(patch.pixels);
+      _copied.remove(patch);
+      if (!_disposed) _letGo(patch);
+      descriptor = ui.ImageDescriptor.raw(
+        buffer,
+        width: width,
+        height: height,
+        pixelFormat: ui.PixelFormat.rgba8888,
+      );
+      codec = await descriptor.instantiateCodec();
+      final frame = await codec.getNextFrame();
+      final place = Rect.fromLTWH(
+        left / moment.width,
+        top / moment.height,
+        width / moment.width,
+        height / moment.height,
+      );
+      _add(HandImage(frame.image, place), number, watch);
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+      if (_copied.remove(patch) && !_disposed) {
+        _letGo(patch);
+      }
+      _uploading--;
+    }
+  }
+
+  /// The input mask regions for the hand right now, in logical pixels of a
+  /// box of [size]. Returns a single padded envelope while moving or settling,
+  /// otherwise tight horizontal runs of the current patch.
+  List<Rect> currentInputRuns(Size size) {
+    final env = _motionEnvelope;
+    if (env != null) {
+      return [size == boxSize ? env : _scaleRect(env, boxSize, size)];
+    }
+    final patch = _patch;
+    if (patch == null || _pixelWidth <= 0 || _pixelHeight <= 0) {
+      return const [];
+    }
+    return handInputRuns(patch, _pixelWidth, _pixelHeight, size);
   }
 
   @override
-  Future<List<Rect>> inputRuns(CharacterFrameSignal frame, Rect canvas) async {
-    final patch = _patch;
-    if (patch == null) return const [];
-    return handInputRuns(patch, _pixelWidth, _pixelHeight, canvas.size);
-  }
+  Future<List<Rect>> inputRuns(CharacterFrameSignal frame, Rect canvas) async =>
+      currentInputRuns(canvas.size);
 
   @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    onInputChanged = null;
     _engine?.dispose();
     _engine = null;
     _patch = null;
-    for (final (picture, _) in _ready) {
+    _motionEnvelope = null;
+    _recentBounds = null;
+    _restingAnchor = null;
+    _lastMovingNumber = 0;
+    _presentedNumber = 0;
+    for (final (picture, _, _) in _ready) {
       picture?.dispose();
     }
     _ready.clear();

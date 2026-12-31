@@ -59,6 +59,9 @@ class CosmosSky extends StatefulWidget {
     this.initialPose,
     this.poseNotifier,
     this.lineReveal = 1.0,
+    this.flightPose,
+    this.highlightBlend = 1.0,
+    this.railWidthOverride,
   });
 
   final CosmosMap map;
@@ -122,6 +125,19 @@ class CosmosSky extends StatefulWidget {
   /// Draw-on progress (0.0..1.0) for highlight connecting lines, route splines,
   /// and the selected star's leader line. Defaults to 1.0 for immediate display.
   final double lineReveal;
+
+  /// Optional camera pose override used only while this single [CosmosSky]
+  /// instance is flying inside the Hero shuttle. When null, the live internal
+  /// camera drives projection.
+  final CosmosCameraPose? flightPose;
+
+  /// Smooth blend (0.0..1.0) between plain overview tile star styling (`0.0`)
+  /// and full interactive [CosmosSky] highlights, beacon, and labels (`1.0`).
+  final double highlightBlend;
+
+  /// Optional rail clip width override during Hero flight so the clip opens
+  /// and closes smoothly with the expanding/shrinking card.
+  final double? railWidthOverride;
 
   int get _index => stops.isEmpty ? selected : stop;
   int get _total => stops.isEmpty ? map.length : stops.length;
@@ -187,6 +203,14 @@ class CosmosSkyState extends State<CosmosSky>
   /// Current highlight connecting line draw-on progress (0.0..1.0).
   @visibleForTesting
   double get debugLineReveal => widget.lineReveal;
+
+  /// Current Hero flight highlight blend factor (0.0..1.0).
+  @visibleForTesting
+  double get debugHighlightBlend => widget.highlightBlend;
+
+  /// Current Hero flight camera pose override, or null when stationary.
+  @visibleForTesting
+  CosmosCameraPose? get debugFlightPose => widget.flightPose;
 
   /// Read the live pose without exposing the mutable camera to input tests.
   @visibleForTesting
@@ -519,7 +543,14 @@ class CosmosSkyState extends State<CosmosSky>
       }
     }
     if (resized) {
-      if (initial && widget.awaitingNeighbors && widget.initialPose != null) {
+      if (widget.flightPose != null) {
+        if (initial && widget.initialPose != null) {
+          _camera.applyPose(widget.initialPose!);
+          _camera.advance(0, immediate: true);
+        }
+      } else if (initial &&
+          widget.awaitingNeighbors &&
+          widget.initialPose != null) {
         _camera.applyPose(widget.initialPose!);
       } else {
         _fit(preserve: !initial);

@@ -527,9 +527,9 @@ mod android_fs;
 #[cfg(target_os = "android")]
 mod android_jni;
 #[cfg(target_os = "android")]
-use android_fs::AndroidFsIo;
-#[cfg(target_os = "android")]
 pub use android_fs::read_android_document;
+#[cfg(target_os = "android")]
+use android_fs::AndroidFsIo;
 
 mod noop_fs;
 use noop_fs::NoOpFsIo;
@@ -538,7 +538,7 @@ pub mod self_test;
 
 #[cfg(test)]
 mod tests {
-    use super::{FileIo, StdFsIo, modification_time_token};
+    use super::{modification_time_token, FileIo, StdFsIo};
     use std::env;
     use std::fs;
     use std::process as std_process;

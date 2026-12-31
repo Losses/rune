@@ -32,6 +32,12 @@ class _FakeHand implements HandDancer {
 
   /// Whether it is slow: a picture then only comes when [pending] is called.
   bool late = false;
+
+  /// Whether a deferred [late] picture still carries [patchRect].
+  bool patchWhenLate = false;
+
+  /// Optional sub-rect in logical pixels for emitted patches.
+  Rect? patchRect;
   final List<void Function()> pending = [];
   int draws = 0;
   final List<HandPatch> reused = [];
@@ -55,21 +61,39 @@ class _FakeHand implements HandDancer {
     leeways.add((moment.left, moment.right));
     draws++;
     final HandMoment(:width, :height) = moment;
-    final pixels = Uint8List(width * height * 4);
-    for (var y = 0; y < height ~/ 2; y++) {
-      pixels.fillRange(y * width * 4, (y * width + width ~/ 2) * 4, 255);
+    final HandPatch? patch;
+    if (late && !patchWhenLate) {
+      patch = null;
+    } else if (patchRect case final rect?) {
+      final left = rect.left.round().clamp(0, width - 1);
+      final top = rect.top.round().clamp(0, height - 1);
+      final patchWidth = rect.width.round().clamp(1, width - left);
+      final patchHeight = rect.height.round().clamp(1, height - top);
+      final pixels = Uint8List(patchWidth * patchHeight * 4);
+      pixels.fillRange(0, pixels.length, 255);
+      patch = HandPatch(
+        left: left,
+        top: top,
+        width: patchWidth,
+        height: patchHeight,
+        pixels: pixels,
+      );
+    } else {
+      final pixels = Uint8List(width * height * 4);
+      for (var y = 0; y < height ~/ 2; y++) {
+        pixels.fillRange(y * width * 4, (y * width + width ~/ 2) * 4, 255);
+      }
+      patch = HandPatch(
+        left: 0,
+        top: 0,
+        width: width,
+        height: height,
+        pixels: pixels,
+      );
     }
     final picture = HandPicture(
       step: HandStep(travel: travel, acting: acting, hearing: hearing),
-      patch: late
-          ? null
-          : HandPatch(
-              left: 0,
-              top: 0,
-              width: width,
-              height: height,
-              pixels: pixels,
-            ),
+      patch: patch,
     );
     if (!late) return SynchronousFuture(picture);
     final asked = Completer<HandPicture>();
@@ -241,6 +265,161 @@ void main() {
     figure.dispose();
   });
 
+  group('input mask motion envelope', () {
+    test(
+      'moving frame emits padded envelope, skips redundant updates, and expands near edge',
+      () {
+        final hand = _FakeHand()
+          ..acting = true
+          ..patchRect = const Rect.fromLTWH(100, 120, 40, 60);
+        final figure = HawkinFigure(createEngine: () => hand);
+        addTearDown(figure.dispose);
+
+        var notifications = 0;
+        figure.onInputChanged = () => notifications++;
+
+        figure.step(1 / 60, 1);
+        expect(notifications, 1);
+        expect(figure.currentInputRuns(figure.boxSize), [
+          const Rect.fromLTRB(52, 72, 188, 228),
+        ]);
+
+        // Slight movement staying within the 16 pt inner headroom emits nothing.
+        hand.patchRect = const Rect.fromLTWH(120, 130, 40, 60);
+        figure.step(1 / 60, 1);
+        expect(notifications, 1);
+
+        // Moving close to the right edge triggers expansion with 48 pt pad.
+        hand.patchRect = const Rect.fromLTWH(140, 130, 40, 60);
+        figure.step(1 / 60, 1);
+        expect(notifications, 2);
+        expect(figure.currentInputRuns(figure.boxSize), [
+          const Rect.fromLTRB(52, 72, 228, 238),
+        ]);
+
+        // Expanding past box bounds clamps cleanly to boxSize without extra churn.
+        hand.patchRect = const Rect.fromLTWH(300, 310, 40, 50);
+        figure.step(1 / 60, 1);
+        expect(notifications, 3);
+        expect(figure.currentInputRuns(figure.boxSize), [
+          const Rect.fromLTRB(52, 72, 340, 360),
+        ]);
+        figure.step(1 / 60, 1);
+        expect(notifications, 3);
+      },
+    );
+
+    test(
+      'continuous moving shrinks envelope after 2s window when motion becomes compact',
+      () {
+        final hand = _FakeHand()
+          ..acting = true
+          ..patchRect = const Rect.fromLTWH(0, 0, 340, 360);
+        final figure = HawkinFigure(createEngine: () => hand);
+        addTearDown(figure.dispose);
+
+        var notifications = 0;
+        figure.onInputChanged = () => notifications++;
+
+        figure.step(1 / 60, 1);
+        expect(notifications, 1);
+        expect(figure.currentInputRuns(figure.boxSize), [
+          const Rect.fromLTRB(0, 0, 340, 360),
+        ]);
+
+        // Move into a compact center region and run just under 2s: no shrink yet.
+        hand.patchRect = const Rect.fromLTWH(120, 150, 40, 40);
+        figure.step(1.9, 1);
+        expect(notifications, 1);
+        expect(figure.currentInputRuns(figure.boxSize), [
+          const Rect.fromLTRB(0, 0, 340, 360),
+        ]);
+
+        // Cross the 2s window: recent bounds now span the earlier big patch
+        // until the window resets, so the next full 2s compact window shrinks.
+        figure.step(0.2, 1);
+        expect(notifications, 1);
+        figure.step(2.1, 1);
+        expect(notifications, 2);
+        expect(figure.currentInputRuns(figure.boxSize), [
+          const Rect.fromLTRB(72, 102, 208, 238),
+        ]);
+      },
+    );
+
+    test(
+      'moving to resting waits for settle delay and presentation past moving frame before collapsing',
+      () async {
+        final hand = _FakeHand()
+          ..acting = true
+          ..patchRect = const Rect.fromLTWH(100, 120, 40, 40);
+        final figure = HawkinFigure(createEngine: () => hand);
+        addTearDown(figure.dispose);
+
+        var notifications = 0;
+        figure.onInputChanged = () => notifications++;
+
+        // Draw moving frame #1 (_lastMovingNumber = 1, _presentedNumber = 0).
+        figure.step(1 / 60, 1);
+        expect(notifications, 1);
+        expect(figure.currentInputRuns(figure.boxSize), [
+          const Rect.fromLTRB(52, 72, 188, 208),
+        ]);
+
+        // (a) Switch to resting and step past 0.4s while frame #1 has NOT yet
+        // been surpassed by a presented resting frame (_presentedNumber <= 1).
+        hand
+          ..acting = false
+          ..late = true;
+        figure.step(0.5, 1); // queues resting frame #2 (late)
+        hand.pending.removeAt(0)(); // completes resting #2 (patch: null -> _ready = [null2])
+        await Future<void>.delayed(Duration.zero);
+        expect(notifications, 1);
+        expect(figure.currentInputRuns(figure.boxSize), [
+          const Rect.fromLTRB(52, 72, 188, 208),
+        ]);
+
+        // (b) Present resting frame #2 (_presentedNumber = 2 > 1) and keep
+        // another resting frame queued in _ready (steady-state 30 fps depth 1).
+        hand.patchWhenLate = true;
+        figure.step(0, 1); // pops null2 (_presentedNumber = 2), queues resting #3 (late, with patch)
+        figure.step(0, 1); // queues resting #4 (late, with patch)
+        hand.pending.removeAt(0)(); // completes #3 -> triggers collapse even though #4 is in flight
+        await Future<void>.delayed(Duration.zero);
+        expect(notifications, 2);
+        final collapsed = figure.currentInputRuns(figure.boxSize);
+        expect(collapsed.length, greaterThan(1));
+        expect(collapsed.first.left, 100);
+        expect(collapsed.first.top, 120);
+      },
+    );
+
+    test('resting drift beyond 4 pt triggers onInputChanged', () {
+      final hand = _FakeHand()
+        ..acting = false
+        ..patchRect = const Rect.fromLTWH(100, 120, 40, 40);
+      final figure = HawkinFigure(createEngine: () => hand);
+      addTearDown(figure.dispose);
+
+      var notifications = 0;
+      figure.onInputChanged = () => notifications++;
+
+      // First resting patch captures anchor.
+      figure.step(1 / 60, 1);
+      expect(notifications, 1);
+
+      // Drift within 4 pt does not emit.
+      hand.patchRect = const Rect.fromLTWH(103, 122, 40, 40);
+      figure.step(1 / 60, 1);
+      expect(notifications, 1);
+
+      // Drift beyond 4 pt emits.
+      hand.patchRect = const Rect.fromLTWH(106, 122, 40, 40);
+      figure.step(1 / 60, 1);
+      expect(notifications, 2);
+    });
+  });
+
   group('in its window', () {
     late _FakePlatform platform;
     late _FakeHand hand;
@@ -250,14 +429,15 @@ void main() {
     void feed(AssistantHostMessage message) =>
         process.handleLine(encodeAssistantIpcLine(message.toJson()));
 
-    AssistantFrameMessage cue(int count, int number) => AssistantFrameMessage(
-      visible: true,
-      facing: -1,
-      left: 0,
-      top: 0,
-      blocks: Float32List.fromList([count.toDouble(), number.toDouble()]),
-      jumps: Float32List(2),
-    );
+    AssistantFrameMessage cue(int count, int number, {int facing = -1}) =>
+        AssistantFrameMessage(
+          visible: true,
+          facing: facing,
+          left: 0,
+          top: 0,
+          blocks: Float32List.fromList([count.toDouble(), number.toDouble()]),
+          jumps: Float32List(2),
+        );
 
     Future<void> boot(WidgetTester tester) async {
       platform = _FakePlatform();
@@ -397,6 +577,32 @@ void main() {
       playback('b', true);
       playback('b', true);
       expect(plays(), ['SmallHeart']);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('updates input mask immediately on motion without polling delay', (
+      tester,
+    ) async {
+      await boot(tester);
+      // Clear presenceFull so setInput reflects _figureInput directly.
+      await tester.pump();
+      hand
+        ..acting = true
+        ..patchRect = const Rect.fromLTWH(100, 120, 40, 40);
+      final beforeCount = platform.inputs.length;
+      // Pump 2 frames (32 ms, far shorter than the 250 ms polling window) so
+      // TierFramePace ticks at 60 Hz regardless of prior frame alignment.
+      await run(tester, 2);
+      expect(platform.inputs.length, greaterThan(beforeCount));
+      expect(platform.inputs.last, [const Rect.fromLTRB(52, 72, 188, 208)]);
+
+      // Force _refreshInput via a facing change and verify setInput runs and
+      // preserves the motion envelope rather than overwriting with tight runs.
+      final afterMotionCount = platform.inputs.length;
+      feed(cue(1, 0, facing: 1));
+      await tester.pump();
+      expect(platform.inputs.length, greaterThan(afterMotionCount));
+      expect(platform.inputs.last, [const Rect.fromLTRB(52, 72, 188, 208)]);
       await tester.pumpWidget(const SizedBox());
     });
 

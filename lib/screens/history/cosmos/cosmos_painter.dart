@@ -196,6 +196,9 @@ void drawCosmosGuideRings(
 class _SkyPainter extends CustomPainter {
   _SkyPainter(this.state, this.m, this.direction, this.scaler, this.months)
     : lineReveal = state.widget.lineReveal.clamp(0.0, 1.0),
+      highlightBlend = state.widget.highlightBlend.clamp(0.0, 1.0),
+      flightPose = state.widget.flightPose,
+      railWidthOverride = state.widget.railWidthOverride,
       super(repaint: state._frame);
 
   final CosmosSkyState state;
@@ -204,6 +207,9 @@ class _SkyPainter extends CustomPainter {
   final TextScaler scaler;
   final List<({String short, String full})> months;
   final double lineReveal;
+  final double highlightBlend;
+  final CosmosCameraPose? flightPose;
+  final double? railWidthOverride;
   final _boxes = CosmosLabelBounds();
   final _stroke = Paint()..style = PaintingStyle.stroke;
   final _fill = Paint();
@@ -219,28 +225,43 @@ class _SkyPainter extends CustomPainter {
     if (size.isEmpty) return;
     state._advanceScene();
     _size = size;
-    _project = state._camera.project(state._view);
+    if (flightPose case final override?) {
+      final camera = CosmosCamera()..applyPose(override);
+      _project = camera.project(CosmosViewport(size, shift: override.shift));
+    } else {
+      _project = state._camera.project(state._view);
+    }
     _hoverPoint = null;
     _boxes.clear();
     buffers.reset();
+    final effectiveRailWidth = railWidthOverride ?? sky.railWidth;
     canvas.save();
     // Leave the rail clear without painting over the native window material.
     canvas.clipRect(
-      Rect.fromLTWH(0, 0, math.max(0, size.width - sky.railWidth), size.height),
+      Rect.fromLTWH(
+        0,
+        0,
+        math.max(0, size.width - effectiveRailWidth),
+        size.height,
+      ),
     );
     _grid(canvas);
     final route = state._route;
     final seed = _project(state._position(sky.selected))?.point;
-    if (route != null) {
+    if (route != null && lineReveal > 0.0) {
       _path(canvas, route);
-    } else if (seed != null && lineReveal > 0.0) {
-      final alphaScale = math.min(1.0, lineReveal * 1.4);
+    } else if (route == null && seed != null && lineReveal > 0.0) {
       for (final (i, index) in sky.nearby.take(6).indexed) {
+        final start = i * 0.07;
+        const span = 0.62;
+        final seg = Curves.easeOutCubic.transform(
+          ((lineReveal - start) / span).clamp(0.0, 1.0),
+        );
+        if (seg <= 0.0) continue;
         final to = _project(state._position(index));
         if (to == null) continue;
-        final end = lineReveal >= 1.0
-            ? to.point
-            : Offset.lerp(seed, to.point, lineReveal)!;
+        final alphaScale = math.min(1.0, seg * 1.4);
+        final end = seg >= 1.0 ? to.point : Offset.lerp(seed, to.point, seg)!;
         _line(
           canvas,
           seed,
@@ -259,32 +280,34 @@ class _SkyPainter extends CustomPainter {
       }
     }
     _stars(canvas, route);
-    _reserveHud(size);
-    if (seed != null && (route == null || sky.inspecting)) {
-      _beacon(canvas, seed, active: true, route: false);
-    }
-    if (route == null && seed != null) {
-      _label(
-        canvas,
-        'title',
-        sky.title?.toUpperCase(),
-        seed,
-        leader: m.ink.withValues(alpha: .34),
-      );
-    }
-    if (_hoverPoint case final at?) {
-      _label(canvas, 'hover', state._hoverLabel, at, gap: 14);
-    }
-    if (route != null) _waypoints(canvas, route);
-    for (final anchor in state._anchors.entries) {
-      final at = _project(anchor.value)?.point;
-      if (at == null || !(Offset.zero & size).deflate(18).contains(at)) {
-        continue;
+    if (highlightBlend >= 1.0) {
+      _reserveHud(size);
+      if (seed != null && (route == null || sky.inspecting)) {
+        _beacon(canvas, seed, active: true, route: false);
       }
-      final color = m.faint;
-      _line(canvas, at - const Offset(4, 0), at + const Offset(4, 0), color);
-      _line(canvas, at - const Offset(0, 4), at + const Offset(0, 4), color);
-      _label(canvas, anchor.key, anchor.key.toUpperCase(), at, gap: 8);
+      if (route == null && seed != null) {
+        _label(
+          canvas,
+          'title',
+          sky.title?.toUpperCase(),
+          seed,
+          leader: m.ink.withValues(alpha: .34),
+        );
+      }
+      if (_hoverPoint case final at?) {
+        _label(canvas, 'hover', state._hoverLabel, at, gap: 14);
+      }
+      if (route != null) _waypoints(canvas, route);
+      for (final anchor in state._anchors.entries) {
+        final at = _project(anchor.value)?.point;
+        if (at == null || !(Offset.zero & size).deflate(18).contains(at)) {
+          continue;
+        }
+        final color = m.faint;
+        _line(canvas, at - const Offset(4, 0), at + const Offset(4, 0), color);
+        _line(canvas, at - const Offset(0, 4), at + const Offset(0, 4), color);
+        _label(canvas, anchor.key, anchor.key.toUpperCase(), at, gap: 8);
+      }
     }
     canvas.restore();
   }
@@ -427,15 +450,16 @@ class _SkyPainter extends CustomPainter {
 
   void _stars(Canvas canvas, CosmosRoute? route) {
     final map = sky.map;
-    final bright = route == null
-        ? <int>{sky.selected, ...sky.nearby}
-        : state._window!.stars;
+    final routeActive = route != null;
+    final bright = routeActive
+        ? state._window!.stars
+        : <int>{sky.selected, ...sky.nearby};
     final ink = m.ink;
-    final alpha = m.highContrast
-        ? (route == null ? .52 : .32)
-        : route == null
-        ? .28
-        : .14;
+    final previewAlpha = m.highContrast ? .52 : .28;
+    final skyAlpha = m.highContrast
+        ? (routeActive ? .32 : .52)
+        : (routeActive ? .14 : .28);
+    final alpha = previewAlpha + (skyAlpha - previewAlpha) * highlightBlend;
     final batch = map.sample.length > 1024;
     final bounds = (Offset.zero & _size).inflate(18);
     final hovered = state._hover;
@@ -444,31 +468,36 @@ class _SkyPainter extends CustomPainter {
       final p = _project(state._position(index));
       if (p == null || !bounds.contains(p.point)) return;
       buffers.record(index, p.point);
-      var r = cosmosStarRadius(map.plays(index), p.depth);
-      if (highlight) {
+      final baseR = cosmosStarRadius(map.plays(index), p.depth);
+      final fog = cosmosStarFog(p.depth);
+      var r = baseR;
+      if (highlight && highlightBlend > 0.0) {
         final seed = sky.selected == index;
-        if (route == null) r = seed ? 4.2 : math.max(2.0, r + .5);
-        final opacity = route != null
+        final targetR = routeActive
+            ? baseR
+            : (seed ? 4.2 : math.max(2.0, baseR + .5));
+        r = baseR + (targetR - baseR) * highlightBlend;
+        final baseOpacity = alpha * fog;
+        final targetOpacity = routeActive
             ? .92
             : seed
             ? 1.0
             : .88;
+        final opacity =
+            baseOpacity + (targetOpacity - baseOpacity) * highlightBlend;
         canvas.drawCircle(
           p.point,
           r,
           _fill..color = m.ink.withValues(alpha: opacity),
         );
+      } else if (batch) {
+        buffers.group(r, fog);
       } else {
-        final fog = cosmosStarFog(p.depth);
-        if (batch) {
-          buffers.group(r, fog);
-        } else {
-          canvas.drawCircle(
-            p.point,
-            r,
-            _fill..color = ink.withValues(alpha: alpha * fog),
-          );
-        }
+        canvas.drawCircle(
+          p.point,
+          r,
+          _fill..color = ink.withValues(alpha: alpha * fog),
+        );
       }
       if (hovered != null && !hovered.stop && hovered.index == index) {
         _hoverPoint = p.point;
@@ -753,6 +782,9 @@ class _SkyPainter extends CustomPainter {
         oldDelegate.direction != direction ||
         oldDelegate.scaler != scaler ||
         oldDelegate.months != months ||
-        oldDelegate.lineReveal != lineReveal;
+        oldDelegate.lineReveal != lineReveal ||
+        oldDelegate.highlightBlend != highlightBlend ||
+        oldDelegate.flightPose != flightPose ||
+        oldDelegate.railWidthOverride != railWidthOverride;
   }
 }
