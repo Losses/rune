@@ -58,7 +58,17 @@ class HistoryCosmosPage extends StatefulWidget {
 }
 
 class _HistoryCosmosPageState extends State<HistoryCosmosPage>
-    with HistoryScopedLoaderMixin<HistoryCosmosPage, CosmosMap> {
+    with
+        SingleTickerProviderStateMixin,
+        HistoryScopedLoaderMixin<HistoryCosmosPage, CosmosMap> {
+  static const _lineRevealDuration = Duration(milliseconds: 280);
+  static const _lineRevealCurve = Curves.easeOutCubic;
+  static const _lineRetractInterval = Interval(
+    0.65,
+    1.0,
+    curve: Curves.easeInCubic,
+  );
+
   HistoryCosmosParameter? _parameter;
   int? _source;
   String? _requestedDay;
@@ -70,6 +80,9 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   CosmosMap? _stageMap;
   GlobalKey<_StageState> _stageKey = GlobalKey<_StageState>();
   final _livePose = ValueNotifier<CosmosCameraPose?>(null);
+  late final AnimationController _lineRevealController;
+  Animation<double>? _routeAnimation;
+  bool _hasEntered = false;
 
   GlobalKey<_StageState> _keyForMap(CosmosMap map) {
     if (!identical(_stageMap, map)) {
@@ -80,7 +93,37 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   }
 
   @override
+  void initState() {
+    super.initState();
+    _lineRevealController = AnimationController(
+      vsync: this,
+      duration: _lineRevealDuration,
+    );
+  }
+
+  void _handleRouteStatus(AnimationStatus status) {
+    if (!mounted) return;
+    if (status == AnimationStatus.completed) {
+      _hasEntered = true;
+      final reduced =
+          MediaQuery.disableAnimationsOf(context) ||
+          MediaQuery.accessibleNavigationOf(context);
+      if (reduced) {
+        _lineRevealController.value = 1.0;
+      } else {
+        unawaited(_lineRevealController.forward());
+      }
+    } else if (status == AnimationStatus.forward &&
+        ((_routeAnimation?.value ?? 0.0) == 0.0 || !_hasEntered)) {
+      _hasEntered = false;
+      _lineRevealController.value = 0.0;
+    }
+  }
+
+  @override
   void dispose() {
+    _routeAnimation?.removeStatusListener(_handleRouteStatus);
+    _lineRevealController.dispose();
     _livePose.dispose();
     super.dispose();
   }
@@ -116,6 +159,23 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     }
     _source = generation;
     super.didChangeDependencies();
+    final routeAnimation = ModalRoute.of(context)?.animation;
+    if (!identical(routeAnimation, _routeAnimation)) {
+      _routeAnimation?.removeStatusListener(_handleRouteStatus);
+      _routeAnimation = routeAnimation;
+      _routeAnimation?.addStatusListener(_handleRouteStatus);
+      if (routeAnimation != null) {
+        if (routeAnimation.status == AnimationStatus.completed) {
+          _hasEntered = true;
+          _lineRevealController.value = 1.0;
+        } else if (!_hasEntered ||
+            (routeAnimation.status == AnimationStatus.forward &&
+                routeAnimation.value == 0.0)) {
+          _hasEntered = false;
+          _lineRevealController.value = 0.0;
+        }
+      }
+    }
     final cached = scopeProvider.cachedCosmosPreview(
       scopeProvider.scope,
       scopeProvider.todayLocalDate,
@@ -334,6 +394,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                         );
                         Widget buildContent({
                           double skyOpacity = 1.0,
+                          double lineReveal = 1.0,
                           double hudOpacity = 1.0,
                           double sidebarProgress = 1.0,
                           double sidebarOpacity = 1.0,
@@ -380,6 +441,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 initialPose: targetPose,
                                 poseNotifier: _livePose,
                                 skyOpacity: skyOpacity,
+                                lineReveal: lineReveal,
                                 hudOpacity: hudOpacity,
                                 sidebarProgress: sidebarProgress,
                                 sidebarOpacity: sidebarOpacity,
@@ -426,13 +488,35 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                             ],
                           );
                         }
+                        final stageAnimation = Listenable.merge([
+                          routeAnimation,
+                          _lineRevealController,
+                        ]);
                         return AnimatedBuilder(
-                          animation: routeAnimation,
+                          animation: stageAnimation,
                           builder: (context, _) {
                             final t = routeAnimation.value;
+                            final status = routeAnimation.status;
                             final reversing =
-                                routeAnimation.status ==
-                                AnimationStatus.reverse;
+                                status == AnimationStatus.reverse;
+                            final drawProgress = _lineRevealCurve.transform(
+                              _lineRevealController.value,
+                            );
+                            final lineReveal =
+                                (reversing
+                                        ? math.min(
+                                            drawProgress,
+                                            _lineRetractInterval.transform(t),
+                                          )
+                                        : status == AnimationStatus.completed
+                                        ? drawProgress
+                                        : !_hasEntered
+                                        ? 0.0
+                                        : math.min(
+                                            drawProgress,
+                                            _lineRetractInterval.transform(t),
+                                          ))
+                                    .clamp(0.0, 1.0);
                             final skyOpacity = hasMap
                                 ? (reversing
                                           ? const Interval(
@@ -516,6 +600,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 ),
                                 buildContent(
                                   skyOpacity: skyOpacity,
+                                  lineReveal: lineReveal,
                                   hudOpacity: clampedHudOpacity,
                                   sidebarProgress: sidebarProgress,
                                   sidebarOpacity: sidebarOpacity,
@@ -555,6 +640,7 @@ class _Stage extends StatefulWidget {
     this.initialPose,
     required this.poseNotifier,
     this.skyOpacity = 1.0,
+    this.lineReveal = 1.0,
     this.hudOpacity = 1.0,
     this.sidebarProgress = 1.0,
     this.sidebarOpacity = 1.0,
@@ -575,6 +661,7 @@ class _Stage extends StatefulWidget {
   final CosmosCameraPose? initialPose;
   final ValueNotifier<CosmosCameraPose?> poseNotifier;
   final double skyOpacity;
+  final double lineReveal;
   final double hudOpacity;
   final double sidebarProgress;
   final double sidebarOpacity;
@@ -899,6 +986,7 @@ class _StageState extends State<_Stage> {
         yaw: _yaw,
         initialPose: widget.initialPose,
         poseNotifier: widget.poseNotifier,
+        lineReveal: widget.lineReveal,
         label: cosmosSelection(context, _c),
         title: _c.title(
           _c.stops.isEmpty

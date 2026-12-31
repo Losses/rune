@@ -58,6 +58,7 @@ class CosmosSky extends StatefulWidget {
     this.yaw,
     this.initialPose,
     this.poseNotifier,
+    this.lineReveal = 1.0,
   });
 
   final CosmosMap map;
@@ -117,6 +118,10 @@ class CosmosSky extends StatefulWidget {
   /// Receives the live camera pose whenever it changes so a popping Hero
   /// transition can reverse smoothly from the user's current view.
   final ValueNotifier<CosmosCameraPose?>? poseNotifier;
+
+  /// Draw-on progress (0.0..1.0) for highlight connecting lines, route splines,
+  /// and the selected star's leader line. Defaults to 1.0 for immediate display.
+  final double lineReveal;
 
   int get _index => stops.isEmpty ? selected : stop;
   int get _total => stops.isEmpty ? map.length : stops.length;
@@ -178,6 +183,10 @@ class CosmosSkyState extends State<CosmosSky>
 
   /// Synchronous live pose read so Hero pop shuttles never lag behind gestures.
   CosmosCameraPose get currentPose => _camera.pose(shift: _shift);
+
+  /// Current highlight connecting line draw-on progress (0.0..1.0).
+  @visibleForTesting
+  double get debugLineReveal => widget.lineReveal;
 
   /// Read the live pose without exposing the mutable camera to input tests.
   @visibleForTesting

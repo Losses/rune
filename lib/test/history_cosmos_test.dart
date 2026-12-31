@@ -4070,6 +4070,220 @@ void main() {
       tester.view.resetDevicePixelRatio();
     },
   );
+
+  testWidgets(
+    'Highlight connecting lines draw on after Hero push and retract cleanly on pop',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      final navKey = GlobalKey<NavigatorState>();
+      const viewportSize = Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = viewportSize;
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      final heroController = HeroController();
+      Route<void>? pushedRoute;
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              key: navKey,
+              observers: [heroController, FlyoutRouteObserver()],
+              onGenerateRoute: (settings) {
+                if (settings.name == historyCosmosRoute) {
+                  final route = RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => HistoryCosmosPage(library: library),
+                    transitionDuration: const Duration(milliseconds: 680),
+                    reverseTransitionDuration: const Duration(
+                      milliseconds: 520,
+                    ),
+                  );
+                  pushedRoute = route;
+                  return route;
+                }
+                return RuneContentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => Align(
+                    alignment: Alignment.topLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 40, top: 60),
+                      child: SizedBox(
+                        width: 380,
+                        height: 270,
+                        child: HistoryCosmosPreview(
+                          scope: _scope,
+                          todayLocalDate: today,
+                          tracks: const [],
+                          library: library,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      double? currentLineReveal() {
+        final sky = find.byType(CosmosSky);
+        if (sky.evaluate().isEmpty) return null;
+        return tester.state<CosmosSkyState>(sky).debugLineReveal;
+      }
+
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pump();
+      final routeAnimation = (pushedRoute as ModalRoute<void>).animation!;
+
+      // Push flight: lineReveal must stay 0.0 across all Hero flight frames.
+      final pushFrames = <({int ms, double t, String status, double reveal})>[];
+      var elapsed = 0;
+      while (routeAnimation.status != AnimationStatus.completed) {
+        final reveal = currentLineReveal();
+        if (reveal != null) {
+          expect(
+            reveal,
+            0.0,
+            reason:
+                'Highlight lines leaked during Hero push at ${elapsed}ms '
+                '(t=${routeAnimation.value.toStringAsFixed(3)})',
+          );
+          pushFrames.add((
+            ms: elapsed,
+            t: routeAnimation.value,
+            status: routeAnimation.status.name,
+            reveal: reveal,
+          ));
+        }
+        await tester.pump(const Duration(milliseconds: 40));
+        elapsed += 40;
+      }
+
+      // Post-Hero draw-on: lineReveal must increase monotonically from 0 -> 1.
+      final drawFrames = <({int afterMs, double reveal})>[];
+      var lastReveal = 0.0;
+      for (var afterMs = 0; afterMs <= 360; afterMs += 40) {
+        final reveal = currentLineReveal()!;
+        expect(
+          reveal,
+          greaterThanOrEqualTo(lastReveal),
+          reason: 'lineReveal must increase monotonically during draw-on',
+        );
+        drawFrames.add((afterMs: afterMs, reveal: reveal));
+        lastReveal = reveal;
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      expect(currentLineReveal(), 1.0);
+      expect(
+        drawFrames.any((f) => f.reveal > 0.0 && f.reveal < 1.0),
+        isTrue,
+        reason: 'Expected intermediate draw-on frames between 0.0 and 1.0',
+      );
+
+      // Pop flight: lineReveal must retract monotonically from 1 -> 0 over
+      // rawT 1.0 -> 0.65 and remain 0.0 for the rest of the shrink-back flight.
+      navKey.currentState!.pop();
+      await tester.pump();
+      final popFrames = <({int ms, double t, double reveal})>[];
+      var lastPopReveal = 1.0;
+      var popMs = 0;
+      while (routeAnimation.status != AnimationStatus.dismissed &&
+          popMs <= 600) {
+        final reveal = currentLineReveal();
+        if (reveal != null) {
+          expect(
+            reveal,
+            lessThanOrEqualTo(lastPopReveal + 1e-9),
+            reason: 'lineReveal must retract monotonically during pop',
+          );
+          if (routeAnimation.value <= 0.65) {
+            expect(
+              reveal,
+              0.0,
+              reason:
+                  'Highlight lines must be 0.0 once shuttle reaches full '
+                  'opacity (t=${routeAnimation.value.toStringAsFixed(3)})',
+            );
+          }
+          popFrames.add((
+            ms: popMs,
+            t: routeAnimation.value,
+            reveal: reveal,
+          ));
+          lastPopReveal = reveal;
+        }
+        await tester.pump(const Duration(milliseconds: 32));
+        popMs += 32;
+      }
+      expect(
+        popFrames.any((f) => f.reveal > 0.0 && f.reveal < 1.0),
+        isTrue,
+        reason: 'Expected intermediate retract frames between 1.0 and 0.0',
+      );
+
+      // ignore: avoid_print
+      print('[LINE_REVEAL] PUSH FLIGHT (${pushFrames.length} frames):');
+      for (final f in pushFrames) {
+        // ignore: avoid_print
+        print(
+          '  push ms=${f.ms.toString().padLeft(3)} '
+          't=${f.t.toStringAsFixed(3)} '
+          'status=${f.status} '
+          'reveal=${f.reveal.toStringAsFixed(4)}',
+        );
+      }
+      // ignore: avoid_print
+      print('[LINE_REVEAL] POST-HERO DRAW-ON (${drawFrames.length} frames):');
+      for (final f in drawFrames) {
+        // ignore: avoid_print
+        print(
+          '  draw +${f.afterMs.toString().padLeft(3)}ms '
+          'reveal=${f.reveal.toStringAsFixed(4)}',
+        );
+      }
+      // ignore: avoid_print
+      print('[LINE_REVEAL] POP RETRACT (${popFrames.length} frames):');
+      for (final f in popFrames) {
+        // ignore: avoid_print
+        print(
+          '  pop  ms=${f.ms.toString().padLeft(3)} '
+          't=${f.t.toStringAsFixed(3)} '
+          'reveal=${f.reveal.toStringAsFixed(4)}',
+        );
+      }
+
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+      heroController.dispose();
+      history.dispose();
+      responsive.dispose();
+      screen.dispose();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
 }
 
 class _DelayedMetadataLibrary extends _Library {

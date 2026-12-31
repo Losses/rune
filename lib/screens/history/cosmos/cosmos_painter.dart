@@ -195,13 +195,15 @@ void drawCosmosGuideRings(
 
 class _SkyPainter extends CustomPainter {
   _SkyPainter(this.state, this.m, this.direction, this.scaler, this.months)
-    : super(repaint: state._frame);
+    : lineReveal = state.widget.lineReveal.clamp(0.0, 1.0),
+      super(repaint: state._frame);
 
   final CosmosSkyState state;
   final HistoryMetro m;
   final TextDirection direction;
   final TextScaler scaler;
   final List<({String short, String full})> months;
+  final double lineReveal;
   final _boxes = CosmosLabelBounds();
   final _stroke = Paint()..style = PaintingStyle.stroke;
   final _fill = Paint();
@@ -231,20 +233,26 @@ class _SkyPainter extends CustomPainter {
     final seed = _project(state._position(sky.selected))?.point;
     if (route != null) {
       _path(canvas, route);
-    } else if (seed != null) {
+    } else if (seed != null && lineReveal > 0.0) {
+      final alphaScale = math.min(1.0, lineReveal * 1.4);
       for (final (i, index) in sky.nearby.take(6).indexed) {
         final to = _project(state._position(index));
         if (to == null) continue;
+        final end = lineReveal >= 1.0
+            ? to.point
+            : Offset.lerp(seed, to.point, lineReveal)!;
         _line(
           canvas,
           seed,
-          to.point,
+          end,
           (i == 0 ? m.accent : m.ink).withValues(
-            alpha: m.highContrast
-                ? .85
-                : i == 0
-                ? .58
-                : .16,
+            alpha:
+                (m.highContrast
+                    ? .85
+                    : i == 0
+                    ? .58
+                    : .16) *
+                alphaScale,
           ),
           i == 0 ? 1.2 : .8,
         );
@@ -332,8 +340,26 @@ class _SkyPainter extends CustomPainter {
     );
   }
 
+  Path _partialPath(Path source, double progress) {
+    if (progress >= 1.0) return source;
+    final out = Path();
+    if (progress <= 0.0) return out;
+    final metrics = source.computeMetrics().toList(growable: false);
+    final total = metrics.fold<double>(0.0, (sum, metric) => sum + metric.length);
+    var remaining = total * progress;
+    for (final metric in metrics) {
+      if (remaining <= 0) break;
+      final take = math.min(metric.length, remaining);
+      if (take > 0) {
+        out.addPath(metric.extractPath(0, take), Offset.zero);
+        remaining -= take;
+      }
+    }
+    return out;
+  }
+
   void _path(Canvas canvas, CosmosRoute route) {
-    if (route.stops.length < 2) return;
+    if (route.stops.length < 2 || lineReveal <= 0.0) return;
     final path = Path();
     var started = false;
     void add(Offset? at) {
@@ -351,7 +377,7 @@ class _SkyPainter extends CustomPainter {
       add(_project(sample)?.point);
     }
     canvas.drawPath(
-      path,
+      _partialPath(path, lineReveal),
       _stroke
         ..strokeWidth = 1.1 * (m.highContrast ? 1.4 : 1)
         ..color = _routeAccent.withValues(alpha: m.highContrast ? .9 : .44),
@@ -373,13 +399,16 @@ class _SkyPainter extends CustomPainter {
       if (i == steps ~/ 2 + 1) next = at;
     }
     canvas.drawPath(
-      path,
+      _partialPath(path, lineReveal),
       _stroke
         ..strokeWidth = 1.8 * (m.highContrast ? 1.4 : 1)
-        ..color = m.ink.withValues(alpha: .94 * math.min(1.0, length * 4)),
+        ..color = m.ink.withValues(
+          alpha: .94 * math.min(1.0, length * 4) * math.min(1.0, lineReveal * 1.4),
+        ),
     );
-    if (length > .35 && mid != null && next != null) {
+    if (length > .35 && lineReveal > .6 && mid != null && next != null) {
       final center = (mid + next) * .5;
+      final arrowAlpha = ((lineReveal - .6) / .4).clamp(0.0, 1.0);
       canvas.save();
       canvas.translate(center.dx, center.dy);
       canvas.rotate((next - mid).direction);
@@ -389,7 +418,7 @@ class _SkyPainter extends CustomPainter {
           ..lineTo(2.5, 0)
           ..lineTo(-4, 3.5),
         _stroke
-          ..color = m.ink.withValues(alpha: .95)
+          ..color = m.ink.withValues(alpha: .95 * arrowAlpha)
           ..strokeWidth = 1.6,
       );
       canvas.restore();
@@ -696,16 +725,19 @@ class _SkyPainter extends CustomPainter {
         continue;
       }
       _boxes.add(box);
-      if (leader != null) {
+      if (leader != null && lineReveal > 0.0) {
         final sign = i < 2 ? 1.0 : -1.0;
         final y = i.isEven ? -22.0 : 20.0;
+        final leaderPath = Path()
+          ..moveTo(at.dx + sign * 14, at.dy + (i.isEven ? -12 : 12))
+          ..lineTo(at.dx + sign * 24, at.dy + y)
+          ..lineTo(at.dx + sign * 42, at.dy + y);
         canvas.drawPath(
-          Path()
-            ..moveTo(at.dx + sign * 14, at.dy + (i.isEven ? -12 : 12))
-            ..lineTo(at.dx + sign * 24, at.dy + y)
-            ..lineTo(at.dx + sign * 42, at.dy + y),
+          _partialPath(leaderPath, lineReveal),
           _stroke
-            ..color = leader
+            ..color = leader.withValues(
+              alpha: leader.a * math.min(1.0, lineReveal * 1.4),
+            )
             ..strokeWidth = 1,
         );
       }
@@ -720,6 +752,7 @@ class _SkyPainter extends CustomPainter {
         oldDelegate.m != m ||
         oldDelegate.direction != direction ||
         oldDelegate.scaler != scaler ||
-        oldDelegate.months != months;
+        oldDelegate.months != months ||
+        oldDelegate.lineReveal != lineReveal;
   }
 }
