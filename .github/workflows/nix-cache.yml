@@ -23,7 +23,7 @@ jobs:
   publish-nix-cache:
     name: Nix Cache (${{ matrix.system }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +58,18 @@ jobs:
           echo "channel=${channel}" >> "$GITHUB_OUTPUT"
           echo "Resolved Cachix retention channel: ${channel}"
 
+      - name: Configure swap and free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
+          free -h
+
       - name: Install Nix
         uses: cachix/install-nix-action@v31
         with:
@@ -76,9 +88,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          nix build .#rune-server -o result-rune-server
-          nix build .#rune-client -o result-rune-client
-          nix build .#rune -o result-rune
+          nix build --max-jobs 1 --cores 2 .#rune-server -o result-rune-server
+          nix build --max-jobs 1 --cores 2 .#rune-client -o result-rune-client
+          nix build --max-jobs 1 --cores 2 .#rune -o result-rune
 
       - name: Push runtime closures and pin revisions
         shell: bash

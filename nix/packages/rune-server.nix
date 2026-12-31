@@ -9,6 +9,7 @@
   openssl,
   alsa-lib,
   dbus,
+  sqlite,
 }:
 
 let
@@ -211,6 +212,7 @@ rustPlatform.buildRustPackage {
     openssl
     alsa-lib
     dbus
+    sqlite
   ];
 
   doCheck = false; # Workspace tests require audio, display, or network access.

@@ -14,6 +14,7 @@
   clang,
   openssl,
   dbus,
+  sqlite,
   gsettings-desktop-schemas,
   dconf,
   libnotify,
@@ -163,6 +164,7 @@ let
       openssl
       alsa-lib
       dbus
+      sqlite
     ];
 
     doCheck = false; # test failed
