@@ -111,7 +111,8 @@ bool $popTo(String name) {
 
 /// The pages that are only ever open once. Opening one that is already open
 /// below goes back to it, as it was left, instead of opening another on top.
-const _openOnce = {'/search'};
+/// Opening one that is already the current page is a no-op.
+const _openOnce = {'/search', '/cover_wall', '/lyrics'};
 
 /// The router's parameter for revealing [revealedName] again after popping
 /// [poppedName]: a transition from the popped page to the revealed one, around
@@ -207,7 +208,11 @@ void _closeContextMenus() {
 Future<T?>? $push<T extends Object?>(String routeName, {Object? arguments}) {
   _closeContextMenus();
 
-  if (_openOnce.contains(routeName) && $popTo(routeName)) return null;
+  if (_openOnce.contains(routeName)) {
+    if ($history.currentPage?.name == routeName || $popTo(routeName)) {
+      return null;
+    }
+  }
 
   final navigation = $state();
 

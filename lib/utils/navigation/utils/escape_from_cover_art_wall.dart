@@ -1,17 +1,30 @@
 import '../../../providers/router_path.dart';
 
+import '../../router/history.dart';
 import '../../router/navigation.dart';
+import '../../router/route_entry.dart';
 
-escapeFromCoverArtWall() {
-  final path = $router.path;
-
-  if (path == '/cover_wall') {
-    if (!$pop()) {
-      $replace('/library');
-    }
-
-    return true;
+bool escapeFromCoverArtWall() {
+  if (!$hasLibraryNavigator ||
+      $history.hasModal ||
+      $history.current is! RouteEntry ||
+      $router.path != '/cover_wall') {
+    return false;
   }
 
-  return false;
+  while ($hasLibraryNavigator &&
+      !$history.hasModal &&
+      $history.current is RouteEntry &&
+      $router.path == '/cover_wall') {
+    final lengthBefore = $history.history.length;
+    if (!$pop()) {
+      $replace('/library');
+      break;
+    }
+    if ($history.history.length >= lengthBefore) {
+      break;
+    }
+  }
+
+  return true;
 }

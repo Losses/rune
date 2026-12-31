@@ -9,8 +9,8 @@ import '../../../utils/format_time.dart';
 import '../../../utils/gradient.dart';
 import '../../../utils/playing_item.dart';
 import '../../../utils/color_brightness.dart';
+import '../../../utils/navigation/utils/escape_from_lyrics.dart';
 import '../../../widgets/ax_reveal/ax_reveal.dart';
-import '../../../widgets/playback_controller/lyric_button.dart';
 import '../../../widgets/rune_clickable.dart';
 import '../../../widgets/tile/cover_art.dart';
 import '../../../widgets/navigation_bar/page_content_frame.dart';
@@ -266,7 +266,7 @@ class LyricsBackButton extends StatelessWidget {
         padding: const EdgeInsets.only(top: 16, left: 16),
         child: AxReveal0(
           child: RuneClickable(
-            onPressed: showLyrics,
+            onPressed: escapeFromLyrics,
             child: const Icon(Symbols.arrow_back, size: 24),
           ),
         ),

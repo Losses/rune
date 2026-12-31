@@ -35,6 +35,7 @@ class _AxRevealState extends State<AxReveal> {
     } else {
       _controller!.updateContext(RevealEffectContext.of(context));
     }
+    _controller!.updateScrollable(Scrollable.maybeOf(context));
   }
 
   @override

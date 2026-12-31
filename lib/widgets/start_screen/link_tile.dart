@@ -1,5 +1,6 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../utils/color_contrast.dart';
 import '../../utils/router/navigation.dart';
 import '../../widgets/ax_pressure.dart';
 import '../../widgets/tile/tile.dart';
@@ -26,6 +27,8 @@ class LinkTile extends StatelessWidget {
     final theme = FluentTheme.of(context);
 
     final List<Color> colors = getTileColors(theme);
+    final Color backgroundColor = colors[path.hashCode % colors.length];
+    final Color foregroundColor = contrastColorFor(backgroundColor);
 
     return AxPressure(
       child: AxReveal0(
@@ -40,12 +43,12 @@ class LinkTile extends StatelessWidget {
             alignment: Alignment.bottomLeft,
             children: [
               Container(
-                color: colors[path.hashCode % colors.length],
+                color: backgroundColor,
                 child: Center(
                   child: Icon(
                     icon,
                     size: 40,
-                    color: Colors.white,
+                    color: foregroundColor,
                   ),
                 ),
               ),
@@ -54,7 +57,7 @@ class LinkTile extends StatelessWidget {
                 child: Text(
                   title,
                   textAlign: TextAlign.start,
-                  style: theme.typography.body?.apply(color: theme.activeColor),
+                  style: theme.typography.body?.apply(color: foregroundColor),
                 ),
               ),
             ],

@@ -5,6 +5,7 @@ import 'package:rune/widgets/ax_reveal/ax_reveal.dart';
 import 'package:rune/widgets/ax_reveal/utils/reveal_config.dart';
 import 'package:rune/widgets/ax_reveal/utils/reveal_effect_controller.dart';
 import 'package:rune/widgets/ax_reveal/widgets/reveal_effect_context.dart';
+import 'package:rune/widgets/smooth_horizontal_scroll.dart';
 
 class _Probe extends StatefulWidget {
   const _Probe({super.key});
@@ -181,4 +182,89 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets(
+    'scrolling a dense horizontal AxReveal0 strip updates entering tiles and clears exiting tiles',
+    (tester) async {
+      late ScrollController scrollController;
+      final tileKeys = List.generate(120, (i) => ValueKey('tile_$i'));
+
+      await tester.pumpWidget(
+        FluentApp(
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 800,
+              height: 160,
+              child: RevealEffectContext(
+                child: SmoothHorizontalScroll(
+                  builder: (_, scroll) {
+                    scrollController = scroll;
+                    return SingleChildScrollView(
+                      controller: scroll,
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (var i = 0; i < 120; i++)
+                            SizedBox(
+                              width: 120,
+                              height: 120,
+                              child: AxReveal0(
+                                key: tileKeys[i],
+                                child: const ColoredBox(color: Colors.black),
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      RevealEffectController controllerFor(int index) {
+        final builder = tester.widget<ListenableBuilder>(
+          find
+              .descendant(
+                of: find.byKey(tileKeys[index]),
+                matching: find.byType(ListenableBuilder),
+              )
+              .first,
+        );
+        return builder.listenable as RevealEffectController;
+      }
+
+      // Hover over tile 0 with a stationary pointer.
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(60, 60));
+      await mouse.moveTo(const Offset(60, 60));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      expect(controllerFor(0).localPosition, isNotNull);
+      expect(controllerFor(10).localPosition, isNull);
+
+      // Scroll far enough so tile 0 leaves the hover radius and tile 10 enters.
+      scrollController.jumpTo(1200);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      expect(controllerFor(0).localPosition, isNull);
+      expect(controllerFor(10).localPosition, isNotNull);
+
+      // Scroll back so tile 0 re-enters and tile 10 clears.
+      scrollController.jumpTo(0);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      expect(controllerFor(0).localPosition, isNotNull);
+      expect(controllerFor(10).localPosition, isNull);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

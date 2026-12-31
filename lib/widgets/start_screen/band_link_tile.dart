@@ -1,5 +1,6 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../utils/color_contrast.dart';
 import '../../widgets/ax_pressure.dart';
 import '../../widgets/tile/tile.dart';
 
@@ -22,19 +23,21 @@ class BandLinkTile extends StatelessWidget {
     final theme = FluentTheme.of(context);
 
     final List<Color> colors = getTileColors(theme);
+    final Color backgroundColor = colors[title.hashCode % colors.length];
+    final Color foregroundColor = contrastColorFor(backgroundColor);
 
     return AxPressure(
       child: Tile(
         onPressed: onPressed,
         child: Container(
-          color: colors[title.hashCode % colors.length],
+          color: backgroundColor,
           child: Center(
             child: LayoutBuilder(
               builder: (context, constraints) {
                 return Icon(
                   icon,
                   size: (constraints.maxWidth * 0.6).clamp(0, 40),
-                  color: Colors.white,
+                  color: foregroundColor,
                 );
               },
             ),

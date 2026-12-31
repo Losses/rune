@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../utils/color_contrast.dart';
 import '../../utils/l10n.dart';
 import '../../constants/configurations.dart';
 import '../../constants/settings_manager.dart';
@@ -376,6 +377,7 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
               ),
               strings: S.of(context),
             );
+            final badgeColor = _getStatusColor(client.status);
             return ListTile.selectable(
               title: SettingsTileTitle(
                 icon: Symbols.devices,
@@ -383,10 +385,10 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
                     ? Icon(
                         _getStatusIcon(client.status),
                         size: 12,
-                        color: Colors.white,
+                        color: contrastColorFor(badgeColor),
                       )
                     : null,
-                badgeColor: _getStatusColor(client.status),
+                badgeColor: badgeColor,
                 title: client.alias,
                 subtitle: status,
                 showActions: selectedUserId == client.fingerprint,

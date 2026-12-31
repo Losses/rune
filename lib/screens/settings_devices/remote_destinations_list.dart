@@ -9,7 +9,7 @@ import '../../utils/dialogs/subsonic/subsonic_relogin_dialog.dart';
 import '../../providers/library_registry.dart';
 import '../../bindings/bindings.dart';
 
-import '../settings_neighbors/widgets/settings_tile_title.dart';
+import '../../widgets/settings/settings_tile_title.dart';
 
 List<Widget> buildRemoteDestinationItems(
   BuildContext context, {

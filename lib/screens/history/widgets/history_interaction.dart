@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../../utils/color_contrast.dart';
 import '../../../widgets/ax_pressure.dart';
 import '../../../widgets/ax_reveal/ax_reveal.dart';
 import '../../../widgets/ax_reveal/widgets/reveal_effect_context.dart';
@@ -14,8 +15,7 @@ const double historyActionExtent = 48;
 Color historyAccent(BuildContext context) => HistoryMetro.of(context).accent;
 
 /// Highest contrast foreground for an opaque tile.
-Color historyOnColor(Color color) =>
-    color.computeLuminance() > .179 ? Colors.black : Colors.white;
+Color historyOnColor(Color color) => contrastColorFor(color);
 
 /// Route-scoped guard that lets [HistoryEntrance] animate only once on initial
 /// stage mount and skip re-animating across window resizes or layout switches.

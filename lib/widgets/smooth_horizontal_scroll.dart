@@ -137,9 +137,11 @@ class _SettlingScrollPosition extends ScrollPositionWithSingleContext {
     required super.oldPosition,
     required super.debugLabel,
     required this.settleOverscroll,
+    this.hasFixedExtent = false,
   });
 
   final bool settleOverscroll;
+  final bool hasFixedExtent;
 
   ScrollActivity? get currentActivity => activity;
 
@@ -162,6 +164,7 @@ class _PanoramaPosition extends _SettlingScrollPosition {
     required super.oldPosition,
     required super.debugLabel,
     required super.settleOverscroll,
+    super.hasFixedExtent = true,
   });
 
   @override
@@ -182,6 +185,7 @@ class SmoothScrollController extends ScrollController {
   late final LerpController _lerpController;
   bool _applyingStep = false;
   bool _reduceMotion = false;
+  bool _reprobeExtentOnce = false;
   double? _recoveryTarget;
   ScrollActivity? _recoveryActivity;
   int _recoveryGeneration = 0;
@@ -213,6 +217,9 @@ class SmoothScrollController extends ScrollController {
     _reduceMotion =
         MediaQuery.maybeDisableAnimationsOf(host) == true ||
         MediaQuery.maybeAccessibleNavigationOf(host) == true;
+    final isSingleChild =
+        host.findAncestorWidgetOfExactType<SingleChildScrollView>()?.controller ==
+        this;
     if (axisDirectionToAxis(context.axisDirection) == Axis.horizontal &&
         physics is BouncingScrollPhysics) {
       if (_reduceMotion) {
@@ -224,8 +231,7 @@ class SmoothScrollController extends ScrollController {
         );
       }
       // Lazy lists must still apply sliver offset corrections.
-      final strip = host.findAncestorWidgetOfExactType<SingleChildScrollView>();
-      if (strip?.controller == this) {
+      if (isSingleChild) {
         return _PanoramaPosition(
           physics: physics,
           context: context,
@@ -234,6 +240,7 @@ class SmoothScrollController extends ScrollController {
           oldPosition: oldPosition,
           debugLabel: debugLabel,
           settleOverscroll: _reduceMotion,
+          hasFixedExtent: isSingleChild,
         );
       }
       if (_reduceMotion && oldPosition != null) {
@@ -245,6 +252,7 @@ class SmoothScrollController extends ScrollController {
           oldPosition: oldPosition,
           debugLabel: debugLabel,
           settleOverscroll: true,
+          hasFixedExtent: isSingleChild,
         );
       }
     }
@@ -256,7 +264,13 @@ class SmoothScrollController extends ScrollController {
       oldPosition: oldPosition,
       debugLabel: debugLabel,
       settleOverscroll: false,
+      hasFixedExtent: isSingleChild,
     );
+  }
+
+  bool get _hasFixedExtent {
+    final current = position;
+    return current is _SettlingScrollPosition && current.hasFixedExtent;
   }
 
   ScrollActivity? get _currentActivity {
@@ -284,6 +298,7 @@ class SmoothScrollController extends ScrollController {
 
   void _cancelGlide() {
     _lerpController.stop();
+    _reprobeExtentOnce = false;
     _recoveryTarget = null;
     _recoveryActivity = null;
     _recoveryGeneration++;
@@ -291,6 +306,11 @@ class SmoothScrollController extends ScrollController {
 
   double _bound(double value) =>
       value.clamp(position.minScrollExtent, position.maxScrollExtent);
+
+  double _clampWheelTarget(double value) {
+    if (_hasFixedExtent) return _bound(value);
+    return value < position.minScrollExtent ? position.minScrollExtent : value;
+  }
 
   void _applyStep(double value) {
     // A newly started keyboard/focus animation may own the position before
@@ -304,9 +324,14 @@ class SmoothScrollController extends ScrollController {
     // when another layout cannot move us any farther.
     final next = _bound(_reduceMotion ? _lerpController.value : value);
     if (next == offset) {
+      if (_reprobeExtentOnce) {
+        _reprobeExtentOnce = false;
+        return;
+      }
       _cancelGlide();
       return;
     }
+    _reprobeExtentOnce = false;
     if (_reduceMotion && next == _lerpController.value) _cancelGlide();
     _applyingStep = true;
     try {
@@ -326,13 +351,13 @@ class SmoothScrollController extends ScrollController {
       final remaining = target - offset;
       final continuing = remaining * delta > 0;
       final from = continuing ? target : _bound(offset);
-      scrollTo(_bound(from + delta));
+      scrollTo(_clampWheelTarget(from + delta));
       return;
     }
     final remaining = _lerpController.value - offset;
     final continuing = _lerpController.isAnimating && remaining * delta > 0;
     final from = continuing ? _lerpController.value : _bound(offset);
-    scrollTo(_bound(from + delta));
+    scrollTo(_clampWheelTarget(from + delta));
   }
 
   /// Glide toward a destination which may be in a newly loaded group.
@@ -340,12 +365,19 @@ class SmoothScrollController extends ScrollController {
     if (!hasClients || !position.hasContentDimensions) return;
     if (_reduceMotion) {
       _cancelGlide();
-      if (_bound(x) == x) {
+      final bounded = _bound(x);
+      if (bounded == x) {
         position.jumpTo(x);
         return;
       }
-      if (position.outOfRange) {
-        position.jumpTo(_bound(x));
+      if (position.outOfRange || bounded != offset) {
+        _applyingStep = true;
+        try {
+          position.jumpTo(bounded);
+        } finally {
+          _applyingStep = false;
+        }
+        _reprobeExtentOnce = true;
       }
       _lerpController.lerp(x);
       return;

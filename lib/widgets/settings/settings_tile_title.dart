@@ -1,7 +1,7 @@
-import 'package:badges/badges.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../providers/responsive_providers.dart';
+import '../accent_icon_box.dart';
 
 class SettingsTileTitle extends StatelessWidget {
   final IconData icon;
@@ -42,35 +42,11 @@ class SettingsTileTitle extends StatelessWidget {
               if (!isMini)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: badgeContent == null
-                      ? Container(
-                          width: 36,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            color: theme.accentColor,
-                            borderRadius: BorderRadius.circular(2),
-                          ),
-                          child: Icon(icon, color: theme.activeColor, size: 26),
-                        )
-                      : Badge(
-                          badgeContent: badgeContent,
-                          badgeStyle: BadgeStyle(
-                            padding: const EdgeInsets.all(1),
-                            badgeColor: badgeColor ?? Colors.red,
-                          ),
-                          position:
-                              BadgePosition.bottomEnd(bottom: -6, end: -6),
-                          child: Container(
-                            width: 36,
-                            height: 36,
-                            decoration: BoxDecoration(
-                              color: theme.accentColor,
-                              borderRadius: BorderRadius.circular(2),
-                            ),
-                            child:
-                                Icon(icon, color: theme.activeColor, size: 26),
-                          ),
-                        ),
+                  child: AccentIconBox(
+                    icon: icon,
+                    badgeContent: badgeContent,
+                    badgeColor: badgeColor,
+                  ),
                 ),
               if (!isMini)
                 const SizedBox(

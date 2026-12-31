@@ -4,7 +4,7 @@ import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../widgets/ax_reveal/ax_reveal.dart';
 import '../../../widgets/rune_clickable.dart';
-import '../../../widgets/playback_controller/cover_wall_button.dart';
+import '../../../utils/navigation/utils/escape_from_cover_art_wall.dart';
 import '../../../providers/responsive_providers.dart';
 
 class BackButton extends StatelessWidget {
@@ -31,7 +31,7 @@ class BackButton extends StatelessWidget {
             padding: const EdgeInsets.only(top: 16, left: 16),
             child: AxReveal0(
               child: RuneClickable(
-                onPressed: showCoverArtWall,
+                onPressed: escapeFromCoverArtWall,
                 child: Icon(Symbols.arrow_back, size: 24),
               ),
             ),
