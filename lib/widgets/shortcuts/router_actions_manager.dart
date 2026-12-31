@@ -31,6 +31,9 @@ class NavigationShortcutManager extends StatefulWidget {
 
 class _NavigationShortcutManagerState extends State<NavigationShortcutManager> {
   static const _menuChannel = MethodChannel('ci.not.rune/menu');
+  // A replacement may register its handlers before the old state is disposed.
+  static _NavigationShortcutManagerState? _handlerOwner;
+
   final _navigation = NavigationAction();
   final _usesNativeMenu =
       !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
@@ -38,6 +41,7 @@ class _NavigationShortcutManagerState extends State<NavigationShortcutManager> {
   @override
   void initState() {
     super.initState();
+    _handlerOwner = this;
     if (_usesNativeMenu) {
       _menuChannel.setMethodCallHandler((call) async {
         if (call.method != 'showSettings') throw MissingPluginException();
@@ -54,10 +58,13 @@ class _NavigationShortcutManagerState extends State<NavigationShortcutManager> {
 
   @override
   void dispose() {
-    if (_usesNativeMenu) {
-      _menuChannel.setMethodCallHandler(null);
+    if (identical(_handlerOwner, this)) {
+      _handlerOwner = null;
+      if (_usesNativeMenu) {
+        _menuChannel.setMethodCallHandler(null);
+      }
+      NavigationShortcutManager.popChannel.setMethodCallHandler(null);
     }
-    NavigationShortcutManager.popChannel.setMethodCallHandler(null);
     super.dispose();
   }
 
