@@ -122,7 +122,9 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            const ColoredBox(color: Colors.black),
+            // Not without a scene: the page draws no covers until it has its
+            // lyrics, and would be black.
+            ColoredBox(color: _showing ? Colors.black : Colors.transparent),
             widget.buildSurface(_controller),
             if (_showing) const RepaintBoundary(child: _Scrim()),
             LyricsSceneScope(showing: _showing, child: page),

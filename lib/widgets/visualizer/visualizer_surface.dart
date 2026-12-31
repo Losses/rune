@@ -467,7 +467,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (onStage) {
       // The surface of another page may have changed the size since.
       _sentWidth = 0;
-      if (!_isCoverWallIdle) _startStatusPolling();
+      // The scene may have changed as well, and a paused track sends no frame.
+      _startStatusPolling();
     } else {
       _stopStatusPolling();
     }
@@ -809,6 +810,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       }
     } catch (e) {
       error$('Failed to start the visualizer: $e');
+      if (_disposed) return;
+      // It may still run for the page before this one.
+      if (!_isOnScreen) _releaseEngine();
       _problems.setEngineError(e.toString());
     } finally {
       _starting = false;
@@ -821,6 +825,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
 
   Future<void> _pollStatus() async {
     if (!_started || _disposed) return;
+    final timer = _statusTimer;
 
     try {
       final status = widget.debugFetchStatus != null
@@ -833,7 +838,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
               send: (callId) =>
                   VisualizerStatusRequest(callId: callId).sendSignalToRust(),
             )).message;
-      if (_disposed || !mounted) return;
+      // An answer from before the page was covered says nothing about now.
+      if (_disposed || !mounted || timer != _statusTimer) return;
 
       _scenes.setInputs(status.inputs);
       _updateLabel(status);

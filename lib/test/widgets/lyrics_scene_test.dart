@@ -24,6 +24,19 @@ import '../../widgets/visualizer/visualizer_surface.dart';
 
 const _scene = 'builtin:Armillary';
 
+const _armillary = VisualizerStatusResponse(
+  runtime: VisualizerRuntimeStatusRunning(
+    adapter: 'gpu',
+    transport: VisualizerTransport.flutterShader,
+  ),
+  targetFps: 60,
+  measuredFps: 60,
+  presetName: 'Armillary',
+  presetPath: _scene,
+  presetCount: 2,
+  inputs: VisualizerInputs.full,
+);
+
 final _oneLine = [
   LyricContentLine(
     startTime: 0,
@@ -173,6 +186,77 @@ void main() {
       expect(host.sent, ['stop']);
     });
 
+    testWidgets('stops when a covered page that took it over fails to start', (
+      tester,
+    ) async {
+      final host = _Surfaces(tester);
+      await host.show(['cover wall']);
+      host.refresh = Completer();
+      await host.show(['cover wall', 'lyrics']);
+      await host.show(['lyrics']);
+      await host.show(['lyrics'], covered: 'lyrics');
+      expect(host.sent, ['start']);
+      host.refresh!.completeError(StateError('no scenes'));
+      await tester.pump();
+      expect(host.sent, ['start', 'stop']);
+      expect(VisualizerSurface.active, 0);
+
+      host.refresh = null;
+      await host.show(['lyrics']);
+      expect(host.sent, ['start', 'stop', 'start']);
+    });
+
+    testWidgets('may fail to start after its page is gone', (tester) async {
+      final host = _Surfaces(tester)..refresh = Completer();
+      await host.show(['lyrics']);
+      await host.show([]);
+      host.controllers['lyrics']!.dispose();
+      host.refresh!.completeError(StateError('no scenes'));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(host.sent, ['stop']);
+    });
+
+    testWidgets('is not described by an answer from before the page was '
+        'covered', (tester) async {
+      final late = Completer<VisualizerStatusResponse>();
+      final host = _Surfaces(tester)..status = late;
+      await host.show(['cover wall']);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(host.asked, 1);
+      await host.show(['cover wall'], covered: 'cover wall');
+      host.status = Completer();
+      await host.show(['cover wall']);
+      late.complete(_armillary);
+      await tester.pump();
+      expect(host.controllers['cover wall']!.scenePath.value, isNull);
+
+      host.status!.complete(_armillary);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(host.controllers['cover wall']!.scenePath.value, _scene);
+    });
+
+    testWidgets('is asked again when a page with the cover wall is back', (
+      tester,
+    ) async {
+      final host = _Surfaces(tester)..status = Completer();
+      await host.show(['cover wall']);
+      await tester.pump(const Duration(milliseconds: 250));
+      host.controllers['cover wall']!.scenePath.value = kCoverWallScenePath;
+      // The scene changes under another page, and the answer comes too late.
+      await host.show(['cover wall'], covered: 'cover wall');
+      host.status!.complete(_armillary);
+      await tester.pump();
+      expect(
+        host.controllers['cover wall']!.scenePath.value,
+        kCoverWallScenePath,
+      );
+
+      await host.show(['cover wall']);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(host.controllers['cover wall']!.scenePath.value, _scene);
+    });
+
     testWidgets('of a covered page says nothing about the page on screen', (
       tester,
     ) async {
@@ -235,6 +319,20 @@ void main() {
       expect(page.brightness, Brightness.dark);
       expect(tester.state(find.byType(LyricsDisplay)), same(lyrics));
       expect(tester.element(find.byType(CoverArtFrame)), same(coverArt));
+    });
+
+    testWidgets('is not black when neither a scene nor the lyrics come', (
+      tester,
+    ) async {
+      final page = await _Page.show(tester, loaded: false);
+      final black = find.byWidgetPredicate(
+        (widget) => widget is ColoredBox && widget.color == Colors.black,
+      );
+      expect(black, findsWidgets);
+      await tester.pump(VisualizerController.waitLimit);
+      await tester.pump();
+      expect(black, findsNothing);
+      expect(page.mounted, 1);
     });
 
     testWidgets('shows the scene before the lyrics come, and keeps it', (
@@ -342,6 +440,11 @@ class _Surfaces {
 
   /// Holds the starts back until it completes.
   Completer<void>? refresh;
+
+  /// Answers the questions for the status, counted in [asked]; none is asked
+  /// without it.
+  Completer<VisualizerStatusResponse>? status;
+  int asked = 0;
   final controllers = <String, VisualizerController>{};
   final _visibility = VisualizerVisibilityCoordinator.forTesting(
     onVisibleChanged: (_, _) {},
@@ -377,6 +480,12 @@ class _Surfaces {
                           >.empty(),
                       debugVisibilityCoordinator: _visibility,
                       debugRefreshScenes: () async => refresh?.future,
+                      debugFetchStatus: status == null
+                          ? null
+                          : () {
+                              asked += 1;
+                              return status!.future;
+                            },
                       debugSendSignal: (request) {
                         switch (request) {
                           case SetVisualizerViewportRequest():
@@ -538,6 +647,12 @@ class _Scenes extends ChangeNotifier implements VisualizerScenesProvider {
     _sceneShowing = value;
     notifyListeners();
   }
+
+  @override
+  void setInputs(VisualizerInputs inputs) {}
+
+  @override
+  void setLastScene(String path) {}
 
   @override
   bool get showVisualizer => _showVisualizer;

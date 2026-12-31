@@ -31,7 +31,7 @@ void main() {
         ),
       );
 
-  testWidgets('is off at first, and follows the user', (tester) async {
+  testWidgets('follows the user', (tester) async {
     final scenes = VisualizerScenesProvider.forTest(scenes: const []);
     addTearDown(scenes.dispose);
     await show(tester, scenes);
@@ -57,6 +57,18 @@ void main() {
         await SettingsManager().getValue<bool>(kVisualizerBehindLyricsKey),
         wanted,
       );
+    }
+  });
+
+  test('is off at first, and read back at the next launch', () async {
+    final settings = SettingsManager();
+    await settings.removeValue<bool>(kVisualizerBehindLyricsKey);
+    for (final saved in [false, true]) {
+      if (saved) await settings.setValue(kVisualizerBehindLyricsKey, saved);
+      final scenes = VisualizerScenesProvider();
+      await pumpEventQueue();
+      expect(scenes.behindLyrics, saved);
+      scenes.dispose();
     }
   });
 
