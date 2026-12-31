@@ -585,6 +585,7 @@ pub enum PlayerCommand {
         play: bool,
         playback_mode: Option<PlaybackMode>,
         origin: Option<PlaybackOrigin>,
+        replace_blocks: Vec<HandoffBlockId>,
         revision: Option<u64>,
         response: oneshot::Sender<HandoffLoadResult>,
     },
@@ -1805,39 +1806,172 @@ impl PlayerInternal {
                                 let _ = report.send(started);
                             }
                         },
-                        PlayerCommand::HandoffLoad { tracks, block, start_index, position, play, playback_mode, origin, response, .. } => {
+                        PlayerCommand::HandoffLoad { tracks, block, start_index, position, play, playback_mode, origin, replace_blocks, response, .. } => {
                             // A session handed back replaces what an older handoff of this
                             // player stopped, paused or playing, so the report it left must
                             // not answer a pause that follows.
                             self.last_pause_report = None;
                             let interrupted = self.interrupted_item();
-                            // Stop can retain a local cursor for Next without a current item.
-                            // Track that occurrence through queue edits too.
-                            if !tracks.is_empty()
-                                && let Some(index) = self.resolved_current_position()
-                                && self.current_item.as_ref().is_none_or(|item| &self.playlist[index].item == item)
-                            {
-                                self.interrupted_occurrences.insert(block, index);
+                            let mut replaced_cursor_block: Option<HandoffBlockId> = None;
+                            let mut replaced_active_block: Option<HandoffBlockId> = None;
+                            let mut restored_occurrence: Option<usize> = None;
+                            let mut had_replaced_blocks = false;
+                            if !replace_blocks.is_empty() {
+                                let replace_set = replace_blocks.iter().copied().collect::<HashSet<_>>();
+                                let indices = self
+                                    .playlist
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(index, item)| {
+                                        item.block
+                                            .filter(|id| replace_set.contains(id))
+                                            .map(|_| index)
+                                    })
+                                    .collect::<Vec<_>>();
+                                if !indices.is_empty() {
+                                    had_replaced_blocks = true;
+                                    let current_position = self.resolved_current_position();
+                                    let cursor_block = self
+                                        .current_playlist_index()
+                                        .or(current_position)
+                                        .and_then(|index| self.playlist.get(index))
+                                        .and_then(|item| item.block)
+                                        .filter(|id| replace_set.contains(id));
+                                    replaced_cursor_block = cursor_block;
+                                    replaced_active_block = cursor_block.filter(|_| {
+                                        (self.state != InternalPlaybackState::Stopped
+                                            || self.output_stale)
+                                            && self.current_item.is_some()
+                                    });
+                                    let removed_entries = self
+                                        .playlist
+                                        .iter()
+                                        .filter(|item| {
+                                            item.block.is_some_and(|id| replace_set.contains(&id))
+                                        })
+                                        .map(queue_entry)
+                                        .collect::<Vec<_>>();
+                                    let mut removed_occurrences = HashMap::new();
+                                    for id in &replace_set {
+                                        if let Some(pos) = self.interrupted_occurrences.remove(id) {
+                                            removed_occurrences.insert(*id, pos);
+                                        }
+                                    }
+                                    let relocate = |position: usize| {
+                                        let removed_before =
+                                            indices.partition_point(|&removed| removed < position);
+                                        (indices.get(removed_before) != Some(&position))
+                                            .then_some(position - removed_before)
+                                    };
+                                    restored_occurrence = cursor_block
+                                        .and_then(|id| removed_occurrences.get(&id).copied())
+                                        .and_then(relocate);
+                                    self.playlist.retain(|item| {
+                                        !item.block.is_some_and(|id| replace_set.contains(&id))
+                                    });
+                                    self.stamp_queue_revision(queue_tag);
+                                    for entry in &removed_entries {
+                                        self.clear_unavailable(Some(entry.item.clone()))?;
+                                    }
+                                    self.playback_strategy.on_playlist_updated(
+                                        self.playlist.len(),
+                                        UpdateReason::RemoveFromPlaylist { index: indices[0] },
+                                    );
+                                    if self.playlist.is_empty() {
+                                        self.current_track_index = None;
+                                        self.current_track_mapped = false;
+                                    } else if cursor_block.is_some() {
+                                        self.relocate_queue_positions(None, true, relocate);
+                                        self.current_track_index = restored_occurrence;
+                                        self.current_track_mapped = false;
+                                    } else {
+                                        self.relocate_queue_positions(current_position, true, relocate);
+                                    }
+                                } else {
+                                    for id in &replace_set {
+                                        self.interrupted_occurrences.remove(id);
+                                    }
+                                }
                             }
-                            let current_index = self.current_queue_edit_index()
-                                .and_then(|_| self.current_playlist_index());
-                            let insertion = current_index.map_or(self.playlist.len(), |index| index + 1);
-                            if let Some(index) = current_index {
-                                self.current_track_index = Some(index);
-                                self.current_track_mapped = false;
-                            }
-                            playlist_mutated = !tracks.is_empty();
-                            self.add_to_playlist_tagged_with_origin(tracks, AddMode::PlayNext, Some(block), origin);
+                            let insertion = if replaced_cursor_block.is_some() {
+                                if let Some(pos) = restored_occurrence
+                                    && !tracks.is_empty()
+                                {
+                                    self.interrupted_occurrences.insert(block, pos);
+                                }
+                                let insert_at = restored_occurrence.map_or(self.playlist.len(), |pos| pos + 1);
+                                let count = tracks.len();
+                                if count > 0 {
+                                    let current_position = restored_occurrence;
+                                    let items = tracks.into_iter().map(|track| PlaylistItem {
+                                        item: track.0,
+                                        source: track.1,
+                                        block: Some(block),
+                                        origin: origin.clone(),
+                                    });
+                                    self.playlist.splice(insert_at..insert_at, items);
+                                    self.playback_strategy.on_playlist_updated(
+                                        self.playlist.len(),
+                                        UpdateReason::AddToPlaylist {
+                                            mode: AddMode::PlayNext,
+                                            index: Some(insert_at),
+                                            count,
+                                        },
+                                    );
+                                    self.adjust_positions_after_splice(
+                                        current_position,
+                                        insert_at..insert_at,
+                                        count,
+                                    );
+                                    self.schedule_playlist_update();
+                                    playlist_mutated = true;
+                                } else if had_replaced_blocks {
+                                    self.schedule_playlist_update();
+                                    playlist_mutated = true;
+                                }
+                                insert_at
+                            } else {
+                                // Stop can retain a local cursor for Next without a current item.
+                                // Track that occurrence through queue edits too.
+                                if !tracks.is_empty()
+                                    && let Some(index) = self.resolved_current_position()
+                                    && self.current_item.as_ref().is_none_or(|item| &self.playlist[index].item == item)
+                                {
+                                    self.interrupted_occurrences.insert(block, index);
+                                }
+                                let current_index = self.current_queue_edit_index()
+                                    .and_then(|_| self.current_playlist_index());
+                                let insertion = current_index.map_or(self.playlist.len(), |index| index + 1);
+                                if let Some(index) = current_index {
+                                    self.current_track_index = Some(index);
+                                    self.current_track_mapped = false;
+                                }
+                                playlist_mutated = had_replaced_blocks || !tracks.is_empty();
+                                self.add_to_playlist_tagged_with_origin(tracks, AddMode::PlayNext, Some(block), origin);
+                                if had_replaced_blocks {
+                                    self.schedule_playlist_update();
+                                }
+                                insertion
+                            };
                             if let Some(mode) = playback_mode {
                                 self.set_playback_mode(mode)?;
                             }
                             if let Some(start_index) = start_index {
                                 self.failure_chain_signaled = false;
                                 self.load_at(Some(insertion + start_index), play, false, Some(position))?;
+                            } else if replaced_cursor_block.is_some() {
+                                self.stop()?;
+                                if self.playlist.is_empty() {
+                                    self.current_track_index = None;
+                                } else {
+                                    self.current_track_index = restored_occurrence;
+                                }
+                                self.current_track_mapped = false;
                             }
                             let _ = response.send(HandoffLoadResult {
                                 interrupted,
                                 items: self.playlist.iter().map(queue_entry).collect(),
+                                replaced_active_block,
                             });
                         },
                         PlayerCommand::TakeBackBlock { block, interrupted, resume, response, .. } => {
@@ -1896,6 +2030,7 @@ impl PlayerInternal {
                             }
                             self.schedule_playlist_update();
                             playlist_mutated = true;
+                            let mut restored_cursor: Option<(usize, Duration)> = None;
                             // A rollback undoes the handoff wherever the failure recovery left
                             // the player: the interrupted state replaces whatever plays now. An
                             // ordinary handback restores it only while the player is still
@@ -1936,6 +2071,7 @@ impl PlayerInternal {
                                             // led here, so its failure is told on its own.
                                             self.failure_chain_signaled = false;
                                             self.load_at(Some(index), false, false, Some(position))?;
+                                            restored_cursor = Some((index, position));
                                             if resume && playing {
                                                 self.play()?;
                                             }
@@ -1949,10 +2085,30 @@ impl PlayerInternal {
                             } else if cursor_in_block {
                                 self.current_track_index = None;
                             }
+                            let (remaining_index, remaining_position) =
+                                if let Some((index, position)) = restored_cursor {
+                                    (Some(index).filter(|&i| i < self.playlist.len()), position)
+                                } else if self.state == InternalPlaybackState::Stopped
+                                    && !self.output_stale
+                                {
+                                    (None, Duration::ZERO)
+                                } else {
+                                    let index = self
+                                        .resolved_current_position()
+                                        .filter(|&i| i < self.playlist.len());
+                                    let position = if index.is_some() {
+                                        self.current_position().unwrap_or_default()
+                                    } else {
+                                        Duration::ZERO
+                                    };
+                                    (index, position)
+                                };
                             let _ = response.send(Some(TakeBackBlockResult {
                                 items: block_items,
                                 remaining: self.playlist.iter().map(queue_entry).collect(),
                                 index: block_index,
+                                remaining_index,
+                                remaining_position,
                                 position,
                                 playback_mode: self.playback_mode,
                                 playing: was_playing,
@@ -8425,6 +8581,7 @@ mod playback_state_tests {
                         play: false,
                         playback_mode: None,
                         origin: None,
+                        replace_blocks: Vec::new(),
                         revision: None,
                         response,
                     })?;
@@ -10672,6 +10829,7 @@ mod playback_state_tests {
                     play: false,
                     playback_mode: None,
                     origin: None,
+                    replace_blocks: Vec::new(),
                     revision: None,
                     response,
                 })?;
@@ -10733,6 +10891,7 @@ mod playback_state_tests {
                     play: true,
                     playback_mode: None,
                     origin: None,
+                    replace_blocks: Vec::new(),
                     revision: None,
                     response,
                 })?;
@@ -10865,6 +11024,7 @@ mod playback_state_tests {
                         play: true,
                         playback_mode: Some(PlaybackMode::RepeatOne),
                         origin: None,
+                        replace_blocks: Vec::new(),
                         revision: None,
                         response: handed,
                     })?;
@@ -11016,6 +11176,7 @@ mod playback_state_tests {
             play: true,
             playback_mode: Some(PlaybackMode::Sequential),
             origin: None,
+            replace_blocks: Vec::new(),
             revision: None,
             response,
         })?;
@@ -11348,6 +11509,7 @@ mod playback_state_tests {
                         play: true,
                         playback_mode: None,
                         origin: Some(origin.clone()),
+                        replace_blocks: Vec::new(),
                         revision: None,
                         response: resp_tx,
                     })?;
@@ -11380,6 +11542,65 @@ mod playback_state_tests {
                 .await
             })
             .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_load_replacing_active_block_without_start_index_stops_and_clears_current()
+    -> Result<()> {
+        let library = Uuid::new_v4();
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        let (mut player, commands, mut events, wav_path) = long_track_engine(&ids);
+        let local_track = library_item(library, ids[0]);
+        let first_block = HandoffBlockId(Uuid::new_v4());
+        let replacement_block = HandoffBlockId(Uuid::new_v4());
+
+        commands.send(add_library_tracks(library, &ids[..1]))?;
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        commands.send(PlayerCommand::HandoffLoad {
+            tracks: library_tracks(library, &ids[1..]),
+            block: first_block,
+            start_index: Some(0),
+            position: Duration::ZERO,
+            play: true,
+            playback_mode: None,
+            origin: None,
+            replace_blocks: Vec::new(),
+            revision: None,
+            response: resp_tx,
+        })?;
+        let event = run_until_track_state(&mut player, &mut events).await?;
+        assert!(
+            matches!(event, PlayerEvent::Playing { index: 1, .. }),
+            "{event:?}"
+        );
+        let _ = tokio_time::timeout(TEST_DEADLINE, resp_rx).await??;
+
+        let (replace_tx, replace_rx) = oneshot::channel();
+        commands.send(PlayerCommand::HandoffLoad {
+            tracks: Vec::new(),
+            block: replacement_block,
+            start_index: None,
+            position: Duration::ZERO,
+            play: false,
+            playback_mode: None,
+            origin: None,
+            replace_blocks: vec![first_block],
+            revision: None,
+            response: replace_tx,
+        })?;
+        let replaced = tokio::select! {
+            result = player.run() => bail!("the player stopped: {result:?}"),
+            result = tokio_time::timeout(TEST_DEADLINE, replace_rx) => result??,
+        };
+        assert_eq!(replaced.replaced_active_block, Some(first_block));
+        assert_eq!(replaced.items.len(), 1);
+        assert_eq!(replaced.items[0].item, local_track);
+        assert_eq!(player.state, InternalPlaybackState::Stopped);
+        assert_eq!(player.current_item, None);
+
+        let _ = fs::remove_file(wav_path);
         Ok(())
     }
 

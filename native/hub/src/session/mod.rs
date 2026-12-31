@@ -566,13 +566,6 @@ impl PlayerSession {
             }
             .into());
         }
-        let mut player = self.player.lock().await;
-        player.tag_queue_revision(
-            state
-                .queue_revision
-                .checked_add(1)
-                .context("Queue revision overflow")?,
-        );
         // The same admission rule as in `edit_queue_inner`: an initiator already revoked when
         // the handoff is written is refused rather than dispatched and paused after the fact.
         if let Some(initiator) = &params.initiator
@@ -586,6 +579,28 @@ impl PlayerSession {
                 &crate::access_policy::Action::Control,
             )?;
         }
+        let initiator_fingerprint = params.initiator.as_ref().map(|i| i.fingerprint.clone());
+        let stale_blocks = initiator_fingerprint
+            .as_deref()
+            .map(|source| {
+                state
+                    .handoff_blocks_from_source(source)
+                    .into_iter()
+                    .filter(|block| block.id != params.block.0)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let replace_blocks = stale_blocks
+            .iter()
+            .map(|block| HandoffBlockId(block.id))
+            .collect::<Vec<_>>();
+        let mut player = self.player.lock().await;
+        player.tag_queue_revision(
+            state
+                .queue_revision
+                .checked_add(1)
+                .context("Queue revision overflow")?,
+        );
         let response = player.handoff_load_with_origin(
             params.tracks,
             params.block,
@@ -594,6 +609,7 @@ impl PlayerSession {
             params.play,
             params.playback_mode,
             params.origin,
+            replace_blocks,
         );
         player.clear_queue_revision_tag();
         // Ownership moves with the command itself, in the same serialized step as in
@@ -656,7 +672,19 @@ impl PlayerSession {
                 .map(|_| ());
         }
         let result = result.context("Handoff load player command failed")?;
-        state.add_handoff_block(params.block, result.interrupted);
+        let final_interrupted = result
+            .replaced_active_block
+            .and_then(|active_id| {
+                stale_blocks
+                    .iter()
+                    .find(|block| block.id == active_id.0)
+                    .map(|block| block.interrupted.clone().into())
+            })
+            .unwrap_or(result.interrupted);
+        for stale in &stale_blocks {
+            state.remove_handoff_block(HandoffBlockId(stale.id));
+        }
+        state.add_handoff_block(params.block, final_interrupted, initiator_fingerprint);
         state.update_queue(&result.items);
         let next_revision = state
             .queue_revision
@@ -700,6 +728,7 @@ impl PlayerSession {
             })?;
         state.update_queue(&result.remaining);
         state.remove_handoff_block(block);
+        state.sync_cursor(result.remaining_index, result.remaining_position);
         let next_revision = state
             .queue_revision
             .checked_add(1)

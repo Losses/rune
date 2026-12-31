@@ -321,6 +321,7 @@ pub enum InterruptedItem {
 pub struct HandoffLoadResult {
     pub interrupted: InterruptedItem,
     pub items: Vec<QueueEntry>,
+    pub replaced_active_block: Option<HandoffBlockId>,
 }
 
 #[derive(Debug, Clone)]
@@ -328,6 +329,8 @@ pub struct TakeBackBlockResult {
     pub items: Vec<QueueEntry>,
     pub remaining: Vec<QueueEntry>,
     pub index: Option<usize>,
+    pub remaining_index: Option<usize>,
+    pub remaining_position: Duration,
     pub position: Duration,
     pub playback_mode: PlaybackMode,
     pub playing: bool,
@@ -679,6 +682,7 @@ pub trait Playable: Send {
         play: bool,
         playback_mode: Option<PlaybackMode>,
         _origin: Option<PlaybackOrigin>,
+        _replace_blocks: Vec<HandoffBlockId>,
     ) -> oneshot::Receiver<HandoffLoadResult> {
         self.handoff_load(tracks, block, start_index, position, play, playback_mode)
     }
@@ -1471,6 +1475,7 @@ impl Playable for Player {
             play,
             playback_mode,
             None,
+            Vec::new(),
         )
     }
     fn handoff_load_with_origin(
@@ -1482,6 +1487,7 @@ impl Playable for Player {
         play: bool,
         playback_mode: Option<PlaybackMode>,
         origin: Option<PlaybackOrigin>,
+        replace_blocks: Vec<HandoffBlockId>,
     ) -> oneshot::Receiver<HandoffLoadResult> {
         let (response, receiver) = oneshot::channel();
         self.command(PlayerCommand::HandoffLoad {
@@ -1492,6 +1498,7 @@ impl Playable for Player {
             play,
             playback_mode,
             origin,
+            replace_blocks,
             revision: None,
             response,
         });
@@ -1768,6 +1775,7 @@ impl Playable for MockPlayer {
                 playback_mode: None,
             },
             items: Vec::new(),
+            replaced_active_block: None,
         });
         receiver
     }
@@ -1782,6 +1790,8 @@ impl Playable for MockPlayer {
             items: Vec::new(),
             remaining: Vec::new(),
             index: None,
+            remaining_index: None,
+            remaining_position: Duration::ZERO,
             position: Duration::ZERO,
             playback_mode: PlaybackMode::Sequential,
             playing: false,

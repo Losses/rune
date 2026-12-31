@@ -21466,3 +21466,377 @@ async fn apple_music_sign_in_racing_the_record_removal_leaves_no_binding() -> Re
     server.abort();
     node.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn handoff_retry_after_source_restart_replaces_orphaned_block_without_stacking() -> Result<()>
+{
+    use crate::messages::HandoffRequest;
+    use crate::session::store::SessionState;
+
+    let source_dir = tempfile::tempdir()?;
+    let target_dir = tempfile::tempdir()?;
+    let source = fixture(source_dir.path()).await?;
+    let target = fixture(target_dir.path()).await?;
+    let ids = [
+        session_audio(&source, "retry-567-1.ogg").await?,
+        session_audio(&source, "retry-567-2.ogg").await?,
+        session_audio(&source, "retry-567-3.ogg").await?,
+        session_audio(&source, "retry-567-4.ogg").await?,
+    ];
+    let items = future::join_all(ids.iter().map(|id| library_track_for_id(&source, *id)))
+        .await
+        .into_iter()
+        .map(|item| item.map(PlayingItem::from))
+        .collect::<Result<Vec<_>>>()?;
+    let (_, target_replica) = replicate_host_library(&source, &target).await?;
+    let target_address = paired_full(&target, &source).await?;
+    let source_fingerprint = info(&source).await?.fingerprint;
+    let target_fingerprint = info(&target).await?.fingerprint;
+    source
+        .global_params
+        .cert_validator
+        .read()
+        .await
+        .replace_hosts_for_fingerprint(
+            &target_fingerprint,
+            vec![format!("127.0.0.1:{}", target_address.port())],
+        )
+        .await?;
+
+    // Target C starts idle with 3 local tracks.
+    let target_queue = items[..3].to_vec();
+    target_replica
+        .global_params
+        .node
+        .session()?
+        .edit_queue(None, move |player| {
+            player.add_to_playlist_with_sources(
+                target_queue
+                    .into_iter()
+                    .map(|item| (item, PlaybackSource::LibraryStream))
+                    .collect(),
+                AddMode::AppendToEnd,
+            );
+            true
+        })
+        .await?;
+    wait_player(&target, |status| {
+        status.playlist.len() == 3 && status.index.is_none()
+    })
+    .await?;
+
+    // Source B has 4 tracks, paused at index 2.
+    let source_queue = items.clone();
+    source
+        .global_params
+        .node
+        .session()?
+        .edit_queue(None, move |player| {
+            player.add_to_playlist_with_sources(
+                source_queue
+                    .into_iter()
+                    .map(|item| (item, PlaybackSource::LibraryStream))
+                    .collect(),
+                AddMode::AppendToEnd,
+            );
+            true
+        })
+        .await?;
+    wait_player(&source, |status| status.playlist.len() == 4).await?;
+    source.global_params.player.lock().await.switch(2);
+    wait_player(&source, |status| status.index == Some(2)).await?;
+    source.global_params.player.lock().await.pause();
+    wait_player(&source, |status| status.index == Some(2)).await?;
+
+    // First handoff block from B lands on C.
+    let handoff = HandoffRequest {
+        ticket: None,
+        call_id: None,
+        target: Some(target_fingerprint.clone()),
+    };
+    timeout(
+        TEST_DEADLINE,
+        dispatch_gui_request(&source.global_params, &handoff),
+    )
+    .await
+    .context("first handoff did not finish")??;
+    wait_player(&target, |status| status.playlist.len() == 7).await?;
+
+    let target_store = Path::new(&*target.global_params.config_path).join("sessions/local.json");
+    let first_revision = target.global_params.node.session()?.queue_revision().await;
+    let first_persisted = wait_until("persisted first handoff state", || async {
+        let state = SessionState::read(&target_store)?;
+        Ok((state.queue_revision >= first_revision && state.handoff_blocks.len() == 1)
+            .then_some(state))
+    })
+    .await?;
+    let first_block_id = first_persisted.handoff_blocks[0].id;
+    assert_eq!(
+        first_persisted.handoff_blocks[0].source.as_deref(),
+        Some(source_fingerprint.as_str())
+    );
+
+    // Restart source B from its persisted profile directory (loses in-memory handoff state).
+    let source = reopen_fixture(&source).await?;
+    let _source_address = paired_full(&source, &target).await?;
+    source
+        .global_params
+        .cert_validator
+        .read()
+        .await
+        .replace_hosts_for_fingerprint(
+            &target_fingerprint,
+            vec![format!("127.0.0.1:{}", target_address.port())],
+        )
+        .await?;
+    wait_player(&source, |status| status.playlist.len() == 4).await?;
+    if source.global_params.player.lock().await.get_status().index != Some(2) {
+        source.global_params.player.lock().await.switch(2);
+        wait_player(&source, |status| status.index == Some(2)).await?;
+    }
+
+    // Retry handoff from restarted B to C via the normal HandoffRequest.
+    let retry_result = timeout(
+        TEST_DEADLINE,
+        dispatch_gui_request(&source.global_params, &handoff),
+    )
+    .await
+    .context("retried handoff did not finish")?;
+    assert!(retry_result.is_ok(), "retry should succeed: {retry_result:?}");
+
+    let expected_items = items[..3]
+        .iter()
+        .chain(items.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let target_revision = target.global_params.node.session()?.queue_revision().await;
+    let persisted = wait_until("persisted retried handoff state", || async {
+        let state = SessionState::read(&target_store)?;
+        Ok((state.queue_revision >= target_revision
+            && state
+                .handoff_blocks
+                .first()
+                .is_some_and(|block| block.id != first_block_id))
+        .then_some(state))
+    })
+    .await?;
+    let target_after = target
+        .global_params
+        .player
+        .lock()
+        .await
+        .status_after_pending()
+        .await;
+    assert_eq!(
+        target_after.playlist.len(),
+        7,
+        "retry must replace orphaned block instead of stacking"
+    );
+    assert_eq!(
+        target_after
+            .playlist
+            .iter()
+            .map(|entry| entry.item.clone())
+            .collect::<Vec<_>>(),
+        expected_items,
+        "target queue must keep its 3 local tracks followed by source's 4 tracks"
+    );
+    assert_eq!(
+        persisted.handoff_blocks.len(),
+        1,
+        "only the retry's handoff block should remain"
+    );
+    assert_eq!(
+        persisted.handoff_blocks[0].source.as_deref(),
+        Some(source_fingerprint.as_str())
+    );
+    assert_ne!(persisted.handoff_blocks[0].id, first_block_id);
+    assert_eq!(persisted.queue_entries().len(), 7);
+    assert_eq!(
+        persisted
+            .queue_entries()
+            .into_iter()
+            .map(|entry| entry.item)
+            .collect::<Vec<_>>(),
+        expected_items
+    );
+    assert_eq!(persisted.index, target_after.index);
+    assert!(persisted.index.is_none_or(|i| i < 7));
+
+    source.global_params.node.shutdown().await?;
+    target.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn failed_handoff_retry_after_source_restart_keeps_native_and_persisted_cursor_valid()
+-> Result<()> {
+    use crate::messages::HandoffRequest;
+    use crate::session::store::SessionState;
+
+    let source_dir = tempfile::tempdir()?;
+    let target_dir = tempfile::tempdir()?;
+    let source = fixture(source_dir.path()).await?;
+    let target = fixture(target_dir.path()).await?;
+    let ok_ids = [
+        session_audio(&source, "failed-retry-567-ok-1.ogg").await?,
+        session_audio(&source, "failed-retry-567-ok-2.ogg").await?,
+        session_audio(&source, "failed-retry-567-ok-3.ogg").await?,
+    ];
+    let first_id = session_audio(&source, "failed-retry-567-first.ogg").await?;
+    let bad_file = "failed-retry-567-bad.ogg";
+    let bad_id = session_audio(&source, bad_file).await?;
+    let ok_items = future::join_all(ok_ids.iter().map(|id| library_track_for_id(&source, *id)))
+        .await
+        .into_iter()
+        .map(|item| item.map(PlayingItem::from))
+        .collect::<Result<Vec<_>>>()?;
+    let bad_item = library_track_for_id(&source, bad_id).await?;
+    let (_, target_replica) = replicate_host_library(&source, &target).await?;
+    let target_address = paired_full(&target, &source).await?;
+    let target_fingerprint = info(&target).await?.fingerprint;
+    source
+        .global_params
+        .cert_validator
+        .read()
+        .await
+        .replace_hosts_for_fingerprint(
+            &target_fingerprint,
+            vec![format!("127.0.0.1:{}", target_address.port())],
+        )
+        .await?;
+
+    // Corrupt only the target replica's copy of bad_id so the retry fails on target C.
+    let target_bad_track_id = file_ids_by_uuid(
+        &target_replica.global_params.test_library().main_db,
+        &[bad_item.file_uuid],
+    )
+    .await?
+    .get(&bad_item.file_uuid)
+    .copied()
+    .context("target replica bad track id")?;
+    let corrupt = target_dir.path().join("failed-retry-567-corrupt.ogg");
+    fs::write(&corrupt, b"not an audio file")?;
+    materialize_replica_file(&target_replica, target_bad_track_id, &corrupt, bad_file).await?;
+
+    // Target C starts idle with 3 valid local tracks.
+    let target_queue = ok_items.clone();
+    target_replica
+        .global_params
+        .node
+        .session()?
+        .edit_queue(None, move |player| {
+            player.add_to_playlist_with_sources(
+                target_queue
+                    .into_iter()
+                    .map(|item| (item, PlaybackSource::LibraryStream))
+                    .collect(),
+                AddMode::AppendToEnd,
+            );
+            true
+        })
+        .await?;
+    wait_player(&target, |status| {
+        status.playlist.len() == 3 && status.index.is_none()
+    })
+    .await?;
+
+    // First handoff lands a valid handoff block from B on idle target C.
+    queue_session(&source, &[first_id]).await?;
+    source.global_params.player.lock().await.switch(0);
+    wait_player(&source, |status| status.index == Some(0)).await?;
+    source.global_params.player.lock().await.pause();
+    wait_player(&source, |status| status.index == Some(0)).await?;
+
+    let handoff = HandoffRequest {
+        ticket: None,
+        call_id: None,
+        target: Some(target_fingerprint.clone()),
+    };
+    timeout(
+        TEST_DEADLINE,
+        dispatch_gui_request(&source.global_params, &handoff),
+    )
+    .await
+    .context("first handoff did not finish")??;
+    wait_player(&target, |status| status.playlist.len() == 4).await?;
+
+    // Restart source B so it loses in-memory handoff state, then retry with bad_id.
+    let source = reopen_fixture(&source).await?;
+    let _source_address = paired_full(&source, &target).await?;
+    source
+        .global_params
+        .cert_validator
+        .read()
+        .await
+        .replace_hosts_for_fingerprint(
+            &target_fingerprint,
+            vec![format!("127.0.0.1:{}", target_address.port())],
+        )
+        .await?;
+    source
+        .global_params
+        .node
+        .session()?
+        .edit_queue(None, |player| {
+            player.clear_playlist();
+            true
+        })
+        .await?;
+    wait_player(&source, |status| status.playlist.is_empty()).await?;
+    queue_session(&source, &[bad_id]).await?;
+    source.global_params.player.lock().await.switch(0);
+    source.global_params.player.lock().await.play();
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing && status.index == Some(0)
+    })
+    .await?;
+
+    let result = timeout(
+        TEST_DEADLINE,
+        dispatch_gui_request(&source.global_params, &handoff),
+    )
+    .await
+    .context("failed handoff retry did not finish")?;
+    assert!(result.is_err(), "undecodable handoff retry should fail and roll back");
+
+    let target_after = wait_player(&target, |status| {
+        status.playlist.len() == 3 && status.index.is_none()
+    })
+    .await?;
+    assert_eq!(target_after.playlist.len(), 3);
+    assert_eq!(target_after.index, None);
+    assert_eq!(target_after.position, Duration::ZERO);
+
+    let target_store = Path::new(&*target.global_params.config_path).join("sessions/local.json");
+    let target_revision = target.global_params.node.session()?.queue_revision().await;
+    let persisted = wait_until("persisted rolled-back handoff state", || async {
+        let state = SessionState::read(&target_store)?;
+        Ok((state.queue_revision >= target_revision && state.handoff_blocks.is_empty())
+            .then_some(state))
+    })
+    .await?;
+    assert_eq!(persisted.queue_entries().len(), 3);
+    assert!(persisted.handoff_blocks.is_empty());
+    assert_eq!(
+        persisted.index, None,
+        "persisted cursor must match native player after rollback"
+    );
+    assert_eq!(persisted.position, Duration::ZERO);
+
+    // Reload target C from disk and verify cursor remains valid.
+    let target = reopen_fixture(&target).await?;
+    let target_reloaded = wait_player(&target, |status| status.playlist.len() == 3).await?;
+    assert_eq!(target_reloaded.index, None);
+    assert_eq!(target_reloaded.position, Duration::ZERO);
+    let target_store = Path::new(&*target.global_params.config_path).join("sessions/local.json");
+    let persisted_after_reload = SessionState::read(&target_store)?;
+    assert_eq!(persisted_after_reload.queue_entries().len(), 3);
+    assert!(persisted_after_reload.handoff_blocks.is_empty());
+    assert_eq!(persisted_after_reload.index, None);
+    assert_eq!(persisted_after_reload.position, Duration::ZERO);
+
+    source.global_params.node.shutdown().await?;
+    target.global_params.node.shutdown().await?;
+    Ok(())
+}

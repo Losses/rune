@@ -252,6 +252,8 @@ impl PartialEq for SessionState {
 pub(crate) struct HandoffBlock {
     pub id: Uuid,
     pub interrupted: StoredInterruptedItem,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -356,12 +358,26 @@ impl SessionState {
         }
     }
 
-    pub fn add_handoff_block(&mut self, id: HandoffBlockId, interrupted: InterruptedItem) {
+    pub fn add_handoff_block(
+        &mut self,
+        id: HandoffBlockId,
+        interrupted: InterruptedItem,
+        source: Option<String>,
+    ) {
         self.handoff_blocks.push(HandoffBlock {
             id: id.0,
             interrupted: interrupted.into(),
+            source,
         });
         self.bump_structure_gen();
+    }
+
+    pub fn handoff_blocks_from_source(&self, source: &str) -> Vec<HandoffBlock> {
+        self.handoff_blocks
+            .iter()
+            .filter(|block| block.source.as_deref() == Some(source))
+            .cloned()
+            .collect()
     }
 
     pub fn handoff_block(&self, id: HandoffBlockId) -> Option<HandoffBlock> {
@@ -398,6 +414,10 @@ impl SessionState {
                 if version == 6 {
                     let mut state: Self =
                         serde_json::from_value(value).context("Read player session v6")?;
+                    if state.index.is_some_and(|i| i >= state.queue.len()) {
+                        state.index = None;
+                        state.position = Duration::ZERO;
+                    }
                     if let Ok(cursor_bytes) = fs::read(cursor_path(path))
                         && let Ok(cursor) = serde_json::from_slice::<SessionCursor>(&cursor_bytes)
                         && cursor.version == CURSOR_VERSION
@@ -450,9 +470,30 @@ impl SessionState {
         self.handoff_blocks
             .retain(|block| live_blocks.contains(&block.id));
         let blocks_changed = self.handoff_blocks.len() != blocks_before;
+        let mut index_cleared = false;
+        if self.index.is_some_and(|i| i >= self.queue.len()) {
+            self.index = None;
+            self.position = Duration::ZERO;
+            self.cursor_gen = self.cursor_gen.wrapping_add(1);
+            index_cleared = true;
+        }
         let version_changed = self.version != 6;
         self.version = 6;
-        if queue_changed || blocks_changed || version_changed {
+        if queue_changed || blocks_changed || index_cleared || version_changed {
+            self.bump_structure_gen();
+        }
+    }
+    pub fn sync_cursor(&mut self, index: Option<usize>, position: Duration) {
+        let valid_index = index.filter(|&i| i < self.queue.len());
+        let valid_position = if valid_index.is_some() {
+            position
+        } else {
+            Duration::ZERO
+        };
+        if self.index != valid_index || self.position != valid_position {
+            self.index = valid_index;
+            self.position = valid_position;
+            self.cursor_gen = self.cursor_gen.wrapping_add(1);
             self.bump_structure_gen();
         }
     }
@@ -593,6 +634,7 @@ mod tests {
             interrupted: StoredInterruptedItem::Nothing {
                 playback_mode: None,
             },
+            source: None,
         });
         let item = PlayingItem::from(ServiceItem {
             library_id: Uuid::new_v4(),
@@ -631,6 +673,7 @@ mod tests {
             InterruptedItem::Nothing {
                 playback_mode: None,
             },
+            None,
         );
         let encoded = serde_json::to_vec(&state).unwrap();
         let restored: SessionState = serde_json::from_slice(&encoded).unwrap();
@@ -747,5 +790,72 @@ mod tests {
         let restored = SessionState::read(&path).unwrap();
         assert_eq!(restored.index, Some(0));
         assert_eq!(restored.position, std::time::Duration::from_secs(15));
+    }
+
+    #[test]
+    fn update_queue_clears_out_of_bounds_index_and_resets_position() {
+        let items = (0..3)
+            .map(|i| {
+                QueueEntry::untagged(PlayingItem::from(ServiceItem {
+                    library_id: Uuid::new_v4(),
+                    track: format!("track-{i}"),
+                }))
+            })
+            .collect::<Vec<_>>();
+        let mut state = SessionState::default();
+        state.update_queue(&items);
+        state.update_cursor_fields(
+            Some(5),
+            std::time::Duration::from_secs(42),
+            PlaybackMode::Sequential,
+        );
+        let structure_before = state.structure_gen;
+        let cursor_before = state.cursor_gen;
+
+        state.update_queue(&items);
+
+        assert_eq!(state.index, None);
+        assert_eq!(state.position, std::time::Duration::ZERO);
+        assert!(state.structure_gen > structure_before);
+        assert!(state.cursor_gen > cursor_before);
+    }
+
+    #[test]
+    fn read_clears_out_of_bounds_index_from_v6_session_without_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let library_id = Uuid::new_v4();
+        let raw = serde_json::json!({
+            "version": 6,
+            "session_id": Uuid::new_v4(),
+            "queue_revision": 4,
+            "cursor_epoch": 1,
+            "queue": [
+                {
+                    "item": { "type": "library_track", "library_id": library_id, "track": "t1" },
+                    "block": null
+                },
+                {
+                    "item": { "type": "library_track", "library_id": library_id, "track": "t2" },
+                    "block": null
+                },
+                {
+                    "item": { "type": "library_track", "library_id": library_id, "track": "t3" },
+                    "block": null
+                }
+            ],
+            "handoff_blocks": [],
+            "index": 5,
+            "position": { "secs": 37, "nanos": 0 },
+            "mode": "Sequential"
+        });
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(!super::cursor_path(&path).exists());
+
+        let restored = SessionState::read(&path).unwrap();
+
+        assert_eq!(restored.queue_entries().len(), 3);
+        assert_eq!(restored.index, None);
+        assert_eq!(restored.position, std::time::Duration::ZERO);
     }
 }
