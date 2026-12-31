@@ -742,6 +742,37 @@ jobs:
           restore-keys: |
             gradle-android-
 
+      - name: Configure Android release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Missing Android release signing secret(s) on release tag $GITHUB_REF."
+              exit 1
+            fi
+            echo "::warning::Android release signing secret(s) missing; falling back to debug signing."
+            exit 0
+          fi
+
+          keystore_path="$GITHUB_WORKSPACE/android/app/release.jks"
+          key_props_path="$GITHUB_WORKSPACE/android/key.properties"
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+
+          {
+            printf 'storeFile=%s\n' "$keystore_path"
+            printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+          } > "$key_props_path"
+          chmod 600 "$key_props_path"
+          echo "Configured Android release signing keystore and key.properties."
+
       - name: Build APK (${{ matrix.abi }})
         # Cap cargo parallelism so the cold cross-compile leaves headroom for
         # the Gradle and Kotlin daemons on the 15 GiB runner. Stagger startup
@@ -807,6 +838,22 @@ jobs:
 
       - name: Verify permissions in release APK
         run: bash android/tests/release-permissions.sh "build/app/outputs/flutter-apk/app-${{ matrix.abi }}-release.apk"
+
+      - name: Verify release APK signature
+        run: |
+          apk="build/app/outputs/flutter-apk/app-${{ matrix.abi }}-release.apk"
+          if [ -f "$GITHUB_WORKSPACE/android/key.properties" ]; then
+            cert_output=$("${ANDROID_HOME}/build-tools/34.0.0/apksigner" verify --print-certs "$apk")
+            printf '%s\n' "$cert_output"
+            expected="Signer #1 certificate SHA-256 digest: f09e24d0f085ab826ef8ccf1f7847a6dce69b7762094df1b731beedaa299050e"
+            if ! printf '%s\n' "$cert_output" | grep -Fqx "$expected"; then
+              echo "::error::Release APK signature mismatch. Expected: $expected"
+              exit 1
+            fi
+            echo "Verified release APK signature."
+          else
+            echo "No android/key.properties present; skipping release certificate digest assertion (debug signing fallback)."
+          fi
 
       - uses: benjlevesque/short-sha@v5.0
         id: short-sha
