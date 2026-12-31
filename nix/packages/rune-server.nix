@@ -13,7 +13,7 @@
 }:
 
 let
-  version = "2.0.1033";
+  version = "2.0.1034";
 
   # Match the revisions declared in metadata/native/CMakeLists.txt.
   utfcppSource = fetchFromGitHub {

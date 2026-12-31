@@ -57,6 +57,30 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.34" date="2026-12-31">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Show the visualizer scene behind the lyrics page by @ChestnutLUO in https://github.com/Losses/rune/pull/1116.</li>
+          <li>Display synced lyrics inside the City Craft visualizer on the lyrics page by @ChestnutLUO in https://github.com/Losses/rune/pull/1118.</li>
+          <li>Prompt for audio recording permission when turning on React to Apple Music on macOS by @ChestnutLUO in https://github.com/Losses/rune/pull/1115.</li>
+          <li>Group albums across folders by MusicBrainz release ID by @baka-gourd in https://github.com/Losses/rune/pull/1113.</li>
+          <li>Smooth library entrance pacing and cover artwork loading during navigation.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Prevent duplicate handoff blocks and keep queue cursors consistent across playback handoff failures and restarts.</li>
+          <li>Stop the cover wall from flashing before non-wall visualizer scenes appear.</li>
+          <li>Keep horizontal mouse-wheel scrolling consistent across refresh rates.</li>
+          <li>Equalize spacing between library action buttons and tiles in Settings.</li>
+          <li>Ensure accent-colored icons remain legible across themes.</li>
+          <li>Fix navigation stacking when returning from the cover wall and lyrics pages.</li>
+          <li>Keep the Hawkin assistant animation within its interactive area on macOS.</li>
+          <li>Fix Cosmos backdrop clipping and transition glitches.</li>
+          <li>Reset hover reveal highlights cleanly after pointer exit.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.33" date="2026-12-31">
       <description>
         <p>Features</p>

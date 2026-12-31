@@ -28,7 +28,7 @@
 }:
 
 let
-  version = "2.0.1033";
+  version = "2.0.1034";
 
   pkgConfigShim = callPackage ./pkg-config-shim.nix { };
 
