@@ -1070,7 +1070,7 @@ impl PlayerSession {
         self.player
             .lock()
             .await
-            .set_hosted_capture(hosted::captured_host(enabled));
+            .set_hosted_capture(hosted::captured_host(enabled), false);
     }
 
     async fn start_events(

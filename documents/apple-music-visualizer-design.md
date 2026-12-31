@@ -123,9 +123,9 @@ The inputs are withdrawn when the capture is `Unavailable`, or `Silent` with not
 
 > Rune listens to the Apple Music track it is playing so that visuals can follow the music. No audio is saved.
 
-**The setting.** A new setting, "React to Apple Music", sits next to the visualizer scenes setting. It is off by default and shown only on macOS 14.4 and later when Apple Music can play, or while it is on. It is about this device only, so no other device can change it. Its description says that macOS will ask for permission to record system audio, and that Rune keeps none of it.
+**The setting.** A new setting, "React to Apple Music", sits next to the visualizer scenes setting. It is off by default and shown only on macOS 14.4 and later when Apple Music can play, or while it is on. It is about this device only, so no other device can change it. Its description says that Rune saves no audio.
 
-**The prompt.** macOS asks the first time capture starts, not when the setting is turned on. The setting's description must say so.
+**The prompt.** macOS asks when the user turns the setting on. No public call asks for this permission, but starting a tap does, also one of no process at all, which hears nothing. A setting that was saved as on brings up no question when Rune starts. If the question is still unanswered then, macOS asks when the first track plays. In a probe on macOS 27.3, the start of the tap waited for the answer, while sound that the same app played went on, and stopping and starting it took no longer than before.
 
 **Finding out that it was denied.** There is no public way to ask for the state. Reports say that a denied tap succeeds and returns only zeros. Rune therefore treats capture as silent after 5 s of nothing but zeros while the host plays at a volume above zero. A long silent passage looks the same, so this state is only a hint:
 

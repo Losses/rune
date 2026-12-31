@@ -36,6 +36,9 @@ crate::implement_rinf_rust_signal_trait!(PlayerHostChanged);
 #[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetAppleMusicVisuals {
     pub enabled: bool,
+    /// Whether the user just turned it on, so that the system asks for its permission now. What
+    /// was saved must not bring up a question when Rune starts.
+    pub ask_permission: bool,
 }
 
 /// How the visuals follow what Apple Music plays on this device.

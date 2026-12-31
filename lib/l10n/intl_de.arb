@@ -391,7 +391,7 @@
   "lyricsScene": "Szenen hinter Songtexten",
   "lyricsSceneSubtitle": "Zeigt die letzte Szene der Cover-Wand hinter dem Songtext an.",
   "appleMusicVisuals": "Auf Apple Music reagieren",
-  "appleMusicVisualsSubtitle": "Visualisierungen folgen den Apple Music-Titeln, die Rune wiedergibt. Beim ersten Titel fragt macOS, ob Rune Systemaudio aufnehmen darf. Rune speichert kein Audio.",
+  "appleMusicVisualsSubtitle": "Zeigt Visualisierungen, die sich zu deinen Apple Music-Titeln bewegen. Rune speichert den Ton nicht.",
   "appleMusicVisualsNoSound": "Es kommt kein Ton an",
   "appleMusicVisualsNoSoundSubtitle": "Erlauben Sie Rune in den Systemeinstellungen unter „Datenschutz & Sicherheit“, Systemaudio aufzunehmen. Schalten Sie diese Einstellung danach aus und wieder ein.",
   "openSystemSettings": "Systemeinstellungen öffnen",

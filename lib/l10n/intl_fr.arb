@@ -391,7 +391,7 @@
   "lyricsScene": "Scènes derrière les paroles",
   "lyricsSceneSubtitle": "Affiche la dernière scène du mur de pochettes derrière les paroles.",
   "appleMusicVisuals": "Réagir à Apple Music",
-  "appleMusicVisualsSubtitle": "Les visuels suivent les morceaux Apple Music lus par Rune. Au premier morceau, macOS demande l’autorisation d’enregistrer l’audio du système. Rune ne conserve aucun son.",
+  "appleMusicVisualsSubtitle": "Affiche des visuels qui bougent au rythme de vos morceaux Apple Music. Rune ne conserve pas le son.",
   "appleMusicVisualsNoSound": "Aucun son ne parvient à Rune",
   "appleMusicVisualsNoSoundSubtitle": "Autorisez Rune à enregistrer l’audio du système dans Réglages Système, sous Confidentialité et sécurité. Désactivez ensuite ce réglage, puis réactivez-le.",
   "openSystemSettings": "Ouvrir Réglages Système",

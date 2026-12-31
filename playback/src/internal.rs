@@ -616,7 +616,10 @@ pub enum PlayerCommand {
     SetRealtimeFFTEnabled(bool),
     // The host whose tracks are captured for the visualizer and the spectrum, or none.
     #[cfg(any(test, target_os = "macos"))]
-    SetHostedCapture(Option<String>),
+    SetHostedCapture {
+        host: Option<String>,
+        ask_permission: bool,
+    },
     SetAdaptiveSwitchingEnabled(bool),
     SetMixWithOthers(bool),
     SetLowPowerProgress(bool),
@@ -2016,8 +2019,13 @@ impl PlayerInternal {
                         },
                         PlayerCommand::SetRealtimeFFTEnabled(enabled) => self.set_realtime_fft_enabled(enabled)?,
                         #[cfg(any(test, target_os = "macos"))]
-                        PlayerCommand::SetHostedCapture(host) => {
+                        PlayerCommand::SetHostedCapture { host, ask_permission } => {
                             self.hosted_capture.set_host(host, || self.realtime_fft.feed());
+                            // Before the capture hears of a track that plays already, whose
+                            // sound it would otherwise ask for itself.
+                            if ask_permission {
+                                self.hosted_capture.ask_permission();
+                            }
                         }
                         PlayerCommand::SetAdaptiveSwitchingEnabled(enabled) => self.set_adaptive_switching(enabled)?,
                         PlayerCommand::SetMixWithOthers(enabled) => self.set_mix_with_others(enabled)?,

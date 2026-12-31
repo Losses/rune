@@ -391,7 +391,7 @@
   "lyricsScene": "Scenoj malantaŭ kantotekstoj",
   "lyricsSceneSubtitle": "Montru la lastan scenon de la kovrilmuro malantaŭ la kantoteksto.",
   "appleMusicVisuals": "Reagi al Apple Music",
-  "appleMusicVisualsSubtitle": "Vidaĵoj sekvas la trakojn de Apple Music, kiujn Rune ludas. Ĉe la unua trako macOS petas permeson registri la sisteman sonon. Rune konservas neniun sonon.",
+  "appleMusicVisualsSubtitle": "Montru vidaĵojn, kiuj moviĝas laŭ viaj trakoj de Apple Music. Rune ne konservas la sonon.",
   "appleMusicVisualsNoSound": "Neniu sono alvenas",
   "appleMusicVisualsNoSoundSubtitle": "Permesu al Rune registri la sisteman sonon en Sistemaj agordoj, sub Privateco kaj sekureco. Poste malŝaltu kaj reŝaltu ĉi tiun agordon.",
   "openSystemSettings": "Malfermi Sistemajn agordojn",

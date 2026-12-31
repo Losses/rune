@@ -391,7 +391,7 @@
   "lyricsScene": "Сцени за текстом пісні",
   "lyricsSceneSubtitle": "Показувати останню сцену стіни обкладинок за текстом пісні.",
   "appleMusicVisuals": "Реагувати на Apple Music",
-  "appleMusicVisualsSubtitle": "Візуальні ефекти рухаються в такт трекам Apple Music, які відтворює Rune. Під час першого треку macOS запитає дозвіл на записування системного звуку. Rune не зберігає звук.",
+  "appleMusicVisualsSubtitle": "Показувати візуальні ефекти, що рухаються в такт вашим трекам Apple Music. Rune не зберігає звук.",
   "appleMusicVisualsNoSound": "Звук не надходить",
   "appleMusicVisualsNoSoundSubtitle": "Дозвольте Rune записувати системний звук у Системних параметрах, у розділі «Приватність і безпека». Потім вимкніть і знову ввімкніть цей параметр.",
   "openSystemSettings": "Відкрити Системні параметри",

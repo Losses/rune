@@ -176,20 +176,28 @@ pub async fn receive_apple_music_visuals(node: &'static NodeSlot) {
     let receiver = SetAppleMusicVisuals::get_dart_signal_receiver();
     while let Some(signal) = receiver.recv().await {
         let node = node.initialized().await;
-        if let Err(error) = set_apple_music_visuals(&node, signal.message.enabled).await {
+        let SetAppleMusicVisuals {
+            enabled,
+            ask_permission,
+        } = signal.message;
+        if let Err(error) = set_apple_music_visuals(&node, enabled, ask_permission).await {
             warn!("Could not set the visuals for Apple Music: {error:#}");
         }
     }
 }
 
-pub(crate) async fn set_apple_music_visuals(node: &NodeContext, enabled: bool) -> Result<()> {
+pub(crate) async fn set_apple_music_visuals(
+    node: &NodeContext,
+    enabled: bool,
+    ask_permission: bool,
+) -> Result<()> {
     node.update_hosted_visuals(|visuals| visuals.enable(enabled))?;
     if let Ok(session) = node.session() {
         session
             .player
             .lock()
             .await
-            .set_hosted_capture(captured_host(enabled));
+            .set_hosted_capture(captured_host(enabled), ask_permission);
     }
     Ok(())
 }

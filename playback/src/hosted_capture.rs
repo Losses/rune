@@ -17,7 +17,7 @@ mod macos;
 use std::any::Any;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -53,12 +53,16 @@ pub(crate) struct PlayerProcess {
     pub pid: i32,
 }
 
-/// The system's side of the capture. Only the capture's thread calls it.
-pub(crate) trait CapturePlatform: Send {
+/// The system's side of the capture. Only the capture's thread calls it, and the one that waits
+/// for the user's answer.
+pub(crate) trait CapturePlatform: Send + Sync {
     /// The platform player's processes that play sound right now.
     fn playing(&self) -> Result<Vec<PlayerProcess>>;
     /// Copies what `process` plays to `sink` until the returned value is dropped.
     fn capture(&self, process: PlayerProcess, sink: CaptureSink) -> Result<Box<dyn Any + Send>>;
+    /// Has the system ask the user for the permission to capture, unless they answered before.
+    /// Listens to nothing. It may last until they answer, and does not tell what they said.
+    fn ask_permission(&self) -> Result<()>;
 }
 
 /// The capture this system offers, if it does.
@@ -192,6 +196,8 @@ enum Message {
     /// The host plays another track, or was told to play again, which is a new try for what failed
     /// before.
     Track,
+    /// The user is there to answer whether this app may capture.
+    AskPermission,
 }
 
 type Report = Arc<dyn Fn(HostedCaptureState) + Send + Sync>;
@@ -249,7 +255,8 @@ impl HostedCapture {
             };
             let (sender, messages) = mpsc::channel();
             let worker = Worker {
-                platform,
+                platform: Arc::from(platform),
+                asking: None,
                 report: Arc::clone(&self.report),
                 gate: Arc::clone(&self.gate),
                 pcm_tap: Arc::clone(&self.pcm_tap),
@@ -286,6 +293,14 @@ impl HostedCapture {
         };
         self.host = host;
         self.demand(demand);
+    }
+
+    /// Has the system ask for its permission now, while the capture is switched on, instead of when
+    /// the first track plays.
+    pub fn ask_permission(&self) {
+        if self.host.is_some() {
+            self.send(Message::AskPermission);
+        }
     }
 
     /// A batch that starts `host` is about to be sent.
@@ -466,7 +481,9 @@ impl Sound {
 
 /// The capture's thread.
 struct Worker {
-    platform: Box<dyn CapturePlatform>,
+    platform: Arc<dyn CapturePlatform>,
+    /// Waits for the user to answer whether this app may capture.
+    asking: Option<JoinHandle<()>>,
     report: Report,
     gate: Arc<Mutex<Gate>>,
     pcm_tap: Arc<PcmTap>,
@@ -502,12 +519,17 @@ impl Worker {
             };
             // A system call may have taken long: only what is wanted now is started, but every end
             // counts, as a capture from before it must not go on.
+            let mut ask = false;
             for message in message.into_iter().chain(messages.try_iter()) {
                 match message {
                     Message::Demand(demand) => self.follow(demand),
                     Message::Starting(at) => self.note_before(at),
                     Message::Track => self.try_anew(),
+                    Message::AskPermission => ask = true,
                 }
+            }
+            if ask {
+                self.ask_permission();
             }
             let state = match self.demand {
                 Demand::Capture { audible, stretch } => {
@@ -561,6 +583,32 @@ impl Worker {
         }
     }
 
+    /// Asks on a thread of its own, so that this one goes on noting which processes play. Without
+    /// that, another app's could be taken for the host's once the user answered.
+    fn ask_permission(&mut self) {
+        if self.demand == Demand::Off || self.running.is_some() || self.is_asking() {
+            return;
+        }
+        let platform = Arc::clone(&self.platform);
+        let asking = thread::Builder::new()
+            .name("rune-capture-permission".to_owned())
+            .spawn(move || {
+                if let Err(error) = platform.ask_permission() {
+                    warn!("Failed to ask for the permission to capture: {error:#}");
+                }
+            });
+        match asking {
+            Ok(asking) => self.asking = Some(asking),
+            Err(error) => warn!("Failed to ask for the permission to capture: {error}"),
+        }
+    }
+
+    fn is_asking(&self) -> bool {
+        self.asking
+            .as_ref()
+            .is_some_and(|asking| !asking.is_finished())
+    }
+
     /// Notes the processes that play before the host starts. When it was asked for too long ago,
     /// the host's own could be among them, and what was known before stays.
     fn note_before(&mut self, at: Instant) {
@@ -603,6 +651,10 @@ impl Worker {
                 && *failed == process
             {
                 return unavailable(CaptureProblem::Failed(reason.clone()));
+            }
+            // The same question must not come up twice.
+            if self.is_asking() {
+                return HostedCaptureState::Waiting;
             }
             lock(&self.gate).sounded = false;
             let sink = CaptureSink {
@@ -664,6 +716,8 @@ pub(crate) mod fake {
         pub refusal: Option<String>,
         /// What the next start waits for, as it does for the user's answer.
         pub answer: Option<Receiver<()>>,
+        /// How often it was to ask for the permission.
+        pub asked: usize,
         pub started: Vec<PlayerProcess>,
         pub ended: Vec<PlayerProcess>,
         /// How often the worker has asked which processes play.
@@ -714,6 +768,18 @@ pub(crate) mod fake {
             );
             system.sink = Some(sink);
             Ok(Box::new(Session(process, Arc::clone(&self.0))))
+        }
+
+        fn ask_permission(&self) -> Result<()> {
+            let answer = {
+                let mut system = lock(&self.0);
+                system.asked += 1;
+                system.answer.take()
+            };
+            if let Some(answer) = answer {
+                answer.recv()?;
+            }
+            Ok(())
         }
     }
 
@@ -861,7 +927,8 @@ mod tests {
 
     fn worker(platform: &FakePlatform) -> Worker {
         Worker {
-            platform: Box::new(platform.clone()),
+            platform: Arc::new(platform.clone()),
+            asking: None,
             report: Arc::new(|_| {}),
             gate: Arc::default(),
             pcm_tap: PcmTap::new(),
@@ -1243,6 +1310,85 @@ mod tests {
         s.capture.update(anew, true, 1.0);
         assert_eq!(s.state(), HostedCaptureState::TryingAgain);
         assert_eq!(s.state(), HostedCaptureState::Waiting);
+    }
+
+    #[test]
+    fn the_permission_is_asked_for_before_anything_plays() {
+        let mut s = setup();
+        s.switch(Some("host"));
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        assert_eq!(lock(&s.platform.0).asked, 0, "only when the user is there");
+
+        // The player goes on while the question is open, and the track is captured after it.
+        let (answer, question) = mpsc::channel();
+        lock(&s.platform.0).answer = Some(question);
+        s.capture.ask_permission();
+        s.platform.wait_until(|system| system.asked == 1);
+        s.platform.play(&[process(1)]);
+        s.capture.update(sound("a"), true, 1.0);
+        // Turned off and on again, it is still the same question.
+        s.switch(None);
+        assert_eq!(s.state(), HostedCaptureState::Off);
+        s.switch(Some("host"));
+        s.capture.ask_permission();
+        s.capture.update(sound("a"), true, 1.0);
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        thread::sleep(POLL * 2);
+        assert!(lock(&s.platform.0).started.is_empty());
+        answer.send(()).unwrap();
+        s.platform.wait_until(|system| system.sink.is_some());
+        assert_eq!(lock(&s.platform.0).asked, 1);
+    }
+
+    #[test]
+    fn another_app_that_played_before_is_known_although_the_question_is_open() {
+        let mut s = setup();
+        s.platform.play(&[process(7)]);
+        let (answer, question) = mpsc::channel();
+        lock(&s.platform.0).answer = Some(question);
+        s.switch(Some("host"));
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        s.capture.ask_permission();
+        s.platform.wait_until(|system| system.asked == 1);
+        s.capture.host_starts("host");
+        thread::sleep(NOTE_LIMIT * 2);
+        s.capture.update(sound("a"), true, 1.0);
+        answer.send(()).unwrap();
+        assert_eq!(
+            s.state(),
+            HostedCaptureState::Unavailable(CaptureProblem::NoProcess)
+        );
+        assert!(lock(&s.platform.0).started.is_empty());
+    }
+
+    #[test]
+    fn the_permission_is_asked_for_when_it_is_unclear_which_process_to_capture() {
+        let mut s = setup();
+        s.platform.play(&[process(1), process(2)]);
+        s.switch(Some("host"));
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        s.capture.update(sound("a"), true, 1.0);
+        s.capture.ask_permission();
+        s.platform.wait_until(|system| system.asked == 1);
+        assert_eq!(
+            s.state(),
+            HostedCaptureState::Unavailable(CaptureProblem::UnclearProcess)
+        );
+        assert!(lock(&s.platform.0).started.is_empty());
+    }
+
+    #[test]
+    fn a_capture_that_is_switched_off_asks_for_nothing() {
+        let mut s = setup();
+        s.capture.ask_permission();
+        s.switch(Some("host"));
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        s.switch(None);
+        s.capture.ask_permission();
+        assert_eq!(s.state(), HostedCaptureState::Off);
+        s.switch(Some("host"));
+        assert_eq!(s.state(), HostedCaptureState::Waiting);
+        assert_eq!(lock(&s.platform.0).asked, 0);
     }
 
     #[test]
