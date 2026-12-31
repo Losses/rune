@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::lyrics::{LINE_LETTERS, LyricLine, LyricStyle, SONG_LINES, SongLyrics};
+use crate::lyrics::{LINE_LETTERS, LyricLine, LyricStyle, LyricWord, SONG_LINES, SongLyrics};
 use crate::scene::rv::CpuSurface;
 
 use super::palette::*;
@@ -28,6 +28,8 @@ const STANDING_RISE: f32 = 1.2;
 const SHORT: f32 = 1.6;
 /// Longest a line stays lit without another.
 const LONGEST: f32 = 7.0;
+/// What lands sooner than this can be seen on its way down.
+const LANDS: f32 = 0.5;
 /// A line gets its place this long before it is sung: before anything stands there, and once the
 /// build front is known.
 const AHEAD: f32 = 9.0;
@@ -360,7 +362,9 @@ fn set_row(text: &[Timed]) -> Row {
 fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
     let mut out: Vec<Timed> = Vec::new();
     let (mut had, mut lacked, mut left) = (0, 0, LINE_LETTERS);
-    let whole = line.words.len() == 1;
+    // Words that all have the same time have none of their own.
+    let same = |pair: &[LyricWord]| (pair[0].start, pair[0].end) == (pair[1].start, pair[1].end);
+    let whole = line.words.windows(2).all(same);
     for word in line.words.iter().take(LINE_LETTERS) {
         let first = out.len();
         for c in word.text.chars().take(left) {
@@ -377,14 +381,13 @@ fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
             }
             had += 1;
         }
-        // A line without times of its own is sung a little faster than its time allows.
-        let (from, to) = if whole {
-            let long = (end - line.start - 0.3).max(0.5) * 0.92;
-            (line.start, line.start + long)
-        } else {
-            (word.start, word.end.clamp(word.start, end.max(word.start)))
-        };
-        sing_evenly(&mut out[first..], from, to);
+        let to = word.end.clamp(word.start, end.max(word.start));
+        sing_evenly(&mut out[first..], word.start, to);
+    }
+    if whole {
+        // It is sung a little faster than its time allows.
+        let long = (end - line.start - 0.3).max(0.5) * 0.92;
+        sing_evenly(&mut out, line.start, line.start + long);
     }
     let mut last = line.start;
     for (.., sung) in &mut out {
@@ -826,6 +829,14 @@ pub struct CityLyrics {
     pub shadow: Vec<(i32, i32)>,
 }
 
+/// Let each of `waiting` land no sooner than at its time.
+fn defer(holds: &mut HashMap<(i32, i32), f32>, waiting: Vec<((i32, i32), f32)>) {
+    for (anchor, later) in waiting {
+        let hold = holds.entry(anchor).or_insert(later);
+        *hold = hold.max(later);
+    }
+}
+
 /// Where the camera is at a time, and the size of the art.
 pub struct View<X: Fn(f32) -> f32> {
     pub cam_x: X,
@@ -864,26 +875,34 @@ impl CityLyrics {
 
     /// The build front jumped. The line that is lit keeps its place if the song goes on; after a
     /// seek that place may be far off.
-    pub fn replan(&mut self, now: f32, goes_on: bool, layout: &LayoutCache) {
-        self.holds.clear();
+    pub fn replan(&mut self, now: f32, goes_on: bool, timeline: &Timeline, layout: &LayoutCache) {
+        let mut held = HashMap::new();
         for n in 0..self.lines.len() {
             let line = &mut self.lines[n];
             if !goes_on || now < line.start - 1.2 || now > line.end + 1.2 {
                 line.site = None;
             }
-            self.hold(n, layout);
+            defer(&mut held, self.waiting(n, now, timeline, layout));
         }
+        self.holds = held;
     }
 
-    /// Let what would be built over line `n` wait until the line is over, and land bit by bit then.
-    fn hold(&mut self, n: usize, layout: &LayoutCache) {
+    /// What would be built over line `n`, and when it may land: bit by bit when the line is over.
+    /// What stands there already, or is about to land, stays.
+    fn waiting(
+        &self,
+        n: usize,
+        now: f32,
+        timeline: &Timeline,
+        layout: &LayoutCache,
+    ) -> Vec<((i32, i32), f32)> {
         let line = &self.lines[n];
-        let Some(site) = &line.site else { return };
-        for anchor in site.cells.iter().flat_map(|&c| over(c, 5, layout)) {
-            let later = line.end + 0.3 + (anchor.seed % 16) as f32 * 0.07;
-            let hold = self.holds.entry(anchor_of(anchor)).or_insert(later);
-            *hold = hold.max(later);
-        }
+        let cells = line.site.iter().flat_map(|site| &site.cells);
+        cells
+            .flat_map(|&c| over(c, 5, layout))
+            .filter(|a| self.held(a, timeline.schedule_cell(a).0) >= now + LANDS)
+            .map(|a| (anchor_of(a), line.end + 0.3 + (a.seed % 16) as f32 * 0.07))
+            .collect()
     }
 
     /// Give the next line that comes soon a site. One a frame: a site takes some looking.
@@ -923,7 +942,7 @@ impl CityLyrics {
         let want = Want {
             around: (cam_x(mid) + side, front(mid) + half_h * 0.35),
             taken,
-            from: now + 0.5,
+            from: now + LANDS,
             x: (
                 cam_x(on).max(cam_x(off)) - half_w + 14.0,
                 cam_x(on).min(cam_x(off)) + half_w - 14.0,
@@ -943,7 +962,8 @@ impl CityLyrics {
             layout,
         );
         self.lines[n].site = Some(site);
-        self.hold(n, layout);
+        let waiting = self.waiting(n, now, timeline, layout);
+        defer(&mut self.holds, waiting);
     }
 
     /// When `cell` is built, if it would be at `t` without the lyrics.
@@ -1510,7 +1530,6 @@ fn tow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lyrics::LyricWord;
 
     fn line(start: f32, end: f32, text: &str) -> LyricLine {
         let words = vec![LyricWord {
@@ -1673,6 +1692,17 @@ mod tests {
         assert!((letter.sung - 10.0).abs() < 0.01);
         assert!(lines[1].start <= 10.0 && lines[1].end >= 11.4);
         assert!(lines.iter().all(|l| l.end - l.start >= 0.7));
+    }
+
+    #[test]
+    fn words_that_share_one_time_light_up_one_after_the_other() {
+        let sung = |song: LyricLine| -> Vec<f32> {
+            let lines = set(vec![song]);
+            let letters = lines[0].rows.iter().flat_map(|r| &r.letters);
+            letters.map(|l| l.sung).collect()
+        };
+        let tied = worded(1.0, 7.0, &[(1.0, 1.0, "光"), (1.0, 1.0, "夜")]);
+        assert_eq!(sung(tied), sung(line(1.0, 7.0, "光夜")));
     }
 
     #[test]

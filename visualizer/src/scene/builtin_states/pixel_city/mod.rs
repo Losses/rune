@@ -384,7 +384,7 @@ impl PixelCityState {
         if let Some(lyrics) = &mut self.lyrics {
             if replanned || jumped_ahead {
                 let goes_on = !song_switched && !jumped_back && !jumped_ahead;
-                lyrics.replan(lyric_t, goes_on, &self.layout);
+                lyrics.replan(lyric_t, goes_on, &self.timeline, &self.layout);
             }
             if ctx.frame.song > 0.0 {
                 let ahead = self.wall - lyric_t;
@@ -1456,6 +1456,44 @@ mod tests {
     }
 
     #[test]
+    fn no_building_that_stands_is_taken_down_for_a_line() {
+        let mut run = Run::new(13.0, (1280.0, 720.0), DeviceTier::T3);
+        run.lyrics = song(LyricStyle::Standing, 1.7);
+        let mut st = PixelCityState::default();
+        let mut standing = HashSet::new();
+        let mut among = 0;
+        for n in 0..500 {
+            run.frame(&mut st, n, 0.1);
+            let now = n as f32 * 0.1;
+            let lyrics = st.lyrics.as_ref().unwrap();
+            let Some(&(x, z)) = lyrics.places().last().and_then(|p| p.1.first()) else {
+                continue;
+            };
+            for (x, z) in (x - 14..x + 14).flat_map(|x| (z - 14..z + 14).map(move |z| (x, z))) {
+                let cell = st.layout.get(x, z);
+                if cell.cat != world::CAT_BUILD {
+                    continue;
+                }
+                let lands = lyrics.held(cell, st.timeline.schedule_cell(cell).0);
+                if lands < now - 0.2 {
+                    standing.insert((x, z));
+                } else {
+                    assert!(
+                        !standing.contains(&(x, z)),
+                        "{now}: {x} {z} lands at {lands}"
+                    );
+                }
+            }
+            among += lyrics
+                .places()
+                .flat_map(|p| p.1)
+                .filter(|&c| standing.contains(c))
+                .count();
+        }
+        assert!(among > 0, "no line was among buildings");
+    }
+
+    #[test]
     fn lyrics_stand_beside_the_streets_and_buildings_wait_for_them() {
         for style in [LyricStyle::Projected, LyricStyle::Standing] {
             let mut run = Run::new(13.0, (1920.0, 1080.0), DeviceTier::T3);
@@ -1473,7 +1511,9 @@ mod tests {
                         for c in cells {
                             let cell = st.layout.get(c.0, c.1);
                             let lands = st.timeline.schedule_cell(cell).0;
-                            if cell.cat != world::CAT_NONE && lands < start + 3.0 {
+                            let lands_now = n as f32 * 0.1 + 0.7;
+                            let coming = lands_now..start + 3.0;
+                            if cell.cat != world::CAT_NONE && coming.contains(&lands) {
                                 assert!(lyrics.held(cell, lands) >= start + 3.0);
                                 waited += 1;
                             }
