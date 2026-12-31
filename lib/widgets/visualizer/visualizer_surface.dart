@@ -133,7 +133,15 @@ class VisualizerVisibilityCoordinator {
     _sendVisible(now.$1, now.$2);
   }
 
+  @visibleForTesting
+  static void Function(bool visible, bool followed)? debugSendVisible;
+
   static void _sendVisualizerVisible(bool visible, bool followed) {
+    final override = debugSendVisible;
+    if (override != null) {
+      override(visible, followed);
+      return;
+    }
     SetVisualizerVisibleRequest(
       visible: visible,
       followed: followed,
@@ -307,6 +315,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   // reaches [_stableFramesBeforeClearingPending].
   int _stableFrameCount = 0;
   bool _sceneRendered = false;
+  int _sceneEpoch = 0;
   Timer? _statusTimer;
   final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
   RuneGlWarmupProgress? _warmupProgress;
@@ -398,6 +407,17 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       return;
     }
     _startStatusPolling();
+    // If Cover Wall is already the active scene, do not let an in-flight frame
+    // from a previous scene overwrite kCoverWallScenePath or re-prepare the
+    // old renderer. Polling started above will promote scenePath if the user
+    // genuinely switched away from Cover Wall.
+    if (_controller.scenePath.value == kCoverWallScenePath) {
+      // Save this frame in case a paused track emitted only one frame on a
+      // preset switch away from Cover Wall; _pollStatus() replays it once it
+      // confirms the active scene is no longer Cover Wall.
+      _missedFrame = signal;
+      return;
+    }
     _latestFrame = signal.message;
     _latestSurfaceBytes = signal.binary.isNotEmpty ? signal.binary : null;
     final spec = SceneRegistry.byName(signal.message.sceneName);
@@ -408,6 +428,16 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       final usingNativeGl = nextNativeScene != null;
       final scenePath = 'builtin:${spec.displayName}';
       _preparedScenePath = scenePath;
+      // A non-Cover-Wall frame is already arriving, so promote scenePath from
+      // null and stop the wait timer before it can expire back to Cover Wall
+      // during shader warmup or before the next status poll. Bump _sceneEpoch
+      // only when promoting from null so in-flight polls for non-null switches
+      // still deliver inputs, lastError, and setLastScene updates.
+      if (_controller.scenePath.value == null) {
+        _sceneEpoch += 1;
+        _controller.scenePath.value = scenePath;
+      }
+      _controller.stopWaiting();
       _stableFrameCount = 0;
       _sceneRendered = false;
       _problems.syncActiveScene(
@@ -540,6 +570,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   }
 
   void _clearToCoverWall() {
+    _sceneEpoch += 1;
+    _missedFrame = null;
     final wasUsingNativeGl = _isUsingNativeGl;
     _latestFrame = null;
     _latestSurfaceBytes = null;
@@ -832,6 +864,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   Future<void> _pollStatus() async {
     if (!_started || _disposed) return;
     final timer = _statusTimer;
+    final epoch = _sceneEpoch;
 
     try {
       final status = widget.debugFetchStatus != null
@@ -846,6 +879,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
             )).message;
       // An answer from before the page was covered says nothing about now.
       if (_disposed || !mounted || timer != _statusTimer) return;
+      // A frame or Cover Wall clear updated the active scene while this poll
+      // was in flight; ignore the stale response so an empty path (such as
+      // NotRunningYet) cannot clobber the confirmed scene back to null.
+      if (epoch != _sceneEpoch) return;
 
       _scenes.setInputs(status.inputs);
       _updateLabel(status);
@@ -861,9 +898,16 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       if (path == kCoverWallScenePath) {
         _stopStatusPolling();
         _clearToCoverWall();
-      } else if (path.isEmpty &&
-          !_controller.waiting.value &&
-          _preparedSceneId == null) {
+      } else if (path.isNotEmpty) {
+        final missed = _missedFrame;
+        if (missed != null && _onStage && !missed.message.isCoverWall) {
+          _missedFrame = null;
+          final spec = SceneRegistry.byName(missed.message.sceneName);
+          if ('builtin:${spec.displayName}' == path) {
+            _onFrame(missed);
+          }
+        }
+      } else if (!_controller.waiting.value && _preparedSceneId == null) {
         _stopStatusPolling();
       }
     } on TimeoutException {
@@ -878,7 +922,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _problems.clearShaderError();
     // The picture can be there before the status is: the covers would show for
     // a moment if the page waited no longer and knew of no scene.
-    _controller.scenePath.value ??= _preparedScenePath;
+    if (_controller.scenePath.value == null && _preparedScenePath != null) {
+      _sceneEpoch += 1;
+      _controller.scenePath.value = _preparedScenePath;
+    }
     _controller.stopWaiting();
   }
 

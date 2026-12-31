@@ -24,7 +24,15 @@ import 'back_button.dart';
 import 'playing_track.dart';
 
 class CoverWallLayout extends StatefulWidget {
-  const CoverWallLayout({super.key});
+  const CoverWallLayout({
+    super.key,
+    @visibleForTesting this.visualizerBuilder,
+  });
+
+  /// Optional test hook overriding the mounted [VisualizerSurface] so widget
+  /// tests can inject fake streams/signals without loading native FFI.
+  @visibleForTesting
+  final Widget Function(VisualizerController controller)? visualizerBuilder;
 
   @override
   CoverWallLayoutState createState() => CoverWallLayoutState();
@@ -59,6 +67,9 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
     final isMini = r.smallerOrEqualTo(DeviceType.car, false);
     final showVisualizer = context.select<VisualizerScenesProvider, bool>(
       (p) => p.showVisualizer,
+    );
+    final isScenesLoading = context.select<VisualizerScenesProvider, bool>(
+      (p) => p.isLoading,
     );
 
     final bgColor = isDark
@@ -143,7 +154,9 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
             Container(color: bgColor),
             if (showVisualizer) ...[
               Positioned.fill(
-                child: VisualizerSurface(controller: _visualizer),
+                child:
+                    widget.visualizerBuilder?.call(_visualizer) ??
+                    VisualizerSurface(controller: _visualizer),
               ),
               // The wall is the scene named by the cover wall path; Rust
               // draws nothing then, and the wall fades in over the texture.
@@ -184,7 +197,7 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                   },
                 ),
               ),
-            ] else
+            ] else if (!isScenesLoading)
               Positioned.fill(child: buildWallWithScrim(true)),
             // In the lab mode a scrim darkens the visualizer, which keeps
             // its place and size behind it.

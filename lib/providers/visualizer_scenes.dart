@@ -103,6 +103,8 @@ class VisualizerScenesProvider extends ChangeNotifier {
   String? _lastScene;
   String? _pendingScene;
   bool? _gpu;
+  bool _prefsLoaded = false;
+  bool _initialRefreshTimedOut = false;
   bool _loaded = false;
   bool _sceneShowing = false;
   VisualizerInputs _inputs = VisualizerInputs.none;
@@ -222,6 +224,31 @@ class VisualizerScenesProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  @visibleForTesting
+  void setLoadingStateForTest({
+    bool? prefsLoaded,
+    bool? initialRefreshTimedOut,
+    bool? loaded,
+    String? lastScene,
+    bool clearLastScene = false,
+    Set<String>? disabled,
+    bool? gpu,
+  }) {
+    if (prefsLoaded != null) _prefsLoaded = prefsLoaded;
+    if (initialRefreshTimedOut != null) {
+      _initialRefreshTimedOut = initialRefreshTimedOut;
+    }
+    if (loaded != null) _loaded = loaded;
+    if (clearLastScene) {
+      _lastScene = null;
+    } else if (lastScene != null) {
+      _lastScene = lastScene;
+    }
+    if (disabled != null) _disabled = disabled;
+    if (gpu != null) _gpu = gpu;
+    notifyListeners();
+  }
+
   /// Whether the cover wall page runs the visualizer: some checked scene is
   /// not the cover wall. With only the cover wall checked the page shows the
   /// plain wall and the visualizer never starts. False until the scenes are
@@ -242,10 +269,54 @@ class VisualizerScenesProvider extends ChangeNotifier {
   /// always do).
   bool get log => _log;
 
+  /// Whether the initial destination (visualizer scene vs. cover wall) is not
+  /// yet known, so the cover wall stays hidden to avoid flashing before the
+  /// resumed scene arrives.
+  ///
+  /// Returns false when the visualizer is unsupported, when no GPU is
+  /// available, when the initial refresh timed out waiting for a library to
+  /// open, when preferences indicate cover wall / no prior scene with cover
+  /// wall not disabled, or once the scene list is loaded and Cover Wall is
+  /// already the destination.
+  bool get isLoading {
+    if (!isVisualizerSupported) return false;
+    if (_gpu == false) return false;
+    if (!_loaded) {
+      if (_initialRefreshTimedOut) return false;
+      if (_prefsLoaded &&
+          (_lastScene == null || _lastScene == kCoverWallScenePath) &&
+          !_disabled.contains(kCoverWallScenePath)) {
+        return false;
+      }
+      return true;
+    }
+    if (_gpu != null) return false;
+    final hasEnabledNonWall = _scenes.any(
+      (scene) =>
+          scene.enabled &&
+          !scene.isCoverWall &&
+          (_inputs == VisualizerInputs.none ||
+              sceneSupportsVisualizerInputs(scene.inputs, _inputs)),
+    );
+    if (!hasEnabledNonWall) return false;
+    return expectedResumeScene != kCoverWallScenePath;
+  }
+
+  /// The scene the visualizer is expected to start with, mirroring Rust's
+  /// `PresetList::resume()`.
+  String? get expectedResumeScene => resolveExpectedResumeScene(
+    scenes: _scenes,
+    order: _order.isNotEmpty ? _order : _scenes.map((s) => s.path).toList(),
+    lastScene: _lastScene,
+    inputs: _inputs,
+  );
+
   /// Whether the scene the visualizer resumes is one other than the cover
-  /// wall, as far as the app knows (the last one on screen).
-  bool get resumesScene =>
-      _lastScene != null && _lastScene != kCoverWallScenePath;
+  /// wall, as far as the app knows.
+  bool get resumesScene {
+    final expected = expectedResumeScene;
+    return expected != null && expected != kCoverWallScenePath;
+  }
 
   /// The path of the scene on screen, kept so that the visualizer resumes it
   /// after a restart (within a run, Rust remembers it).
@@ -359,16 +430,34 @@ class VisualizerScenesProvider extends ChangeNotifier {
         _pendingScene = null;
         await $settingsManager.removeValue<String>(kVisualizerScenePendingKey);
       }
+      final storedDisabled = await _store.loadDisabled();
+      if (storedDisabled != null && !_loaded) {
+        _disabled = storedDisabled.toSet();
+      }
+      _prefsLoaded = true;
+      notifyListeners();
       // Rust answers once the library is open, which can take a while (or
       // wait for the user to pick one); until then the cover wall page shows
       // the plain wall. Signals sent before that wait for it. Rust sends the
       // list when it is ready; asking once covers a list that already is.
       SetVisualizerLogRequest(enabled: _log).sendSignalToRust();
       await refresh();
+      if (!_loaded) {
+        // refresh() timed out (e.g. no library is open yet); stop blocking the
+        // Cover Wall behind a blank screen while waiting indefinitely for the
+        // first scene list.
+        _initialRefreshTimedOut = true;
+        notifyListeners();
+      }
       await _firstList.future;
       await _probeGpu();
     } catch (e) {
       error$('Failed to load the visualizer scenes: $e');
+      _prefsLoaded = true;
+      _initialRefreshTimedOut = false;
+      _loaded = true;
+      _gpu ??= false;
+      notifyListeners();
     }
   }
 
@@ -385,6 +474,9 @@ class VisualizerScenesProvider extends ChangeNotifier {
       )).message;
       applySupport(support);
     } on TimeoutException {
+      _gpu = false;
+    } catch (e) {
+      error$('Failed to probe visualizer GPU support: $e');
       _gpu = false;
     }
     notifyListeners();
@@ -465,6 +557,7 @@ class VisualizerScenesProvider extends ChangeNotifier {
           ),
     ];
     _loaded = true;
+    _initialRefreshTimedOut = false;
     if (!_firstList.isCompleted) _firstList.complete();
     await _save();
     notifyListeners();
@@ -545,6 +638,86 @@ bool sceneSupportsVisualizerInputs(
   VisualizerInputs.spectrumOnly => needs == VisualizerSceneInputs.spectrum,
   VisualizerInputs.full => true,
 };
+
+bool _presetSupportsInputs(VisualizerScene scene, VisualizerInputs inputs) =>
+    scene.isCoverWall || sceneSupportsVisualizerInputs(scene.inputs, inputs);
+
+/// Predicts which scene the visualizer will start with, mirroring Rust's
+/// `PresetList::resume()` (`visualizer/src/presets.rs`). When [scenes] is
+/// empty (for example before the first scene list arrives), falls back to
+/// [lastScene].
+String? resolveExpectedResumeScene({
+  required List<VisualizerScene> scenes,
+  required List<String> order,
+  required String? lastScene,
+  VisualizerInputs inputs = VisualizerInputs.full,
+}) {
+  if (scenes.isEmpty) return lastScene;
+
+  final byPath = {for (final scene in scenes) scene.path: scene};
+
+  final allDisabled = scenes.every((s) => !s.enabled);
+  bool isEnabled(VisualizerScene s) => s.enabled || allDisabled;
+
+  // Mirror Rust's `PresetList::supports()` + `is_enabled()` + `contains()`:
+  // Cover Wall is supported under every input mode (including spectrumOnly and
+  // none).
+  if (lastScene != null) {
+    final last = byPath[lastScene];
+    if (last != null &&
+        isEnabled(last) &&
+        _presetSupportsInputs(last, inputs)) {
+      return lastScene;
+    }
+  }
+
+  // Mirror Rust's `PresetList::ordered()`: only entries currently present in
+  // [scenes], sorted by their index in [order].
+  final orderIndex = <String, int>{};
+  for (var i = 0; i < order.length; i++) {
+    orderIndex.putIfAbsent(order[i], () => i);
+  }
+  final ordered = [...scenes]
+    ..sort((a, b) {
+      final ia = orderIndex[a.path] ?? order.length;
+      final ib = orderIndex[b.path] ?? order.length;
+      return ia.compareTo(ib);
+    });
+
+  if (lastScene == null) {
+    for (final entry in ordered) {
+      if (isEnabled(entry) && _presetSupportsInputs(entry, inputs)) {
+        return entry.path;
+      }
+    }
+    return null;
+  }
+
+  // Mirror Rust's `PresetList::choices()` used by `PresetList::after()`:
+  // enabled scenes (or every scene when all are off), then filtered by source
+  // inputs (choices() excludes Cover Wall under spectrumOnly and excludes
+  // every scene under none).
+  final enabled = scenes.where((scene) => scene.enabled).toList();
+  final base = enabled.isEmpty ? scenes : enabled;
+  final choices = base.where((entry) {
+    return switch (inputs) {
+      VisualizerInputs.none => false,
+      VisualizerInputs.spectrumOnly =>
+        !entry.isCoverWall && entry.inputs == VisualizerSceneInputs.spectrum,
+      VisualizerInputs.full => true,
+    };
+  }).toSet();
+
+  // Mirror Rust's `PresetList::after()`: look up `lastScene` in the filtered
+  // `ordered` list (so a deleted `lastScene` absent from [scenes] starts at 0).
+  final lastIndex = ordered.indexWhere((entry) => entry.path == lastScene);
+  final start = lastIndex >= 0 ? lastIndex + 1 : 0;
+  for (var step = 0; step < ordered.length; step++) {
+    final candidate = ordered[(start + step) % ordered.length];
+    if (choices.contains(candidate)) return candidate.path;
+  }
+  return null;
+}
 
 /// The scene the visualizer resumes on startup. [pendingScene] is the scene the
 /// previous run selected but that never drew its first frame: it hung or crashed
