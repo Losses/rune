@@ -77,7 +77,8 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
   bool _showing = false;
   // The path of the scene that shows, or that the page waits for.
   String? _scene;
-  // Whether the visualizer has a problem, and may draw nothing.
+  // Whether the visualizer had a problem with this scene and these lyrics. It
+  // may work again without the lyrics, and fail again with them.
   bool _failing = false;
   bool _syncDue = false;
 
@@ -95,6 +96,14 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
     super.dispose();
   }
 
+  @override
+  void didUpdateWidget(LyricsBackdrop oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.lyrics, oldWidget.lyrics)) {
+      _failing = _controller.problem.value != null;
+    }
+  }
+
   /// The surface changes the controller while the page is built or taken down
   /// as well, when nothing may be marked for a rebuild.
   void _onSceneChanged() {
@@ -110,7 +119,8 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
               ? _controller.waiting.value
               : path != kCoverWallScenePath);
       final scene = path ?? context.read<VisualizerScenesProvider>().lastScene;
-      final failing = _controller.problem.value != null;
+      final failing =
+          _controller.problem.value != null || (_failing && scene == _scene);
       if (showing == _showing && scene == _scene && failing == _failing) return;
       setState(() {
         _showing = showing;

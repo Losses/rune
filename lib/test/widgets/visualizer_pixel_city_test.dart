@@ -240,6 +240,10 @@ void main() {
   });
 
   test('a picture that cannot be uploaded is tried again, then reported', () async {
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder);
+    final picture = await recorder.endRecording().toImage(1, 1);
+    addTearDown(picture.dispose);
     var failing = 2;
     var tries = 0;
     final errors = <String?>[];
@@ -252,9 +256,7 @@ void main() {
       decodeSurface: (bytes, width, height) async {
         tries++;
         if (failing-- > 0) throw StateError('no memory');
-        final recorder = ui.PictureRecorder();
-        ui.Canvas(recorder);
-        return recorder.endRecording().toImage(1, 1);
+        return picture.clone();
       },
       pace: TierFramePace(),
     );
@@ -270,7 +272,7 @@ void main() {
         profile: TierProfile.forTier(VisualizerTier.values.first),
         frameTime: Duration(milliseconds: index * 100),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await pumpEventQueue();
     }
 
     // One picture, as while the music is paused.
@@ -278,10 +280,13 @@ void main() {
     expect((tries, renderer.debugSurfaceUploads), (3, 1));
     expect(errors, isEmpty);
 
+    expect(renderer.debugSceneId, isNotNull);
     failing = 3;
     await show(1);
     expect((tries, renderer.debugSurfaceUploads), (6, 1));
     expect(errors, [contains('no memory')]);
+    // Nor does the last picture stay.
+    expect(renderer.debugSceneId, isNull);
 
     await show(2);
     expect(renderer.debugSurfaceUploads, 2);

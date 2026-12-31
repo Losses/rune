@@ -477,6 +477,13 @@ void main() {
       expect(page.sung, ['One', '', 'One', '']);
       expect(find.byType(LyricsDisplay), findsOneWidget);
       expect(page.scrims, 1);
+
+      // The city works again, but perhaps only without these lyrics.
+      page.controller!.problem.value = null;
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, ['One', '', 'One', '']);
+      expect(find.byType(LyricsDisplay), findsOneWidget);
     });
 
     testWidgets('gives the scene no lyrics while it is covered', (

@@ -354,6 +354,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       },
       onUploadErrorChanged: () {
         if (_disposed) return;
+        // A picture that comes after all sets it again.
+        _hasFrame.value = false;
         _problems.handleShaderError(_renderer);
       },
       loadProgram: widget.debugLoadProgram,

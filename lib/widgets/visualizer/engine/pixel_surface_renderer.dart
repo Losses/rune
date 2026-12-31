@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../../../bindings/bindings.dart';
 import '../../../providers/visualizer_tier.dart';
@@ -113,7 +113,8 @@ class PixelSurfaceRenderer {
   final Future<ui.Image> Function(Uint8List bytes, int width, int height)
   decodeSurface;
 
-  /// How often one picture is tried: while the music is paused, no other comes.
+  /// How many uploads may fail in a row. One picture is tried as often, since no
+  /// other comes while the music is paused.
   static const _uploadAttempts = 3;
 
   final SceneUniforms _sceneUniforms = SceneUniforms();
@@ -123,6 +124,7 @@ class PixelSurfaceRenderer {
   bool _loadingProgram = false;
   String? _programError;
   String? _uploadError;
+  int _uploadFailures = 0;
   ui.FragmentShader? _surfaceShader;
   ui.FragmentShader? _previewShader;
 
@@ -503,7 +505,7 @@ class PixelSurfaceRenderer {
   ) async {
     ui.Image? nextSurface;
     try {
-      for (var attempt = 1; nextSurface == null; attempt++) {
+      while (nextSurface == null) {
         try {
           nextSurface = await decodeSurface(
             surfaceBytes,
@@ -511,11 +513,11 @@ class PixelSurfaceRenderer {
             surfaceHeight,
           );
         } catch (_) {
-          final outdated =
-              _disposed ||
-              generation != _uploadGeneration ||
-              _pendingSurfaceBytes != null;
-          if (attempt == _uploadAttempts || outdated) rethrow;
+          if (_disposed || generation != _uploadGeneration) return;
+          _uploadFailures++;
+          if (_uploadFailures >= _uploadAttempts) rethrow;
+          // A newer picture is tried instead.
+          if (_pendingSurfaceBytes != null) return;
         }
       }
       if (_disposed || generation != _uploadGeneration) {
@@ -528,11 +530,12 @@ class PixelSurfaceRenderer {
       _currentSceneId = sceneId;
       prevSurface?.dispose();
       debugSurfaceUploads++;
+      _uploadFailures = 0;
       _setUploadError(null);
     } catch (err) {
-      if (!_disposed && generation == _uploadGeneration) {
-        _setUploadError('Failed to show the picture of $sceneId: $err');
-      }
+      // The last picture may show what is long gone, such as a line of lyrics.
+      _dropPicture();
+      _setUploadError('Failed to show the picture of $sceneId: $err');
     } finally {
       _uploading = false;
       final pendingBytes = _pendingSurfaceBytes;
@@ -600,6 +603,14 @@ class PixelSurfaceRenderer {
     _pendingSurfaceHeight = 0;
     _pendingUniforms = null;
     _pendingSceneId = null;
+    _dropPicture();
+    _uploadedFrameIndex = null;
+    _uploadedSceneId = null;
+    _uploadError = null;
+    _uploadFailures = 0;
+  }
+
+  void _dropPicture() {
     _currentSurface?.dispose();
     _currentSurface = null;
     _currentUniforms = null;
@@ -607,9 +618,6 @@ class PixelSurfaceRenderer {
     _snapshot?.dispose();
     _snapshot = null;
     _drawnKey = null;
-    _uploadedFrameIndex = null;
-    _uploadedSceneId = null;
-    _uploadError = null;
   }
 
   void dispose() {
