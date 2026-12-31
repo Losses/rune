@@ -9,6 +9,7 @@ import 'package:rune/constants/configurations.dart';
 import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/responsive_providers.dart';
 import 'package:rune/screens/settings_theme/widgets/apple_music_visuals_setting.dart';
+import 'package:rune/utils/api/set_apple_music_visuals.dart';
 import 'package:rune/utils/settings_manager.dart';
 import 'package:rune/widgets/settings/settings_action_block.dart';
 import 'package:rune/widgets/settings/settings_box_toggle.dart';
@@ -84,12 +85,12 @@ void main() {
     expect(toggle, findsNothing);
   });
 
-  testWidgets('it is off at first and says what macOS will ask', (
+  testWidgets('it is off at first and says that no audio is saved', (
     tester,
   ) async {
     await _show(tester, enabled: false, state: AppleMusicVisualsState.off);
     expect(tester.widget<SettingsBoxToggle>(toggle).value, isFalse);
-    expect(subtitle(tester), contains('permission to record system audio'));
+    expect(subtitle(tester), contains('Rune saves no audio'));
   });
 
   testWidgets('it can be turned off while Apple Music cannot play', (
@@ -173,4 +174,25 @@ void main() {
       expect(subtitle(tester), isNot(contains(text)));
     });
   }
+
+  test(
+    'macOS asks for the permission only when the user turns it on',
+    () async {
+      final sent = <(bool, bool)>[];
+      void send(SetAppleMusicVisuals message) =>
+          sent.add((message.enabled, message.askPermission));
+      setAppleMusicVisuals(true, send: send);
+      setAppleMusicVisuals(false, send: send);
+      for (final saved in [true, false]) {
+        await SettingsManager().setValue(kAppleMusicVisualsKey, saved);
+        await applySavedAppleMusicVisuals(send: send);
+      }
+      expect(sent, [
+        (true, true),
+        (false, false),
+        (true, false),
+        (false, false),
+      ]);
+    },
+  );
 }

@@ -1400,9 +1400,9 @@
   "@appleMusicVisuals": {
     "description": "macOS 上的設置項標題。開啟後，畫面會隨 Rune 播放的 Apple Music 曲目變化。不要翻譯：Apple Music。"
   },
-  "appleMusicVisualsSubtitle": "畫面會隨 Rune 播放的 Apple Music 曲目變化。播放第一首時，macOS 會請求錄製系統音訊的權限。Rune 不會儲存任何音訊。",
+  "appleMusicVisualsSubtitle": "畫面會隨 Rune 播放的 Apple Music 曲目變化。Rune 不會儲存任何音訊。",
   "@appleMusicVisualsSubtitle": {
-    "description": "讓畫面隨 Apple Music 變化的設置項的副標題。不要翻譯：Rune、Apple Music、macOS。"
+    "description": "讓畫面隨 Apple Music 變化的設置項的副標題。不要翻譯：Rune、Apple Music。"
   },
   "appleMusicVisualsNoSound": "沒有收到聲音",
   "@appleMusicVisualsNoSound": {

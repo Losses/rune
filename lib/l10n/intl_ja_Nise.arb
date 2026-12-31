@@ -1426,9 +1426,9 @@
   "@appleMusicVisuals": {
     "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."
   },
-  "appleMusicVisualsSubtitle": "Rune 再生中 Apple Music 楽曲映像追従。初回再生時 macOS 系統音声録音許可要求。Rune 音声保存無。",
+  "appleMusicVisualsSubtitle": "Rune 再生中 Apple Music 楽曲映像追従。Rune 音声保存無。",
   "@appleMusicVisualsSubtitle": {
-    "description": "Subtitle of the setting that lets visuals follow Apple Music. DNT: Rune, Apple Music, macOS."
+    "description": "Subtitle of the setting that lets visuals follow Apple Music. DNT: Rune, Apple Music."
   },
   "appleMusicVisualsNoSound": "音声未到達",
   "@appleMusicVisualsNoSound": {

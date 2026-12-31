@@ -66,8 +66,13 @@ impl CapturePlatform for ProcessTaps {
     }
 
     fn capture(&self, process: PlayerProcess, sink: CaptureSink) -> Result<Box<dyn Any + Send>> {
-        let tap = autoreleasepool(|_| ProcessTap::start(process, sink))?;
+        let tap = autoreleasepool(|_| ProcessTap::start(&[process], Some(sink)))?;
         Ok(Box::new(tap))
+    }
+
+    // No public call asks for the permission. Starting a tap does, also one of no process at all.
+    fn ask_permission(&self) -> Result<()> {
+        autoreleasepool(|_| ProcessTap::start(&[], None)).map(drop)
     }
 }
 
@@ -182,7 +187,7 @@ fn bundle_id(object: AudioObjectID) -> Option<String> {
     Some(id.to_string())
 }
 
-/// A running capture of one process. Dropping it ends the capture.
+/// A running capture. Dropping it ends the capture.
 struct ProcessTap {
     tap: AudioObjectID,
     device: AudioObjectID,
@@ -191,8 +196,13 @@ struct ProcessTap {
 }
 
 impl ProcessTap {
-    fn start(process: PlayerProcess, mut sink: CaptureSink) -> Result<Self> {
-        let processes = NSArray::from_retained_slice(&[NSNumber::new_u32(process.object)]);
+    /// Captures what `processes` play. Without a `sink` the samples are not looked at.
+    fn start(processes: &[PlayerProcess], sink: Option<CaptureSink>) -> Result<Self> {
+        let processes: Vec<_> = processes
+            .iter()
+            .map(|process| NSNumber::new_u32(process.object))
+            .collect();
+        let processes = NSArray::from_retained_slice(&processes);
         // SAFETY: the array holds audio object ids, as this initializer wants. The tap only
         // listens, and no other process sees it.
         let (description, tap_uid) = unsafe {
@@ -218,26 +228,7 @@ impl ProcessTap {
         let status = unsafe { AudioHardwareCreateProcessTap(Some(&description), &mut this.tap) };
         check(status, "Creating the process tap")?;
 
-        // SAFETY: the value is an `AudioStreamBasicDescription`, which is plain numbers.
-        let format = unsafe {
-            read(
-                this.tap,
-                kAudioTapPropertyFormat,
-                AudioStreamBasicDescription {
-                    mSampleRate: 0.0,
-                    mFormatID: 0,
-                    mFormatFlags: 0,
-                    mBytesPerPacket: 0,
-                    mFramesPerPacket: 0,
-                    mBytesPerFrame: 0,
-                    mChannelsPerFrame: 0,
-                    mBitsPerChannel: 0,
-                    mReserved: 0,
-                },
-            )
-        }?;
-        let (channels, sample_rate) = usable_format(&format)?;
-        sink.set_format(channels, sample_rate);
+        let listener = sink.map(|sink| this.listener(sink)).transpose()?;
 
         let device = aggregate_device(&tap_uid);
         // SAFETY: `NSDictionary` is toll-free bridged with `CFDictionary`, and the pointers are
@@ -251,16 +242,20 @@ impl ProcessTap {
         check(status, "Creating the capture device")?;
 
         // The queue runs one block at a time, so the lock is always free.
-        let sink = Mutex::new(sink);
+        let listener = Mutex::new(listener);
         let block = RcBlock::new(
             move |_: NonNull<AudioTimeStamp>,
                   input: NonNull<AudioBufferList>,
                   _: NonNull<AudioTimeStamp>,
                   _: NonNull<AudioBufferList>,
                   _: NonNull<AudioTimeStamp>| {
+                let mut listener = lock(&listener);
+                let Some((sink, channels)) = &mut *listener else {
+                    return;
+                };
                 // SAFETY: the system passes a valid list, which stays so during the call.
                 if let Some(samples) = unsafe { samples(input.as_ref(), channels.get()) } {
-                    lock(&sink).write(samples);
+                    sink.write(samples);
                 }
             },
         );
@@ -279,6 +274,31 @@ impl ProcessTap {
         let status = unsafe { AudioDeviceStart(this.device, this.callback) };
         check(status, "Starting the capture")?;
         Ok(this)
+    }
+
+    /// `sink`, ready for the tap's samples, and how many channels they have.
+    fn listener(&self, mut sink: CaptureSink) -> Result<(CaptureSink, rodio::ChannelCount)> {
+        // SAFETY: the value is an `AudioStreamBasicDescription`, which is plain numbers.
+        let format = unsafe {
+            read(
+                self.tap,
+                kAudioTapPropertyFormat,
+                AudioStreamBasicDescription {
+                    mSampleRate: 0.0,
+                    mFormatID: 0,
+                    mFormatFlags: 0,
+                    mBytesPerPacket: 0,
+                    mFramesPerPacket: 0,
+                    mBytesPerFrame: 0,
+                    mChannelsPerFrame: 0,
+                    mBitsPerChannel: 0,
+                    mReserved: 0,
+                },
+            )
+        }?;
+        let (channels, sample_rate) = usable_format(&format)?;
+        sink.set_format(channels, sample_rate);
+        Ok((sink, channels))
     }
 }
 
@@ -448,6 +468,14 @@ mod tests {
     fn the_playing_processes_can_be_listed() {
         assert!(playing(|_| false).unwrap().is_empty());
         ProcessTaps.playing().unwrap();
+    }
+
+    /// Run by hand, from an app bundle whose Info.plist has `NSAudioCaptureUsageDescription`. It
+    /// ends once the question is answered, or fails after some minutes without an answer.
+    #[test]
+    #[ignore = "asks for a permission; run by hand"]
+    fn asking_for_the_permission_ends_once_it_is_answered() {
+        ProcessTaps.ask_permission().unwrap();
     }
 
     /// Run by hand, from an app bundle whose Info.plist has `NSAudioCaptureUsageDescription`,

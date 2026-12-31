@@ -617,6 +617,8 @@ pub enum PlayerCommand {
     // The host whose tracks are captured for the visualizer and the spectrum, or none.
     #[cfg(any(test, target_os = "macos"))]
     SetHostedCapture(Option<String>),
+    #[cfg(any(test, target_os = "macos"))]
+    AskToCaptureHosted,
     SetAdaptiveSwitchingEnabled(bool),
     SetMixWithOthers(bool),
     SetLowPowerProgress(bool),
@@ -2019,6 +2021,8 @@ impl PlayerInternal {
                         PlayerCommand::SetHostedCapture(host) => {
                             self.hosted_capture.set_host(host, || self.realtime_fft.feed());
                         }
+                        #[cfg(any(test, target_os = "macos"))]
+                        PlayerCommand::AskToCaptureHosted => self.hosted_capture.ask_permission(),
                         PlayerCommand::SetAdaptiveSwitchingEnabled(enabled) => self.set_adaptive_switching(enabled)?,
                         PlayerCommand::SetMixWithOthers(enabled) => self.set_mix_with_others(enabled)?,
                         PlayerCommand::SetLowPowerProgress(enabled) => {
