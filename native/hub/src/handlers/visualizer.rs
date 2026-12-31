@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use tokio::sync::Mutex;
 
 use ::playback::player::Playable;
+use ::visualizer::lyrics::{LyricLine, LyricStyle, LyricWord, SongLyrics};
 use ::visualizer::{
     Inspect, LabCommand, LabEvent, LabEventKind, LabTransition, Level, Location, PcmInput,
     SceneInputs,
@@ -234,6 +235,61 @@ impl Signal for SetVisualizerAccentRequest {
         visualizer.set_accent(dart_signal.argb);
         Ok(Some(()))
     }
+}
+
+impl ParamsExtractor for SetVisualizerLyricsRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        all_params.node.clone()
+    }
+}
+
+impl Signal for SetVisualizerLyricsRequest {
+    type Params = Arc<NodeContext>;
+    type Response = ();
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        dart_signal: &Self,
+    ) -> Result<Option<Self::Response>> {
+        node.node_visualizer()
+            .visualizer()
+            .set_lyrics(song_lyrics(dart_signal));
+        Ok(Some(()))
+    }
+}
+
+/// The lyrics of `request` as the visualizer takes them; none without a line.
+fn song_lyrics(request: &SetVisualizerLyricsRequest) -> Option<SongLyrics> {
+    let seconds = |ms: i32| ms as f32 / 1000.0;
+    let lines: Vec<LyricLine> = request
+        .lines
+        .iter()
+        .map(|line| LyricLine {
+            start: seconds(line.start_time),
+            end: seconds(line.end_time),
+            words: line
+                .sections
+                .iter()
+                .map(|word| LyricWord {
+                    start: seconds(word.start_time),
+                    end: seconds(word.end_time),
+                    text: word.content.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    (!lines.is_empty()).then_some(SongLyrics {
+        style: if request.standing {
+            LyricStyle::Standing
+        } else {
+            LyricStyle::Projected
+        },
+        lines,
+    })
 }
 
 impl ParamsExtractor for SetVisualizerVisibleRequest {

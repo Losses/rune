@@ -92,6 +92,7 @@ RequestCapabilities snapshot({
     setVisualizerScenesRequest: capability,
     setVisualizerLogRequest: capability,
     setVisualizerLabRequest: capability,
+    setVisualizerLyricsRequest: capability,
     visualizerLabCommandRequest: capability,
     visualizerLabRequest: capability,
     visualizerPlanRequest: capability,

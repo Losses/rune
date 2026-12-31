@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use visualizer::Transport;
 use visualizer::{ColumnGroup, ColumnKind, ColumnPlan, DeviceTier, ShotSize, Strength, Tier};
 
+use super::lyric::LyricContentLine;
+
 #[derive(Serialize, Deserialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VisualizerShotSize {
@@ -162,6 +164,16 @@ pub struct StopVisualizerRequest {
 #[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerAccentRequest {
     pub argb: u32,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// The lyrics of the song that plays, for scenes that draw them in the picture; no lines for none.
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct SetVisualizerLyricsRequest {
+    pub lines: Vec<LyricContentLine>,
+    /// Whether they stand in the scene, rather than being light on its ground.
+    pub standing: bool,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
