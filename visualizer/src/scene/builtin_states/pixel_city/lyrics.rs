@@ -356,7 +356,7 @@ fn set_row(text: &[Timed]) -> Row {
 }
 
 /// The characters of `line` that the font has, each with the time it is sung. None when the font
-/// lacks too many of them to read the line.
+/// lacks too many of its letters to read the line; other signs, such as emoji, can be left out.
 fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
     let mut out: Vec<Timed> = Vec::new();
     let (mut had, mut lacked, mut left) = (0, 0, LINE_LETTERS);
@@ -373,7 +373,7 @@ fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
                 // It would lie on the letter after it.
                 Some(g) if g.advance == 0 => {}
                 Some(g) => out.push((c, g, 0.0)),
-                None => lacked += 1,
+                None => lacked += usize::from(c.is_alphabetic()),
             }
             had += 1;
         }
@@ -1467,6 +1467,11 @@ mod tests {
             assert!(glyph(c).is_some_and(|g| g.pixels().count() > 0), "{c}");
         }
         assert!(glyph('\u{10ffff}').is_none());
+        // The letters under the accents are shorter, but the accents still tell them apart.
+        let pixels = |c| glyph(c).unwrap().pixels().collect::<Vec<_>>();
+        for (a, b) in [('Š', 'Ṡ'), ('Ắ', 'Ẳ'), ('É', 'È'), ('Ş', 'Ṣ')] {
+            assert_ne!(pixels(a), pixels(b), "{a} {b}");
+        }
         // Every glyph lies in the bytes of the font, and within the font's height.
         for n in 0..font_u32(0) {
             let c = char::from_u32(font_u32(4 + n * ENTRY) as u32).unwrap();
@@ -1476,6 +1481,16 @@ mod tests {
                 "{c}"
             );
         }
+    }
+
+    #[test]
+    fn a_line_without_its_letters_is_left_out_but_not_one_without_its_signs() {
+        let shown = |text| !set(vec![line(1.0, 4.0, text)]).is_empty();
+        assert!(shown("Hi🎵"));
+        assert!(shown("Hi"));
+        assert!(!shown("🎵"));
+        assert!(!shown("مرحبا"));
+        assert!(!shown("Љиљана"));
     }
 
     #[test]
