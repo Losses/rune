@@ -5,10 +5,10 @@ import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 import 'package:rune/providers/responsive_providers.dart';
 import 'package:rune/theme.dart';
-import 'package:rune/utils/color_contrast.dart';
 import 'package:rune/widgets/accent_icon_box.dart';
 import 'package:rune/widgets/ax_reveal/widgets/reveal_effect_context.dart';
 import 'package:rune/widgets/settings/settings_tile_title.dart';
+import 'package:rune/widgets/start_screen/band_link_tile.dart';
 import 'package:rune/widgets/start_screen/link_tile.dart';
 import 'package:rune/widgets/start_screen/utils/get_tile_colors.dart';
 
@@ -134,15 +134,24 @@ void main() {
   });
 
   group('LinkTile', () {
-    testWidgets('matches icon and title contrast to tile background color', (
+    List<String> keysCoveringAllBuckets(int bucketCount) {
+      final Map<int, String> byBucket = {};
+      int candidate = 0;
+      while (byBucket.length < bucketCount) {
+        final String key = '/bucket_$candidate';
+        byBucket.putIfAbsent(key.hashCode % bucketCount, () => key);
+        candidate++;
+      }
+      return List.generate(bucketCount, (index) => byBucket[index]!);
+    }
+
+    testWidgets('uses uniform group foreground color for tile palette', (
       tester,
     ) async {
       final appTheme = AppTheme()..color = lightPastelAccent;
       const testPath = '/library';
       final themeData = appTheme.themeData(Brightness.dark);
-      final colors = getTileColors(themeData);
-      final expectedBg = colors[testPath.hashCode % colors.length];
-      final expectedFg = contrastColorFor(expectedBg);
+      final expectedFg = getTileForegroundColor(themeData);
 
       await tester.pumpWidget(
         _wrapWithTheme(
@@ -191,5 +200,188 @@ void main() {
       expect(icon.color, Colors.white);
       expect(title.style?.color, Colors.white);
     });
+
+    testWidgets(
+      'renders identical foreground across all 5 KOHBAI tiles',
+      (tester) async {
+        final appTheme = AppTheme()
+          ..color = const Color(0xFFE16B8C).toAccentColor();
+        final paths = keysCoveringAllBuckets(5);
+        final expectedFg =
+            getTileForegroundColor(appTheme.themeData(Brightness.dark));
+        expect(expectedFg, Colors.white);
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            appTheme,
+            Row(
+              children: [
+                for (int i = 0; i < paths.length; i++)
+                  SizedBox(
+                    width: 80,
+                    height: 80,
+                    child: LinkTile(
+                      title: 'Tile $i',
+                      path: paths[i],
+                      icon: Symbols.music_note,
+                      onPressed: () {},
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+
+        final icons =
+            tester.widgetList<Icon>(find.byIcon(Symbols.music_note)).toList();
+        expect(icons.length, 5);
+        for (int i = 0; i < icons.length; i++) {
+          expect(icons[i].color, expectedFg, reason: 'LinkTile icon $i');
+          final title = tester.widget<Text>(find.text('Tile $i'));
+          expect(
+            title.style?.color,
+            expectedFg,
+            reason: 'LinkTile title $i',
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'renders identical foreground across all 5 MOMO tiles',
+      (tester) async {
+        final appTheme = AppTheme()
+          ..color = const Color(0xFFF596AA).toAccentColor();
+        final paths = keysCoveringAllBuckets(5);
+        final expectedFg =
+            getTileForegroundColor(appTheme.themeData(Brightness.dark));
+        expect(expectedFg, Colors.black);
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            appTheme,
+            Row(
+              children: [
+                for (int i = 0; i < paths.length; i++)
+                  SizedBox(
+                    width: 80,
+                    height: 80,
+                    child: LinkTile(
+                      title: 'Momo $i',
+                      path: paths[i],
+                      icon: Symbols.music_note,
+                      onPressed: () {},
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+
+        final icons =
+            tester.widgetList<Icon>(find.byIcon(Symbols.music_note)).toList();
+        expect(icons.length, 5);
+        for (int i = 0; i < icons.length; i++) {
+          expect(icons[i].color, expectedFg, reason: 'LinkTile icon $i');
+          final title = tester.widget<Text>(find.text('Momo $i'));
+          expect(
+            title.style?.color,
+            expectedFg,
+            reason: 'LinkTile title $i',
+          );
+        }
+      },
+    );
+  });
+
+  group('BandLinkTile', () {
+    List<String> titlesCoveringAllBuckets(int bucketCount) {
+      final Map<int, String> byBucket = {};
+      int candidate = 0;
+      while (byBucket.length < bucketCount) {
+        final String key = 'Band $candidate';
+        byBucket.putIfAbsent(key.hashCode % bucketCount, () => key);
+        candidate++;
+      }
+      return List.generate(bucketCount, (index) => byBucket[index]!);
+    }
+
+    testWidgets(
+      'renders identical foreground across all 5 KOHBAI band tiles',
+      (tester) async {
+        final appTheme = AppTheme()
+          ..color = const Color(0xFFE16B8C).toAccentColor();
+        final titles = titlesCoveringAllBuckets(5);
+        final expectedFg =
+            getTileForegroundColor(appTheme.themeData(Brightness.dark));
+        expect(expectedFg, Colors.white);
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            appTheme,
+            Row(
+              children: [
+                for (final title in titles)
+                  SizedBox(
+                    width: 60,
+                    height: 60,
+                    child: BandLinkTile(
+                      title: title,
+                      icon: Symbols.graphic_eq,
+                      onPressed: () {},
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+
+        final icons =
+            tester.widgetList<Icon>(find.byIcon(Symbols.graphic_eq)).toList();
+        expect(icons.length, 5);
+        for (int i = 0; i < icons.length; i++) {
+          expect(icons[i].color, expectedFg, reason: 'BandLinkTile icon $i');
+        }
+      },
+    );
+
+    testWidgets(
+      'renders identical foreground across all 5 MOMO band tiles',
+      (tester) async {
+        final appTheme = AppTheme()
+          ..color = const Color(0xFFF596AA).toAccentColor();
+        final titles = titlesCoveringAllBuckets(5);
+        final expectedFg =
+            getTileForegroundColor(appTheme.themeData(Brightness.dark));
+        expect(expectedFg, Colors.black);
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            appTheme,
+            Row(
+              children: [
+                for (final title in titles)
+                  SizedBox(
+                    width: 60,
+                    height: 60,
+                    child: BandLinkTile(
+                      title: title,
+                      icon: Symbols.graphic_eq,
+                      onPressed: () {},
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+
+        final icons =
+            tester.widgetList<Icon>(find.byIcon(Symbols.graphic_eq)).toList();
+        expect(icons.length, 5);
+        for (int i = 0; i < icons.length; i++) {
+          expect(icons[i].color, expectedFg, reason: 'BandLinkTile icon $i');
+        }
+      },
+    );
   });
 }

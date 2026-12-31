@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_color_utilities/material_color_utilities.dart';
 import 'package:rune/utils/color_contrast.dart';
+import 'package:rune/widgets/start_screen/utils/get_tile_colors.dart';
 
 void main() {
   setUp(clearContrastCache);
@@ -73,6 +74,96 @@ void main() {
       // Adding a new entry evicts the least-recently-used entry.
       contrastColorFor(const Color(0xFF123456));
       expect(contrastCacheSize, maxContrastCacheEntries);
+    });
+  });
+
+  group('contrastColorForGroup', () {
+    test('returns light color for empty iterable', () {
+      expect(contrastColorForGroup(const []), Colors.white);
+      const customLight = Color(0xFFFAFAFA);
+      expect(
+        contrastColorForGroup(const [], light: customLight),
+        customLight,
+      );
+    });
+
+    test('returns white for all-dark palettes', () {
+      expect(
+        contrastColorForGroup(const [
+          Color(0xFF000000),
+          Color(0xFF1A237E),
+          Color(0xFF2E3440),
+        ]),
+        Colors.white,
+      );
+    });
+
+    test('returns black for all-light palettes', () {
+      expect(
+        contrastColorForGroup(const [
+          Color(0xFFFFFFFF),
+          Color(0xFFF3E5F5),
+          Color(0xFFFFD54F),
+        ]),
+        Colors.black,
+      );
+    });
+
+    test('resolves uniform minimax foreground for boundary-straddling palettes',
+        () {
+      clearTilePaletteCache();
+
+      final kohbaiTheme = FluentThemeData(
+        accentColor: const Color(0xFFE16B8C).toAccentColor(),
+      );
+      final kohbaiColors = getTileColors(kohbaiTheme);
+      expect(contrastColorForGroup(kohbaiColors), Colors.white);
+      expect(getTileForegroundColor(kohbaiTheme), Colors.white);
+
+      final momoTheme = FluentThemeData(
+        accentColor: const Color(0xFFF596AA).toAccentColor(),
+      );
+      final momoColors = getTileColors(momoTheme);
+      expect(contrastColorForGroup(momoColors), Colors.black);
+      expect(getTileForegroundColor(momoTheme), Colors.black);
+
+      final usuTheme = FluentThemeData(
+        accentColor: const Color(0xFFB28FCE).toAccentColor(),
+      );
+      final usuColors = getTileColors(usuTheme);
+      expect(contrastColorForGroup(usuColors), Colors.white);
+      expect(getTileForegroundColor(usuTheme), Colors.white);
+    });
+
+    test('treats non-opaque backgrounds as opaque RGB channels', () {
+      expect(
+        contrastColorForGroup(const [
+          Color(0x80B5A0E8),
+          Color(0x80F3E5F5),
+        ]),
+        Colors.black,
+      );
+    });
+
+    test('supports custom light and dark foreground colors', () {
+      const customLight = Color(0xFFFAFAFA);
+      const customDark = Color(0xFF121212);
+      expect(
+        contrastColorForGroup(
+          const [Color(0xFF101010), Color(0xFF202020)],
+          light: customLight,
+          dark: customDark,
+        ),
+        customLight,
+      );
+      expect(
+        contrastColorForGroup(
+          const [Color(0xFFEAEAEA), Color(0xFFDADADA)],
+          light: customLight,
+          dark: customDark,
+        ),
+        customDark,
+      );
     });
   });
 }

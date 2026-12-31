@@ -49,6 +49,50 @@ Color contrastColorFor(
   return resolved;
 }
 
+/// Returns whichever of [light] or [dark] achieves the higher worst-case
+/// (minimum) WCAG contrast ratio across all [backgrounds], using
+/// `material_color_utilities` tone luminance.
+///
+/// Non-opaque backgrounds are evaluated by their opaque RGB channels
+/// (`alpha` forced to `0xFF`). Returns [light] if [backgrounds] is empty.
+Color contrastColorForGroup(
+  Iterable<Color> backgrounds, {
+  Color light = Colors.white,
+  Color dark = Colors.black,
+}) {
+  final double lightTone = ColorUtils.lstarFromArgb(
+    light.hexValue | 0xFF000000,
+  );
+  final double darkTone = ColorUtils.lstarFromArgb(
+    dark.hexValue | 0xFF000000,
+  );
+
+  double minLightRatio = double.infinity;
+  double minDarkRatio = double.infinity;
+  bool hasBackground = false;
+
+  for (final Color background in backgrounds) {
+    hasBackground = true;
+    final double bgTone = ColorUtils.lstarFromArgb(
+      background.hexValue | 0xFF000000,
+    );
+    final double lightRatio = Contrast.ratioOfTones(bgTone, lightTone);
+    final double darkRatio = Contrast.ratioOfTones(bgTone, darkTone);
+    if (lightRatio < minLightRatio) {
+      minLightRatio = lightRatio;
+    }
+    if (darkRatio < minDarkRatio) {
+      minDarkRatio = darkRatio;
+    }
+  }
+
+  if (!hasBackground) {
+    return light;
+  }
+
+  return minDarkRatio > minLightRatio ? dark : light;
+}
+
 /// Clears the internal contrast color cache (for tests).
 @visibleForTesting
 void clearContrastCache() => _contrastCache.clear();
