@@ -408,7 +408,12 @@ impl PixelCityState {
         if let Some(lyrics) = &mut self.lyrics {
             let cam = (self.cam_x, self.cam_y);
             let art = (art_w as f32, art_h as f32);
-            lyrics.tow(lyric_t, self.wall, cam, art, tod.night, &mut self.sky.objs);
+            if ctx.frame.song > 0.0 {
+                lyrics.tow(lyric_t, self.wall, cam, art, tod.night, &mut self.sky.objs);
+            } else {
+                lyrics.stamps.clear();
+                lyrics.shadow.clear();
+            }
         }
 
         let shadow = 0.6 * (1.0 + 0.9 * tod.dusk.max(tod.dawn)) * (1.0 - 0.55 * tod.night);

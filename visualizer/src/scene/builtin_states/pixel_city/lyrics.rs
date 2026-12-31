@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::lyrics::{LyricLine, LyricStyle, SongLyrics};
+use crate::lyrics::{LINE_LETTERS, LyricLine, LyricStyle, SONG_LINES, SongLyrics};
 use crate::scene::rv::CpuSurface;
 
 use super::palette::*;
@@ -31,9 +31,6 @@ const LONGEST: f32 = 7.0;
 /// A line gets its place this long before it is sung: before anything stands there, and once the
 /// build front is known.
 const AHEAD: f32 = 9.0;
-/// No line that is sung has more letters, and no song more lines.
-const LINE_LETTERS: usize = 240;
-const SONG_LINES: usize = 2000;
 /// Longest line a plane tows, and the least time between two of them.
 const TOWED_ROW: i32 = 12 * EM;
 const TOWED_EVERY: f32 = 20.0;
@@ -250,12 +247,14 @@ struct Fit {
 
 impl Fit {
     /// For art `width` pixels across. A cell is 16 of them, and so far the second row is shifted.
+    /// A banner flies on while its line is sung, so it has less room. Both go in steps, since the
+    /// lines are set anew when they change.
     fn of(width: usize) -> Self {
         let width = i32::try_from(width).unwrap_or(i32::MAX);
         let cells = ((width - 28) / 16 - 1).clamp(ROW_CELLS.0, ROW_CELLS.1);
         Self {
             row: cells * EM + 1,
-            towed: (width - 54).clamp(0, TOWED_ROW),
+            towed: ((width - 100).max(0) / (2 * EM) * (2 * EM)).min(TOWED_ROW),
         }
     }
 }
@@ -361,7 +360,7 @@ fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
     let mut out: Vec<Timed> = Vec::new();
     let (mut had, mut lacked) = (0, 0);
     let whole = line.words.len() == 1;
-    for word in &line.words {
+    for word in line.words.iter().take(LINE_LETTERS) {
         let first = out.len();
         for c in word.text.chars().take(LINE_LETTERS - out.len()) {
             let c = if c.is_whitespace() { ' ' } else { c };
@@ -400,7 +399,8 @@ fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
 
 /// The text of a line as it is compared with the others.
 fn plain(line: &LyricLine) -> String {
-    let words = line.words.iter().flat_map(|w| w.text.chars());
+    let words = line.words.iter().take(LINE_LETTERS);
+    let words = words.flat_map(|w| w.text.chars());
     words
         .take(LINE_LETTERS)
         .filter(|c| c.is_alphanumeric())
@@ -461,7 +461,7 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
         } else {
             next.min(line.start + LONGEST)
         };
-        let Some(text) = timed(line, end) else {
+        let Some(text) = timed(line, end).filter(|_| end > line.start) else {
             continue;
         };
         let start = line.start;
@@ -486,8 +486,8 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
         while let Some(rows) = parts.next() {
             let next = parts.peek().and_then(|p| p.first()?.letters.first());
             let to = next.map_or(end, |l| l.sung.max(from));
-            // The next line begins before this part is sung.
-            if to - from < 0.05 && from > start {
+            // It has no time: the next line begins before this part is sung.
+            if to <= from {
                 continue;
             }
             lines.push(Line {
@@ -1668,6 +1668,12 @@ mod tests {
             assert!(sung.all(|t| (l.start..=l.end).contains(&t)));
         }
         assert!(lines.windows(2).all(|l| l[0].end <= l[1].start));
+        // A part with little time is still shown.
+        let text = "(AAAAAAAA)B(AAAAAAAA)(AAAAAAAA)";
+        assert_eq!(ink(&set(vec![line(0.0, 1.5, text)])), ink_of(text));
+        // A line that begins with the next one has no time of its own.
+        let lines = set(vec![line(5.0, 5.0, "♪"), line(5.0, 8.0, "hello")]);
+        assert!(lines.iter().all(|l| l.start < l.end));
     }
 
     #[test]
@@ -1722,8 +1728,17 @@ mod tests {
 
     #[test]
     fn a_banner_stays_in_the_picture_while_its_line_is_sung() {
-        for art in [(481.0f32, 271.0f32), (421.0, 237.0), (321.0, 181.0)] {
-            for w in [40, 110, TOWED_ROW + 14] {
+        let arts = [
+            (481.0f32, 271.0f32),
+            (421.0, 237.0),
+            (321.0, 181.0),
+            (221.0, 166.0),
+            (201.0, 161.0),
+            (136.0, 241.0),
+        ];
+        for art in arts {
+            let longest = Fit::of(art.0 as usize).towed + 14;
+            for w in [longest / 3, longest * 3 / 4, longest] {
                 for length in [1.6f32, 3.0, 5.0, 7.0] {
                     let h = EM + 8;
                     let flight = Flight::new(length, (w, h), art);

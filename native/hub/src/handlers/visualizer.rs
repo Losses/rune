@@ -7,7 +7,9 @@ use anyhow::{Context, Result};
 use tokio::sync::Mutex;
 
 use ::playback::player::Playable;
-use ::visualizer::lyrics::{LyricLine, LyricStyle, LyricWord, SongLyrics};
+use ::visualizer::lyrics::{
+    LINE_LETTERS, LyricLine, LyricStyle, LyricWord, SONG_LINES, SongLyrics,
+};
 use ::visualizer::{
     Inspect, LabCommand, LabEvent, LabEventKind, LabTransition, Level, Location, PcmInput,
     SceneInputs,
@@ -268,16 +270,18 @@ fn song_lyrics(request: &SetVisualizerLyricsRequest) -> Option<SongLyrics> {
     let lines: Vec<LyricLine> = request
         .lines
         .iter()
+        .take(SONG_LINES)
         .map(|line| LyricLine {
             start: seconds(line.start_time),
             end: seconds(line.end_time),
             words: line
                 .sections
                 .iter()
+                .take(LINE_LETTERS)
                 .map(|word| LyricWord {
                     start: seconds(word.start_time),
                     end: seconds(word.end_time),
-                    text: word.content.clone(),
+                    text: word.content.chars().take(LINE_LETTERS).collect(),
                 })
                 .collect(),
         })
@@ -1102,7 +1106,9 @@ mod tests {
     use crate::node::NodeContext;
 
     use super::Arc;
-    use super::{LyricStyle, VisualizerStatusRequest, message_runtime_status, message_support};
+    use super::{
+        LINE_LETTERS, LyricStyle, VisualizerStatusRequest, message_runtime_status, message_support,
+    };
 
     #[test]
     fn lyrics_are_taken_in_seconds_and_only_with_times() {
@@ -1130,6 +1136,12 @@ mod tests {
             taken(vec![line(10, 20)], false).unwrap().style,
             LyricStyle::Projected
         );
+        let mut long = line(1, 2);
+        long.sections[0].content = "a".repeat(9_999);
+        long.sections = vec![long.sections[0].clone(); 9_999];
+        let most = taken(vec![long; 3], false).unwrap();
+        assert_eq!(most.lines[2].words.len(), LINE_LETTERS);
+        assert_eq!(most.lines[2].words[9].text.len(), LINE_LETTERS);
         assert!(taken(Vec::new(), false).is_none());
         assert!(taken(vec![line(0, 0), line(0, 0)], false).is_none());
     }
