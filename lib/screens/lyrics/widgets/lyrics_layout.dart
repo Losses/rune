@@ -26,6 +26,7 @@ import '../../../providers/responsive_providers.dart';
 import '../../cover_wall/widgets/cover_wall_layout.dart';
 
 import 'lyric_display.dart';
+import 'lyrics_backdrop.dart';
 
 class LyricsLayoutDisplay extends StatelessWidget {
   final PlayingItem? item;
@@ -87,6 +88,10 @@ class LyricsLayout extends StatefulWidget {
 }
 
 class LyricsLayoutState extends State<LyricsLayout> {
+  // Both keep their state when a scene takes over from the covers.
+  final _lyricsKey = GlobalKey();
+  final _coverArtKey = GlobalKey();
+
   @override
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
@@ -102,12 +107,113 @@ class LyricsLayoutState extends State<LyricsLayout> {
     final primaryColor = isDark ? theme.accentColor : theme.accentColor.darkest;
     final secondaryColor = theme.accentColor.darkest.darken(0.7);
     final scrimFrom = isDark ? 170 / 255 : 190 / 255;
+    final overScene = LyricsSceneScope.showingOf(context);
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final gridSize = calculateCoverWallGridSize(constraints);
         final crossAxisCount = (constraints.maxWidth / gridSize).ceil();
         final mainAxisCount = (constraints.maxHeight / gridSize).ceil();
+
+        Widget buildContent({required bool drawsCovers}) {
+          return Stack(
+            alignment: Alignment.bottomCenter,
+            children: [
+              if (drawsCovers) ...[
+                Container(color: bgColor),
+                ClipRect(
+                  child: OverflowBox(
+                    alignment: Alignment.topLeft,
+                    maxWidth: (crossAxisCount * gridSize).toDouble(),
+                    maxHeight: (mainAxisCount * gridSize).toDouble(),
+                    child: Center(
+                      child: SizedBox.expand(
+                        child: GradientContainer(
+                          gradientParams: gradientParams,
+                          effectParams: effectParams,
+                          color: primaryColor,
+                          color2: secondaryColor,
+                          child: const CoverWallBackground(seed: 42, gap: 2),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Container(
+                  decoration: BoxDecoration(
+                    gradient: fadeRadialGradient(
+                      shadowColor,
+                      from: scrimFrom,
+                      to: 1,
+                      radius: 1.5,
+                    ),
+                  ),
+                  height: (mainAxisCount * gridSize).toDouble(),
+                ),
+              ],
+              if (!overScene && !isMini && !isDark)
+                Container(
+                  decoration: BoxDecoration(
+                    gradient: fadeGradient(
+                      shadowColor.lighten(0.8).withAlpha(220),
+                    ),
+                  ),
+                  height: constraints.maxHeight * 0.6,
+                ),
+              if (!isMini)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  child: SizedBox(
+                    width: constraints.maxWidth / 5 * 2,
+                    height: constraints.maxHeight,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: CoverArtFrame(key: _coverArtKey),
+                      ),
+                    ),
+                  ),
+                ),
+              Positioned(
+                top: 0,
+                right: 0,
+                child: SizedBox(
+                  width: isMini
+                      ? constraints.maxWidth
+                      : constraints.maxWidth / 5 * 3,
+                  height: constraints.maxHeight,
+                  // The lyrics keep clear of a notch at the sides they reach.
+                  child: SafeArea(
+                    left: isMini,
+                    bottom: false,
+                    child: PageContentFrame(
+                      key: _lyricsKey,
+                      child:
+                          widget.displayBuilder?.call(context) ??
+                          LyricsDisplay(
+                            key: ValueKey(widget.item),
+                            lyrics: widget.lyrics,
+                            currentTimeMilliseconds:
+                                widget.currentTimeMilliseconds,
+                            activeLines: widget.activeLines,
+                            interpolatedTime: widget.interpolatedTime,
+                          ),
+                    ),
+                  ),
+                ),
+              ),
+              const Positioned(
+                top: 0,
+                left: 0,
+                child: RepaintBoundary(child: LyricsBackButton()),
+              ),
+            ],
+          );
+        }
+
+        if (overScene) return buildContent(drawsCovers: false);
 
         return UnifiedCoverWallGlSurface(
           gradientParams: gradientParams,
@@ -123,104 +229,8 @@ class LyricsLayoutState extends State<LyricsLayout> {
           seed: 42,
           gap: 2,
           enableLyricsOverlay: true,
-          builder: (context, glHandle) {
-            final useUnifiedGl = glHandle != null;
-
-            return Stack(
-              alignment: Alignment.bottomCenter,
-              children: [
-                if (!useUnifiedGl) ...[
-                  Container(color: bgColor),
-                  ClipRect(
-                    child: OverflowBox(
-                      alignment: Alignment.topLeft,
-                      maxWidth: (crossAxisCount * gridSize).toDouble(),
-                      maxHeight: (mainAxisCount * gridSize).toDouble(),
-                      child: Center(
-                        child: SizedBox.expand(
-                          child: GradientContainer(
-                            gradientParams: gradientParams,
-                            effectParams: effectParams,
-                            color: primaryColor,
-                            color2: secondaryColor,
-                            child: const CoverWallBackground(seed: 42, gap: 2),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Container(
-                    decoration: BoxDecoration(
-                      gradient: fadeRadialGradient(
-                        shadowColor,
-                        from: scrimFrom,
-                        to: 1,
-                        radius: 1.5,
-                      ),
-                    ),
-                    height: (mainAxisCount * gridSize).toDouble(),
-                  ),
-                ],
-                if (!isMini && !isDark)
-                  Container(
-                    decoration: BoxDecoration(
-                      gradient: fadeGradient(
-                        shadowColor.lighten(0.8).withAlpha(220),
-                      ),
-                    ),
-                    height: constraints.maxHeight * 0.6,
-                  ),
-                if (!isMini)
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    child: SizedBox(
-                      width: constraints.maxWidth / 5 * 2,
-                      height: constraints.maxHeight,
-                      child: const Padding(
-                        padding: EdgeInsets.only(right: 12),
-                        child: Align(
-                          alignment: Alignment.centerRight,
-                          child: CoverArtFrame(),
-                        ),
-                      ),
-                    ),
-                  ),
-                Positioned(
-                  top: 0,
-                  right: 0,
-                  child: SizedBox(
-                    width: isMini
-                        ? constraints.maxWidth
-                        : constraints.maxWidth / 5 * 3,
-                    height: constraints.maxHeight,
-                    // The lyrics keep clear of a notch at the sides they reach.
-                    child: SafeArea(
-                      left: isMini,
-                      bottom: false,
-                      child: PageContentFrame(
-                        child:
-                            widget.displayBuilder?.call(context) ??
-                            LyricsDisplay(
-                              key: ValueKey(widget.item),
-                              lyrics: widget.lyrics,
-                              currentTimeMilliseconds:
-                                  widget.currentTimeMilliseconds,
-                              activeLines: widget.activeLines,
-                              interpolatedTime: widget.interpolatedTime,
-                            ),
-                      ),
-                    ),
-                  ),
-                ),
-                const Positioned(
-                  top: 0,
-                  left: 0,
-                  child: RepaintBoundary(child: LyricsBackButton()),
-                ),
-              ],
-            );
-          },
+          builder: (context, glHandle) =>
+              buildContent(drawsCovers: glHandle == null),
         );
       },
     );

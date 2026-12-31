@@ -166,6 +166,10 @@ const kVisualizerDisabledScenesKey = 'visualizer_disabled_scenes';
 /// defaults to false.
 const kVisualizerLogKey = 'visualizer_log';
 
+/// Whether the visualizer's scene shows behind the lyrics as well, in place of
+/// the covers. This defaults to false.
+const kVisualizerBehindLyricsKey = 'visualizer_behind_lyrics';
+
 /// Whether the visualizer lab is on: the cover wall page can open the lab as
 /// an overlay over the visualizer. This defaults to false.
 const kVisualizerLabKey = 'visualizer_lab';

@@ -15,6 +15,7 @@ import '../../../widgets/cover_wall_background/unified_cover_wall_gl_surface.dar
 
 import 'lyric_line.dart';
 import 'gradient_mask.dart';
+import 'lyrics_backdrop.dart';
 import 'native_lyrics_surface.dart';
 
 class LyricsDisplay extends StatefulWidget {
@@ -83,8 +84,14 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
   bool _nativeInitializing = false;
   bool _nativeInitFailed = false;
 
+  // A scene has a native surface of its own: a second one over it would double
+  // the work of the GPU.
+  bool _overScene = false;
+  bool _wasOverScene = false;
+
   bool get _nativeGlEnabled =>
-      widget.enableNativeGl ?? isNativeLyricsSupportedByPlatform;
+      !_overScene &&
+      (widget.enableNativeGl ?? isNativeLyricsSupportedByPlatform);
 
   @override
   void initState() {
@@ -95,14 +102,30 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
   }
 
   @override
-  void dispose() {
-    _itemPositionsListener.itemPositions.removeListener(_offsetListener);
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final overScene = LyricsSceneScope.showingOf(context);
+    if (overScene == _overScene) return;
+    _overScene = overScene;
+    _wasOverScene = true;
+    _snapPending = true;
+    if (overScene) _dropNativeController();
+  }
+
+  void _dropNativeController() {
     final controller = _nativeController;
     _nativeController = null;
     _nativeTextureId = null;
+    _nativeInitializing = false;
     if (controller != null) {
       unawaited(controller.dispose().catchError((Object _) {}));
     }
+  }
+
+  @override
+  void dispose() {
+    _itemPositionsListener.itemPositions.removeListener(_offsetListener);
+    _dropNativeController();
     super.dispose();
   }
 
@@ -429,13 +452,7 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
         if (externalHandle != null) {
           // Defensive cleanup if a standalone controller was ever started
           // before the shared handle became available.
-          if (_nativeController != null) {
-            final stale = _nativeController!;
-            _nativeController = null;
-            _nativeTextureId = null;
-            _nativeInitializing = false;
-            unawaited(stale.dispose().catchError((Object _) {}));
-          }
+          _dropNativeController();
           if (_lastConstraints != constraints) {
             _lastConstraints = constraints;
             _snapPending = true;
@@ -470,13 +487,15 @@ class _LyricsDisplayState extends State<LyricsDisplay> {
           );
         }
 
-        if (waitingForParentGl) {
+        // Lyrics that showed over a scene stay until the covers can draw them.
+        if (waitingForParentGl && !_wasOverScene) {
           return const SizedBox.shrink();
         }
 
         final nativeController = _nativeController;
         final nativeTextureId = _nativeTextureId;
         if (_nativeGlEnabled &&
+            !waitingForParentGl &&
             !_nativeInitFailed &&
             nativeTextureId == null &&
             !_nativeInitializing) {

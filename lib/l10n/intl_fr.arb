@@ -384,6 +384,8 @@
   "linuxCustomWindowControlsSubtitle": "Utilisez les contrôles de fenêtre de Rune à la place de la barre de titre du système.",
   "visualizerScenes": "Scènes",
   "visualizerScenesSubtitle": "Sélectionnez les scènes affichées dans le menu du mur de pochettes. Faites glisser pour réorganiser.",
+  "lyricsScene": "Scènes derrière les paroles",
+  "lyricsSceneSubtitle": "Affiche la dernière scène du mur de pochettes derrière les paroles.",
   "appleMusicVisuals": "Réagir à Apple Music",
   "appleMusicVisualsSubtitle": "Les visuels suivent les morceaux Apple Music lus par Rune. Au premier morceau, macOS demande l’autorisation d’enregistrer l’audio du système. Rune ne conserve aucun son.",
   "appleMusicVisualsNoSound": "Aucun son ne parvient à Rune",

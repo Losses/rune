@@ -230,10 +230,28 @@ class VisualizerSurface extends StatefulWidget {
   @visibleForTesting
   final Future<VisualizerStatusResponse> Function()? debugFetchStatus;
 
+  /// Optional test hook overriding the reading of the scenes before the start.
+  @visibleForTesting
+  final Future<void> Function()? debugRefreshScenes;
+
   /// The surfaces mounted right now. The visualizer engine has one PCM tap: a
   /// surface starts and stops it, and the desktop assistant's groove starts it
   /// only while none is mounted (see `AssistantGroove`).
-  static int active = 0;
+  ///
+  /// A surface that is covered by another page does not count once the engine
+  /// was stopped: it starts it again when it is back on screen.
+  static int get active => _engineTaken || _onScreen ? _mounted.length : 0;
+
+  static final _mounted = <_VisualizerSurfaceState>{};
+
+  /// Whether a surface started the engine, or is about to, and none has
+  /// stopped it since.
+  static bool _engineTaken = false;
+
+  /// Whether a surface is on screen. The page that opens is mounted before the
+  /// page it replaces goes, and a page under another one stays mounted: the
+  /// engine runs on for the first only.
+  static bool get _onScreen => _mounted.any((surface) => surface._isOnScreen);
 
   const VisualizerSurface({
     super.key,
@@ -243,6 +261,7 @@ class VisualizerSurface extends StatefulWidget {
     @visibleForTesting this.debugVisibilityCoordinator,
     @visibleForTesting this.debugSendSignal,
     @visibleForTesting this.debugFetchStatus,
+    @visibleForTesting this.debugRefreshScenes,
   });
 
   @override
@@ -265,7 +284,14 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   Size _viewportSize = Size.zero;
   double _pixelRatio = 1.0;
   bool _started = false;
+  bool _starting = false;
   bool _disposed = false;
+  // Whether the page is on screen, and not under another one.
+  bool _onStage = true;
+  // Whether the page has room for a scene: a minimized window on Windows does
+  // not.
+  bool _hasRoom = false;
+  RustSignalPack<VisualizerFrameSignal>? _missedFrame;
   int? _accent;
   bool? _visible;
   int _sentWidth = 0;
@@ -286,6 +312,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   RuneGlWarmupProgress? _warmupProgress;
 
   VisualizerController get _controller => widget.controller;
+  bool get _isOnScreen => _onStage && _hasRoom;
   bool get _isUsingNativeGl =>
       _latestFrame?.isCoverWall != true &&
       resolveNativeGlSceneId(_preparedSceneId) != null;
@@ -293,7 +320,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   @override
   void initState() {
     super.initState();
-    VisualizerSurface.active += 1;
+    VisualizerSurface._mounted.add(this);
     _scenes = context.read<VisualizerScenesProvider>();
     _tierProvider = context.read<VisualizerTierProvider>();
     _visibility =
@@ -332,82 +359,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _ticker = createTicker(_onTick);
     final frameStream =
         widget.debugFrameStream ?? VisualizerFrameSignal.rustSignalStream;
-    _frameSub = frameStream.listen((signal) {
-      if (_disposed) return;
-      if (signal.message.isCoverWall) {
-        _clearToCoverWall();
-        return;
-      }
-      _startStatusPolling();
-      _latestFrame = signal.message;
-      _latestSurfaceBytes = signal.binary.isNotEmpty ? signal.binary : null;
-      final spec = SceneRegistry.byName(signal.message.sceneName);
-      if (_preparedSceneId != spec.id) {
-        final prevNativeScene = resolveNativeGlSceneId(_preparedSceneId);
-        _preparedSceneId = spec.id;
-        final nextNativeScene = resolveNativeGlSceneId(_preparedSceneId);
-        final usingNativeGl = nextNativeScene != null;
-        final scenePath = 'builtin:${spec.displayName}';
-        _preparedScenePath = scenePath;
-        _stableFrameCount = 0;
-        _sceneRendered = false;
-        _problems.syncActiveScene(
-          _renderer,
-          spec: usingNativeGl ? null : spec,
-        );
-        _scenes.markScenePending(scenePath);
-        if (usingNativeGl) {
-          _sleep.cancel();
-          if (_ticker.isActive) {
-            _ticker.stop();
-          }
-          _renderer.clearVisualState();
-          _hasFrame.value = false;
-        } else {
-          _warmupProgress = null;
-          if (!_controller.isDisposed) {
-            _controller.nativeTextureId.value = null;
-          }
-          unawaited(_renderer.prepareScene(spec));
-          if (_started &&
-              _visible != false &&
-              !_ticker.isActive &&
-              !_disposed) {
-            unawaited(_ticker.start());
-          }
-        }
-        if (prevNativeScene != nextNativeScene && mounted) {
-          setState(() {});
-        }
-        // The viewport resolution depends on the scene (physical for CPU
-        // pixel-art scenes, tier-scaled otherwise), so re-send it on a scene
-        // switch even when the window size has not changed.
-        if (_viewportSize.width >= 2 && _viewportSize.height >= 2) {
-          _syncViewport(
-            _viewportSize,
-            _pixelRatio,
-            _tierProvider.effectiveTier,
-          );
-        }
-      }
-      if (!_isUsingNativeGl &&
-          _visible == true &&
-          _viewportSize.width >= 2 &&
-          _viewportSize.height >= 2) {
-        _renderer.prefetchFrame(
-          spec: spec,
-          frame: signal.message,
-          surfaceBytes: _latestSurfaceBytes,
-          size: _viewportSize,
-          devicePixelRatio: _pixelRatio,
-          profile: TierProfile.forTier(_tierProvider.effectiveTier),
-        );
-      }
-    });
+    _frameSub = frameStream.listen(_onFrame);
 
-    scheduleMicrotask(() {
-      if (!_disposed) _scenes.sceneShowing = _controller.waiting.value;
-    });
+    scheduleMicrotask(_syncSceneShowing);
 
     WidgetsBinding.instance.addObserver(this);
     final windowVisible = _isLifecycleVisible(
@@ -420,6 +374,129 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _startStatusPolling();
   }
 
+  void _onFrame(RustSignalPack<VisualizerFrameSignal> signal) {
+    if (_disposed) return;
+    if (!_onStage) {
+      // Drawn when the page is back: a paused track sends no other frame.
+      _missedFrame = signal;
+      return;
+    }
+    if (signal.message.isCoverWall) {
+      _clearToCoverWall();
+      // The status tells the page that the cover wall is the scene now.
+      if (_controller.scenePath.value == kCoverWallScenePath) {
+        _stopStatusPolling();
+      } else {
+        _startStatusPolling();
+      }
+      return;
+    }
+    _startStatusPolling();
+    _latestFrame = signal.message;
+    _latestSurfaceBytes = signal.binary.isNotEmpty ? signal.binary : null;
+    final spec = SceneRegistry.byName(signal.message.sceneName);
+    if (_preparedSceneId != spec.id) {
+      final prevNativeScene = resolveNativeGlSceneId(_preparedSceneId);
+      _preparedSceneId = spec.id;
+      final nextNativeScene = resolveNativeGlSceneId(_preparedSceneId);
+      final usingNativeGl = nextNativeScene != null;
+      final scenePath = 'builtin:${spec.displayName}';
+      _preparedScenePath = scenePath;
+      _stableFrameCount = 0;
+      _sceneRendered = false;
+      _problems.syncActiveScene(
+        _renderer,
+        spec: usingNativeGl ? null : spec,
+      );
+      _scenes.markScenePending(scenePath);
+      if (usingNativeGl) {
+        _sleep.cancel();
+        if (_ticker.isActive) {
+          _ticker.stop();
+        }
+        _renderer.clearVisualState();
+        _hasFrame.value = false;
+      } else {
+        _warmupProgress = null;
+        if (!_controller.isDisposed) {
+          _controller.nativeTextureId.value = null;
+        }
+        unawaited(_renderer.prepareScene(spec));
+        if (_started &&
+            _visible != false &&
+            !_ticker.isActive &&
+            !_disposed) {
+          unawaited(_ticker.start());
+        }
+      }
+      if (prevNativeScene != nextNativeScene && mounted) {
+        setState(() {});
+      }
+      // The viewport resolution depends on the scene (physical for CPU
+      // pixel-art scenes, tier-scaled otherwise), so re-send it on a scene
+      // switch even when the window size has not changed.
+      if (_viewportSize.width >= 2 && _viewportSize.height >= 2) {
+        _syncViewport(
+          _viewportSize,
+          _pixelRatio,
+          _tierProvider.effectiveTier,
+        );
+      }
+    }
+    if (!_isUsingNativeGl &&
+        _visible == true &&
+        _viewportSize.width >= 2 &&
+        _viewportSize.height >= 2) {
+      _renderer.prefetchFrame(
+        spec: spec,
+        frame: signal.message,
+        surfaceBytes: _latestSurfaceBytes,
+        size: _viewportSize,
+        devicePixelRatio: _pixelRatio,
+        profile: TierProfile.forTier(_tierProvider.effectiveTier),
+      );
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final onStage = TickerMode.valuesOf(context).enabled;
+    if (onStage == _onStage) return;
+    _onStage = onStage;
+    if (onStage) {
+      // The surface of another page may have changed the size since.
+      _sentWidth = 0;
+      if (!_isCoverWallIdle) _startStatusPolling();
+    } else {
+      _stopStatusPolling();
+    }
+    // Not at once: this runs while the page is built.
+    scheduleMicrotask(() {
+      final missed = _missedFrame;
+      if (_onStage && missed != null) {
+        _missedFrame = null;
+        _onFrame(missed);
+      }
+      _syncSceneShowing();
+    });
+  }
+
+  /// Tells the page and the controls over it whether they are over a scene.
+  void _syncSceneShowing() {
+    if (_disposed) return;
+    // A window that is minimized keeps its scene, and one that never had room
+    // for it has none.
+    if (!_onStage || !(_hasRoom || _started)) {
+      if (!VisualizerSurface._onScreen) _scenes.sceneShowing = false;
+      return;
+    }
+    final path = _controller.scenePath.value;
+    _scenes.sceneShowing = path == null
+        ? _controller.waiting.value
+        : path != kCoverWallScenePath;
+  }
+
   bool get _isCoverWallIdle {
     final path = _controller.scenePath.value;
     return path == kCoverWallScenePath ||
@@ -430,6 +507,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
 
   void _onControllerStateChanged() {
     if (_disposed) return;
+    _syncSceneShowing();
     if (!_isCoverWallIdle) {
       _startStatusPolling();
     }
@@ -438,7 +516,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   bool get _canPollStatus =>
       !_disposed &&
       (widget.debugFetchStatus != null || widget.debugSendSignal == null) &&
-      _visible != false;
+      _visible != false &&
+      _onStage;
 
   void _startStatusPolling() {
     if (!_canPollStatus || _statusTimer != null) return;
@@ -454,7 +533,6 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   }
 
   void _clearToCoverWall() {
-    _stopStatusPolling();
     final wasUsingNativeGl = _isUsingNativeGl;
     _latestFrame = null;
     _latestSurfaceBytes = null;
@@ -494,6 +572,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (frame == null) return;
 
     if (frame.isCoverWall) {
+      _stopStatusPolling();
       _clearToCoverWall();
       return;
     }
@@ -634,7 +713,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   @override
   void dispose() {
     _disposed = true;
-    VisualizerSurface.active -= 1;
+    VisualizerSurface._mounted.remove(this);
     _visibility.unregisterSurface();
     WidgetsBinding.instance.removeObserver(this);
     _controller.waiting.removeListener(_onControllerStateChanged);
@@ -656,31 +735,55 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         controller.previewImage.value = null;
         controller.nativeTextureId.value = null;
       }
-      scenes.sceneShowing = false;
-      tierProvider.updatePerfStats(null);
+      if (!VisualizerSurface._onScreen) {
+        scenes.sceneShowing = false;
+        tierProvider.updatePerfStats(null);
+      }
       renderer.dispose();
     });
 
-    if (_started) {
-      final request = StopVisualizerRequest();
-      if (widget.debugSendSignal != null) {
-        widget.debugSendSignal!(request);
-      } else {
-        request.sendSignalToRust();
-      }
-    }
+    _releaseEngine();
     super.dispose();
   }
 
+  /// Stops the engine unless another surface on screen goes on with it.
+  void _releaseEngine() {
+    if (!VisualizerSurface._engineTaken || VisualizerSurface._onScreen) return;
+    VisualizerSurface._engineTaken = false;
+    final request = StopVisualizerRequest();
+    if (widget.debugSendSignal != null) {
+      widget.debugSendSignal!(request);
+    } else {
+      request.sendSignalToRust();
+    }
+  }
+
+  bool get _needsStart =>
+      !_disposed &&
+      _isOnScreen &&
+      !_starting &&
+      !(_started && VisualizerSurface._engineTaken);
+
   Future<void> _start() async {
-    if (_started || _disposed) return;
+    if (!_needsStart) return;
     _started = true;
+    _starting = true;
+    VisualizerSurface._engineTaken = true;
 
     try {
-      if (widget.debugSendSignal == null) {
+      if (widget.debugRefreshScenes case final refresh?) {
+        await refresh();
+      } else if (widget.debugSendSignal == null) {
         await _scenes.refresh();
       }
       if (_disposed) return;
+      if (!_isOnScreen) {
+        // It starts once it is back on screen. The desktop assistant may need
+        // the engine until then.
+        _started = false;
+        _releaseEngine();
+        return;
+      }
       final defaultScene = SceneRegistry.defaultScene;
       final defaultUsesNativeGl = resolveNativeGlSceneId(defaultScene.id) != null;
       _problems.syncActiveScene(
@@ -690,6 +793,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       if (!defaultUsesNativeGl && defaultScene.isCpuSurface) {
         unawaited(_renderer.prepareScene(defaultScene));
       }
+      VisualizerSurface._engineTaken = true;
       final request = StartVisualizerRequest(fps: _engineTickFps);
       if (widget.debugSendSignal != null) {
         widget.debugSendSignal!(request);
@@ -706,6 +810,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     } catch (e) {
       error$('Failed to start the visualizer: $e');
       _problems.setEngineError(e.toString());
+    } finally {
+      _starting = false;
     }
   }
 
@@ -739,10 +845,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         if (_sceneRendered) _scenes.markSceneRendered(path);
         _controller.stopWaiting();
       }
-      _scenes.sceneShowing = path.isEmpty
-          ? _controller.waiting.value
-          : path != kCoverWallScenePath;
+      _syncSceneShowing();
       if (path == kCoverWallScenePath) {
+        _stopStatusPolling();
         _clearToCoverWall();
       } else if (path.isEmpty &&
           !_controller.waiting.value &&
@@ -759,6 +864,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   void _handleNativeGlReady() {
     if (_disposed) return;
     _problems.clearShaderError();
+    // The picture can be there before the status is: the covers would show for
+    // a moment if the page waited no longer and knew of no scene.
+    _controller.scenePath.value ??= _preparedScenePath;
     _controller.stopWaiting();
   }
 
@@ -797,7 +905,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
     final refreshRate = screenRefreshRate(context);
     final tier = context.watch<VisualizerTierProvider>().effectiveTier;
-    _syncAccent(FluentTheme.of(context).accentColor);
+    final accent = FluentTheme.of(context).accentColor;
+    if (_onStage) _syncAccent(accent);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -805,13 +914,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         if (size.width > 0 && size.height > 0 && size.isFinite) {
           _viewportSize = size;
           _pixelRatio = pixelRatio;
-          _syncViewport(size, pixelRatio, tier);
-          if (!_started) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted || _disposed) return;
-              _start();
-            });
+          _hasRoom = true;
+          if (_onStage) _syncViewport(size, pixelRatio, tier);
+          if (_needsStart) {
+            WidgetsBinding.instance.addPostFrameCallback((_) => _start());
           }
+        } else {
+          _hasRoom = false;
         }
 
         return _buildOutput(tier, refreshRate);
@@ -849,7 +958,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           children: [
             RuneGlTextureView(
               sceneId: nativeScene,
-              active: _visible != false,
+              active: _visible != false && _onStage,
               targetWidth: renderSize?.$1,
               targetHeight: renderSize?.$2,
               filterQuality: spec.pixelArt

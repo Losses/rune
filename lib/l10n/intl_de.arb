@@ -384,6 +384,8 @@
   "linuxCustomWindowControlsSubtitle": "Fenstersteuerung von Rune anstelle der Systemtitelleiste verwenden.",
   "visualizerScenes": "Szenen",
   "visualizerScenesSubtitle": "Wählen Sie die Szenen für das Cover-Wand-Menü aus. Zum Neuanordnen ziehen.",
+  "lyricsScene": "Szenen hinter Songtexten",
+  "lyricsSceneSubtitle": "Zeigt die letzte Szene der Cover-Wand hinter dem Songtext an.",
   "appleMusicVisuals": "Auf Apple Music reagieren",
   "appleMusicVisualsSubtitle": "Visualisierungen folgen den Apple Music-Titeln, die Rune wiedergibt. Beim ersten Titel fragt macOS, ob Rune Systemaudio aufnehmen darf. Rune speichert kein Audio.",
   "appleMusicVisualsNoSound": "Es kommt kein Ton an",
