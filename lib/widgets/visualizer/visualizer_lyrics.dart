@@ -72,9 +72,12 @@ class _VisualizerLyricsState extends State<VisualizerLyrics> {
         OnlineLyricsSettingsUpdated.rustSignalStream.map(
           (event) => event.message.enabled,
         );
-    _onlineLyrics = updates.listen((_) {
+    _onlineLyrics = updates.listen((enabled) {
       final item = _item;
-      if (item != null) unawaited(_loadLyrics(item));
+      if (item == null) return;
+      // Those on screen may come from the service that was just turned off.
+      if (!enabled) _send(const []);
+      unawaited(_loadLyrics(item));
     });
   }
 
@@ -132,6 +135,7 @@ class _VisualizerLyricsState extends State<VisualizerLyrics> {
       if (mounted && load == _load) _send(lines);
     } catch (error) {
       warn$('Could not read the lyrics for City Craft: $error');
+      if (mounted && load == _load) _send(const []);
     }
   }
 

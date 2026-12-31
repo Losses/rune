@@ -98,6 +98,34 @@ void main() {
     expect(page.sent, ['1', '1']);
   });
 
+  testWidgets('drops online lyrics at once when they are turned off', (
+    tester,
+  ) async {
+    final page = _Page(tester);
+    await page.show();
+    await page.scene(kCityCraftScenePath);
+    page.slow[_first] = Completer();
+    page.online.add(false);
+    await tester.pump();
+    expect(page.sent, ['1', '']);
+    page.slow[_first]!.completeError(StateError('no lyrics'));
+    await tester.pump();
+    page.scenes.setCityLyrics(CityLyrics.standing);
+    await tester.pump();
+    expect(page.sent, ['1', '']);
+  });
+
+  testWidgets('takes them away when they cannot be read again', (tester) async {
+    final page = _Page(tester);
+    await page.show();
+    await page.scene(kCityCraftScenePath);
+    page.slow[_first] = Completer();
+    page.online.add(true);
+    page.slow[_first]!.completeError(StateError('no lyrics'));
+    await tester.pump();
+    expect(page.sent, ['1', '']);
+  });
+
   testWidgets('asks for none where the library has no lyrics', (tester) async {
     final page = _Page(tester);
     await page.show();
