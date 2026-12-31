@@ -1,6 +1,15 @@
 {
   description = "A combined Flutter and Rust devShell";
 
+  nixConfig = {
+    extra-substituters = [
+      "https://rune.cachix.org"
+    ];
+    extra-trusted-public-keys = [
+      "rune.cachix.org-1:PY6yFhkDCFyhhypJ+YMZ14c+k8QnMAB4YW//BbPVKk8="
+    ];
+  };
+
   inputs = {
     nixpkgs = {
       url = "github:NixOS/nixpkgs/nixos-unstable";

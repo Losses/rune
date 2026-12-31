@@ -102,11 +102,27 @@ in {
     };
   };
 
-  packages = {
-    default = pkgs.callPackage ../packages/rune.nix {
-      rinf-cli = import ../packages/rinf-cli.nix { inherit pkgs; };
+  packages =
+    let
+      rune = pkgs.callPackage ../packages/rune.nix {
+        rinf-cli = import ../packages/rinf-cli.nix { inherit pkgs; };
+      };
+      rune-server = pkgsUnfreeDisabled.callPackage ../packages/rune-server.nix { };
+      rune-client = pkgsUnfreeDisabled.runCommand "rune-client-${rune-server.version}" {
+        meta = rune-server.meta // {
+          description = "Headless CLI client for the Rune music player";
+          mainProgram = "rune-client";
+        };
+      } ''
+        mkdir -p $out/bin
+        ln -s ${rune-server}/bin/rune-client $out/bin/rune-client
+      '';
+    in
+    {
+      default = rune;
+      inherit rune;
+    }
+    // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      inherit rune-server rune-client;
     };
-  } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-    rune-server = pkgsUnfreeDisabled.callPackage ../packages/rune-server.nix { };
-  };
 }
