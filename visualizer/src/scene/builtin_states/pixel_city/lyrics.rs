@@ -384,12 +384,7 @@ fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
         } else {
             (word.start, word.end.clamp(word.start, end.max(word.start)))
         };
-        let total = width(&out[first..]).max(1) as f32;
-        let mut x = 0;
-        for (_, g, sung) in &mut out[first..] {
-            *sung = from + (to - from) * x as f32 / total;
-            x += g.advance;
-        }
+        sing_evenly(&mut out[first..], from, to);
     }
     let mut last = line.start;
     for (.., sung) in &mut out {
@@ -432,6 +427,65 @@ fn pair_short(lines: Vec<Line>) -> Vec<Line> {
     out
 }
 
+/// Sing the letters of `text` one after the other, a wide one for longer.
+fn sing_evenly(text: &mut [Timed], from: f32, to: f32) {
+    let total = width(text).max(1) as f32;
+    let mut x = 0;
+    for (_, g, sung) in text {
+        *sung = from + (to - from) * x as f32 / total;
+        x += g.advance;
+    }
+}
+
+/// Cut a line that is sung for long where the singer pauses, so that no piece is lit for longer
+/// than a line may be.
+fn breaths(text: &[Timed]) -> Vec<&[Timed]> {
+    let text = trim(text);
+    let long = |t: &[Timed]| {
+        t.last()
+            .zip(t.first())
+            .is_some_and(|(b, a)| b.2 - a.2 > LONGEST - 1.0)
+    };
+    if !long(text) {
+        return vec![text];
+    }
+    // Not inside a word, unless that is all there is.
+    let pause = |&n: &usize| (break_cost(text, n) < 90, text[n].2 - text[n - 1].2);
+    let cut = (1..text.len()).max_by(|a, b| {
+        let (a, b) = (pause(a), pause(b));
+        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+    });
+    let (before, after) = text.split_at(cut.unwrap_or(text.len()));
+    [breaths(before), breaths(after)].concat()
+}
+
+/// The parts of a line beside a street, each lit until the next one is sung.
+fn lit(text: &[Timed], start: f32, end: f32, longest: i32) -> Vec<Line> {
+    let parts = breaths(text).into_iter().flat_map(|t| parts(t, longest));
+    let mut parts = parts.filter(|p| !p.is_empty()).peekable();
+    let begins = |rows: &Vec<Row>| Some(rows.first()?.letters.first()?.sung);
+    let mut out = Vec::new();
+    let mut from = parts
+        .peek()
+        .and_then(begins)
+        .map_or(start, |sung| start.max(sung - 1.0));
+    while let Some(rows) = parts.next() {
+        let to = parts
+            .peek()
+            .and_then(begins)
+            .map_or(end, |sung| sung.max(from));
+        out.push(Line {
+            start: from,
+            end: to.min(from + LONGEST),
+            rows,
+            towed: false,
+            site: None,
+        });
+        from = to;
+    }
+    out
+}
+
 fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
     let known = |l: &&LyricLine| {
         let words = l.words.iter().take(LINE_LETTERS);
@@ -457,18 +511,18 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
     let mut towed_until = f32::MIN;
     for (n, line) in sung.iter().enumerate() {
         let next = sung.get(n + 1).map_or(f32::MAX, |l| l.start);
-        let end = line.end.min(next).min(line.start + LONGEST);
-        // A line without an end is over when the next one begins.
-        let end = if end > line.start {
-            end
-        } else {
-            next.min(line.start + LONGEST)
-        };
+        // A line without an end is over when the next one begins. One with times of its own words
+        // is lit for as long as they are sung.
+        let words = line.words.iter().skip(1).map(|w| w.start);
+        let longest = words.fold(line.start, f32::max) + LONGEST;
+        let end = Some(line.end.min(next)).filter(|&end| end > line.start);
+        let end = end.unwrap_or(next).min(longest);
         let Some(text) = timed(line, end).filter(|_| end > line.start) else {
             continue;
         };
         let start = line.start;
         let towed = times[&plain(line)] > 1
+            && end - start <= LONGEST
             && width(trim(&text)) <= fit.towed
             && end - start >= SHORT
             && start >= towed_until + TOWED_EVERY;
@@ -484,24 +538,16 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
             });
             continue;
         }
-        let mut from = start;
-        let mut parts = parts(&text, fit.row).into_iter().peekable();
-        while let Some(rows) = parts.next() {
-            let next = parts.peek().and_then(|p| p.first()?.letters.first());
-            let to = next.map_or(end, |l| l.sung.max(from));
-            // It has no time: the next line begins before this part is sung.
-            if to <= from {
-                continue;
-            }
-            lines.push(Line {
-                start: from,
-                end: to,
-                rows,
-                towed,
-                site: None,
-            });
-            from = to;
+        let mut shown = lit(&text, start, end, fit.row);
+        if shown.iter().any(|l| l.end - l.start < 0.1) {
+            // The words have no times that tell their parts apart, or the next line begins before
+            // the last ones are sung.
+            let end = end.min(start + LONGEST);
+            let mut text = text;
+            sing_evenly(&mut text, start, start + (end - start) * 0.92);
+            shown = lit(&text, start, end, fit.row);
         }
+        lines.extend(shown);
     }
     pair_short(lines)
 }
@@ -1521,6 +1567,55 @@ mod tests {
                 ink_of(text),
                 "{text}"
             );
+        }
+    }
+
+    /// A line of `(start, end, text)` words.
+    fn worded(start: f32, end: f32, words: &[(f32, f32, &str)]) -> LyricLine {
+        let word = |&(start, end, text): &(f32, f32, &str)| LyricWord {
+            start,
+            end,
+            text: text.to_string(),
+        };
+        LyricLine {
+            start,
+            end,
+            words: words.iter().map(word).collect(),
+        }
+    }
+
+    #[test]
+    fn every_word_of_a_long_line_is_lit_while_it_is_sung() {
+        let words = [
+            (1.0, 5.0, "光の溢れる昼夜の町に立つ人と影と"),
+            (9.0, 13.0, "君の細い喉が跳ねるのを見ていた夜"),
+            (13.0, 17.0, "泣き出しそうな眼で僕は歌っている"),
+        ];
+        let lines = set(vec![worded(1.0, 17.0, &words)]);
+        let text: String = words.iter().map(|w| w.2).collect();
+        assert!(ink(&lines) == ink_of(&text));
+        for l in &lines {
+            assert!(l.end > l.start && l.end - l.start <= LONGEST);
+            for letter in l.rows.iter().flat_map(|r| &r.letters) {
+                assert!((l.start - 0.01..=l.end + 0.01).contains(&letter.sung));
+            }
+        }
+    }
+
+    #[test]
+    fn words_without_times_of_their_own_are_not_lost() {
+        let words = [
+            "光の溢れる昼夜の町に立つ人と影と",
+            "君の細い喉が跳ねるのを見ていた夜",
+            "泣き出しそうな眼で僕は歌っている",
+        ];
+        for at in [1.0, 6.9, 30.0] {
+            let tied = words.map(|w| (at, at, w));
+            // Also when the next line begins before the words are sung.
+            let next = line(7.0, 8.0, "い");
+            let lines = set(vec![worded(1.0, 7.0, &tied), next]);
+            assert!(ink(&lines) == ink_of(&(words.concat() + "い")), "{at}");
+            assert!(lines.iter().all(|l| l.end - l.start >= 0.5), "{at}");
         }
     }
 
