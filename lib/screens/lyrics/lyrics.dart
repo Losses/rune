@@ -9,6 +9,7 @@ import '../../utils/playing_item.dart';
 import '../../utils/api/get_lyric_by_track_id.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../widgets/visualizer/visualizer_controller.dart';
+import '../../widgets/visualizer/visualizer_lyrics.dart';
 import '../../bindings/bindings.dart' hide listEquals;
 import '../../providers/status.dart';
 import '../../providers/responsive_providers.dart';
@@ -24,6 +25,8 @@ class LyricsPage extends StatefulWidget {
     this.loadLyrics,
     this.onlineLyricsUpdates,
     this.buildSceneSurface = LyricsBackdrop.visualizer,
+    this.loadScene = LyricsBackdrop.loadInVisualizer,
+    this.sendSceneLyrics = VisualizerLyrics.sendToRust,
   });
 
   /// Reads the lyrics of an item; the hub's by default.
@@ -35,6 +38,12 @@ class LyricsPage extends StatefulWidget {
 
   /// Builds what draws the scene behind the lyrics; the visualizer by default.
   final Widget Function(VisualizerController controller) buildSceneSurface;
+
+  /// Changes to the scene at a path; asks the visualizer by default.
+  final void Function(String path) loadScene;
+
+  /// Takes the lyrics for a scene that draws them; the hub by default.
+  final void Function(SetVisualizerLyricsRequest request) sendSceneLyrics;
 
   @override
   State<LyricsPage> createState() => _LyricsPageState();
@@ -55,6 +64,7 @@ class _LyricsPageState extends State<LyricsPage>
   PlayingItem? _cachedPlayingItem;
   Future<List<LyricContentLine>>? _lyric;
   List<LyricContentLine> _rawLyrics = [];
+  bool _loadingLyrics = false;
 
   // What the playing item's library declares about its lyrics.
   RequestCapability _offered = const RequestCapabilityAvailable();
@@ -301,16 +311,27 @@ class _LyricsPageState extends State<LyricsPage>
     setState(() {
       _setRawLyrics(const []);
       _updateTickerState();
+      _loadingLyrics = true;
       final load = ++_lyricLoad;
-      final future = (widget.loadLyrics ?? getLyricByTrackId)(item).then((
-        lyrics,
-      ) {
-        if (mounted && load == _lyricLoad) {
+      void finish(List<LyricContentLine> lyrics) {
+        if (!mounted || load != _lyricLoad) return;
+        setState(() {
+          _loadingLyrics = false;
           _setRawLyrics(lyrics);
           _updateTickerState();
-        }
-        return lyrics;
-      });
+        });
+      }
+
+      final future = (widget.loadLyrics ?? getLyricByTrackId)(item).then(
+        (lyrics) {
+          finish(lyrics);
+          return lyrics;
+        },
+        onError: (Object error, StackTrace stack) {
+          finish(const []);
+          return Future<List<LyricContentLine>>.error(error, stack);
+        },
+      );
       // Observe errors even if this load is superseded or cleared (for
       // example when item capabilities flip to hidden before the next build).
       future.ignore();
@@ -336,6 +357,7 @@ class _LyricsPageState extends State<LyricsPage>
       } else {
         setState(() {
           _setRawLyrics(const []);
+          _loadingLyrics = false;
           _updateTickerState();
           ++_lyricLoad;
           // Only an item whose library answers about its lyrics is asked: the
@@ -626,7 +648,10 @@ class _LyricsPageState extends State<LyricsPage>
   @override
   Widget build(BuildContext context) {
     return LyricsBackdrop(
+      lyrics: _loadingLyrics ? null : _rawLyrics,
       buildSurface: widget.buildSceneSurface,
+      loadScene: widget.loadScene,
+      sendLyrics: widget.sendSceneLyrics,
       child: _buildPage(),
     );
   }

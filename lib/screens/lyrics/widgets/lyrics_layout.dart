@@ -108,6 +108,12 @@ class LyricsLayoutState extends State<LyricsLayout> {
     final secondaryColor = theme.accentColor.darkest.darken(0.7);
     final scrimFrom = isDark ? 170 / 255 : 190 / 255;
     final overScene = LyricsSceneScope.showingOf(context);
+    if (LyricsSceneScope.drawsLyricsOf(context)) {
+      return const Align(
+        alignment: Alignment.topLeft,
+        child: RepaintBoundary(child: LyricsBackButton()),
+      );
+    }
 
     return LayoutBuilder(
       builder: (context, constraints) {

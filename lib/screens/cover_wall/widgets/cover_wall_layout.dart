@@ -1,16 +1,12 @@
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../utils/gradient.dart';
-import '../../../utils/l10n.dart';
 import '../../../utils/color_brightness.dart';
 import '../../../utils/visualizer_supported.dart';
-import '../../../utils/router/router_aware_flyout_controller.dart';
-import '../../../widgets/context_menu_wrapper.dart';
+import '../../../widgets/visualizer/scene_menu.dart';
 import '../../../widgets/visualizer/visualizer_controller.dart';
-import '../../../widgets/visualizer/visualizer_lyrics.dart';
 import '../../../widgets/visualizer/visualizer_surface.dart';
 import '../../../widgets/visualizer/visualizer_problem.dart';
 import '../../../widgets/visualizer/lab/lab_mode_builder.dart';
@@ -26,7 +22,6 @@ import '../../../providers/visualizer_scenes.dart';
 
 import 'back_button.dart';
 import 'playing_track.dart';
-import '../../../widgets/playback_controller/static_menu_flyout.dart';
 
 class CoverWallLayout extends StatefulWidget {
   const CoverWallLayout({super.key});
@@ -47,62 +42,11 @@ const effectParams = EffectParams(
 class CoverWallLayoutState extends State<CoverWallLayout> {
   final _focusNode = FocusNode();
   final _visualizer = VisualizerController();
-  final _contextController = RouterAwareFlyoutController();
-  final _contextAttachKey = GlobalKey();
 
   @override
   void dispose() {
-    _contextController.dispose();
     _focusNode.dispose();
     super.dispose();
-  }
-
-  // The menu lists the checked scenes, the one on screen checked; without
-  // the visualizer there is nothing to choose.
-  Future<void> _openContextMenu(Offset localPosition) async {
-    if (!mounted) return;
-    final targetContext = _contextAttachKey.currentContext;
-
-    if (targetContext == null) return;
-    final provider = context.read<VisualizerScenesProvider>();
-    if (!provider.showVisualizer) return;
-    // The menu goes on the app's own navigator: the page's is under the
-    // playback controller and the navigation bar, which would cover it.
-    final navigator = Navigator.of(context, rootNavigator: true);
-    final box = targetContext.findRenderObject() as RenderBox;
-    final position = box.localToGlobal(
-      localPosition,
-      ancestor: navigator.context.findRenderObject(),
-    );
-    // The flyout is outside the page, so it needs the page's theme (dark over
-    // a scene in light mode).
-    final theme = FluentTheme.of(context);
-
-    final s = S.of(context);
-    final current = _visualizer.scenePath.value;
-
-    _contextController.showFlyout(
-      position: position,
-      navigatorKey: navigator,
-      builder: (_) {
-        return FluentTheme(
-          data: theme,
-          child: StaticMenuFlyout(
-            items: [
-              for (final scene in provider.scenes)
-                if (scene.enabled)
-                  MenuFlyoutItem(
-                    leading: scene.path == current
-                        ? const Icon(Symbols.check)
-                        : null,
-                    text: Text(scene.isCoverWall ? s.coverWall : scene.name),
-                    onPressed: () => _visualizer.loadPreset(scene.path),
-                  ),
-            ],
-          ),
-        );
-      },
-    );
   }
 
   @override
@@ -201,7 +145,6 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
               Positioned.fill(
                 child: VisualizerSurface(controller: _visualizer),
               ),
-              VisualizerLyrics(controller: _visualizer),
               // The wall is the scene named by the cover wall path; Rust
               // draws nothing then, and the wall fades in over the texture.
               // Until a scene runs the page waits in the dark for the scene it
@@ -323,13 +266,9 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
 
         if (!isVisualizerSupported) return stack;
 
-        // Right-clicks anywhere on the page open the menu; the playing track
-        // handles its own clicks first.
-        final menuArea = ContextMenuWrapper(
-          onContextMenu: _openContextMenu,
-          onMiddleClick: (_) {},
-          contextAttachKey: _contextAttachKey,
-          contextController: _contextController,
+        final menuArea = SceneMenu(
+          current: () => _visualizer.scenePath.value,
+          onChosen: _visualizer.loadPreset,
           child: stack,
         );
 

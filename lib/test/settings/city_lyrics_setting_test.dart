@@ -49,20 +49,17 @@ void main() {
   });
 
   test('is saved, and read back at the next launch', () async {
-    final settings = SettingsManager();
-    for (final wanted in [CityLyrics.standing, CityLyrics.off]) {
-      final scenes = VisualizerScenesProvider.forTest(scenes: const []);
-      scenes.setCityLyrics(wanted);
-      scenes.dispose();
-      expect(
-        await settings.getValue<String>(kVisualizerCityLyricsKey),
-        wanted.name,
-      );
-      final next = VisualizerScenesProvider();
-      await pumpEventQueue();
-      expect(next.cityLyrics, wanted);
-      next.dispose();
-    }
+    final scenes = VisualizerScenesProvider.forTest(scenes: const []);
+    scenes.setCityLyrics(CityLyrics.standing);
+    scenes.dispose();
+    expect(
+      await SettingsManager().getValue<String>(kVisualizerCityLyricsKey),
+      'standing',
+    );
+    final next = VisualizerScenesProvider();
+    await pumpEventQueue();
+    expect(next.cityLyrics, CityLyrics.standing);
+    next.dispose();
   });
 
   test('is projected at first, and for a value it does not know', () async {

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:rinf/rinf.dart';
@@ -19,7 +20,9 @@ import '../../screens/lyrics/widgets/lyrics_layout.dart';
 import '../../utils/playing_item.dart';
 import '../../utils/settings_manager.dart';
 import '../../widgets/cover_wall_background/cover_wall_background.dart';
+import '../../widgets/playback_controller/static_menu_flyout.dart';
 import '../../widgets/visualizer/visualizer_controller.dart';
+import '../../widgets/visualizer/visualizer_lyrics.dart';
 import '../../widgets/visualizer/visualizer_surface.dart';
 
 const _scene = 'builtin:Armillary';
@@ -43,6 +46,16 @@ final _oneLine = [
     endTime: 5000,
     sections: [
       LyricContentLineSection(startTime: 0, endTime: 5000, content: 'One'),
+    ],
+  ),
+];
+
+final _untimed = [
+  LyricContentLine(
+    startTime: 0,
+    endTime: 0,
+    sections: [
+      LyricContentLineSection(startTime: 0, endTime: 0, content: 'One'),
     ],
   ),
 ];
@@ -400,6 +413,127 @@ void main() {
       expect(page.surfaces, 0);
       expect(find.byType(LyricsLayout), findsNothing);
     });
+
+    testWidgets('leaves the lyrics to a scene that draws them', (tester) async {
+      final page = await _Page.show(tester, scene: kCityCraftScenePath);
+      // From the start, not only once the scene is there.
+      expect(find.byType(LyricsDisplay), findsNothing);
+      page.controller!.scenePath.value = kCityCraftScenePath;
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, ['One']);
+      expect(find.byType(LyricsLayout), findsOneWidget);
+      expect(find.byType(LyricsDisplay), findsNothing);
+      expect(find.byType(CoverArtFrame), findsNothing);
+      expect(page.scrims, 0);
+
+      // Another scene has the lyrics of the page over it again.
+      page.controller!.scenePath.value = _scene;
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, ['One', '']);
+      expect(find.byType(LyricsDisplay), findsOneWidget);
+      expect(find.byType(CoverArtFrame), findsOneWidget);
+      expect(page.scrims, 1);
+    });
+
+    testWidgets('keeps lyrics without times, which no scene can draw', (
+      tester,
+    ) async {
+      final page = await _Page.show(
+        tester,
+        scene: kCityCraftScenePath,
+        lines: _untimed,
+      );
+      page.controller!.scenePath.value = kCityCraftScenePath;
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, isEmpty);
+      expect(page.surfaces, 1);
+      expect(find.byType(LyricsDisplay), findsOneWidget);
+    });
+
+    testWidgets('gives the scene the lyrics of the next song', (tester) async {
+      final page = await _Page.show(tester, scene: kCityCraftScenePath);
+      page.controller!.scenePath.value = kCityCraftScenePath;
+      await tester.pump();
+      page.lyrics = Completer();
+      page.status.playingItem = const PlayingItem.inLibrary(2);
+      await tester.pump();
+      expect(page.sung, ['One', '']);
+      // The page does not flash up while they load.
+      expect(find.byType(LyricsDisplay), findsNothing);
+      expect(page.scrims, 0);
+
+      page.lyrics.completeError(StateError('no lyrics'));
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, ['One', '']);
+      expect(page.scrims, 1);
+    });
+  });
+
+  group('the menu of the lyrics page', () {
+    // The scene's loading indicator never settles.
+    Future<void> settle(WidgetTester tester) async {
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    Future<void> open(WidgetTester tester) async {
+      await tester.tapAt(const Offset(40, 300), buttons: kSecondaryButton);
+      await settle(tester);
+    }
+
+    testWidgets('turns the covers into a scene and back', (tester) async {
+      final page = await _Page.show(tester, behindLyrics: false);
+      await open(tester);
+      // The covers are offered though the user unchecked them.
+      expect(page.offered, ['Armillary', 'City Craft', 'Cover wall']);
+      expect(page.checked(), 'Cover wall');
+      expect(page.menuBrightness, Brightness.light);
+      await tester.tap(find.text('City Craft'));
+      await settle(tester);
+      expect(page.loaded, [kCityCraftScenePath]);
+      expect(page.scenes.lastScene, kCityCraftScenePath);
+      expect(page.surfaces, 1);
+      page.controller!.scenePath.value = kCityCraftScenePath;
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, ['One']);
+
+      await open(tester);
+      expect(page.checked(), 'City Craft');
+      expect(page.menuBrightness, Brightness.dark);
+      await tester.tap(find.text('Cover wall'));
+      await settle(tester);
+      expect(page.surfaces, 0);
+      expect(find.byType(LyricsDisplay), findsOneWidget);
+      // The cover wall keeps its scene.
+      expect(page.loaded, [kCityCraftScenePath]);
+      expect(page.scenes.lastScene, kCityCraftScenePath);
+    });
+
+    testWidgets('changes the scene on screen', (tester) async {
+      final page = await _Page.show(tester);
+      page.controller!.scenePath.value = _scene;
+      await tester.pump();
+      await open(tester);
+      expect(page.checked(), 'Armillary');
+      await tester.tap(find.text('City Craft'));
+      await settle(tester);
+      expect(page.loaded, [kCityCraftScenePath]);
+      expect(page.mounted, 1);
+    });
+
+    testWidgets('is not there where the page can have no scene', (
+      tester,
+    ) async {
+      await _Page.show(tester, tier: VisualizerTier.t0);
+      await open(tester);
+      expect(find.byType(StaticMenuFlyout), findsNothing);
+    });
   });
 }
 
@@ -522,6 +656,37 @@ class _Page {
   int mounted = 0;
   int get surfaces => find.byType(_Surface).evaluate().length;
 
+  /// The scenes asked for, and the lyrics given to them.
+  final loaded = <String>[];
+  final sung = <String>[];
+
+  /// How many layers darken all of the scene.
+  int get scrims => find
+      .byWidgetPredicate(
+        (widget) =>
+            widget is ColoredBox && widget.color == const Color(0x99000000),
+      )
+      .evaluate()
+      .length;
+
+  Iterable<MenuFlyoutItem> get _entries => tester
+      .widget<StaticMenuFlyout>(find.byType(StaticMenuFlyout))
+      .items
+      .whereType<MenuFlyoutItem>();
+
+  /// The entries of the open menu, and the one that is checked.
+  List<String?> get offered => [
+    for (final entry in _entries) (entry.text as Text).data,
+  ];
+
+  Brightness get menuBrightness =>
+      FluentTheme.of(tester.element(find.byType(StaticMenuFlyout))).brightness;
+
+  String? checked() {
+    final item = _entries.singleWhere((entry) => entry.leading != null);
+    return (item.text as Text).data;
+  }
+
   Brightness get brightness =>
       FluentTheme.of(tester.element(find.byType(LyricsLayout))).brightness;
 
@@ -530,6 +695,8 @@ class _Page {
     bool loaded = true,
     bool behindLyrics = true,
     bool resumesScene = true,
+    String scene = _scene,
+    List<LyricContentLine>? lines,
     bool lessMotion = false,
     VisualizerTier tier = VisualizerTier.t2,
     Size size = const Size(1280, 720),
@@ -540,10 +707,10 @@ class _Page {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final page = _Page._(tester);
-    if (loaded) page.lyrics.complete(_oneLine);
+    if (loaded) page.lyrics.complete(lines ?? _oneLine);
     page.scenes
       ..behindLyrics = behindLyrics
-      ..resumesScene = resumesScene;
+      ..lastScene = resumesScene ? scene : kCoverWallScenePath;
     final updates = StreamController<bool>.broadcast();
     final tiers = VisualizerTierProvider(autoLoad: false);
     unawaited(tiers.setOverride(tier));
@@ -574,6 +741,10 @@ class _Page {
                 loadLyrics: (_) => page.lyrics.future,
                 onlineLyricsUpdates: updates.stream,
                 buildSceneSurface: (controller) => _Surface(page, controller),
+                loadScene: page.loaded.add,
+                sendSceneLyrics: (request) => page.sung.add(
+                  request.lines.map((l) => l.sections.single.content).join(),
+                ),
               ),
             ),
           ),
@@ -637,7 +808,32 @@ class _Scenes extends ChangeNotifier implements VisualizerScenesProvider {
   bool behindLyrics = false;
 
   @override
-  bool resumesScene = true;
+  String? lastScene = _scene;
+
+  @override
+  bool get resumesScene => lastScene != kCoverWallScenePath;
+
+  @override
+  CityLyrics cityLyrics = CityLyrics.projected;
+
+  @override
+  final scenes = [
+    for (final path in [_scene, kCityCraftScenePath, kCoverWallScenePath])
+      VisualizerScene(
+        path: path,
+        name: path.split(':').last,
+        group: '',
+        builtin: true,
+        enabled: path != kCoverWallScenePath,
+        inputs: VisualizerSceneInputs.spectrum,
+      ),
+  ];
+
+  @override
+  void setBehindLyrics(bool value) {
+    behindLyrics = value;
+    notifyListeners();
+  }
 
   @override
   bool get sceneShowing => _sceneShowing;
@@ -652,7 +848,7 @@ class _Scenes extends ChangeNotifier implements VisualizerScenesProvider {
   void setInputs(VisualizerInputs inputs) {}
 
   @override
-  void setLastScene(String path) {}
+  void setLastScene(String path) => lastScene = path;
 
   @override
   bool get showVisualizer => _showVisualizer;

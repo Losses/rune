@@ -77,9 +77,6 @@ class _SettingsSceneStore implements VisualizerSceneStore {
 
 /// How City Craft shows the lyrics of the song that plays.
 enum CityLyrics {
-  /// Not at all.
-  off,
-
   /// As light on the ground along the streets.
   projected,
 
@@ -299,6 +296,9 @@ class VisualizerScenesProvider extends ChangeNotifier {
     $settingsManager.setValue(kVisualizerCityLyricsKey, cityLyrics.name);
     notifyListeners();
   }
+
+  /// The path of the scene that was on screen last; null before the first.
+  String? get lastScene => _lastScene;
 
   /// Whether the user wants the scene behind the lyrics as well.
   bool get behindLyrics => _behindLyrics;

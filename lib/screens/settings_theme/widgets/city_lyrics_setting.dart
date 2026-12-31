@@ -27,7 +27,6 @@ class CityLyricsSetting extends StatelessWidget {
       subtitle: s.cityLyricsSubtitle,
       value: cityLyrics,
       items: [
-        SettingsBoxComboBoxItem(value: CityLyrics.off, title: s.disable),
         SettingsBoxComboBoxItem(
           value: CityLyrics.projected,
           title: s.cityLyricsProjected,
