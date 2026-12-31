@@ -87,6 +87,11 @@ void main() {
       draws([at(1000, 'Hello'), at(5000, 'World'), at(1040, '你好')]),
       isFalse,
     );
+    // The visualizer counts in seconds, where 50 ms can be a little less.
+    for (final start in [1000, 5000, 60000]) {
+      expect(draws([at(start, 'Hello'), at(start + 50, '你好')]), isFalse);
+      expect(draws([at(start, 'Hello'), at(start + 51, '你好')]), isTrue);
+    }
     // Nothing is lost of these.
     expect(
       draws([at(1000, 'Hello'), at(1000, ''), at(1000, 'hello!')]),

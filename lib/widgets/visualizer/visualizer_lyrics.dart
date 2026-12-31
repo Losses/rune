@@ -86,7 +86,7 @@ bool _haveTranslations(List<LyricContentLine> lyrics) {
         .replaceAll(_sign, '')
         .toLowerCase();
     if (text.isEmpty) continue;
-    if (first.isNotEmpty && line.startTime - start < 50) {
+    if (first.isNotEmpty && line.startTime - start <= 50) {
       if (text != first) return true;
     } else {
       (start, first) = (line.startTime, text);
