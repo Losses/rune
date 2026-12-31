@@ -3,8 +3,8 @@ use std::{
     io::{Error, ErrorKind, Read, Result as IoResult, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
     },
 };
 

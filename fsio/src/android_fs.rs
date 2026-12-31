@@ -7,16 +7,16 @@ use std::{
 };
 
 use async_trait::async_trait;
-use jni::JNIEnv;
 use jni::objects::{JMethodID, JObject, JString, JValue};
 use jni::signature::{Primitive, ReturnType};
-use rusqlite::{Connection, params};
+use jni::JNIEnv;
+use rusqlite::{params, Connection};
 use tokio_util::sync::CancellationToken;
 
-use super::android_jni::{Operation, checked_result, with_document_cursor, with_document_env};
+use super::android_jni::{checked_result, with_document_cursor, with_document_env, Operation};
 use super::saf_resolve::{
-    ParentChildrenCache, SafDocument, SafQuery, SafResolver, SafRow, SafSource,
-    parent_names_from_rows,
+    parent_names_from_rows, ParentChildrenCache, SafDocument, SafQuery, SafResolver, SafRow,
+    SafSource,
 };
 use super::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
 use std::time as std_time;

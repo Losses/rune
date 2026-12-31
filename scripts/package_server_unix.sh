@@ -523,7 +523,7 @@ fi
 
 TMP_SIDECAR="$(mktemp "$OUT_DIR_ABS/.tmp-rune-sha256.XXXXXX")"
 printf '%s  %s\n' "$SHA256" "$ARCHIVE_NAME" > "$TMP_SIDECAR"
-chmod 0644 -- "$TMP_ARCHIVE" "$TMP_SIDECAR"
+chmod -- 0644 "$TMP_ARCHIVE" "$TMP_SIDECAR"
 
 for target in "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256"; do
     if [ -L "$target" ]; then

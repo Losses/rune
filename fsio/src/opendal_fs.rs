@@ -440,7 +440,7 @@ fn path_string(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenDalErrorKind, classify_open_error, path_to_key};
+    use super::{classify_open_error, path_to_key, OpenDalErrorKind};
     use opendal::{Error, ErrorKind};
     use std::path::Path;
 

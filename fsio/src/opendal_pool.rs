@@ -15,8 +15,8 @@ use opendal_http_transport_reqwest::ReqwestTransport;
 use reqwest::{Client, Url};
 use tokio::runtime::Handle;
 
-use crate::OpenDalConfig;
 use crate::opendal_fs::shared_tls_config;
+use crate::OpenDalConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
