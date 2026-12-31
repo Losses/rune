@@ -1408,11 +1408,11 @@ mod tests {
             let mut run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
             run.lyrics = song(style, 3.0);
             let mut st = PixelCityState::default();
-            for n in 0..200 {
+            for n in 0..360 {
                 run.frame(&mut st, n, 0.1);
             }
             // Back into a line that had its place long ago, then ahead past what is planned.
-            for (n, to) in [(200, 5.0), (240, 26.0)] {
+            for (n, to) in [(360, 2.0), (400, 26.0)] {
                 run.sought = to - n as f32 * 0.1;
                 for n in n..n + 4 {
                     run.frame(&mut st, n, 0.1);
@@ -1420,7 +1420,7 @@ mod tests {
                 let (f, _) = run.frame(&mut st, n + 4, 0.1);
                 let shown = (0..f[7] as usize).filter(|t| {
                     let at = &f[12 + 12 * t..];
-                    (0.0..f[0]).contains(&at[0]) && (0.0..f[1]).contains(&at[1])
+                    (0.0..f[0]).contains(&at[0]) && (f[1] * 0.1..f[1] * 0.9).contains(&at[1])
                 });
                 assert!(shown.count() > 0, "{style:?}: nothing at {to} s");
             }
