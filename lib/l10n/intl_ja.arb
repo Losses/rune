@@ -1438,6 +1438,14 @@
   "@cityLyricsStanding": {
     "description": "Option of the City Craft lyrics setting: the lyrics are letters that stand in the city."
   },
+  "lyricsScene": "歌詞の背景に場面を表示",
+  "@lyricsScene": {
+    "description": "Title of the setting that shows the visualizer's scene behind the lyrics."
+  },
+  "lyricsSceneSubtitle": "表紙画像の壁で最後に表示した場面を、歌詞の背景に表示します。",
+  "@lyricsSceneSubtitle": {
+    "description": "Subtitle of the setting that shows the visualizer's scene behind the lyrics."
+  },
   "appleMusicVisuals": "Apple Music に反応",
   "@appleMusicVisuals": {
     "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."

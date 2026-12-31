@@ -388,6 +388,8 @@
   "cityLyricsSubtitle": "Affiche les paroles le long des rues de City Craft.",
   "cityLyricsProjected": "Projetées",
   "cityLyricsStanding": "Debout",
+  "lyricsScene": "Scènes derrière les paroles",
+  "lyricsSceneSubtitle": "Affiche la dernière scène du mur de pochettes derrière les paroles.",
   "appleMusicVisuals": "Réagir à Apple Music",
   "appleMusicVisualsSubtitle": "Les visuels suivent les morceaux Apple Music lus par Rune. Au premier morceau, macOS demande l’autorisation d’enregistrer l’audio du système. Rune ne conserve aucun son.",
   "appleMusicVisualsNoSound": "Aucun son ne parvient à Rune",

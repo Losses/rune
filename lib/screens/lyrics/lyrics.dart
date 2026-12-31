@@ -8,12 +8,14 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../../utils/playing_item.dart';
 import '../../utils/api/get_lyric_by_track_id.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
+import '../../widgets/visualizer/visualizer_controller.dart';
 import '../../bindings/bindings.dart' hide listEquals;
 import '../../providers/status.dart';
 import '../../providers/responsive_providers.dart';
 import '../../providers/playing_item_capabilities.dart';
 
 import 'band_screen_lyrics.dart';
+import 'widgets/lyrics_backdrop.dart';
 import 'widgets/lyrics_layout.dart';
 
 class LyricsPage extends StatefulWidget {
@@ -21,6 +23,7 @@ class LyricsPage extends StatefulWidget {
     super.key,
     this.loadLyrics,
     this.onlineLyricsUpdates,
+    this.buildSceneSurface = LyricsBackdrop.visualizer,
   });
 
   /// Reads the lyrics of an item; the hub's by default.
@@ -29,6 +32,9 @@ class LyricsPage extends StatefulWidget {
   /// Notifies when device-wide online lyrics are toggled; the hub's broadcast
   /// by default.
   final Stream<bool>? onlineLyricsUpdates;
+
+  /// Builds what draws the scene behind the lyrics; the visualizer by default.
+  final Widget Function(VisualizerController controller) buildSceneSurface;
 
   @override
   State<LyricsPage> createState() => _LyricsPageState();
@@ -619,6 +625,13 @@ class _LyricsPageState extends State<LyricsPage>
 
   @override
   Widget build(BuildContext context) {
+    return LyricsBackdrop(
+      buildSurface: widget.buildSceneSurface,
+      child: _buildPage(),
+    );
+  }
+
+  Widget _buildPage() {
     return FutureBuilder(
       future: _lyric,
       builder: (context, snapshot) {

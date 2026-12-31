@@ -388,6 +388,8 @@
   "cityLyricsSubtitle": "Показувати текст пісні вздовж вулиць City Craft.",
   "cityLyricsProjected": "Проєкція",
   "cityLyricsStanding": "Стоячі літери",
+  "lyricsScene": "Сцени за текстом пісні",
+  "lyricsSceneSubtitle": "Показувати останню сцену стіни обкладинок за текстом пісні.",
   "appleMusicVisuals": "Реагувати на Apple Music",
   "appleMusicVisualsSubtitle": "Візуальні ефекти рухаються в такт трекам Apple Music, які відтворює Rune. Під час першого треку macOS запитає дозвіл на записування системного звуку. Rune не зберігає звук.",
   "appleMusicVisualsNoSound": "Звук не надходить",

@@ -59,7 +59,7 @@ void main() {
       false,
       Brightness.light,
     ),
-    ('off the cover wall', Brightness.light, '/lyrics', true, Brightness.light),
+    ('off the cover wall', Brightness.light, '/library', true, Brightness.light),
     ('over the Cosmos', Brightness.light, _cosmos, false, Brightness.dark),
     (
       'in a dark app over a scene',
@@ -84,6 +84,19 @@ void main() {
       await _unmount(tester);
     });
   }
+
+  testWidgets('the controls over the lyrics are dark only if a scene may show '
+      'there', (tester) async {
+    final frame = await _pumpFrame(tester, path: '/lyrics', scene: true);
+    // The scene of the cover wall goes a little after its page.
+    expect(_brightnessOf<ControllerButtons>(tester), Brightness.light);
+
+    frame.scenes.setBehindLyrics(true);
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(seconds: 1));
+    expect(_brightnessOf<ControllerButtons>(tester), Brightness.dark);
+    await _unmount(tester);
+  });
 
   testWidgets('the controls follow the scene and the page with their state', (
     tester,
@@ -377,6 +390,15 @@ class _Scenes extends _Fake implements VisualizerScenesProvider {
 
   @override
   bool get showVisualizer => true;
+
+  @override
+  bool behindLyrics = false;
+
+  @override
+  void setBehindLyrics(bool wanted) {
+    behindLyrics = wanted;
+    notifyListeners();
+  }
 
   void show(bool scene) {
     sceneShowing = scene;

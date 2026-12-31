@@ -388,6 +388,8 @@
   "cityLyricsSubtitle": "Zeigt den Songtext entlang der Straßen von City Craft an.",
   "cityLyricsProjected": "Projiziert",
   "cityLyricsStanding": "Stehend",
+  "lyricsScene": "Szenen hinter Songtexten",
+  "lyricsSceneSubtitle": "Zeigt die letzte Szene der Cover-Wand hinter dem Songtext an.",
   "appleMusicVisuals": "Auf Apple Music reagieren",
   "appleMusicVisualsSubtitle": "Visualisierungen folgen den Apple Music-Titeln, die Rune wiedergibt. Beim ersten Titel fragt macOS, ob Rune Systemaudio aufnehmen darf. Rune speichert kein Audio.",
   "appleMusicVisualsNoSound": "Es kommt kein Ton an",

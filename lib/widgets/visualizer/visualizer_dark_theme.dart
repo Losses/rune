@@ -18,7 +18,7 @@ FluentThemeData darkVariantOf(FluentThemeData theme) =>
       cursorOpacityAnimates: theme.cursorOpacityAnimates,
     );
 
-/// Scenes draw on black, so while the cover wall shows one, [child] uses the
+/// Scenes draw on black, so while a page shows one, [child] uses the
 /// dark variant of the app theme even in light mode: dark overlays and light
 /// text stay readable over the picture.
 class VisualizerDarkTheme extends StatelessWidget {
@@ -30,7 +30,7 @@ class VisualizerDarkTheme extends StatelessWidget {
 
   final Widget child;
 
-  /// Whether [child] is on the cover wall at all.
+  /// Whether [child] is on a page that shows scenes at all.
   final bool enabled;
 
   @override

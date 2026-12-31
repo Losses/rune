@@ -1412,6 +1412,14 @@
   "@cityLyricsStanding": {
     "description": "Option of the City Craft lyrics setting: the lyrics are letters that stand in the city."
   },
+  "lyricsScene": "歌詞背景場景",
+  "@lyricsScene": {
+    "description": "在歌詞頁後面顯示視覺化場景的設置項標題。"
+  },
+  "lyricsSceneSubtitle": "在歌詞後面顯示封面牆上次的場景。",
+  "@lyricsSceneSubtitle": {
+    "description": "歌詞背景場景設置項的副標題。"
+  },
   "appleMusicVisuals": "隨 Apple Music 變化",
   "@appleMusicVisuals": {
     "description": "macOS 上的設置項標題。開啟後，畫面會隨 Rune 播放的 Apple Music 曲目變化。不要翻譯：Apple Music。"
