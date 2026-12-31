@@ -223,6 +223,7 @@ pub struct RequestCapabilities {
     pub load_with_origin_request: RequestCapability,
     pub cosmos_nearby_request: RequestCapability,
     pub set_visualizer_lyrics_request: RequestCapability,
+    pub verify_open_dal_connection_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -233,9 +234,10 @@ impl RequestCapabilities {
     /// request, the two relayed control requests, the request that reads the online lyrics
     /// setting, the collection export request, the local database maintenance request, the two
     /// desktop assistant requests, the requests that sync an Apple Music library and choose
-    /// whether its sync takes Rune's mixes, the sixteen playback history and Cosmos requests, and
-    /// the request that gives the visualizer the lyrics.
-    const APPENDED_SINCE_2_0: usize = 36;
+    /// whether its sync takes Rune's mixes, the sixteen playback history and Cosmos requests,
+    /// the request that gives the visualizer the lyrics, and the OpenDAL connection verification
+    /// request.
+    const APPENDED_SINCE_2_0: usize = 37;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -372,6 +374,7 @@ mod tests {
             current.load_with_origin_request,
             current.cosmos_nearby_request,
             current.set_visualizer_lyrics_request,
+            current.verify_open_dal_connection_request,
         ])?);
         let old = &full[..full.len() - appended.len()];
 
@@ -414,6 +417,7 @@ mod tests {
                 load_with_origin_request: TOO_OLD,
                 cosmos_nearby_request: TOO_OLD,
                 set_visualizer_lyrics_request: TOO_OLD,
+                verify_open_dal_connection_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -467,6 +471,7 @@ mod tests {
             current.load_with_origin_request,
             current.cosmos_nearby_request,
             current.set_visualizer_lyrics_request,
+            current.verify_open_dal_connection_request,
         ])?);
         let old = &full[..full.len() - appended.len()];
 
@@ -506,6 +511,7 @@ mod tests {
                 load_with_origin_request: TOO_OLD,
                 cosmos_nearby_request: TOO_OLD,
                 set_visualizer_lyrics_request: TOO_OLD,
+                verify_open_dal_connection_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -518,6 +524,7 @@ mod tests {
         let since = rinf::serialize(&[
             current.cosmos_nearby_request,
             current.set_visualizer_lyrics_request,
+            current.verify_open_dal_connection_request,
         ])?;
         let previous = &full[..full.len() - since.len()];
         assert_eq!(
@@ -525,6 +532,7 @@ mod tests {
             RequestCapabilities {
                 cosmos_nearby_request: TOO_OLD,
                 set_visualizer_lyrics_request: TOO_OLD,
+                verify_open_dal_connection_request: TOO_OLD,
                 ..current
             }
         );
@@ -534,12 +542,16 @@ mod tests {
     #[test]
     fn a_peer_without_visualizer_lyrics_keeps_its_other_capabilities() -> Result<()> {
         let (current, full) = current()?;
-        let field = rinf::serialize(&current.set_visualizer_lyrics_request)?;
+        let field = rinf::serialize(&[
+            current.set_visualizer_lyrics_request,
+            current.verify_open_dal_connection_request,
+        ])?;
         let previous = &full[..full.len() - field.len()];
         assert_eq!(
             RequestCapabilities::from_peer(previous)?,
             RequestCapabilities {
                 set_visualizer_lyrics_request: TOO_OLD,
+                verify_open_dal_connection_request: TOO_OLD,
                 ..current
             }
         );
@@ -697,6 +709,10 @@ mod tests {
             },
             RequestCapabilities {
                 set_visualizer_lyrics_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                verify_open_dal_connection_request: refused,
                 ..current.clone()
             },
         ];

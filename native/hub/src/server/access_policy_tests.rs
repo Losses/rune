@@ -2716,6 +2716,7 @@ mod access_policy_tests {
             "ReplaceSubsonicCredentialRequest" => RequestAccess::NodeLocal,
             "RegisterOpenDalLibraryRequest" => RequestAccess::NodeLocal,
             "DetectOpenDalShareDataRequest" => RequestAccess::NodeLocal,
+            "VerifyOpenDalConnectionRequest" => RequestAccess::NodeLocal,
             "OpenLibraryRequest" => RequestAccess::NodeLocal,
             "InitializeNodeRequest" => RequestAccess::NodeLocal,
             "RunFsSelfTestRequest" => RequestAccess::NodeLocal,

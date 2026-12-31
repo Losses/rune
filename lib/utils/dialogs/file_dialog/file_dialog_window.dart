@@ -277,6 +277,8 @@ class FileDialogWindowState extends State<FileDialogWindow> {
     );
   }
 
+  bool get _isRemote => controller.current?.root is FileDialogRootOpenDal;
+
   List<MenuFlyoutItemBase> _itemMenu(
     BuildContext context,
     FileDialogEntry entry,
@@ -284,6 +286,7 @@ class FileDialogWindowState extends State<FileDialogWindow> {
     final s = S.of(context);
     final multiple = controller.selection.length > 1;
     final folder = isFolder(entry);
+    final isRemote = _isRemote;
     return [
       MenuFlyoutItem(
         leading: Icon(folder ? Symbols.folder_open : Symbols.check, size: 16),
@@ -312,13 +315,14 @@ class FileDialogWindowState extends State<FileDialogWindow> {
           leading: const Icon(Symbols.edit, size: 16),
           text: Text(s.fileDialogRename),
           trailing: const _Accelerator('F2'),
-          onPressed: controller.startRename,
+          onPressed: isRemote ? null : controller.startRename,
         ),
     ];
   }
 
   List<MenuFlyoutItemBase> _folderMenu(BuildContext context) {
     final s = S.of(context);
+    final isRemote = _isRemote;
     return [
       MenuFlyoutSubItem(
         leading: const Icon(Symbols.grid_view, size: 16),
@@ -341,7 +345,7 @@ class FileDialogWindowState extends State<FileDialogWindow> {
         leading: const Icon(Symbols.create_new_folder, size: 16),
         text: Text(s.fileDialogNewFolder),
         trailing: const _Accelerator('Ctrl+Shift+N'),
-        onPressed: () => unawaited(_newFolder()),
+        onPressed: isRemote ? null : () => unawaited(_newFolder()),
       ),
       MenuFlyoutItem(
         leading: const Icon(Symbols.content_copy, size: 16),
@@ -447,8 +451,9 @@ class FileDialogWindowState extends State<FileDialogWindow> {
         LogicalKeyboardKey.keyN,
         control: true,
         shift: true,
-      ): () =>
-          unawaited(_newFolder()),
+      ): () {
+        if (!_isRemote) unawaited(_newFolder());
+      },
       const SingleActivator(
         LogicalKeyboardKey.keyC,
         control: true,
@@ -643,8 +648,9 @@ class FileDialogWindowState extends State<FileDialogWindow> {
       ],
     );
 
+    final isRemote = _isRemote;
     final newFolder = Button(
-      onPressed: controller.hasEntries ? () => _newFolder() : null,
+      onPressed: controller.hasEntries && !isRemote ? () => _newFolder() : null,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [

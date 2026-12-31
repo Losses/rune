@@ -1062,6 +1062,29 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    fn handle_verify_open_dal_connection_request(
+        &self,
+        node: &NodeSlot,
+        request: &VerifyOpenDalConnectionRequest,
+    ) -> impl Future<Output = Result<Option<VerifyOpenDalConnectionResponse>>> + Send {
+        async move {
+            node.current().await.map_err(|error| {
+                registration_failure(
+                    RegisterLibraryFailureKind::NodeNotInitialized,
+                    format!("{error:#}"),
+                )
+            })?;
+            verify_opendal_connection(&request.service)
+                .await
+                .map_err(|kind| {
+                    registration_failure(kind, "Could not verify the remote connection")
+                })?;
+            Ok(Some(VerifyOpenDalConnectionResponse {
+                call_id: request.call_id,
+            }))
+        }
+    }
+
     fn handle_open_library_request(
         &self,
         node: &NodeSlot,
@@ -1089,10 +1112,8 @@ async fn register_opendal_library(
     }
 }
 
-pub(crate) async fn detect_opendal_share_data(
-    service: &OpenDalLibraryService,
-) -> StdResult<OpenDalShareDataDetection, RegisterLibraryFailureKind> {
-    let config = match service {
+pub(crate) fn opendal_config_from_service(service: &OpenDalLibraryService) -> OpenDalConfig {
+    match service {
         OpenDalLibraryService::WebDav {
             endpoint,
             root,
@@ -1119,7 +1140,36 @@ pub(crate) async fn detect_opendal_share_data(
             access_key_id: access_key_id.clone(),
             secret_access_key: secret_access_key.clone(),
         },
-    };
+    }
+}
+
+pub(crate) fn classify_verify_opendal_error(err: &fsio::FileIoError) -> RegisterLibraryFailureKind {
+    match err {
+        fsio::FileIoError::PermissionDenied(_) => {
+            RegisterLibraryFailureKind::OpenDalAuthenticationRejected
+        }
+        fsio::FileIoError::PathNotFound(_) => RegisterLibraryFailureKind::OpenDalUnreachable,
+        fsio::FileIoError::Remote(_) => RegisterLibraryFailureKind::OpenDalUnreachable,
+        _ => RegisterLibraryFailureKind::OpenDalUnreachable,
+    }
+}
+
+pub(crate) async fn verify_opendal_connection(
+    service: &OpenDalLibraryService,
+) -> StdResult<(), RegisterLibraryFailureKind> {
+    let config = opendal_config_from_service(service);
+    let fs = fsio::FsIo::new_opendal(config, tokio::runtime::Handle::current())
+        .map_err(|_| RegisterLibraryFailureKind::OpenDalUnreachable)?;
+    fs.read_dir(std::path::Path::new(""))
+        .await
+        .map(|_| ())
+        .map_err(|err| classify_verify_opendal_error(&err))
+}
+
+pub(crate) async fn detect_opendal_share_data(
+    service: &OpenDalLibraryService,
+) -> StdResult<OpenDalShareDataDetection, RegisterLibraryFailureKind> {
+    let config = opendal_config_from_service(service);
     let store = OpenDalObjectStore::new(config)
         .map_err(|_| RegisterLibraryFailureKind::OpenDalUnreachable)?;
     let library = read_share_library(&store).await;
@@ -4836,6 +4886,26 @@ mod files_to_playback_request_tests {
         ));
         assert!(matches!(&prepared[1].1, PlaybackSource::LibraryStream));
         Ok(())
+    }
+
+    #[test]
+    fn classify_verify_opendal_error_maps_all_variants_without_false_ok() {
+        assert_eq!(
+            classify_verify_opendal_error(&fsio::FileIoError::PermissionDenied("list".into())),
+            RegisterLibraryFailureKind::OpenDalAuthenticationRejected
+        );
+        assert_eq!(
+            classify_verify_opendal_error(&fsio::FileIoError::PathNotFound("list".into())),
+            RegisterLibraryFailureKind::OpenDalUnreachable
+        );
+        assert_eq!(
+            classify_verify_opendal_error(&fsio::FileIoError::Remote("list failed".into())),
+            RegisterLibraryFailureKind::OpenDalUnreachable
+        );
+        assert_eq!(
+            classify_verify_opendal_error(&fsio::FileIoError::InvalidPath),
+            RegisterLibraryFailureKind::OpenDalUnreachable
+        );
     }
 }
 

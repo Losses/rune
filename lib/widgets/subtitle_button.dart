@@ -9,7 +9,7 @@ class SubtitleButton extends StatelessWidget {
     this.selected = false,
   });
 
-  final void Function() onPressed;
+  final void Function()? onPressed;
   final String title;
   final String subtitle;
   final bool selected;

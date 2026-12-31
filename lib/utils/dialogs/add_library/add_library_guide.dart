@@ -15,6 +15,7 @@ import '../../../utils/add_library_flows.dart';
 import '../../../utils/apple_music_sign_in.dart';
 import '../../../utils/device_sign_in.dart';
 import '../../../utils/dialogs/failed_to_initialize_library.dart';
+import '../../../utils/dialogs/file_dialog/file_dialog.dart';
 import '../../../utils/dialogs/information/error.dart';
 import '../../../utils/dialogs/subsonic/subsonic_relogin_dialog.dart';
 import '../../../utils/hosted_player/apple_music_host.dart';
@@ -47,6 +48,8 @@ class AddLibraryGuideDependencies {
     this.registerControl,
     this.registerOpenDal,
     this.detectOpenDal,
+    this.verifyOpenDal,
+    this.pickRemoteFolder,
     this.openRecord,
     this.scanLibrary,
     this.trackPeerInitialSync,
@@ -72,6 +75,13 @@ class AddLibraryGuideDependencies {
   registerOpenDal;
   final Future<DetectOpenDalShareDataResponse> Function(OpenDalLibraryService)?
   detectOpenDal;
+  final Future<VerifyOpenDalConnectionResponse> Function(OpenDalLibraryService)?
+  verifyOpenDal;
+  final Future<String?> Function(
+    BuildContext context,
+    OpenDalLibraryService service,
+  )?
+  pickRemoteFolder;
   final Future<void> Function(String)? openRecord;
   final Future<void> Function(String)? scanLibrary;
   final Future<void> Function(
@@ -142,6 +152,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   String? _localPath;
   Set<SubsonicOpenModeMessage> _subsonicAllowed = {};
   bool _loading = false;
+  bool _pickingLocalFolder = false;
   bool _registeringOpenDal = false;
   bool _addingAppleMusic = false;
   final _openDalForm = _OpenDalFormController();
@@ -190,27 +201,36 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           ),
         ),
         actions: [
+          if (_step == 2 && _isRemoteForm)
+            FilledButton(
+              onPressed: _canSubmitOpenDal && !_registeringOpenDal
+                  ? _submitRemoteStep2
+                  : null,
+              child: Text(s.next),
+            ),
           if (_step > 1)
             Button(
-              onPressed: () => setState(() {
-                _step = switch (_step) {
-                  4 when _selected == AddLibrarySource.subsonic => 2,
-                  5 => 1,
-                  6 => 2,
-                  _ => _step - 1,
-                };
-                if (_step == 2) _selectedLibraryId = null;
-              }),
+              onPressed: ((_step == 2 && _isRemoteForm) || _step == 6) &&
+                      _registeringOpenDal
+                  ? null
+                  : () => setState(() {
+                      _step = switch (_step) {
+                        4 when _selected == AddLibrarySource.subsonic => 2,
+                        5 => 1,
+                        6 => 2,
+                        _ => _step - 1,
+                      };
+                      if (_step == 2) _selectedLibraryId = null;
+                    }),
               child: Text(s.back),
             ),
-          Button(onPressed: () => widget.$close(null), child: Text(s.cancel)),
-          if (_step == 2 && _isRemoteForm)
-            Button(
-              onPressed: _canSubmitOpenDal && !_registeringOpenDal
-                  ? _registerOpenDal
-                  : null,
-              child: Text(s.confirm),
-            ),
+          Button(
+            onPressed: ((_step == 2 && _isRemoteForm) || _step == 6) &&
+                    _registeringOpenDal
+                ? null
+                : () => widget.$close(null),
+            child: Text(s.cancel),
+          ),
         ],
       ),
     );
@@ -224,60 +244,98 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       _selected == AddLibrarySource.webDav ||
       _selected == AddLibrarySource.s3;
 
-  Widget _sourceContent(AppLocalizations s) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      _sourceRow(
-        AddLibrarySource.localFolder,
-        Symbols.folder,
-        s.localFolder,
-        s.localFolderSubtitle,
-      ),
-      _sourceRow(
-        AddLibrarySource.runeDevice,
-        Symbols.devices,
-        s.runeDevice,
-        s.runeDeviceSubtitle,
-      ),
-      _sourceRow(
-        AddLibrarySource.webDav,
-        Symbols.cloud_sync,
-        s.webDav,
-        s.webDavSubtitle,
-      ),
-      _sourceRow(AddLibrarySource.s3, Symbols.cloud_sync, s.s3, s.s3Subtitle),
-      _sourceRow(
-        AddLibrarySource.subsonic,
-        Symbols.music_note,
-        s.subsonic,
-        s.subsonicSubtitle,
-      ),
-      if (_appleMusicHost != null)
-        _sourceRow(
-          AddLibrarySource.appleMusic,
-          Symbols.music_note,
-          s.appleMusic,
-          appleMusicSubtitleText(s),
+  Widget _sourceContent(AppLocalizations s) {
+    final isBusy = _pickingLocalFolder || _addingAppleMusic;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SubtitleButton(
+          onPressed: isBusy
+              ? null
+              : () {
+                  setState(() => _selected = AddLibrarySource.localFolder);
+                  _chooseLocalFolder();
+                },
+          title: s.localFolder,
+          subtitle: s.localFolderSubtitle,
         ),
-    ],
-  );
+        const SizedBox(height: 8),
+        SubtitleButton(
+          onPressed: isBusy
+              ? null
+              : () {
+                  Provider.of<BroadcastProvider>(
+                    context,
+                    listen: false,
+                  ).fetchPairedServers();
+                  setState(() {
+                    _selected = AddLibrarySource.runeDevice;
+                    _step = 2;
+                  });
+                },
+          title: s.runeDevice,
+          subtitle: s.runeDeviceSubtitle,
+        ),
+        const SizedBox(height: 8),
+        SubtitleButton(
+          onPressed: isBusy
+              ? null
+              : () => setState(() {
+                  _selected = AddLibrarySource.webDav;
+                  _step = 2;
+                }),
+          title: s.webDav,
+          subtitle: s.webDavSubtitle,
+        ),
+        const SizedBox(height: 8),
+        SubtitleButton(
+          onPressed: isBusy
+              ? null
+              : () => setState(() {
+                  _selected = AddLibrarySource.s3;
+                  _step = 2;
+                }),
+          title: s.s3,
+          subtitle: s.s3Subtitle,
+        ),
+        const SizedBox(height: 8),
+        SubtitleButton(
+          onPressed: isBusy
+              ? null
+              : () => setState(() {
+                  _selected = AddLibrarySource.subsonic;
+                  _step = 2;
+                }),
+          title: s.subsonic,
+          subtitle: s.subsonicSubtitle,
+        ),
+        if (_appleMusicHost != null) ...[
+          const SizedBox(height: 8),
+          SubtitleButton(
+            onPressed: isBusy
+                ? null
+                : () {
+                    setState(() => _selected = AddLibrarySource.appleMusic);
+                    _addAppleMusic();
+                  },
+            title: s.appleMusic,
+            subtitle: appleMusicSubtitleText(s),
+          ),
+        ],
+      ],
+    );
+  }
 
   bool get _canSubmitOpenDal {
     final fields = _selected == AddLibrarySource.webDav
-        ? [
-            _openDalForm.server,
-            _openDalForm.folder,
-            _openDalForm.username,
-            _openDalForm.password,
-          ]
+        ? [_openDalForm.server, _openDalForm.username, _openDalForm.password]
         : _selected == AddLibrarySource.subsonic
         ? [_openDalForm.server, _openDalForm.username, _openDalForm.password]
         : [
             _openDalForm.server,
             _openDalForm.bucket,
             _openDalForm.region,
-            _openDalForm.folder,
             _openDalForm.accessKeyId,
             _openDalForm.secretAccessKey,
           ];
@@ -287,7 +345,6 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   Widget _webDavContent(AppLocalizations s) => _openDalFormContent(
     fields: [
       (s.server, _openDalForm.serverController),
-      (s.folder, _openDalForm.folderController),
       (s.username, _openDalForm.usernameController),
       (s.password, _openDalForm.passwordController),
     ],
@@ -299,7 +356,6 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       (s.server, _openDalForm.serverController),
       (s.bucket, _openDalForm.bucketController),
       (s.region, _openDalForm.regionController),
-      (s.folder, _openDalForm.folderController),
       (s.accessKeyId, _openDalForm.accessKeyIdController),
       (s.secretAccessKey, _openDalForm.secretAccessKeyController),
     ],
@@ -347,13 +403,17 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       Text(s.shareLibraryModeSubtitle, style: const TextStyle(height: 1.4)),
       const SizedBox(height: 12),
       SubtitleButton(
-        onPressed: () => _registerOpenDal(ShareDataChoice.keepInShare),
+        onPressed: _registeringOpenDal
+            ? null
+            : () => _registerOpenDal(ShareDataChoice.keepInShare),
         title: s.keepIndexInShare,
         subtitle: s.keepIndexInShareSubtitle,
       ),
       const SizedBox(height: 8),
       SubtitleButton(
-        onPressed: () => _registerOpenDal(ShareDataChoice.thisDeviceOnly),
+        onPressed: _registeringOpenDal
+            ? null
+            : () => _registerOpenDal(ShareDataChoice.thisDeviceOnly),
         title: s.keepIndexOnThisDevice,
         subtitle: s.localModeSubtitle,
       ),
@@ -433,19 +493,21 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   );
 
   Future<void> _chooseLocalFolder() async {
-    if (!await requestAndroidPermission() || !mounted) return;
-    final path =
-        await (widget.dependencies.pickLocalFolder ??
-            Provider.of<LocalFolderPickerProvider>(
-              context,
-              listen: false,
-            ).pickDirectory)(context);
-    if (!mounted || path == null) return;
+    if (_pickingLocalFolder) return;
+    setState(() => _pickingLocalFolder = true);
     try {
+      if (!await requestAndroidPermission() || !mounted || _step != 1) return;
+      final path =
+          await (widget.dependencies.pickLocalFolder ??
+              Provider.of<LocalFolderPickerProvider>(
+                context,
+                listen: false,
+              ).pickDirectory)(context);
+      if (!mounted || _step != 1 || path == null) return;
       final initialized =
           await (widget.dependencies.testLocalLibrary ??
               testLibraryInitialized)(path);
-      if (!mounted) return;
+      if (!mounted || _step != 1) return;
       _localPath = path;
       if (initialized) {
         await _registerLocalFolder(null, scanAfterOpen: false);
@@ -473,6 +535,8 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           requestErrorText(S.of(context), error),
         );
       }
+    } finally {
+      if (mounted) setState(() => _pickingLocalFolder = false);
     }
   }
 
@@ -549,6 +613,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       if (response.outcome case RegisterLibraryOutcomeNeedsSubsonicMode(
         :final allowed,
       )) {
+        if (!mounted) return;
         setState(() {
           _subsonicAllowed = allowed.toSet();
           _selectedChoice = null;
@@ -592,7 +657,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     setState(() => _addingAppleMusic = true);
     try {
       final result = await host.authorize(interactive: true);
-      if (!mounted) return;
+      if (!mounted || _step != 1) return;
       final HostAuthorization authorization;
       switch (result) {
         case HostAuthorization():
@@ -648,6 +713,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           label: fields[index].$1,
           child: TextBox(
             controller: fields[index].$2,
+            enabled: !_registeringOpenDal,
             obscureText: passwordFields.contains(fields[index].$2),
             onChanged: (_) => setState(() {}),
           ),
@@ -656,7 +722,104 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     ],
   );
 
+  String _normalizeRemoteRoot(String raw) {
+    final normalized = raw.trim().replaceAll('\\', '/');
+    final parts = normalized.split('/').where((part) => part.isNotEmpty);
+    return parts.isEmpty ? '/' : '/${parts.join('/')}';
+  }
+
+  OpenDalLibraryService _buildOpenDalService(String root) {
+    final normalizedRoot = _normalizeRemoteRoot(root);
+    return _selected == AddLibrarySource.webDav
+        ? OpenDalLibraryServiceWebDav(
+            endpoint: _openDalForm.server.trim(),
+            root: normalizedRoot,
+            username: _openDalForm.username.trim(),
+            password: _openDalForm.password,
+          )
+        : OpenDalLibraryServiceS3(
+            endpoint: _openDalForm.server.trim(),
+            bucket: _openDalForm.bucket.trim(),
+            region: _openDalForm.region.trim(),
+            root: normalizedRoot,
+            accessKeyId: _openDalForm.accessKeyId.trim(),
+            secretAccessKey: _openDalForm.secretAccessKey,
+          );
+  }
+
+  Future<String?> _defaultPickRemoteFolder(
+    BuildContext context,
+    OpenDalLibraryService rootService,
+  ) async {
+    final result = await showFileDialog(
+      context,
+      FileDialogOptions(
+        mode: FileDialogMode.pickFolder,
+        initialFolder: FileDialogLocation(
+          root: FileDialogRootOpenDal(service: rootService),
+          path: '',
+        ),
+      ),
+    );
+    if (result == null || result.locations.isEmpty) return null;
+    return result.location.path;
+  }
+
+  Future<void> _submitRemoteStep2() async {
+    if (_selected == AddLibrarySource.subsonic) {
+      setState(() => _registeringOpenDal = true);
+      try {
+        await _registerSubsonic(null);
+      } finally {
+        if (mounted) setState(() => _registeringOpenDal = false);
+      }
+      return;
+    }
+
+    final rootService = _buildOpenDalService('/');
+    setState(() => _registeringOpenDal = true);
+    try {
+      await (widget.dependencies.verifyOpenDal ?? verifyOpenDalConnection)(
+        rootService,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      final s = S.of(context);
+      setState(() => _registeringOpenDal = false);
+      await showErrorDialog(
+        context: context,
+        title: s.addLibrary,
+        errorMessage: libraryFailureMessage(s, error),
+        technicalDetails: libraryFailureDetails(s, error),
+      );
+      return;
+    }
+
+    if (!mounted) return;
+    final String? picked;
+    try {
+      picked =
+          await (widget.dependencies.pickRemoteFolder ??
+              _defaultPickRemoteFolder)(context, rootService);
+    } catch (_) {
+      if (mounted) setState(() => _registeringOpenDal = false);
+      rethrow;
+    }
+    if (!mounted) return;
+    if (picked == null) {
+      setState(() => _registeringOpenDal = false);
+      return;
+    }
+    final normalized = _normalizeRemoteRoot(picked);
+    _openDalForm.folderController.text = normalized;
+    // Clear the flag without rebuilding so _registerOpenDal passes its guard
+    // and immediately re-enables it before any await.
+    _registeringOpenDal = false;
+    await _registerOpenDal();
+  }
+
   Future<void> _registerOpenDal([ShareDataChoice? shareDataChoice]) async {
+    if (_registeringOpenDal) return;
     if (_selected == AddLibrarySource.subsonic) {
       await _registerSubsonic(null);
       return;
@@ -665,28 +828,14 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     final libraryManager = widget.dependencies.scanLibrary == null
         ? Provider.of<LibraryManagerProvider>(context, listen: false)
         : null;
-    final folder = _openDalForm.folder.trim();
+    final folder = _normalizeRemoteRoot(_openDalForm.folder);
     final bucket = _openDalForm.bucket.trim();
     final aliasSource = _selected == AddLibrarySource.webDav ? folder : bucket;
     final aliasParts = aliasSource.split('/').where((part) => part.isNotEmpty);
     final alias = aliasParts.isEmpty
         ? _openDalForm.server.trim()
         : aliasParts.last;
-    final service = _selected == AddLibrarySource.webDav
-        ? OpenDalLibraryServiceWebDav(
-            endpoint: _openDalForm.server.trim(),
-            root: folder,
-            username: _openDalForm.username.trim(),
-            password: _openDalForm.password,
-          )
-        : OpenDalLibraryServiceS3(
-            endpoint: _openDalForm.server.trim(),
-            bucket: bucket,
-            region: _openDalForm.region.trim(),
-            root: folder,
-            accessKeyId: _openDalForm.accessKeyId.trim(),
-            secretAccessKey: _openDalForm.secretAccessKey,
-          );
+    final service = _buildOpenDalService(folder);
     setState(() {
       _registeringOpenDal = true;
     });
@@ -1036,60 +1185,6 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     } else if (!deferRootToScan && $$hasRootNavigator) {
       $$replace('/library');
     }
-  }
-
-  Widget _sourceRow(
-    AddLibrarySource source,
-    IconData icon,
-    String title,
-    String subtitle,
-  ) {
-    final selected = _selected == source;
-    return ListTile.selectable(
-      title: SettingsTileTitle(
-        icon: icon,
-        title: title,
-        subtitle: subtitle,
-        showActions: selected,
-        actionsBuilder: (context) => Row(
-          mainAxisAlignment: MainAxisAlignment.end,
-          children: [
-            if (selected)
-              Flexible(
-                child: Button(
-                  onPressed:
-                      source == AddLibrarySource.appleMusic && _addingAppleMusic
-                      ? null
-                      : () {
-                          if (source == AddLibrarySource.runeDevice) {
-                            Provider.of<BroadcastProvider>(
-                              context,
-                              listen: false,
-                            ).fetchPairedServers();
-                          }
-                          if (source == AddLibrarySource.runeDevice ||
-                              source == AddLibrarySource.subsonic ||
-                              source == AddLibrarySource.webDav ||
-                              source == AddLibrarySource.s3) {
-                            setState(() => _step = 2);
-                          } else if (source == AddLibrarySource.localFolder) {
-                            _chooseLocalFolder();
-                          } else if (source == AddLibrarySource.appleMusic) {
-                            _addAppleMusic();
-                          } else {
-                            widget.$close(source);
-                          }
-                        },
-                  child: Text(S.of(context).confirm),
-                ),
-              ),
-          ],
-        ),
-      ),
-      selected: selected,
-      onSelectionChange: (value) =>
-          setState(() => _selected = value ? source : null),
-    );
   }
 }
 

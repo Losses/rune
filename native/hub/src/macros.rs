@@ -420,6 +420,17 @@ mod node_request_loop_tests {
             async move { Ok(Some(response)) }
         }
 
+        fn handle_verify_open_dal_connection_request(
+            &self,
+            _: &NodeSlot,
+            request: &VerifyOpenDalConnectionRequest,
+        ) -> impl Future<Output = Result<Option<VerifyOpenDalConnectionResponse>>> + Send {
+            let response = VerifyOpenDalConnectionResponse {
+                call_id: request.call_id,
+            };
+            async move { Ok(Some(response)) }
+        }
+
         fn handle_open_library_request(
             &self,
             _: &NodeSlot,
@@ -508,6 +519,7 @@ mod node_request_loop_tests {
         let (_replace_subsonic_tx, replace_subsonic_rx) = signal_channel();
         let (opendal_tx, opendal_rx) = signal_channel();
         let (_detect_share_tx, detect_share_rx) = signal_channel();
+        let (_verify_conn_tx, verify_conn_rx) = signal_channel();
         let (open_tx, open_rx) = signal_channel();
         let (_get_open_library_tx, get_open_library_rx) = signal_channel();
         let (_register_service_tx, register_service_rx) = signal_channel();
@@ -581,6 +593,7 @@ mod node_request_loop_tests {
                 replace_subsonic_credential_request_receiver: replace_subsonic_rx,
                 register_open_dal_library_request_receiver: opendal_rx,
                 detect_open_dal_share_data_request_receiver: detect_share_rx,
+                verify_open_dal_connection_request_receiver: verify_conn_rx,
                 open_library_request_receiver: open_rx,
                 get_open_library_request_receiver: get_open_library_rx,
                 register_service_library_request_receiver: register_service_rx,

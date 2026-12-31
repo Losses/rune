@@ -4,6 +4,8 @@
 use rinf::{DartSignal, RustSignal, RustSignalBinary, SignalPiece};
 use serde::{Deserialize, Serialize};
 
+use super::connection::OpenDalLibraryService;
+
 /// The storage a dialog location lives in.
 #[derive(Deserialize, Serialize, SignalPiece, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FileDialogRoot {
@@ -12,6 +14,8 @@ pub enum FileDialogRoot {
     /// A folder granted through Android's document picker, addressed by
     /// paths relative to it.
     DocumentTree { uri: String },
+    /// A remote WebDAV or S3 storage root, addressed by paths relative to it.
+    OpenDal { service: OpenDalLibraryService },
 }
 
 /// A folder or file the dialog can show.

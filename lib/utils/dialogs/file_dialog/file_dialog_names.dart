@@ -38,8 +38,11 @@ class FileDialogNames {
           FileDialogVolumeKind.optical => s.fileDialogOpticalDrive,
           FileDialogVolumeKind.network => s.fileDialogNetworkDrive,
         };
-    // A granted Android folder is named by its label alone.
-    if (volume.location.root is FileDialogRootDocumentTree) return label;
+    // A granted Android folder or remote OpenDAL root is named by its label alone.
+    if (volume.location.root is FileDialogRootDocumentTree ||
+        volume.location.root is FileDialogRootOpenDal) {
+      return label;
+    }
     final path = volume.location.path;
     final drive = RegExp(r'^[A-Za-z]:').stringMatch(path) ?? path;
     return s.fileDialogDriveName(label, drive);

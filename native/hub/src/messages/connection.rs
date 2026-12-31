@@ -205,7 +205,7 @@ pub struct SignOutServiceLibraryResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, SignalPiece, Clone, PartialEq, Eq, Hash)]
 pub enum OpenDalLibraryService {
     WebDav {
         endpoint: String,
@@ -221,6 +221,41 @@ pub enum OpenDalLibraryService {
         access_key_id: String,
         secret_access_key: String,
     },
+}
+
+impl fmt::Debug for OpenDalLibraryService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WebDav {
+                endpoint,
+                root,
+                username,
+                ..
+            } => f
+                .debug_struct("WebDav")
+                .field("endpoint", endpoint)
+                .field("root", root)
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::S3 {
+                endpoint,
+                bucket,
+                region,
+                root,
+                access_key_id,
+                ..
+            } => f
+                .debug_struct("S3")
+                .field("endpoint", endpoint)
+                .field("bucket", bucket)
+                .field("region", region)
+                .field("root", root)
+                .field("access_key_id", access_key_id)
+                .field("secret_access_key", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 /// Selects where Rune stores a new library's catalog for a share without a library yet.
@@ -244,6 +279,19 @@ pub struct RegisterOpenDalLibraryRequest {
 #[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct DetectOpenDalShareDataRequest {
     pub service: OpenDalLibraryService,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct VerifyOpenDalConnectionRequest {
+    pub service: OpenDalLibraryService,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize, RustSignal)]
+pub struct VerifyOpenDalConnectionResponse {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -730,5 +778,32 @@ mod tests {
         assert_eq!(decoded.call_id, Some(7));
         let debug = format!("{:?}", request.sign_in);
         assert!(!debug.contains("secret"), "{debug}");
+    }
+
+    #[test]
+    fn opendal_library_service_debug_redacts_secrets() {
+        let webdav = OpenDalLibraryService::WebDav {
+            endpoint: "https://dav.example.com".into(),
+            root: "/music".into(),
+            username: "alice".into(),
+            password: "super-secret-dav-password".into(),
+        };
+        let webdav_debug = format!("{webdav:?}");
+        assert!(!webdav_debug.contains("super-secret-dav-password"));
+        assert!(webdav_debug.contains("[REDACTED]"));
+        assert!(webdav_debug.contains("alice"));
+
+        let s3 = OpenDalLibraryService::S3 {
+            endpoint: "https://s3.example.com".into(),
+            bucket: "my-music".into(),
+            region: "us-east-1".into(),
+            root: "/".into(),
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "super-secret-s3-key".into(),
+        };
+        let s3_debug = format!("{s3:?}");
+        assert!(!s3_debug.contains("super-secret-s3-key"));
+        assert!(s3_debug.contains("[REDACTED]"));
+        assert!(s3_debug.contains("AKIAEXAMPLE"));
     }
 }

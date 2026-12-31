@@ -207,6 +207,8 @@ class FileDialogController extends ChangeNotifier {
     unawaited(_loadPlaces());
     final initial = options.initialFolder ?? await _lastFolder();
     if (initial != null && await navigate(initial, remember: false)) return;
+    // Never fall back to local system folders when browsing a remote root.
+    if (options.initialFolder?.root is FileDialogRootOpenDal) return;
     // The last folder may be gone: start at home instead.
     final home = await _home();
     if (home != null && home != initial) {
@@ -234,6 +236,22 @@ class FileDialogController extends ChangeNotifier {
   }
 
   Future<void> _loadPlaces() async {
+    final initialRoot = options.initialFolder?.root;
+    if (initialRoot is FileDialogRootOpenDal) {
+      places = ListFileDialogPlacesResponse(
+        pinned: const [],
+        folders: const [],
+        volumes: [
+          FileDialogVolume(
+            location: FileDialogLocation(root: initialRoot, path: ''),
+            label: openDalRootLabel(initialRoot.service),
+            kind: FileDialogVolumeKind.network,
+          ),
+        ],
+      );
+      _notify();
+      return;
+    }
     try {
       places = await backend.listPlaces();
     } catch (_) {
@@ -308,12 +326,15 @@ class FileDialogController extends ChangeNotifier {
     );
   }
 
-  Future<void> _rememberFolder(FileDialogLocation location) =>
-      SettingsManager().setValue(_lastFolderKey, {
-        'path': location.path,
-        if (location.root case FileDialogRootDocumentTree(:final uri))
-          'tree': uri,
-      });
+  Future<void> _rememberFolder(FileDialogLocation location) {
+    // Never persist remote OpenDAL roots because they contain credentials.
+    if (location.root is FileDialogRootOpenDal) return Future.value();
+    return SettingsManager().setValue(_lastFolderKey, {
+      'path': location.path,
+      if (location.root case FileDialogRootDocumentTree(:final uri))
+        'tree': uri,
+    });
+  }
 
   /// Show the folder at [location]. [remember] puts the folder left behind
   /// on the back history. A folder that cannot be read is explained and the
@@ -838,7 +859,11 @@ class FileDialogController extends ChangeNotifier {
   Future<void> createFolder(String baseName) async {
     final location = current;
     final entries = _entries;
-    if (location == null || entries == null) return;
+    if (location == null ||
+        entries == null ||
+        location.root is FileDialogRootOpenDal) {
+      return;
+    }
     final taken = entries.map((entry) => entry.name.toLowerCase()).toSet();
     var name = baseName;
     for (var index = 2; taken.contains(name.toLowerCase()); index++) {
@@ -855,6 +880,7 @@ class FileDialogController extends ChangeNotifier {
   }
 
   void startRename() {
+    if (current?.root is FileDialogRootOpenDal) return;
     final target = focused ?? selection.firstOrNull;
     if (target == null || selection.length > 1) return;
     renaming = target;

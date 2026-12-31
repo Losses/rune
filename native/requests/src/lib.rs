@@ -249,6 +249,16 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
+            request: "VerifyOpenDalConnectionRequest".to_string(),
+            response: Some("VerifyOpenDalConnectionResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
             request: "OpenLibraryRequest".to_string(),
             response: Some("OpenLibraryResponse".to_string()),
             scope: RequestScope::Node,

@@ -296,8 +296,10 @@ FileDialogLocation? parentOf(FileDialogLocation location) {
   final trimmed = _trimSeparators(path);
   final separator = trimmed.lastIndexOf(_pathSeparatorPattern);
   if (separator < 0) {
-    // A document tree's top is the empty path.
-    if (location.root is FileDialogRootDocumentTree && trimmed.isNotEmpty) {
+    // A document tree's or OpenDAL root's top is the empty path.
+    if ((location.root is FileDialogRootDocumentTree ||
+            location.root is FileDialogRootOpenDal) &&
+        trimmed.isNotEmpty) {
       return FileDialogLocation(root: location.root, path: '');
     }
     return null;
@@ -337,4 +339,22 @@ List<FileDialogLocation> ancestry(FileDialogLocation location) {
     current = parentOf(current);
   }
   return chain;
+}
+
+/// Human-readable label for a remote OpenDAL root in the navigation pane and
+/// address bar (WebDAV host or S3 bucket name).
+String openDalRootLabel(OpenDalLibraryService service) {
+  if (service is OpenDalLibraryServiceWebDav) {
+    final endpoint = service.endpoint.trim();
+    final host = Uri.tryParse(endpoint)?.host ?? '';
+    return host.isNotEmpty ? host : endpoint;
+  }
+  if (service is OpenDalLibraryServiceS3) {
+    final bucket = service.bucket.trim();
+    if (bucket.isNotEmpty) return bucket;
+    final endpoint = service.endpoint.trim();
+    final host = Uri.tryParse(endpoint)?.host ?? '';
+    return host.isNotEmpty ? host : endpoint;
+  }
+  return '';
 }

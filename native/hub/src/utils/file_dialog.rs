@@ -18,7 +18,7 @@ use tokio::task;
 use crate::macros::{StandaloneRequestReceiver, answer_node_request};
 use crate::messages::*;
 use crate::request_error::ExpectedRequestError;
-use crate::utils::RinfRustSignal;
+use crate::utils::{RinfRustSignal, opendal_config_from_service};
 
 /// Thumbnails drawn at the same time. A platform thumbnailer can take a
 /// while on a large video; more at once would only slow every one of them.
@@ -46,28 +46,71 @@ fn dialog_error(error: BrowseError) -> Error {
     ExpectedRequestError::FileDialog { failure }.into()
 }
 
-fn location(message: &FileDialogLocation) -> Location {
-    Location {
-        root: match &message.root {
-            FileDialogRoot::FileSystem => Root::FileSystem,
-            FileDialogRoot::DocumentTree { uri } => Root::DocumentTree { uri: uri.clone() },
-        },
-        path: PathBuf::from(&message.path),
+fn open_root(root: &FileDialogRoot) -> Result<FsIo> {
+    match root {
+        FileDialogRoot::FileSystem => Root::FileSystem.open().map_err(dialog_error),
+        FileDialogRoot::DocumentTree { uri } => Root::DocumentTree { uri: uri.clone() }
+            .open()
+            .map_err(dialog_error),
+        FileDialogRoot::OpenDal { service } => FsIo::new_opendal(
+            opendal_config_from_service(service),
+            tokio::runtime::Handle::current(),
+        )
+        .map_err(|error| dialog_error(BrowseError::from(error))),
+    }
+}
+
+fn location_message_for(root: &FileDialogRoot, path: &Path) -> FileDialogLocation {
+    let raw = path.to_string_lossy().into_owned();
+    let normalized = if matches!(root, FileDialogRoot::OpenDal { .. }) {
+        raw.replace('\\', "/")
+    } else {
+        raw
+    };
+    FileDialogLocation {
+        root: root.clone(),
+        path: normalized,
     }
 }
 
 fn location_message(root: &Root, path: &Path) -> FileDialogLocation {
-    FileDialogLocation {
-        root: match root {
-            Root::FileSystem => FileDialogRoot::FileSystem,
-            Root::DocumentTree { uri } => FileDialogRoot::DocumentTree { uri: uri.clone() },
-        },
-        path: path.to_string_lossy().into_owned(),
-    }
+    let msg_root = match root {
+        Root::FileSystem => FileDialogRoot::FileSystem,
+        Root::DocumentTree { uri } => FileDialogRoot::DocumentTree { uri: uri.clone() },
+    };
+    location_message_for(&msg_root, path)
 }
 
-fn open(root: &Root) -> Result<FsIo> {
-    root.open().map_err(dialog_error)
+fn normalize_opendal_typed_path(typed: &str, current: &Path) -> PathBuf {
+    let raw = typed.trim().replace('\\', "/");
+    let mut segments: Vec<&str> = Vec::new();
+    let current_str;
+    if !raw.starts_with('/') {
+        current_str = current.to_string_lossy().replace('\\', "/");
+        for part in current_str.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    segments.pop();
+                }
+                other => segments.push(other),
+            }
+        }
+    }
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        PathBuf::new()
+    } else {
+        PathBuf::from(segments.join("/"))
+    }
 }
 
 fn place_message(place: Place) -> FileDialogPlace {
@@ -108,9 +151,9 @@ fn volume_message(volume: Volume) -> FileDialogVolume {
     }
 }
 
-fn entry_message(root: &Root, entry: DirEntryDetails) -> FileDialogEntry {
+fn entry_message(root: &FileDialogRoot, entry: DirEntryDetails) -> FileDialogEntry {
     FileDialogEntry {
-        location: location_message(root, &entry.path),
+        location: location_message_for(root, &entry.path),
         name: entry.name,
         kind: match entry.kind {
             EntryKind::Directory => FileDialogEntryKind::Folder,
@@ -138,21 +181,31 @@ async fn list_places(
 async fn resolve_path(
     request: &ResolveFileDialogPathRequest,
 ) -> Result<Option<ResolveFileDialogPathResponse>> {
-    let current = location(&request.current);
-    let path = match current.root {
-        Root::FileSystem => {
-            resolve_typed_path(&request.typed, &current.path, home_dir().as_deref())
+    let current_path = PathBuf::from(&request.current.path);
+    let path = match &request.current.root {
+        FileDialogRoot::FileSystem => {
+            resolve_typed_path(&request.typed, &current_path, home_dir().as_deref())
         }
         // A document tree has no home, and a leading slash means its own top.
-        Root::DocumentTree { .. } => {
+        FileDialogRoot::DocumentTree { .. } => {
             let typed = request.typed.trim().trim_start_matches('/');
-            resolve_typed_path(typed, &current.path, None)
+            resolve_typed_path(typed, &current_path, None)
+        }
+        FileDialogRoot::OpenDal { .. } => {
+            normalize_opendal_typed_path(&request.typed, &current_path)
         }
     };
-    let fs = open(&current.root)?;
-    let target = inspect(&fs, &path).await.map_err(dialog_error)?;
+    let target = if matches!(request.current.root, FileDialogRoot::OpenDal { .. })
+        && path.as_os_str().is_empty()
+    {
+        // Selecting the root of an OpenDAL share or empty bucket always names a folder.
+        PathTarget::Folder
+    } else {
+        let fs = open_root(&request.current.root)?;
+        inspect(&fs, &path).await.map_err(dialog_error)?
+    };
     Ok(Some(ResolveFileDialogPathResponse {
-        location: location_message(&current.root, &path),
+        location: location_message_for(&request.current.root, &path),
         target: match target {
             PathTarget::Folder => FileDialogPathTarget::Folder,
             PathTarget::File => FileDialogPathTarget::File,
@@ -166,15 +219,19 @@ async fn resolve_path(
 async fn list_folder(
     request: &ListFileDialogFolderRequest,
 ) -> Result<Option<ListFileDialogFolderResponse>> {
-    let folder = location(&request.location);
-    let fs = open(&folder.root)?;
-    let entries = list_directory(&fs, &folder.path)
+    let folder_path = if matches!(request.location.root, FileDialogRoot::OpenDal { .. }) {
+        normalize_opendal_typed_path(&request.location.path, Path::new(""))
+    } else {
+        PathBuf::from(&request.location.path)
+    };
+    let fs = open_root(&request.location.root)?;
+    let entries = list_directory(&fs, &folder_path)
         .await
         .map_err(dialog_error)?;
     Ok(Some(ListFileDialogFolderResponse {
         entries: entries
             .into_iter()
-            .map(|entry| entry_message(&folder.root, entry))
+            .map(|entry| entry_message(&request.location.root, entry))
             .collect(),
         call_id: None,
     }))
@@ -183,13 +240,16 @@ async fn list_folder(
 async fn create_dialog_folder(
     request: &CreateFileDialogFolderRequest,
 ) -> Result<Option<CreateFileDialogFolderResponse>> {
-    let parent = location(&request.parent);
-    let fs = open(&parent.root)?;
-    let created = create_folder(&fs, &parent.path, &request.name)
+    if matches!(request.parent.root, FileDialogRoot::OpenDal { .. }) {
+        return Err(dialog_error(BrowseError::PermissionDenied));
+    }
+    let parent_path = PathBuf::from(&request.parent.path);
+    let fs = open_root(&request.parent.root)?;
+    let created = create_folder(&fs, &parent_path, &request.name)
         .await
         .map_err(dialog_error)?;
     Ok(Some(CreateFileDialogFolderResponse {
-        location: location_message(&parent.root, &created),
+        location: location_message_for(&request.parent.root, &created),
         call_id: None,
     }))
 }
@@ -197,13 +257,16 @@ async fn create_dialog_folder(
 async fn rename_dialog_entry(
     request: &RenameFileDialogEntryRequest,
 ) -> Result<Option<RenameFileDialogEntryResponse>> {
-    let item = location(&request.location);
-    let fs = open(&item.root)?;
-    let renamed = rename_entry(&fs, &item.path, &request.name)
+    if matches!(request.location.root, FileDialogRoot::OpenDal { .. }) {
+        return Err(dialog_error(BrowseError::PermissionDenied));
+    }
+    let item_path = PathBuf::from(&request.location.path);
+    let fs = open_root(&request.location.root)?;
+    let renamed = rename_entry(&fs, &item_path, &request.name)
         .await
         .map_err(dialog_error)?;
     Ok(Some(RenameFileDialogEntryResponse {
-        location: location_message(&item.root, &renamed),
+        location: location_message_for(&request.location.root, &renamed),
         call_id: None,
     }))
 }
@@ -218,11 +281,19 @@ struct ThumbnailWorkers {
 
 async fn answer_thumbnail(request: FetchFileDialogThumbnailRequest, workers: ThumbnailWorkers) {
     let result = async {
+        let local_root = match &request.location.root {
+            FileDialogRoot::FileSystem => Root::FileSystem,
+            FileDialogRoot::DocumentTree { uri } => Root::DocumentTree { uri: uri.clone() },
+            FileDialogRoot::OpenDal { .. } => return Ok(None),
+        };
         let _permit = workers.permits.acquire().await?;
         let (smallest, largest) = THUMBNAIL_EDGES;
         let size = ThumbnailSize(request.size.clamp(smallest, largest));
-        let item = location(&request.location);
-        let fs = open(&item.root)?;
+        let item = Location {
+            root: local_root,
+            path: PathBuf::from(&request.location.path),
+        };
+        let fs = item.root.open().map_err(dialog_error)?;
         workers.thumbnailer.item(&fs, &item, size).await
     }
     .await;
@@ -439,5 +510,103 @@ mod tests {
         .unwrap();
         assert_eq!(renamed.location, file_system(&dir.path().join("Live")));
         assert!(dir.path().join("Live").is_dir());
+    }
+
+    #[tokio::test]
+    async fn opendal_paths_normalize_and_resolve_root_as_folder() {
+        let root = FileDialogRoot::OpenDal {
+            service: OpenDalLibraryService::S3 {
+                endpoint: "http://127.0.0.1:1".into(),
+                bucket: "music".into(),
+                region: "us-east-1".into(),
+                root: "/".into(),
+                access_key_id: "key".into(),
+                secret_access_key: "secret".into(),
+            },
+        };
+        assert_eq!(
+            normalize_opendal_typed_path("/albums/../", Path::new("jazz")),
+            PathBuf::new()
+        );
+        assert_eq!(
+            normalize_opendal_typed_path("live\\2024", Path::new("jazz")),
+            PathBuf::from("jazz/live/2024")
+        );
+        assert_eq!(
+            normalize_opendal_typed_path("/", Path::new("jazz")),
+            PathBuf::new()
+        );
+        assert_eq!(
+            normalize_opendal_typed_path("///a//./b/../c", Path::new("jazz")),
+            PathBuf::from("a/c")
+        );
+        assert_eq!(
+            normalize_opendal_typed_path("../../../../root", Path::new("jazz/live")),
+            PathBuf::from("root")
+        );
+        assert_eq!(
+            normalize_opendal_typed_path("$HOME/music", Path::new("")),
+            PathBuf::from("$HOME/music")
+        );
+        assert_eq!(
+            normalize_opendal_typed_path("%USERPROFILE%/music", Path::new("")),
+            PathBuf::from("%USERPROFILE%/music")
+        );
+        assert_eq!(
+            normalize_opendal_typed_path("file:///tmp/music", Path::new("")),
+            PathBuf::from("file:/tmp/music")
+        );
+
+        let create_error = create_dialog_folder(&CreateFileDialogFolderRequest {
+            parent: FileDialogLocation {
+                root: root.clone(),
+                path: "jazz".into(),
+            },
+            name: "New folder".into(),
+            call_id: None,
+        })
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            failure(&create_error),
+            Some(FileDialogFailure::PermissionDenied)
+        );
+
+        let rename_error = rename_dialog_entry(&RenameFileDialogEntryRequest {
+            location: FileDialogLocation {
+                root: root.clone(),
+                path: "jazz".into(),
+            },
+            name: "Renamed".into(),
+            call_id: None,
+        })
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            failure(&rename_error),
+            Some(FileDialogFailure::PermissionDenied)
+        );
+
+        let resolved = resolve_path(&ResolveFileDialogPathRequest {
+            typed: "/".into(),
+            current: FileDialogLocation {
+                root: root.clone(),
+                path: "jazz".into(),
+            },
+            call_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved.target, FileDialogPathTarget::Folder);
+        assert_eq!(
+            resolved.location,
+            FileDialogLocation {
+                root,
+                path: String::new(),
+            }
+        );
     }
 }

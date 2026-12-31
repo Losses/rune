@@ -117,6 +117,23 @@ Future<DetectOpenDalShareDataResponse> detectOpenDalShareData(
   return response.message;
 }
 
+Future<VerifyOpenDalConnectionResponse> verifyOpenDalConnection(
+  OpenDalLibraryService service,
+) async {
+  await ensureNodeInitialized();
+  final response = await awaitResponse(
+    'VerifyOpenDalConnectionRequest',
+    VerifyOpenDalConnectionResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => VerifyOpenDalConnectionRequest(
+      service: service,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return response.message;
+}
+
 Future<RegisterLibraryResponse> registerSubsonicLibrary(
   String endpoint,
   String username,

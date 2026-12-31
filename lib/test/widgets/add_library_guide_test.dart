@@ -19,6 +19,7 @@ import 'package:rune/utils/hosted_player/apple_music_host.dart';
 import 'package:rune/utils/hosted_player/hosted_player.dart';
 import 'package:rune/providers/responsive_providers.dart';
 import 'package:rune/widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
+import 'package:rune/widgets/subtitle_button.dart';
 
 LibraryRecordSummary _record() => const LibraryRecordSummary(
   shareSync: false,
@@ -151,8 +152,6 @@ Future<void> _openDeviceStep(
   await tester.pumpAndSettle();
   await tester.tap(find.text('Rune device'));
   await tester.pumpAndSettle();
-  await tester.tap(find.text('Confirm'));
-  await tester.pumpAndSettle();
 }
 
 class _RecordingNavigatorObserver extends NavigatorObserver {
@@ -228,7 +227,7 @@ void main() {
       broadcast.nextPairedServers = [_server('Bedroom', ClientStatus.approved)];
       await tester.tap(find.text('Back'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Confirm'));
+      await tester.tap(find.text('Rune device'));
       await tester.pumpAndSettle();
 
       expect(broadcast.pairedServerFetches, 2);
@@ -280,8 +279,6 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Rune device'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Confirm'));
-    await tester.pumpAndSettle();
 
     expect(find.text('Search neighbors'), findsOneWidget);
     expect(find.text('Add manually'), findsOneWidget);
@@ -322,7 +319,7 @@ void main() {
       expect(find.text('WebDAV'), findsOneWidget);
       expect(find.text('S3'), findsOneWidget);
       expect(find.text('Subsonic'), findsOneWidget);
-      expect(find.byType(ListTile), findsNWidgets(5));
+      expect(find.byType(ListTile), findsNothing);
       // Sources added later stay below the original two rows.
       final rows = [
         'Local folder',
@@ -337,9 +334,6 @@ void main() {
       expect(find.text('Confirm'), findsNothing);
 
       await tester.tap(find.text('Local folder'));
-      await tester.pumpAndSettle();
-      expect(find.text('Confirm'), findsOneWidget);
-      await tester.tap(find.text('Confirm'));
       await tester.pumpAndSettle();
       expect(find.text('Library setup'), findsOneWidget);
 
@@ -429,8 +423,6 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Local folder'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Confirm'));
-      await tester.pumpAndSettle();
       expect(find.text('Library setup'), findsOneWidget);
       expect(find.text('In the cloud'), findsOneWidget);
       expect(
@@ -491,8 +483,6 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Local folder'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
-    await tester.pumpAndSettle();
     expect(find.text('Library setup'), findsNothing);
     expect(modes, [null]);
     expect(steps, ['bookmark /picked/music', 'open record-1']);
@@ -531,8 +521,6 @@ void main() {
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Local folder'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
     expect(find.text('Unable to open library'), findsOneWidget);
     expect(find.text("This action isn't available."), findsOneWidget);
@@ -573,8 +561,6 @@ void main() {
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Local folder'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
     expect(find.text('Unable to open library'), findsOneWidget);
     expect(find.textContaining('TimeoutException'), findsOneWidget);
@@ -619,8 +605,6 @@ void main() {
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Rune device'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Search neighbors'));
     await tester.pumpAndSettle();
@@ -703,8 +687,6 @@ void main() {
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Rune device'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Bedroom'));
     await tester.pumpAndSettle();
@@ -806,8 +788,6 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Rune device'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Confirm'));
-    await tester.pumpAndSettle();
     await tester.tap(find.text('Bedroom'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm'));
@@ -887,8 +867,6 @@ void main() {
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Rune device'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Bedroom'));
     await tester.pumpAndSettle();
@@ -973,8 +951,6 @@ void main() {
       await tester.tap(find.text('Open guide'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Rune device'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Confirm'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Streaming Server'));
       await tester.pumpAndSettle();
@@ -1067,15 +1043,20 @@ void main() {
   });
 
   testWidgets(
-    'WebDAV form validates fields, reports failures, and opens on success',
+    'WebDAV form has no Folder field, verifies with freeze, picks folder, and opens on success',
     (tester) async {
       final registry = _emptyRegistry();
       final manager = _testManager();
       final opened = <String>[];
       final requests = <(OpenDalLibraryService, String, ShareDataChoice)>[];
+      final verifyGate = Completer<VerifyOpenDalConnectionResponse>();
+      var verifyCalls = 0;
+      var pickCalls = 0;
       addTearDown(registry.dispose);
       addTearDown(manager.dispose);
       var fail = true;
+      var failVerify = false;
+      var cancelPick = false;
       await tester.pumpWidget(
         _app(
           registry: registry,
@@ -1085,6 +1066,31 @@ void main() {
               onPressed: () => showAddLibraryGuide(
                 context,
                 dependencies: AddLibraryGuideDependencies(
+                  verifyOpenDal: (service) {
+                    verifyCalls++;
+                    expect(service, isA<OpenDalLibraryServiceWebDav>());
+                    expect((service as OpenDalLibraryServiceWebDav).root, '/');
+                    if (verifyCalls == 1) return verifyGate.future;
+                    if (failVerify) {
+                      throw const RequestFailure(
+                        'VerifyOpenDalConnectionRequest',
+                        RequestErrorKind.permissionDenied,
+                        'Rejected',
+                        RequestFailureCauseLibraryRegistrationFailed(
+                          kind: RegisterLibraryFailureKind
+                              .openDalAuthenticationRejected,
+                        ),
+                      );
+                    }
+                    return Future.value(
+                      const VerifyOpenDalConnectionResponse(),
+                    );
+                  },
+                  pickRemoteFolder: (_, service) async {
+                    pickCalls++;
+                    expect(service, isA<OpenDalLibraryServiceWebDav>());
+                    return cancelPick ? null : 'music';
+                  },
                   detectOpenDal: (_) async =>
                       const DetectOpenDalShareDataResponse(
                         result: OpenDalShareDataDetectionWritableEmpty(),
@@ -1119,24 +1125,26 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('WebDAV'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
-      await tester.pumpAndSettle();
 
-      expect(find.byType(TextBox), findsNWidgets(4));
+      expect(find.byType(TextBox), findsNWidgets(3));
       expect(find.text('Server'), findsOneWidget);
-      expect(find.text('Folder'), findsOneWidget);
+      expect(find.text('Folder'), findsNothing);
       expect(find.text('Username'), findsOneWidget);
       expect(find.text('Password'), findsOneWidget);
-      final confirm = tester.widget<Button>(
-        find.widgetWithText(Button, 'Confirm'),
-      );
-      expect(confirm.onPressed, isNull);
-      final webDavValues = [
-        'https://dav.example.test',
-        '/music',
-        'alice',
-        'secret',
-      ];
+
+      // Footer ordering: FilledButton(Next) -> Button(Back) -> Button(Cancel).
+      final dialog = tester.widget<ContentDialog>(find.byType(ContentDialog));
+      expect(dialog.actions, hasLength(3));
+      expect(dialog.actions![0], isA<FilledButton>());
+      expect(dialog.actions![1], isA<Button>());
+      expect(dialog.actions![2], isA<Button>());
+
+      final nextButton = find.widgetWithText(FilledButton, 'Next');
+      final backButton = find.widgetWithText(Button, 'Back');
+      final cancelButton = find.widgetWithText(Button, 'Cancel');
+      expect(tester.widget<FilledButton>(nextButton).onPressed, isNull);
+
+      final webDavValues = ['https://dav.example.test', 'alice', 'secret'];
       for (var index = 0; index < webDavValues.length; index++) {
         await tester.enterText(
           find.byType(TextBox).at(index),
@@ -1144,13 +1152,53 @@ void main() {
         );
       }
       await tester.pumpAndSettle();
-      expect(
-        tester.widget<Button>(find.widgetWithText(Button, 'Confirm')).onPressed,
-        isNotNull,
-      );
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      expect(tester.widget<FilledButton>(nextButton).onPressed, isNotNull);
+
+      // Pressing Next freezes all inputs and footer buttons while verifying.
+      await tester.tap(nextButton);
+      await tester.pump();
+      expect(verifyCalls, 1);
+      for (var index = 0; index < 3; index++) {
+        expect(
+          tester.widget<TextBox>(find.byType(TextBox).at(index)).enabled,
+          isFalse,
+        );
+      }
+      expect(tester.widget<FilledButton>(nextButton).onPressed, isNull);
+      expect(tester.widget<Button>(backButton).onPressed, isNull);
+      expect(tester.widget<Button>(cancelButton).onPressed, isNull);
+
+      // First verify completes -> cancel folder picker returns to Step 2 unfrozen.
+      cancelPick = true;
+      verifyGate.complete(const VerifyOpenDalConnectionResponse());
       await tester.pumpAndSettle();
-      expect(find.text('Where do you want Rune to store your index?'), findsOneWidget);
+      expect(pickCalls, 1);
+      expect(find.byType(TextBox), findsNWidgets(3));
+      expect(
+        tester.widget<TextBox>(find.byType(TextBox).at(0)).controller!.text,
+        'https://dav.example.test',
+      );
+      expect(tester.widget<FilledButton>(nextButton).onPressed, isNotNull);
+
+      // Verification failure unfreezes and shows error while staying on Step 2.
+      failVerify = true;
+      await tester.tap(nextButton);
+      await tester.pumpAndSettle();
+      expect(find.text('Check the username and password.'), findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextBox), findsNWidgets(3));
+      expect(tester.widget<FilledButton>(nextButton).onPressed, isNotNull);
+
+      // Success verify + folder selected -> Step 6 placement choice.
+      failVerify = false;
+      cancelPick = false;
+      await tester.tap(nextButton);
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Where do you want Rune to store your index?'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('On this device'));
       await tester.pumpAndSettle();
       expect(
@@ -1161,13 +1209,17 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Back'));
       await tester.pumpAndSettle();
-      expect(find.byType(TextBox), findsNWidgets(4));
+      expect(find.byType(TextBox), findsNWidgets(3));
       expect(requests.single.$1, isA<OpenDalLibraryServiceWebDav>());
+      expect(
+        (requests.single.$1 as OpenDalLibraryServiceWebDav).root,
+        '/music',
+      );
       expect(requests.single.$2, 'music');
       expect(requests.single.$3, ShareDataChoice.thisDeviceOnly);
 
       fail = false;
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.tap(nextButton);
       await tester.pumpAndSettle();
       await tester.tap(find.text('On this device'));
       await tester.pumpAndSettle();
@@ -1176,7 +1228,7 @@ void main() {
     },
   );
 
-  testWidgets('S3 form validates fields and registers then opens its record', (
+  testWidgets('S3 form validates 5 fields without Folder and registers then opens its record', (
     tester,
   ) async {
     final registry = _emptyRegistry();
@@ -1196,6 +1248,9 @@ void main() {
             onPressed: () => showAddLibraryGuide(
               context,
               dependencies: AddLibraryGuideDependencies(
+                verifyOpenDal: (_) async =>
+                    const VerifyOpenDalConnectionResponse(),
+                pickRemoteFolder: (_, _) async => '/library',
                 detectOpenDal: (_) async =>
                     const DetectOpenDalShareDataResponse(
                       result: OpenDalShareDataDetectionWritableEmpty(),
@@ -1222,30 +1277,31 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('S3'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
-    await tester.pumpAndSettle();
 
-    expect(find.byType(TextBox), findsNWidgets(6));
+    expect(find.byType(TextBox), findsNWidgets(5));
+    expect(find.text('Folder'), findsNothing);
     expect(
-      tester.widget<Button>(find.widgetWithText(Button, 'Confirm')).onPressed,
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Next'))
+          .onPressed,
       isNull,
     );
     for (final entry in <(int, String)>[
       (0, 'https://s3.example.test'),
       (1, 'music-bucket'),
       (2, 'us-east-1'),
-      (3, '/library'),
-      (4, 'access'),
-      (5, 'secret'),
+      (3, 'access'),
+      (4, 'secret'),
     ]) {
       await tester.enterText(find.byType(TextBox).at(entry.$1), entry.$2);
     }
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Next'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('In the shared folder'));
     await tester.pumpAndSettle();
     expect(registeredService, isA<OpenDalLibraryServiceS3>());
+    expect((registeredService as OpenDalLibraryServiceS3).root, '/library');
     expect(registeredAlias, 'music-bucket');
     expect(registeredChoice, ShareDataChoice.keepInShare);
     expect(opened, ['record-1', 'scan:record-1']);
@@ -1272,6 +1328,9 @@ void main() {
               onPressed: () => showAddLibraryGuide(
                 context,
                 dependencies: AddLibraryGuideDependencies(
+                  verifyOpenDal: (_) async =>
+                      const VerifyOpenDalConnectionResponse(),
+                  pickRemoteFolder: (_, _) async => '/',
                   detectOpenDal: (_) async =>
                       DetectOpenDalShareDataResponse(result: detection),
                   registerOpenDal: (_, _, choice) async {
@@ -1294,15 +1353,16 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('WebDAV'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
-      await tester.pumpAndSettle();
-      for (var index = 0; index < 4; index++) {
+      for (var index = 0; index < 3; index++) {
         await tester.enterText(find.byType(TextBox).at(index), 'value');
       }
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Next'));
       await tester.pumpAndSettle();
-      expect(find.text('Where do you want Rune to store your index?'), findsNothing);
+      expect(
+        find.text('Where do you want Rune to store your index?'),
+        findsNothing,
+      );
       expect(find.text('In the shared folder'), findsNothing);
       expect(find.text('On this device'), findsNothing);
       expect(choices, [ShareDataChoice.thisDeviceOnly]);
@@ -1329,6 +1389,9 @@ void main() {
               onPressed: () => showAddLibraryGuide(
                 context,
                 dependencies: AddLibraryGuideDependencies(
+                  verifyOpenDal: (_) async =>
+                      const VerifyOpenDalConnectionResponse(),
+                  pickRemoteFolder: (_, _) async => '/music',
                   detectOpenDal: (_) async =>
                       const DetectOpenDalShareDataResponse(
                         result: OpenDalShareDataDetectionWritableEmpty(),
@@ -1353,18 +1416,157 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('WebDAV'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
-      await tester.pumpAndSettle();
-      for (var index = 0; index < 4; index++) {
+      for (var index = 0; index < 3; index++) {
         await tester.enterText(find.byType(TextBox).at(index), 'value');
       }
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Next'));
       await tester.pumpAndSettle();
       expect(find.text('Where do you want Rune to store your index?'), findsOneWidget);
       await tester.tap(find.text('In the shared folder'));
       await tester.pumpAndSettle();
       expect(choices, [ShareDataChoice.keepInShare]);
+    },
+  );
+
+  testWidgets(
+    'Step 1 disables all source buttons while picking a local folder is in flight',
+    (tester) async {
+      final pickCompleter = Completer<String?>();
+      final registry = _emptyRegistry();
+      final manager = _testManager();
+      addTearDown(registry.dispose);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _app(
+          registry: registry,
+          manager: manager,
+          home: Builder(
+            builder: (context) => Button(
+              onPressed: () => showAddLibraryGuide(
+                context,
+                dependencies: AddLibraryGuideDependencies(
+                  pickLocalFolder: (_) => pickCompleter.future,
+                ),
+              ),
+              child: const Text('Open guide'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open guide'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Local folder'));
+      await tester.pump();
+
+      final buttons = tester
+          .widgetList<SubtitleButton>(find.byType(SubtitleButton))
+          .toList();
+      expect(buttons.length, greaterThanOrEqualTo(5));
+      for (final button in buttons) {
+        expect(button.onPressed, isNull);
+      }
+
+      // Tapping another source button while busy must not leave Step 1.
+      await tester.tap(find.text('WebDAV'));
+      await tester.pump();
+      expect(find.text('Local folder'), findsOneWidget);
+
+      pickCompleter.complete(null);
+      await tester.pumpAndSettle();
+
+      final reenabled = tester
+          .widgetList<SubtitleButton>(find.byType(SubtitleButton))
+          .toList();
+      for (final button in reenabled) {
+        expect(button.onPressed, isNotNull);
+      }
+    },
+  );
+
+  testWidgets(
+    'Step 6 disables choice buttons and Back/Cancel while registering and ignores double-tap',
+    (tester) async {
+      final registerCompleter = Completer<RegisterLibraryResponse>();
+      var registerCalls = 0;
+      final registry = _emptyRegistry();
+      final manager = _testManager();
+      addTearDown(registry.dispose);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _app(
+          registry: registry,
+          manager: manager,
+          home: Builder(
+            builder: (context) => Button(
+              onPressed: () => showAddLibraryGuide(
+                context,
+                dependencies: AddLibraryGuideDependencies(
+                  verifyOpenDal: (_) async =>
+                      const VerifyOpenDalConnectionResponse(),
+                  pickRemoteFolder: (_, _) async => '/music',
+                  detectOpenDal: (_) async =>
+                      const DetectOpenDalShareDataResponse(
+                        result: OpenDalShareDataDetectionWritableEmpty(),
+                      ),
+                  registerOpenDal: (_, _, _) {
+                    registerCalls++;
+                    return registerCompleter.future;
+                  },
+                  openRecord: (_) async {},
+                  scanLibrary: (_) async {},
+                ),
+              ),
+              child: const Text('Open guide'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open guide'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('WebDAV'));
+      await tester.pumpAndSettle();
+      for (var index = 0; index < 3; index++) {
+        await tester.enterText(find.byType(TextBox).at(index), 'value');
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Next'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Where do you want Rune to store your index?'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('In the shared folder'));
+      await tester.pump();
+      await tester.tap(find.text('On this device'));
+      await tester.pump();
+
+      expect(registerCalls, 1);
+      final choiceButtons = tester
+          .widgetList<SubtitleButton>(find.byType(SubtitleButton))
+          .toList();
+      expect(choiceButtons, hasLength(2));
+      for (final button in choiceButtons) {
+        expect(button.onPressed, isNull);
+      }
+      expect(
+        tester.widget<Button>(find.widgetWithText(Button, 'Back')).onPressed,
+        isNull,
+      );
+      expect(
+        tester.widget<Button>(find.widgetWithText(Button, 'Cancel')).onPressed,
+        isNull,
+      );
+
+      registerCompleter.complete(
+        RegisterLibraryResponse(
+          record: _record(),
+          outcome: const RegisterLibraryOutcomeRegistered(),
+        ),
+      );
+      await tester.pumpAndSettle();
     },
   );
 
@@ -1415,8 +1617,6 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Subsonic'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
-    await tester.pumpAndSettle();
     for (final entry in <(int, String)>[
       (0, 'https://music.example.test'),
       (1, 'alice'),
@@ -1425,7 +1625,7 @@ void main() {
       await tester.enterText(find.byType(TextBox).at(entry.$1), entry.$2);
     }
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Next'));
     await tester.pumpAndSettle();
     expect(find.text('Play on this device'), findsOneWidget);
     expect(find.text('How do you want to use it?'), findsOneWidget);
@@ -1433,7 +1633,7 @@ void main() {
     await tester.tap(find.text('Back'));
     await tester.pumpAndSettle();
     expect(find.text('https://music.example.test'), findsOneWidget);
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Next'));
     await tester.pumpAndSettle();
     await tester.tap(find.text("Control the server's player"));
     await tester.pumpAndSettle();
@@ -1493,8 +1693,6 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Subsonic'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
-    await tester.pumpAndSettle();
     for (final entry in <(int, String)>[
       (0, 'https://music.example.test'),
       (1, 'alice'),
@@ -1503,7 +1701,7 @@ void main() {
       await tester.enterText(find.byType(TextBox).at(entry.$1), entry.$2);
     }
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Next'));
     await tester.pumpAndSettle();
     await tester.tap(find.text("Control the server's player"));
     await tester.pumpAndSettle();
@@ -1560,8 +1758,6 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Subsonic'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
-    await tester.pumpAndSettle();
     for (final entry in <(int, String)>[
       (0, 'https://music.example.test'),
       (1, 'alice'),
@@ -1570,7 +1766,7 @@ void main() {
       await tester.enterText(find.byType(TextBox).at(entry.$1), entry.$2);
     }
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Button, 'Confirm'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Next'));
     await tester.pumpAndSettle();
     expect(find.text('Check the username and password.'), findsOneWidget);
   });
@@ -1673,8 +1869,6 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Subsonic'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
-      await tester.pumpAndSettle();
       for (final entry in <(int, String)>[
         (0, 'http://127.0.0.1:4533'),
         (1, 'alice'),
@@ -1683,7 +1877,7 @@ void main() {
         await tester.enterText(find.byType(TextBox).at(entry.$1), entry.$2);
       }
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Next'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Play on this device'));
       await tester.pumpAndSettle();
@@ -1810,8 +2004,6 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Subsonic'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
-      await tester.pumpAndSettle();
       for (final entry in <(int, String)>[
         (0, 'http://127.0.0.1:4533'),
         (1, 'alice'),
@@ -1820,7 +2012,7 @@ void main() {
         await tester.enterText(find.byType(TextBox).at(entry.$1), entry.$2);
       }
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Next'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Play on this device'));
       await tester.pumpAndSettle();
@@ -1918,8 +2110,6 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Subsonic'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
-      await tester.pumpAndSettle();
       for (final entry in <(int, String)>[
         (0, 'http://127.0.0.1:4533'),
         (1, 'alice'),
@@ -1928,7 +2118,7 @@ void main() {
         await tester.enterText(find.byType(TextBox).at(entry.$1), entry.$2);
       }
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Next'));
       await tester.pumpAndSettle();
 
       expect(find.text('Check the username and password.'), findsOneWidget);
@@ -2032,8 +2222,6 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Subsonic'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
-      await tester.pumpAndSettle();
       for (final entry in <(int, String)>[
         (0, 'http://127.0.0.1:4533'),
         (1, 'alice'),
@@ -2042,7 +2230,7 @@ void main() {
         await tester.enterText(find.byType(TextBox).at(entry.$1), entry.$2);
       }
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Next'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Play on this device'));
       await tester.pumpAndSettle();
@@ -2101,8 +2289,6 @@ void main() {
 
     Future<void> addAppleMusic(WidgetTester tester) async {
       await tester.tap(find.text(strings.appleMusic));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
     }
 
@@ -2194,7 +2380,7 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
     });
 
-    testWidgets('Confirm is disabled while Apple Music is being added', (
+    testWidgets('Apple Music button is disabled while adding', (
       tester,
     ) async {
       final steps = <String>[];
@@ -2204,16 +2390,18 @@ void main() {
         registry: registryWith(steps),
         dependencies: dependenciesWith(steps, gate: gate.future),
       );
-      Button confirm() =>
-          tester.widget<Button>(find.widgetWithText(Button, 'Confirm'));
-      await tester.tap(find.text(strings.appleMusic));
-      await tester.pumpAndSettle();
-      expect(confirm().onPressed, isNotNull);
+      Button appleButton() => tester.widget<Button>(
+        find.ancestor(
+          of: find.text(strings.appleMusic),
+          matching: find.byType(Button),
+        ),
+      );
+      expect(appleButton().onPressed, isNotNull);
 
-      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.tap(find.text(strings.appleMusic));
       await tester.pump();
       expect(steps, ['authorize interactive']);
-      expect(confirm().onPressed, isNull);
+      expect(appleButton().onPressed, isNull);
 
       gate.complete();
       await tester.pumpAndSettle();
