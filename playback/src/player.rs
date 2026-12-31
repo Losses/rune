@@ -743,12 +743,10 @@ pub trait Playable: Send {
     fn set_low_power_progress(&mut self, _enabled: bool) {}
     /// Captures the sound of the tracks that `host` plays (see [`crate::hosted`]) for the
     /// visualizer and the realtime spectrum, or of no host. It is off until this is called, and
-    /// does nothing on a system that cannot capture. The first capture may ask the user for a
-    /// permission, unless [`Self::ask_to_capture_hosted`] did before.
-    fn set_hosted_capture(&mut self, _host: Option<String>) {}
-    /// Has the system ask the user now for the permission that the capture needs, if it is on and
-    /// they have not answered before. Does not wait for the answer.
-    fn ask_to_capture_hosted(&mut self) {}
+    /// does nothing on a system that cannot capture. With `ask_permission` the system asks the
+    /// user now for the permission that the capture needs, if they have not answered before, and
+    /// otherwise when it first captures. Does not wait for the answer.
+    fn set_hosted_capture(&mut self, _host: Option<String>, _ask_permission: bool) {}
     /// Whether this player, on this system, can capture hosted tracks. If so, each state that the
     /// capture enters is a [`PlaybackEvent::HostedCapture`].
     fn can_capture_hosted(&self) -> bool {
@@ -1626,13 +1624,11 @@ impl Playable for Player {
     }
 
     #[cfg(any(test, target_os = "macos"))]
-    fn set_hosted_capture(&mut self, host: Option<String>) {
-        self.command(PlayerCommand::SetHostedCapture(host));
-    }
-
-    #[cfg(any(test, target_os = "macos"))]
-    fn ask_to_capture_hosted(&mut self) {
-        self.command(PlayerCommand::AskToCaptureHosted);
+    fn set_hosted_capture(&mut self, host: Option<String>, ask_permission: bool) {
+        self.command(PlayerCommand::SetHostedCapture {
+            host,
+            ask_permission,
+        });
     }
 
     #[cfg(any(test, target_os = "macos"))]

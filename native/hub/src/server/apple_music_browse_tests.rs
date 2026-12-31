@@ -5575,7 +5575,7 @@ async fn the_visualizer_gets_the_tracks_of_apple_music_while_their_sound_can_be_
     node.note_local_track(Some(Path::new("hosted://appleMusic/i.s1")), true)?;
     assert_eq!(inputs(), Some(VisualizerInputs::None));
 
-    crate::session::hosted::set_apple_music_visuals(node, true, true).await?;
+    crate::session::hosted::set_apple_music_visuals(node, true, false).await?;
     assert_eq!(inputs(), Some(VisualizerInputs::Full));
     assert_eq!(
         told(),

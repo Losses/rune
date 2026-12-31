@@ -193,11 +193,11 @@ pub(crate) async fn set_apple_music_visuals(
 ) -> Result<()> {
     node.update_hosted_visuals(|visuals| visuals.enable(enabled))?;
     if let Ok(session) = node.session() {
-        let mut player = session.player.lock().await;
-        player.set_hosted_capture(captured_host(enabled));
-        if ask_permission {
-            player.ask_to_capture_hosted();
-        }
+        session
+            .player
+            .lock()
+            .await
+            .set_hosted_capture(captured_host(enabled), ask_permission);
     }
     Ok(())
 }

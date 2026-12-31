@@ -889,6 +889,13 @@ fn capturing_engine() -> (PlayerInternal, Fixture, FakePlatform) {
     (internal, fixture, platform)
 }
 
+fn capture_host(ask_permission: bool) -> PlayerCommand {
+    PlayerCommand::SetHostedCapture {
+        host: Some(HOST.to_owned()),
+        ask_permission,
+    }
+}
+
 #[tokio::test]
 async fn the_own_volume_of_a_host_is_undone_in_what_is_captured() -> Result<()> {
     let (internal, fixture, platform) = capturing_engine();
@@ -901,7 +908,7 @@ async fn the_own_volume_of_a_host_is_undone_in_what_is_captured() -> Result<()> 
             shows_in_media_controls: true,
             own_volume: true,
         })?;
-        f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
+        f.send(capture_host(false))?;
         start_first(f, &[f.hosted("1440")], None).await?;
         platform.wait_first_look();
         platform.play(&[process(1)]);
@@ -917,11 +924,34 @@ async fn the_own_volume_of_a_host_is_undone_in_what_is_captured() -> Result<()> 
 }
 
 #[tokio::test]
+async fn switched_on_while_a_track_plays_the_question_comes_before_the_capture() -> Result<()> {
+    let (internal, fixture, platform) = capturing_engine();
+    with_engine(internal, fixture, async move |f| {
+        platform.play(&[process(1)]);
+        start_first(f, &[f.hosted("1440")], None).await?;
+        f.report(status(1, true, 0))?;
+        f.settle().await?;
+
+        let (answer, question) = std::sync::mpsc::channel();
+        platform.0.lock().unwrap().answer = Some(question);
+        f.send(capture_host(true))?;
+        f.settle().await?;
+        platform.wait_until(|system| system.asked == 1);
+        assert!(platform.0.lock().unwrap().started.is_empty());
+        answer.send(())?;
+        platform.wait_until(|system| system.sink.is_some());
+        assert_eq!(platform.0.lock().unwrap().asked, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_refused_capture_leaves_the_playback_alone() -> Result<()> {
     let (internal, fixture, platform) = capturing_engine();
     with_engine(internal, fixture, async move |f| {
         platform.0.lock().unwrap().refusal = Some("refused".to_owned());
-        f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
+        f.send(capture_host(false))?;
         start_first(f, &[f.hosted("1440")], None).await?;
         platform.wait_first_look();
         platform.play(&[process(1)]);
@@ -961,7 +991,7 @@ async fn playing_again_after_a_pause_is_a_new_try_even_if_nothing_wants_the_soun
             )
         };
         platform.0.lock().unwrap().refusal = Some("refused".to_owned());
-        f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
+        f.send(capture_host(false))?;
         start_first(f, &[f.hosted("1440")], None).await?;
         platform.wait_first_look();
         platform.play(&[process(1)]);
@@ -997,7 +1027,7 @@ async fn the_sound_of_a_hosted_track_is_captured_until_a_local_one_takes_over() 
         let state = |event: &PlayerEvent, wanted: HostedCaptureState| {
             matches!(event, PlayerEvent::HostedCaptureChanged(state) if *state == wanted)
         };
-        f.send(PlayerCommand::SetHostedCapture(Some(HOST.to_owned())))?;
+        f.send(capture_host(false))?;
         start_first(f, &[f.hosted("1440"), f.local(0)], None).await?;
         platform.wait_first_look();
         platform.play(&[process(1)]);
