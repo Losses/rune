@@ -15,7 +15,13 @@ const kCityCraftScenePath = 'builtin:City Craft';
 const _songLines = 2000;
 const _lineLetters = 240;
 
-final _letter = RegExp(r'[\p{Alphabetic}\p{M}]', unicode: true);
+/// Not the marks that only choose the look of an emoji.
+final _letter = RegExp(
+  r'(?![\uFE00-\uFE0F])[\p{Alphabetic}\p{M}]',
+  unicode: true,
+);
+
+final _mark = RegExp(r'\p{M}', unicode: true);
 
 /// Where the characters of the font begin and end, in turns.
 final List<int> _fontEdges = () {
@@ -57,7 +63,9 @@ bool _canBeDrawn(LyricContentLine line) {
   var letters = 0, lacking = 0;
   for (final match in _letter.allMatches(text)) {
     letters++;
-    if (!pixelFontHas(match[0]!.runes.single)) lacking++;
+    final letter = match[0]!;
+    // The scene cannot put a separate mark on its letter.
+    if (!pixelFontHas(letter.runes.single) || _mark.hasMatch(letter)) lacking++;
   }
   return lacking * 10 <= letters;
 }

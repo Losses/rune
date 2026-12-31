@@ -41,6 +41,8 @@ void main() {
       '♪ ... ♪ 123 👍',
       'Hi🎵',
       '🎵',
+      '❤️',
+      'Oh ❤️',
       '',
     ]) {
       expect(draws(text), isTrue, reason: text);
@@ -48,6 +50,8 @@ void main() {
     for (final text in ['مرحبا', 'สวัสดี', 'नमस्ते', 'שלום my friend']) {
       expect(draws(text), isFalse, reason: text);
     }
+    // A separate mark would be lost.
+    expect(draws('か\u3099き\u3099'), isFalse);
     // The font has Cyrillic, but neither Љ nor љ.
     expect(draws('Љиљана'), isFalse);
   });
