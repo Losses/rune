@@ -10,6 +10,7 @@ import '../../../utils/visualizer_supported.dart';
 import '../../../utils/router/router_aware_flyout_controller.dart';
 import '../../../widgets/context_menu_wrapper.dart';
 import '../../../widgets/visualizer/visualizer_controller.dart';
+import '../../../widgets/visualizer/visualizer_lyrics.dart';
 import '../../../widgets/visualizer/visualizer_surface.dart';
 import '../../../widgets/visualizer/visualizer_problem.dart';
 import '../../../widgets/visualizer/lab/lab_mode_builder.dart';
@@ -200,6 +201,7 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
               Positioned.fill(
                 child: VisualizerSurface(controller: _visualizer),
               ),
+              VisualizerLyrics(controller: _visualizer),
               // The wall is the scene named by the cover wall path; Rust
               // draws nothing then, and the wall fades in over the texture.
               // Until a scene runs the page waits in the dark for the scene it

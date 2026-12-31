@@ -75,6 +75,18 @@ class _SettingsSceneStore implements VisualizerSceneStore {
   }
 }
 
+/// How City Craft shows the lyrics of the song that plays.
+enum CityLyrics {
+  /// Not at all.
+  off,
+
+  /// As light on the ground along the streets.
+  projected,
+
+  /// As letters that stand along the streets.
+  standing,
+}
+
 /// The scenes of the visualizer in the order the user arranged them, which
 /// "next" goes through, and which of them are checked. The scenes come from Rust; the
 /// rest is saved in the settings.
@@ -89,6 +101,7 @@ class VisualizerScenesProvider extends ChangeNotifier {
   /// Paths of scenes the user has disabled (e.g. `builtin:CRT Wall`).
   Set<String> get disabledScenePaths => Set.unmodifiable(_disabled);
   bool _log = false;
+  CityLyrics _cityLyrics = CityLyrics.projected;
   String? _lastScene;
   String? _pendingScene;
   bool? _gpu;
@@ -273,6 +286,17 @@ class VisualizerScenesProvider extends ChangeNotifier {
     $settingsManager.removeValue<String>(kVisualizerScenePendingKey);
   }
 
+  /// How City Craft shows the lyrics.
+  CityLyrics get cityLyrics => _cityLyrics;
+
+  /// Changes how City Craft shows the lyrics, and remembers it.
+  void setCityLyrics(CityLyrics cityLyrics) {
+    if (cityLyrics == _cityLyrics) return;
+    _cityLyrics = cityLyrics;
+    $settingsManager.setValue(kVisualizerCityLyricsKey, cityLyrics.name);
+    notifyListeners();
+  }
+
   void setLog(bool log) {
     if (log == _log) return;
     _log = log;
@@ -293,6 +317,10 @@ class VisualizerScenesProvider extends ChangeNotifier {
   Future<void> _load() async {
     try {
       _log = await $settingsManager.getValue<bool>(kVisualizerLogKey) ?? false;
+      final cityLyrics = await $settingsManager.getValue<String>(
+        kVisualizerCityLyricsKey,
+      );
+      _cityLyrics = CityLyrics.values.asNameMap()[cityLyrics] ?? _cityLyrics;
       _lastScene = await $settingsManager.getValue<String>(
         kVisualizerLastSceneKey,
       );
