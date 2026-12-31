@@ -267,7 +267,7 @@ fn lyrics_that_come_while_the_music_is_paused_are_drawn() {
         if count.fetch_add(1, Ordering::Relaxed) == 0
             && let Some(visualizer) = drawing.upgrade()
         {
-            visualizer.set_lyrics(None);
+            visualizer.set_lyrics(Some(SongLyrics::default()));
         }
     })));
     visualizer.set_lyrics(Some(SongLyrics::default()));
