@@ -50,6 +50,15 @@ void main() {
         ),
       ),
     );
+
+    // The native event can arrive before the dialog registers its route.
+    $history.markModalPending('dialog');
+    expect($history.hasModal, isFalse);
+    await showSettings();
+    expect($router.path, '/library');
+    expect($history.history, hasLength(1));
+    $history.unmarkModalPending('dialog');
+
     final modal = ModalRouteEntry(name: 'dialog', pop: () {});
     $history.pushModal(modal);
     await showSettings();

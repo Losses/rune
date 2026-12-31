@@ -11,7 +11,11 @@ class NavigationAction extends Action<NavigationIntent> {
 
   @override
   void invoke(covariant NavigationIntent intent) {
-    if (!$hasLibraryNavigator || $history.hasModal) return;
+    if (!$hasLibraryNavigator ||
+        $history.hasPendingModal ||
+        $history.hasModal) {
+      return;
+    }
 
     final currentPath = $router.path;
     if (intent.path == currentPath) {
