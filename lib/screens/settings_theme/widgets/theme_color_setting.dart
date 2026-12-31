@@ -4,6 +4,7 @@ import 'package:material_symbols_icons/symbols.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/ax_shadow.dart';
 import '../../../utils/color_brightness.dart';
+import '../../../utils/color_contrast.dart';
 import '../../../utils/dialogs/settings/show_theme_color_picker_dialog.dart';
 import '../../../utils/theme_color_manager.dart';
 import '../../../widgets/tile/tile.dart';
@@ -124,7 +125,7 @@ class ThemeColorSettingState extends State<ThemeColorSetting> {
                         child: entry.value == themeColor
                             ? Icon(
                                 Symbols.check,
-                                color: Colors.white,
+                                color: contrastColorFor(entry.value),
                                 shadows: axShadow(4),
                               )
                             : null,

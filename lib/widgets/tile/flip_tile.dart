@@ -54,7 +54,7 @@ class NamedTileCover extends StatelessWidget {
               child: Text(
                 name,
                 textAlign: TextAlign.start,
-                style: theme.typography.body?.apply(color: theme.activeColor),
+                style: theme.typography.body?.apply(color: Colors.white),
                 maxLines: 3,
                 overflow: TextOverflow.ellipsis,
               ),

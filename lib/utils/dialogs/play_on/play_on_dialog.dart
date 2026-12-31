@@ -7,6 +7,7 @@ import '../../../l10n/app_localizations.dart';
 import '../../../utils/api/library_registry.dart';
 import '../../../utils/api/renderers.dart';
 import '../../../utils/api/request_failure.dart';
+import '../../../utils/color_contrast.dart';
 import '../../../utils/l10n.dart';
 import '../unavailable_dialog_on_band.dart';
 import '../../../providers/renderer_attachment.dart';
@@ -360,36 +361,43 @@ class _PlayOnDialogState extends State<_PlayOnDialog> {
     required bool enabled,
     required bool working,
     required VoidCallback onAction,
-  }) => ListTile.selectable(
-    title: SettingsTileTitle(
-      icon: Symbols.cast,
-      badgeContent: playing
-          ? const Icon(Symbols.play_arrow, size: 12, color: Colors.white)
-          : null,
-      badgeColor: FluentTheme.of(context).accentColor,
-      title: alias,
-      subtitle: subtitle,
-      showActions: selected,
-      actionsBuilder: (context) => Row(
-        children: [
-          Flexible(
-            child: Button(
-              onPressed:
-                  enabled && !working && (widget.castMode || _working == null)
-                  ? onAction
-                  : null,
-              child: working
-                  ? const ProgressRing()
-                  : Text(S.of(context).playOn),
+  }) {
+    final accentColor = FluentTheme.of(context).accentColor;
+    return ListTile.selectable(
+      title: SettingsTileTitle(
+        icon: Symbols.cast,
+        badgeContent: playing
+            ? Icon(
+                Symbols.play_arrow,
+                size: 12,
+                color: contrastColorFor(accentColor),
+              )
+            : null,
+        badgeColor: accentColor,
+        title: alias,
+        subtitle: subtitle,
+        showActions: selected,
+        actionsBuilder: (context) => Row(
+          children: [
+            Flexible(
+              child: Button(
+                onPressed:
+                    enabled && !working && (widget.castMode || _working == null)
+                    ? onAction
+                    : null,
+                child: working
+                    ? const ProgressRing()
+                    : Text(S.of(context).playOn),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
-    ),
-    selected: selected,
-    onSelectionChange: (_) =>
-        setState(() => _selectedFingerprint = fingerprint),
-  );
+      selected: selected,
+      onSelectionChange: (_) =>
+          setState(() => _selectedFingerprint = fingerprint),
+    );
+  }
 }
 
 class PlayOnButton extends StatelessWidget {

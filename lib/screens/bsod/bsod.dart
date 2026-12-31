@@ -3,6 +3,7 @@ import 'dart:math';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../utils/color_contrast.dart';
 import '../../utils/l10n.dart';
 import '../../utils/kept_clear.dart';
 import '../../providers/responsive_providers.dart';
@@ -15,6 +16,8 @@ class Bsod extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
+    final Color backgroundColor = theme.accentColor.dark;
+    final Color foregroundColor = contrastColorFor(backgroundColor);
 
     return DeviceTypeBuilder(
       deviceType: const [
@@ -34,13 +37,13 @@ class Bsod extends StatelessWidget {
 
         if (deviceType == DeviceType.dock || deviceType == DeviceType.band) {
           return Container(
-            color: theme.accentColor.dark,
+            color: backgroundColor,
             child: Center(
               child: LayoutBuilder(builder: (context, constraints) {
                 final size = min(constraints.maxHeight, constraints.maxWidth);
                 return Icon(
                   Symbols.falling,
-                  color: Colors.white,
+                  color: foregroundColor,
                   size: size * 0.6,
                 );
               }),
@@ -49,7 +52,7 @@ class Bsod extends StatelessWidget {
         }
 
         return Container(
-          color: theme.accentColor.dark,
+          color: backgroundColor,
           child: Center(
             child: SingleChildScrollView(
               child: Container(
@@ -65,7 +68,7 @@ class Bsod extends StatelessWidget {
                         style: theme.typography.display?.apply(
                           fontSizeFactor: fontSizeFactor *
                               (deviceType == DeviceType.zune ? 0.6 : 1),
-                          color: Colors.white,
+                          color: foregroundColor,
                         ),
                       ),
                     const SizedBox(height: 24),
@@ -77,7 +80,7 @@ class Bsod extends StatelessWidget {
                             ?.apply(
                               fontSizeFactor: 1.15 * fontSizeFactor,
                               fontWeightDelta: -5,
-                              color: Colors.white,
+                              color: foregroundColor,
                             )
                             .merge(
                               const TextStyle(height: 1.4),
@@ -92,7 +95,7 @@ class Bsod extends StatelessWidget {
                         style: theme.typography.body
                             ?.apply(
                               fontSizeFactor: fontSizeFactor,
-                              color: Colors.white,
+                              color: foregroundColor,
                             )
                             .merge(
                               const TextStyle(height: 1.5),

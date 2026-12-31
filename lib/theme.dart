@@ -8,23 +8,26 @@ import 'package:material_color_utilities/material_color_utilities.dart';
 
 import 'utils/blink_cursor_option.dart';
 import 'utils/color_brightness.dart';
+import 'utils/color_contrast.dart';
 import 'utils/rune_log.dart';
 
 enum NavigationIndicators { sticky, end }
 
 class AppTheme extends ChangeNotifier {
+  Color? _activeColor;
+  Color get activeColor => _activeColor ??= contrastColorFor(color);
+
   AccentColor? _color;
   AccentColor get color => _color ?? systemAccentColor;
   set color(AccentColor color) {
     _color = color;
+    _activeColor = contrastColorFor(color);
     notifyListeners();
   }
 
-  _getAccentColor(Color? color) {
+  AccentColor _getAccentColor(Color? color) {
     if (color == null) {
-      _color = systemAccentColor;
-
-      return;
+      return systemAccentColor;
     }
 
     final colorScheme = Hct.fromInt(color.hexValue);
@@ -44,7 +47,9 @@ class AppTheme extends ChangeNotifier {
   }
 
   updateThemeColor(Color? color) {
-    _color = _getAccentColor(color);
+    final nextColor = _getAccentColor(color);
+    _color = nextColor;
+    _activeColor = contrastColorFor(nextColor);
     notifyListeners();
   }
 
@@ -69,6 +74,7 @@ class AppTheme extends ChangeNotifier {
       fontFamily: fontFamily,
       brightness: brightness,
       accentColor: color,
+      activeColor: activeColor,
       visualDensity: VisualDensity.standard,
       cursorOpacityAnimates: !cursorBlinks,
     );

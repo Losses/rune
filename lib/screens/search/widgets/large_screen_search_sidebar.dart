@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../../widgets/accent_icon_box.dart';
 import '../../../widgets/slide_fade_transition.dart';
 import '../../../screens/search/widgets/search_card.dart';
 import '../../../bindings/bindings.dart';
@@ -86,19 +87,7 @@ class LargeScreenSearchSidebar extends StatelessWidget {
                         final int itemCount = items[item.$1]?.length ?? 0;
 
                         return ListTile.selectable(
-                          leading: Container(
-                            width: 36,
-                            height: 36,
-                            decoration: BoxDecoration(
-                              color: theme.accentColor,
-                              borderRadius: BorderRadius.circular(2),
-                            ),
-                            child: Icon(
-                              searchIcons[index],
-                              color: theme.activeColor,
-                              size: 26,
-                            ),
-                          ),
+                          leading: AccentIconBox(icon: searchIcons[index]),
                           title: Row(
                             children: [
                               Expanded(
