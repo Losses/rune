@@ -166,6 +166,10 @@ const kVisualizerDisabledScenesKey = 'visualizer_disabled_scenes';
 /// defaults to false.
 const kVisualizerLogKey = 'visualizer_log';
 
+/// How City Craft shows the lyrics: the name of a `CityLyrics`. This defaults
+/// to `projected`.
+const kVisualizerCityLyricsKey = 'visualizer_city_lyrics';
+
 /// Whether the visualizer's scene shows behind the lyrics as well, in place of
 /// the covers. This defaults to false.
 const kVisualizerBehindLyricsKey = 'visualizer_behind_lyrics';

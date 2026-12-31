@@ -10,6 +10,7 @@ mod course;
 mod engine;
 mod inspect;
 mod lab;
+pub mod lyrics;
 mod moments;
 mod plan;
 mod presets;
@@ -269,6 +270,8 @@ struct Shared {
     music_listener: Mutex<Option<MusicListener>>,
     /// The app's accent colour (0xAARRGGBB) for scenes, or 0 before the app tells it.
     accent: AtomicU32,
+    /// The lyrics of the song that plays, while a scene is to draw them.
+    lyrics: Mutex<Option<Arc<lyrics::SongLyrics>>>,
     /// Render viewport width in physical pixels (default 1280).
     viewport_width: AtomicU32,
     /// Render viewport height in physical pixels (default 720).
@@ -551,6 +554,7 @@ impl Visualizer {
                 followed: AtomicBool::new(false),
                 music_listener: Mutex::new(None),
                 accent: AtomicU32::new(0),
+                lyrics: Mutex::new(None),
                 viewport_width: AtomicU32::new(1280),
                 viewport_height: AtomicU32::new(720),
                 quality_bits: AtomicU32::new(1.0_f32.to_bits()),
@@ -663,6 +667,12 @@ impl Visualizer {
         self.shared.accent.store(argb, Ordering::Relaxed);
     }
 
+    /// Let scenes that can draw the lyrics of the song that plays draw these; `None` for none.
+    pub fn set_lyrics(&self, lyrics: Option<lyrics::SongLyrics>) {
+        *lock(&self.shared.lyrics) = lyrics.map(Arc::new);
+        self.redraw_still();
+    }
+
     /// Update the viewport pixel dimensions, tier quality (`0.0..=1.0`) and device tier for
     /// `frame`. The worker draws at the tier's `target_fps`, capped by the start fps, and picks
     /// up a new tier without restarting. A changed viewport redraws a paused worker's still
@@ -683,12 +693,16 @@ impl Visualizer {
             || old_height != height
             || old_quality != quality_bits
             || old_tier != tier_index;
-        // A paused worker sleeps in `recv_timeout` and would not see the new
-        // viewport until its poll times out; wake it so the still frame is
-        // redrawn at once. While playing, the loop reads the viewport on its
-        // own next frame, and a command would cut its deadline wait short.
-        if changed
-            && !self.shared.playing.load(Ordering::Relaxed)
+        if changed {
+            self.redraw_still();
+        }
+    }
+
+    /// Draw the still frame of a paused worker anew. The worker sleeps in `recv_timeout` and
+    /// would not see the change until its poll times out, if at all. While playing, the loop
+    /// reads everything on its own next frame, and a command would cut its deadline wait short.
+    fn redraw_still(&self) {
+        if !self.shared.playing.load(Ordering::Relaxed)
             && self.shared.visible.load(Ordering::Relaxed)
         {
             let _ = self.send(Command::Wake);
@@ -1129,14 +1143,19 @@ impl Visualizer {
 
     /// Show the built-in scene (or Cover Wall) at `location`.
     pub fn load_preset(&self, location: Location) -> Result<()> {
+        self.start_with(&location)?;
+        self.send(Command::LoadScene(location))
+    }
+
+    /// Begin with the scene at `location` the next time the visualizer starts.
+    pub fn start_with(&self, location: &Location) -> Result<()> {
         let mut library = lock(&self.library);
         anyhow::ensure!(
-            library.folder.supports_source_inputs(&location),
+            library.folder.supports_source_inputs(location),
             PresetLoadError::InputsUnavailable
         );
-        library.folder.remember_at(&location);
-        drop(library);
-        self.send(Command::LoadScene(location))
+        library.folder.remember_at(location);
+        Ok(())
     }
 
     /// Show a scene the history already has.
@@ -1382,6 +1401,7 @@ fn run(
     // The viewport (width, height, quality bits, tier) of the last frame drawn,
     // so a paused worker redraws when the window or tier changes under it.
     let mut drawn_viewport: Option<(u32, u32, u32, u8)> = None;
+    let mut drawn_lyrics: Option<Arc<lyrics::SongLyrics>> = None;
     let mut tracker = BeatTracker::new(sample_rate);
     // The track the tracker has heard (`PcmMarks`): the first sample of a new one starts it over.
     let mut tracker_source = 0u64;
@@ -1600,8 +1620,15 @@ fn run(
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let position = lock(&shared.playback).position;
+            // Their wake may have come while the last frame was drawn.
+            let lyrics = lock(&shared.lyrics).clone();
+            let same_lyrics = match (&lyrics, &drawn_lyrics) {
+                (Some(new), Some(drawn)) => Arc::ptr_eq(new, drawn),
+                (new, drawn) => new.is_none() && drawn.is_none(),
+            };
             if seen
-                && (drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
+                && (!same_lyrics
+                    || drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
                     || drawn_viewport != Some(viewport))
             {
                 still_drawn = false;
@@ -1636,6 +1663,8 @@ fn run(
         engine.set_song_seed(song_seed);
         engine.set_song(charts.song_time(), shared.playing.load(Ordering::Relaxed));
         engine.set_accent(shared.accent.load(Ordering::Relaxed));
+        drawn_lyrics = lock(&shared.lyrics).clone();
+        engine.set_lyrics(drawn_lyrics.clone());
         let now = Instant::now();
         if local_time.is_none_or(|(read_at, _)| now.duration_since(read_at) >= LOCAL_TIME_EVERY) {
             let reader = lock(&shared.local_time).clone();

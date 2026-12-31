@@ -89,6 +89,9 @@ pub fn iso_v(w: (f32, f32)) -> (f32, f32) {
     (16.0 * (w.0 - w.1), -8.0 * (w.0 + w.1))
 }
 
+/// Size of a plane with a propeller, in the measure of [`plane_shape`].
+const PROPELLER_LEN: f32 = 1.35;
+
 #[inline]
 fn liner_len(obj: &SkyObj) -> f32 {
     if obj.alt > 195.0 { 0.95 } else { 1.8 }
@@ -147,6 +150,8 @@ pub fn sky_shadow(objs: &[SkyObj], shadow: f32, p: (f32, f32), sp: (i32, i32)) -
             SkyKind::Ufo => (d.0 / 8.0).powi(2) + (d.1 / 3.0).powi(2) <= 1.0,
             SkyKind::Balloon => (d.0 / 6.0).powi(2) + (d.1 / 3.0).powi(2) <= 1.0,
             SkyKind::Birds => false,
+            SkyKind::Propeller => plane_shape(d, (obj.hx, obj.hz), PROPELLER_LEN, 0, 1) >= 0,
+            SkyKind::Airship => airship_shape(d, (obj.hx, obj.hz), 0) >= 0,
         };
         if in_ {
             best = best.max(if alt > 70.0 { 1 } else { 2 });
@@ -394,6 +399,74 @@ pub fn sky_obj(
                 );
             }
             (TR, false)
+        }
+        SkyKind::Propeller => {
+            let wd = (obj.hx, obj.hz);
+            if d.0.abs() > 26.0 || d.1.abs() > 18.0 {
+                return (TR, false);
+            }
+            let at = |ahead: f32, aside: f32| {
+                iso_v((
+                    (wd.0 * ahead - wd.1 * aside) * PROPELLER_LEN,
+                    (wd.1 * ahead + wd.0 * aside) * PROPELLER_LEN,
+                ))
+            };
+            let near = |q: (f32, f32), r: f32| len2(d.0 - q.0, d.1 - q.1) < r;
+            if obj.nav {
+                if near(at(0.115, 0.5), 0.8) {
+                    return (p_col(R_NEONG, 4), true);
+                }
+                if near(at(0.115, -0.5), 0.8) {
+                    return (p_col(R_SIGR, 4), true);
+                }
+            }
+            // The blades turn too fast to see: a pale disc with a blade that flickers in it.
+            let turn = gl_fract(wall * 7.3 + k as f32 * 0.31) * TAU;
+            let blade = 0.2 * turn.sin();
+            if seg_d(d, at(0.5, -blade), at(0.5, blade)) < 0.6 {
+                return (p_col(R_OUT, 2), false);
+            }
+            if 0.45 > *blend_a && seg_d(d, at(0.5, -0.2), at(0.5, 0.2)) < 1.2 {
+                *blend_a = 0.45;
+                *blend_c = [0.86, 0.88, 0.94];
+            }
+            (
+                plane_full(d, wd, PROPELLER_LEN, obj.liv_ramp, 1, 0.0),
+                false,
+            )
+        }
+        SkyKind::Airship => {
+            let wd = (obj.hx, obj.hz);
+            if d.0.abs() > 28.0 || d.1.abs() > 22.0 {
+                return (TR, false);
+            }
+            if obj.nav {
+                let nose = iso_v(wd);
+                let far = len2(nose.0, nose.1).max(1e-3);
+                let tail = -AIRSHIP.0 * 1.05 / far;
+                if gl_fract(wall * 0.8) < 0.3
+                    && len2(d.0 - nose.0 * tail, d.1 - nose.1 * tail) < 1.1
+                {
+                    return (p_col(R_SIGR, 4), true);
+                }
+            }
+            let hull = airship_shape(d, wd, obj.liv_ramp);
+            if hull >= 0 {
+                return (hull, false);
+            }
+            if let Some(window) = airship_cabin(d) {
+                return if window && obj.nav {
+                    (p_col(R_LIGHT, 4), true)
+                } else if window {
+                    (p_col(R_GLASSD, 3), false)
+                } else {
+                    (p_col(R_METAL, 1), false)
+                };
+            }
+            let edge = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+                .iter()
+                .any(|o| airship_shape((d.0 + o.0, d.1 + o.1), wd, 0) >= 0);
+            (if edge { p_col(R_OUT, 1) } else { TR }, false)
         }
         SkyKind::Balloon => {
             // hot-air balloon: striped envelope, burner, basket
@@ -1501,6 +1574,8 @@ fn sky_shadow_bbox(obj: &SkyObj, shadow: f32) -> Option<(i32, i32, i32, i32)> {
         SkyKind::Liner => (49.0, 31.0),
         SkyKind::Ufo => (10.0, 5.0),
         SkyKind::Balloon => (8.0, 5.0),
+        SkyKind::Propeller => (27.0, 19.0),
+        SkyKind::Airship => (29.0, 23.0),
         SkyKind::Birds => return None,
     };
     Some((
@@ -1555,6 +1630,12 @@ fn sky_obj_bbox(obj: &SkyObj) -> (i32, i32, i32, i32) {
             (cx + 10.0).ceil() as i32,
             (cy - 3.0).floor() as i32,
             (cy + 20.0).ceil() as i32,
+        ),
+        SkyKind::Propeller | SkyKind::Airship => (
+            (cx - 29.0).floor() as i32,
+            (cx + 29.0).ceil() as i32,
+            (cy - 23.0).floor() as i32,
+            (cy + 23.0).ceil() as i32,
         ),
         SkyKind::Ufo => {
             let y0 = if obj.beam > 0.0 {

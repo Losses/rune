@@ -514,6 +514,7 @@ mod tests {
             chart: None,
             surface: None,
             cover_bytes: None,
+            lyrics: None,
         }
     }
 

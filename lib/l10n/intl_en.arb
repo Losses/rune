@@ -1618,6 +1618,22 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "cityLyrics": "Lyrics in City Craft",
+  "@cityLyrics": {
+    "description": "Title of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
+  },
+  "cityLyricsSubtitle": "Choose how City Craft shows lyrics on the lyrics page.",
+  "@cityLyricsSubtitle": {
+    "description": "Subtitle of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
+  },
+  "cityLyricsProjected": "Projected",
+  "@cityLyricsProjected": {
+    "description": "Option of the City Craft lyrics setting: the lyrics are light on the ground."
+  },
+  "cityLyricsStanding": "Standing",
+  "@cityLyricsStanding": {
+    "description": "Option of the City Craft lyrics setting: the lyrics are letters that stand in the city."
+  },
   "lyricsScene": "Scenes behind lyrics",
   "@lyricsScene": {
     "description": "Title of the setting that shows the visualizer's scene behind the lyrics."

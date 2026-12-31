@@ -1567,6 +1567,7 @@ impl MeadowState {
             chart: None,
             surface: None,
             cover_bytes: None,
+            lyrics: None,
         };
         self.update(&mut ctx)
     }
@@ -2418,6 +2419,7 @@ mod tests {
             chart: None,
             surface: None,
             cover_bytes: None,
+            lyrics: None,
         }
     }
 

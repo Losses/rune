@@ -3,13 +3,14 @@
 
 use std::f32::consts::TAU;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use playback::pcm_tap::PcmTap;
 use rtrb::{Producer, RingBuffer};
+use visualizer::lyrics::SongLyrics;
 use visualizer::{
     DeviceTier, FrameSnapshot, LabCommand, Location, PcmInput, RUNTIME_TOML, Transport, Visualizer,
     VisualizerInputs,
@@ -132,6 +133,22 @@ fn commands_before_start_are_errors() {
 }
 
 #[test]
+fn a_scene_chosen_while_stopped_is_the_one_it_starts_with() {
+    let (visualizer, mut feeder, snapshots) = start();
+    wait_for_frames(&mut feeder, &snapshots, 1);
+    let input = visualizer.stop().unwrap();
+    // Though it has shown another scene in this run.
+    let chosen = Location::Builtin("City Craft".into());
+    visualizer.start_with(&chosen).unwrap();
+    assert_eq!(visualizer.status().last_error, None);
+    snapshots.lock().unwrap().clear();
+    visualizer.start(input, 60).unwrap();
+    let frames = wait_for_frames(&mut feeder, &snapshots, 1);
+    assert_eq!(frames[0].scene_name, "City Craft");
+    let _ = visualizer.stop();
+}
+
+#[test]
 fn frame_listener_receives_changing_snapshots() {
     let (visualizer, mut feeder, snapshots) = start();
     let frames = wait_for_frames(&mut feeder, &snapshots, 5);
@@ -237,6 +254,45 @@ fn paused_viewport_change_wakes_the_worker_and_redraws_at_the_new_size() {
         snapshots.lock().unwrap().len() <= count + 2,
         "the paused worker kept drawing after the resize"
     );
+    let _ = visualizer.stop();
+}
+
+#[test]
+fn lyrics_that_come_while_the_music_is_paused_are_drawn() {
+    let (visualizer, mut feeder, snapshots) = start();
+    wait_for_frames(&mut feeder, &snapshots, 2);
+    visualizer.set_playing(false);
+    // Let the worker draw its one still frame and fall asleep.
+    thread::sleep(Duration::from_millis(150));
+    // Each time others: a redraw is then due whatever the worker drew last.
+    for _ in 0..2 {
+        snapshots.lock().unwrap().clear();
+        visualizer.set_lyrics(Some(SongLyrics::default()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while snapshots.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the still was not drawn anew");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    // Also when they change while the still is being drawn.
+    let visualizer = Arc::new(visualizer);
+    let (drawing, drawn) = (Arc::downgrade(&visualizer), Arc::new(AtomicUsize::new(0)));
+    let count = Arc::clone(&drawn);
+    visualizer.set_frame_listener(Some(Arc::new(move |_| {
+        if count.fetch_add(1, Ordering::Relaxed) == 0
+            && let Some(visualizer) = drawing.upgrade()
+        {
+            visualizer.set_lyrics(Some(SongLyrics::default()));
+        }
+    })));
+    visualizer.set_lyrics(Some(SongLyrics::default()));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while drawn.load(Ordering::Relaxed) < 2 {
+        assert!(Instant::now() < deadline, "the still kept the old lyrics");
+        thread::sleep(Duration::from_millis(5));
+    }
     let _ = visualizer.stop();
 }
 

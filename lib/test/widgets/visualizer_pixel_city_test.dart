@@ -239,6 +239,60 @@ void main() {
     );
   });
 
+  test('a picture that cannot be uploaded is tried again, then reported', () async {
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder);
+    final picture = await recorder.endRecording().toImage(1, 1);
+    addTearDown(picture.dispose);
+    var failing = 2;
+    var tries = 0;
+    final errors = <String?>[];
+    late final PixelSurfaceRenderer renderer;
+    renderer = PixelSurfaceRenderer(
+      onFrameReady: (_) {},
+      onPerfStats: (_) {},
+      onUploadErrorChanged: () =>
+          errors.add(renderer.sceneError(SceneRegistry.cityCraft)),
+      decodeSurface: (bytes, width, height) async {
+        tries++;
+        if (failing-- > 0) throw StateError('no memory');
+        return picture.clone();
+      },
+      pace: TierFramePace(),
+    );
+    addTearDown(renderer.dispose);
+    await renderer.prepareScene(SceneRegistry.cityCraft);
+    Future<void> show(int index) async {
+      renderer.renderFrame(
+        spec: SceneRegistry.cityCraft,
+        frame: _frame(index: index, state: _state(fracX: 0, fracY: 0)),
+        surfaceBytes: _artSurface(),
+        size: const ui.Size(320, 240),
+        devicePixelRatio: 1.0,
+        profile: TierProfile.forTier(VisualizerTier.values.first),
+        frameTime: Duration(milliseconds: index * 100),
+      );
+      await pumpEventQueue();
+    }
+
+    // One picture, as while the music is paused.
+    await show(0);
+    expect((tries, renderer.debugSurfaceUploads), (3, 1));
+    expect(errors, isEmpty);
+
+    expect(renderer.debugSceneId, isNotNull);
+    failing = 3;
+    await show(1);
+    expect((tries, renderer.debugSurfaceUploads), (6, 1));
+    expect(errors, [contains('no memory')]);
+    // Nor does the last picture stay.
+    expect(renderer.debugSceneId, isNull);
+
+    await show(2);
+    expect(renderer.debugSurfaceUploads, 2);
+    expect(errors, [contains('no memory'), null]);
+  });
+
   test('City Craft uploads one CPU surface per frame with no state texture', () async {
     final renderer = PixelSurfaceRenderer(
       onFrameReady: (_) {},
@@ -303,6 +357,85 @@ void main() {
         }
       }
       expect(wrong, 0, reason: 'first wrong pixel $first');
+    },
+  );
+
+  test(
+    'City Craft draws a tile of lyrics from above the art over it',
+    () async {
+      // A tile of 12x6 texels, two a font pixel and one font pixel of margin,
+      // with its lower left font pixel at (40, 30) in the art: 4x1 font pixels
+      // with the margin around them, one font pixel to an art pixel.
+      const tileW = 12, tileH = 6, sheetH = _artH + tileH;
+      final art = _artSurface();
+      final sheet = Uint8List(_artW * sheetH * 4)..setRange(0, art.length, art);
+      for (var y = 0; y < tileH; y++) {
+        for (var x = 0; x < tileW; x++) {
+          final o = ((_artH + y) * _artW + x) * 4;
+          // Solid on the left. On the right a glow, which adds light and
+          // covers nothing: its alpha is below its colour.
+          sheet.setRange(
+            o,
+            o + 4,
+            x < tileW / 2 ? [250, 10, 200, 255] : [20, 30, 40, 0],
+          );
+        }
+      }
+      final state = [
+        ..._state(fracX: 0, fracY: 0),
+        1.0, _artW.toDouble(), sheetH.toDouble(), 2.0, 1.0, //
+        40.0, 30.0, tileW.toDouble(), tileH.toDouble(), //
+        1.0, 0.0, 0.0, 1.0, //
+        _artH.toDouble(), 0.0, 0.0, 0.0,
+      ];
+      final renderer = PixelSurfaceRenderer(
+        onFrameReady: (_) {},
+        onPerfStats: (_) {},
+        pace: TierFramePace(),
+      );
+      addTearDown(renderer.dispose);
+      await renderer.prepareScene(SceneRegistry.cityCraft);
+      const size = ui.Size(320, 240);
+      for (var i = 0; i < 4; i++) {
+        renderer.renderFrame(
+          spec: SceneRegistry.cityCraft,
+          frame: _frameOf(index: i, state: state, artW: _artW, artH: sheetH),
+          surfaceBytes: sheet,
+          size: size,
+          devicePixelRatio: 1.0,
+          profile: TierProfile.forTier(VisualizerTier.t3),
+          frameTime: Duration(milliseconds: i * 100),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+      final recorder = ui.PictureRecorder();
+      renderer.paint(ui.Canvas(recorder), size);
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(320, 240);
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      picture.dispose();
+      image.dispose();
+      final bytes = data!.buffer.asUint8List();
+
+      for (var ay = 0; ay < 80; ay++) {
+        for (var ax = 0; ax < 106; ax++) {
+          final lyric = ax >= 39 && ax < 42 && ay >= 29 && ay < 32;
+          final glow = ax >= 42 && ax < 45 && ay >= 29 && ay < 32;
+          final want = lyric
+              ? [250, 10, 200]
+              : glow
+              ? [2 * ax + 20, 3 * ay + 30, 77 + 40]
+              : [2 * ax, 3 * ay, 77];
+          final o = ((239 - (ay * 3 + 1)) * 320 + ax * 3 + 1) * 4;
+          for (var c = 0; c < 3; c++) {
+            expect(
+              (bytes[o + c] - want[c]).abs(),
+              lessThanOrEqualTo(1),
+              reason: 'art pixel ($ax, $ay): ${bytes.sublist(o, o + 3)}',
+            );
+          }
+        }
+      }
     },
   );
 

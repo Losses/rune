@@ -1406,6 +1406,22 @@
   "@visualizerScenesSubtitle": {
     "description": "可视化场景设置项的副标题。"
   },
+  "cityLyrics": "City Craft 歌词",
+  "@cityLyrics": {
+    "description": "Title of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
+  },
+  "cityLyricsSubtitle": "选择 City Craft 在歌词页显示歌词的方式。",
+  "@cityLyricsSubtitle": {
+    "description": "Subtitle of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
+  },
+  "cityLyricsProjected": "投影",
+  "@cityLyricsProjected": {
+    "description": "Option of the City Craft lyrics setting: the lyrics are light on the ground."
+  },
+  "cityLyricsStanding": "立体",
+  "@cityLyricsStanding": {
+    "description": "Option of the City Craft lyrics setting: the lyrics are letters that stand in the city."
+  },
   "lyricsScene": "歌词背景场景",
   "@lyricsScene": {
     "description": "在歌词页后面显示可视化场景的设置项标题。"

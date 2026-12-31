@@ -1426,6 +1426,7 @@ mod tests {
                     wall: Instant::now(),
                     local_time: None,
                     cover_bytes: None,
+                    lyrics: None,
                     tier: DeviceTier::T3,
                 },
                 1.0,
@@ -1517,6 +1518,7 @@ mod tests {
             chart: None,
             surface: None,
             cover_bytes: None,
+            lyrics: None,
         }
     }
 

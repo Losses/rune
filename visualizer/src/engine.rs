@@ -12,6 +12,7 @@ use crate::builtin;
 use crate::chart::ChartState;
 use crate::inspect::{InspectInput, LabEvent, LabLens, LabOverrides, LabPace, LabTransition};
 use crate::lab::LabScene;
+use crate::lyrics::SongLyrics;
 use crate::moments::Chances;
 use crate::rhythm::Rhythm;
 use crate::scene::rv::{CoverBytes, CpuSurface};
@@ -129,6 +130,8 @@ pub struct Engine {
     song_seed: Option<u32>,
     song: (f64, bool),
     accent: Option<[f32; 3]>,
+    /// The lyrics scenes may draw.
+    lyrics: Option<Arc<SongLyrics>>,
     /// The hours since local midnight on the device's clock (see [`Engine::set_local_time`]).
     local_time: Option<f32>,
     chances: Chances,
@@ -160,6 +163,7 @@ impl Engine {
             song_seed: None,
             song: (0.0, false),
             accent: None,
+            lyrics: None,
             local_time: None,
             chances: Chances::default(),
             runtime: Arc::new(RuntimeBindings::default()),
@@ -274,6 +278,11 @@ impl Engine {
         self.accent = (argb != 0).then(|| argb_to_linear(argb));
     }
 
+    /// The lyrics of the song that plays, for scenes that draw them.
+    pub fn set_lyrics(&mut self, lyrics: Option<Arc<SongLyrics>>) {
+        self.lyrics = lyrics;
+    }
+
     /// Sets the hours since local midnight on the device's clock (0 to 24) for the next frames:
     /// the bind source `local_time`. They stay `None` until the app says how to read them.
     pub fn set_local_time(&mut self, hours: Option<f32>) {
@@ -382,6 +391,7 @@ impl Engine {
                 wall,
                 local_time: self.local_time,
                 cover_bytes: self.cover_bytes.as_ref(),
+                lyrics: self.lyrics.as_ref(),
             },
         )
     }

@@ -2776,6 +2776,7 @@ mod access_policy_tests {
             "StartVisualizerRequest" => RequestAccess::NodeLocal,
             "StopVisualizerRequest" => RequestAccess::NodeLocal,
             "SetVisualizerAccentRequest" => RequestAccess::NodeLocal,
+            "SetVisualizerLyricsRequest" => RequestAccess::NodeLocal,
             "SetVisualizerVisibleRequest" => RequestAccess::NodeLocal,
             "SetVisualizerViewportRequest" => RequestAccess::NodeLocal,
             "LoadVisualizerPresetRequest" => RequestAccess::NodeLocal,

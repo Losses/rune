@@ -7,6 +7,7 @@
 use std::fmt;
 use std::io::{Error, ErrorKind};
 use std::mem;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -29,6 +30,7 @@ mod stepper;
 
 use crate::bind::{Bindings, Frame};
 use crate::chart::ChartState;
+use crate::lyrics::SongLyrics;
 use crate::rhythm::Rhythm;
 use audio::{Analyzer, SPECTRUM_WIDTH, WAVEFORM_WIDTH};
 pub use decider::STEP;
@@ -250,6 +252,8 @@ pub struct FrameInput<'a> {
     pub local_time: Option<f32>,
     /// Optional encoded album cover bytes for CPU scenes that decode covers directly.
     pub cover_bytes: Option<&'a rv::CoverBytes>,
+    /// The lyrics of the song that plays, for scenes that draw them.
+    pub lyrics: Option<&'a Arc<SongLyrics>>,
 }
 
 /// Pure-CPU per-frame state exported for the Flutter shader graph renderer.
@@ -848,6 +852,7 @@ impl Scene {
             chart: input.song_chart.map(|sc| sc.chart.as_ref()),
             surface: None,
             cover_bytes: input.cover_bytes,
+            lyrics: input.lyrics,
         };
         let state = self
             .builtin_state

@@ -7,6 +7,9 @@ use anyhow::{Context, Result};
 use tokio::sync::Mutex;
 
 use ::playback::player::Playable;
+use ::visualizer::lyrics::{
+    LINE_LETTERS, LyricLine, LyricStyle, LyricWord, SONG_LINES, SongLyrics,
+};
 use ::visualizer::{
     Inspect, LabCommand, LabEvent, LabEventKind, LabTransition, Level, Location, PcmInput,
     SceneInputs,
@@ -236,6 +239,67 @@ impl Signal for SetVisualizerAccentRequest {
     }
 }
 
+impl ParamsExtractor for SetVisualizerLyricsRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        all_params.node.clone()
+    }
+}
+
+impl Signal for SetVisualizerLyricsRequest {
+    type Params = Arc<NodeContext>;
+    type Response = ();
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        dart_signal: &Self,
+    ) -> Result<Option<Self::Response>> {
+        node.node_visualizer()
+            .visualizer()
+            .set_lyrics(song_lyrics(dart_signal));
+        Ok(Some(()))
+    }
+}
+
+/// The lyrics of `request` as the visualizer takes them; none without a line that has a time.
+fn song_lyrics(request: &SetVisualizerLyricsRequest) -> Option<SongLyrics> {
+    let seconds = |ms: i32| ms as f32 / 1000.0;
+    let lines: Vec<LyricLine> = request
+        .lines
+        .iter()
+        .take(SONG_LINES)
+        .map(|line| {
+            let mut left = LINE_LETTERS;
+            let words = line.sections.iter().take(LINE_LETTERS).map(|word| {
+                let text: String = word.content.chars().take(left).collect();
+                left -= text.chars().count();
+                LyricWord {
+                    start: seconds(word.start_time),
+                    end: seconds(word.end_time),
+                    text,
+                }
+            });
+            LyricLine {
+                start: seconds(line.start_time),
+                end: seconds(line.end_time),
+                words: words.collect(),
+            }
+        })
+        .collect();
+    let timed = lines.iter().any(|l| l.start > 0.0 || l.end > 0.0);
+    timed.then_some(SongLyrics {
+        style: if request.standing {
+            LyricStyle::Standing
+        } else {
+            LyricStyle::Projected
+        },
+        lines,
+    })
+}
+
 impl ParamsExtractor for SetVisualizerVisibleRequest {
     type Params = Arc<NodeContext>;
 
@@ -309,11 +373,15 @@ impl Signal for LoadVisualizerPresetRequest {
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
-        report(
-            "load_scene",
-            visualizer.load_preset(Location::parse(&dart_signal.path)),
-            &visualizer,
-        )
+        let location = Location::parse(&dart_signal.path);
+        // A page may choose the scene just before it starts the visualizer.
+        let _turn = STARTING_OR_STOPPING.lock().await;
+        let loaded = if visualizer.status().running {
+            visualizer.load_preset(location)
+        } else {
+            visualizer.start_with(&location)
+        };
+        report("load_scene", loaded, &visualizer)
     }
 }
 
@@ -1037,6 +1105,7 @@ mod tests {
 
     use crate::Signal;
     use crate::messages::{
+        LyricContentLine, LyricContentLineSection, SetVisualizerLyricsRequest,
         VisualizerDeviceTier, VisualizerLabColumnGroup, VisualizerLabColumnKind,
         VisualizerLabColumnPlan, VisualizerMomentStrength, VisualizerRuntimeStatus,
         VisualizerSectionTier, VisualizerShotSize, VisualizerSupport, VisualizerTransport,
@@ -1044,7 +1113,46 @@ mod tests {
     use crate::node::NodeContext;
 
     use super::Arc;
-    use super::{VisualizerStatusRequest, message_runtime_status, message_support};
+    use super::{
+        LINE_LETTERS, LyricStyle, VisualizerStatusRequest, message_runtime_status, message_support,
+    };
+
+    #[test]
+    fn lyrics_are_taken_in_seconds_and_only_with_times() {
+        let line = |start_time, end_time| LyricContentLine {
+            start_time,
+            end_time,
+            sections: vec![LyricContentLineSection {
+                start_time,
+                end_time,
+                content: "words".into(),
+            }],
+        };
+        let taken = |lines, standing| {
+            super::song_lyrics(&SetVisualizerLyricsRequest {
+                lines,
+                standing,
+                call_id: None,
+            })
+        };
+        let lyrics = taken(vec![line(0, 1500), line(1500, 2250)], true).unwrap();
+        assert_eq!(lyrics.style, LyricStyle::Standing);
+        assert_eq!((lyrics.lines[1].start, lyrics.lines[1].end), (1.5, 2.25));
+        assert_eq!(lyrics.lines[1].words[0].text, "words");
+        assert_eq!(
+            taken(vec![line(10, 20)], false).unwrap().style,
+            LyricStyle::Projected
+        );
+        let mut long = line(1, 2);
+        long.sections[0].content = "a".repeat(LINE_LETTERS - 1);
+        long.sections = vec![long.sections[0].clone(); LINE_LETTERS + 9];
+        let words = &taken(vec![long], false).unwrap().lines[0].words;
+        let letters: Vec<usize> = words.iter().map(|w| w.text.len()).collect();
+        assert_eq!(letters[..3], [LINE_LETTERS - 1, 1, 0]);
+        assert_eq!(letters.len(), LINE_LETTERS);
+        assert!(taken(Vec::new(), false).is_none());
+        assert!(taken(vec![line(0, 0), line(0, 0)], false).is_none());
+    }
 
     #[test]
     fn visualizer_support_handler_encodes_each_case() {
