@@ -18,6 +18,9 @@ use super::glow::Glow;
 use super::parallel::ThreadPool;
 use super::world::smoothstep;
 
+/// [`Finish::focus`] of the city, and while lyrics are to be read across more of the picture.
+pub const FOCUS: (f32, f32) = (0.12, 0.47);
+pub const FOCUS_LYRICS: (f32, f32) = (0.27, 0.62);
 /// Box widths of the first tilt-shift level (σ ≈ 1.4 art px).
 const NEAR_BOXES: [usize; 3] = [3, 3, 3];
 /// Further boxes from the first level to the second (σ ≈ 3.1 art px).
@@ -54,6 +57,8 @@ pub struct Finish {
     pub night: f32,
     /// Tilt-shift, contrast and vignette (T2 and T3).
     pub tilt_shift: bool,
+    /// Where the picture begins to blur and where it is blurred most, from its middle.
+    pub focus: (f32, f32),
 }
 
 /// Reusable buffers of the finishing stage.
@@ -120,7 +125,7 @@ impl Picture {
             // zero across the middle and rises again, so each set of rows is
             // a prefix and a suffix; `far` also reads `near` within its
             // vertical reach.
-            let t = |y: usize| smoothstep(0.12, 0.47, (place.row_up(y) - 0.52).abs());
+            let t = |y: usize| smoothstep(fin.focus.0, fin.focus.1, (place.row_up(y) - 0.52).abs());
             let (mut near_hi, mut near_lo) = (0, h);
             while near_hi < h && t(near_hi) > 0.0 {
                 near_hi += 1;
@@ -202,7 +207,7 @@ impl Picture {
                 let up = place.row_up(y);
                 // sharp band across the middle, softening toward the top and bottom;
                 // rows at t == 0 never read the blurred planes
-                let t = smoothstep(0.12, 0.47, (up - 0.52).abs());
+                let t = smoothstep(fin.focus.0, fin.focus.1, (up - 0.52).abs());
                 let (a, b, mix) = if !fin.tilt_shift || t == 0.0 {
                     (rows(rgb, &span), rows(rgb, &span), 0.0)
                 } else if t < 0.5 {
@@ -321,6 +326,7 @@ mod tests {
             let fin = Finish {
                 night: 0.8,
                 tilt_shift,
+                focus: FOCUS,
             };
             let mut glow = Glow::default();
             glow.on = air_on;
@@ -343,7 +349,7 @@ mod tests {
             let mut worst = 0i32;
             for y in 0..h {
                 let up = place.row_up(y) as f64;
-                let t = smoothstep(0.12, 0.47, (up as f32 - 0.52).abs()) as f64;
+                let t = smoothstep(FOCUS.0, FOCUS.1, (up as f32 - 0.52).abs()) as f64;
                 for x in 0..w {
                     let i = y * w + x;
                     let at = |p: &Planes| [0, 1, 2].map(|k| p.c[k][i] as f64);

@@ -14,6 +14,7 @@ use super::glow::Glow;
 use super::ground::{
     FishLane, fish_lanes, ground_color, lot_phase, lot_window, water_animate_lanes,
 };
+use super::lyrics::CityLyrics;
 use super::palette::*;
 use super::parallel::{ThreadPool, thread_count};
 use super::picture::{Finish, Picture, Placement};
@@ -589,7 +590,7 @@ pub struct IsoCanvas {
     /// Raw palette indices (`0..315`, or `-1`) before composite.
     raw_col: Vec<i32>,
     /// Depth order per pixel (`1` = ground, `2..` = sprite painter depth).
-    depth: Vec<u16>,
+    pub(super) depth: Vec<u16>,
     /// Per-pixel flags (`bit0` = reflective water, `bit1..2` = headlight beam).
     flags: Vec<u8>,
     /// Cached static ground pixels (`w * h`) shifted incrementally as camera pans.
@@ -801,6 +802,7 @@ pub struct RenderParams<'a> {
     pub timeline: &'a Timeline,
     pub spec: &'a [f32; 64],
     pub sky: &'a [SkyObj],
+    pub lyrics: Option<&'a CityLyrics>,
     /// Graded colour of every palette index.
     pub palette: &'a [[f32; 3]; PALETTE_LEN],
     /// Height on screen of each art row's centre (`0` = bottom edge, `1` = top edge).
@@ -939,6 +941,7 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
             let tx = fmodi(i, LayoutCache::SIZE) as usize;
             let ci = rp.layout.get(i, j);
             let impact_t = rp.timeline.schedule_cell(ci).0;
+            let impact_t = rp.lyrics.map_or(impact_t, |l| l.held(ci, impact_t));
             let drawn_t = canvas.sched_t[row + tx];
             canvas.sched_t[row + tx] = impact_t;
             // While a lot is being built, the ground pass marks its pixels to
@@ -1741,6 +1744,25 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         }
     }
     canvas.jobs = jobs;
+    if let Some(lyrics) = rp.lyrics {
+        let at = |x: i32, y: i32| {
+            let (px, py) = (x - rp.cam_x, y - rp.cam_y);
+            (px >= 0 && px < wi && py >= 0 && py < hi).then(|| py as usize * w + px as usize)
+        };
+        for idx in lyrics.shadow.iter().filter_map(|&(x, y)| at(x, y)) {
+            if canvas.depth[idx] == 1 && canvas.raw_col[idx] >= 0 && canvas.raw_col[idx] % 5 > 0 {
+                canvas.raw_col[idx] -= 1;
+            }
+        }
+        for p in &lyrics.stamps {
+            if let Some(idx) = at(p.x, p.y) {
+                canvas.raw_col[idx] = p.col;
+                canvas.depth[idx] = u16::MAX;
+                canvas.anchor[idx] = [0, 0];
+                canvas.flags[idx] = 0;
+            }
+        }
+    }
 
     // Evict stale cached sprites to bound memory (< 2048 entries).
     if canvas.sprite_cache.len() > 2048 {
