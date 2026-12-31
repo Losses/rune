@@ -47,6 +47,24 @@ class FastFlipCoverGrid extends StatefulWidget {
     this.imageProxy,
   });
 
+  /// Returns the grid edge count used by [FastFlipCoverGrid] for [pathCount].
+  static int gridCountForPathCount(int pathCount) {
+    if (pathCount < 4) return 1;
+    if (pathCount < 9) return 2;
+    return 3;
+  }
+
+  /// Returns the exact integer decode pixel size key passed to
+  /// [ImageMemoryManager] for a cell in [FastFlipCoverGrid].
+  static int targetPixelSize({
+    required int size,
+    required int gridCount,
+    required double devicePixelRatio,
+  }) {
+    final int cellSize = (size / gridCount).ceil();
+    return cellSize * devicePixelRatio.ceil();
+  }
+
   @override
   FastFlipCoverGridState createState() => FastFlipCoverGridState();
 }
@@ -203,8 +221,11 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   }
 
   void _updateTargetSize() {
-    final int size = (widget.size / _gridCount).ceil();
-    final targetSize = size * pixelRatio.ceil();
+    final targetSize = FastFlipCoverGrid.targetPixelSize(
+      size: widget.size,
+      gridCount: _gridCount,
+      devicePixelRatio: pixelRatio,
+    );
 
     if (_targetSize != targetSize) {
       _targetSize = targetSize;
@@ -288,11 +309,8 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     _colors = List.from(_backColors);
   }
 
-  int _determineGridSize() {
-    if (widget.paths.length < 4) return 1;
-    if (widget.paths.length < 9) return 2;
-    return 3;
-  }
+  int _determineGridSize() =>
+      FastFlipCoverGrid.gridCountForPathCount(widget.paths.length);
 
   void _onTick(Duration elapsed) {
     _updateParameters();

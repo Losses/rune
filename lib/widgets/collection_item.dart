@@ -15,19 +15,20 @@ import '../bindings/bindings.dart';
 
 import 'ax_pressure.dart';
 import 'context_menu_wrapper.dart';
-import 'tile/constants/image_memory_manager.dart';
+import 'tile/fast_flip_cover_grid.dart';
 import 'tile/flip_tile.dart';
+import 'tile/utils/image_memory_manager.dart';
 import 'tile/utils/sorted_cover_paths.dart';
 import 'ax_reveal/ax_reveal.dart';
 import 'ax_reveal/utils/reveal_config.dart';
 import 'start_screen/utils/internal_collection.dart';
 
-/// Deduplicates cover paths the same way [CollectionItem] does before passing
-/// them to [FlipTile].
-List<String> _filterDuplicateCoverPaths(List<String> input) {
-  final seen = <String>{};
-  var blankCount = 0;
-  final result = <String>[];
+/// Filters duplicate cover paths while preserving up to five blank slots,
+/// matching the exact list passed from [CollectionItem] to [FlipTile].
+List<String> filterDuplicateCoverPaths(List<String> input) {
+  final Set<String> seen = {};
+  int blankCount = 0;
+  final List<String> result = [];
 
   for (final item in input) {
     if (item.trim().isEmpty) {
@@ -43,42 +44,62 @@ List<String> _filterDuplicateCoverPaths(List<String> input) {
   return result;
 }
 
-/// Pre-warms the initial visible cover images for [collections] at the exact
-/// square pixel size used by [FlipTile] / [FastFlipCoverGrid]. Bounded to
-/// [maxPaths] unique decodes so large libraries do not flood the decode queue.
+/// Schedules idle, frame-budget-paced prewarming for visible collection covers
+/// using the exact pixel size key computed by [FastFlipCoverGrid] inside
+/// [FlipTile].
 void prewarmCollectionCovers(
   Iterable<InternalCollection> collections, {
-  required double pixelRatio,
-  int maxPaths = 36,
+  required Object token,
+  required double devicePixelRatio,
+  int maxCovers = 24,
+  int maxPerFrame = 2,
+  int maxActiveForPrewarm = 2,
 }) {
-  if (maxPaths <= 0) return;
-  final ratioScale = pixelRatio.ceil();
-  var scheduled = 0;
+  if (maxCovers <= 0) {
+    ImageMemoryManager().cancelPrewarm(token);
+    return;
+  }
+
+  final seen = <({String path, int size})>{};
+  final requests = <({String path, int size})>[];
 
   for (final collection in collections) {
-    if (scheduled >= maxPaths) break;
-    final paths = _filterDuplicateCoverPaths(
+    if (requests.length >= maxCovers) break;
+    final filteredPaths = filterDuplicateCoverPaths(
       sortedCoverArtPaths(collection.coverArtMap),
     );
-    if (paths.isEmpty) continue;
+    if (filteredPaths.isEmpty) continue;
 
-    final gridCount = paths.length < 4
-        ? 1
-        : paths.length < 9
-            ? 2
-            : 3;
-    final cellSize = (120 / gridCount).ceil() * ratioScale;
-    final faceSlots = gridCount * gridCount;
-    var takenFromCollection = 0;
+    final gridCount = FastFlipCoverGrid.gridCountForPathCount(
+      filteredPaths.length,
+    );
+    final targetSize = FastFlipCoverGrid.targetPixelSize(
+      size: FlipTile.coverSize,
+      gridCount: gridCount,
+      devicePixelRatio: devicePixelRatio,
+    );
 
-    for (final path in paths) {
-      if (scheduled >= maxPaths || takenFromCollection >= faceSlots) break;
+    final cellsToWarm = gridCount * gridCount;
+    var warmedForCollection = 0;
+    for (final path in filteredPaths) {
+      if (requests.length >= maxCovers || warmedForCollection >= cellsToWarm) {
+        break;
+      }
       if (path.trim().isEmpty) continue;
-      imageMemoryManager.prewarm(path, cellSize);
-      scheduled++;
-      takenFromCollection++;
+      final request = (path: path, size: targetSize);
+      if (seen.add(request)) {
+        requests.add(request);
+        warmedForCollection++;
+      }
     }
   }
+
+  ImageMemoryManager().schedulePrewarm(
+    requests,
+    token: token,
+    maxPerFrame: maxPerFrame,
+    maxActiveForPrewarm: maxActiveForPrewarm,
+  );
 }
 
 class CollectionItem extends StatefulWidget {
@@ -107,25 +128,8 @@ class _CollectionItemState extends State<CollectionItem> {
     _contextController.dispose();
   }
 
-  List<String> filterDuplicates(List<String> input) {
-    Set<String> seen = {};
-    int blankCount = 0;
-    List<String> result = [];
-
-    for (var item in input) {
-      if (item.trim().isEmpty) {
-        if (blankCount < 5) {
-          result.add(item);
-          blankCount++;
-        }
-      } else if (!seen.contains(item)) {
-        seen.add(item);
-        result.add(item);
-      }
-    }
-
-    return result;
-  }
+  List<String> filterDuplicates(List<String> input) =>
+      filterDuplicateCoverPaths(input);
 
   @override
   Widget build(BuildContext context) {

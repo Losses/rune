@@ -67,6 +67,8 @@ class NamedTileCover extends StatelessWidget {
 }
 
 class FlipTile extends StatelessWidget {
+  static const int coverSize = 120;
+
   final String name;
   final List<String>? paths;
   final VoidCallback onPressed;
@@ -92,7 +94,7 @@ class FlipTile extends StatelessWidget {
         child: paths != null
             ? paths!.isNotEmpty
                   ? FastFlipCoverGrid(
-                      size: 120,
+                      size: coverSize,
                       name: name,
                       paths: paths!,
                       colors: colors,

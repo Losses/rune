@@ -13,6 +13,7 @@ import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../widgets/collection_item.dart';
 import '../../widgets/context_menu_wrapper.dart';
 import '../../widgets/smooth_horizontal_scroll.dart';
+import '../../widgets/tile/utils/image_memory_manager.dart';
 import '../../widgets/start_screen/link_tile.dart';
 import '../../widgets/start_screen/start_group.dart';
 import '../../widgets/start_screen/utils/group.dart';
@@ -114,6 +115,7 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
 
   @override
   dispose() {
+    ImageMemoryManager().cancelPrewarm(this);
     _contentDebounce?.cancel();
     _contentSubscription?.cancel();
     contextController.dispose();
@@ -209,8 +211,9 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
           .toList();
 
       prewarmCollectionCovers(
-        groups.expand((g) => g.items),
-        pixelRatio: MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0,
+        groups.expand((group) => group.items),
+        token: this,
+        devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
       );
     } else {
       // The Start group's tiles appear only once the animations play, so a
