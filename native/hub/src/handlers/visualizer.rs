@@ -373,11 +373,15 @@ impl Signal for LoadVisualizerPresetRequest {
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
-        report(
-            "load_scene",
-            visualizer.load_preset(Location::parse(&dart_signal.path)),
-            &visualizer,
-        )
+        let location = Location::parse(&dart_signal.path);
+        // A page may choose the scene just before it starts the visualizer.
+        let _turn = STARTING_OR_STOPPING.lock().await;
+        let loaded = if visualizer.status().running {
+            visualizer.load_preset(location)
+        } else {
+            visualizer.start_with(&location)
+        };
+        report("load_scene", loaded, &visualizer)
     }
 }
 

@@ -1143,14 +1143,19 @@ impl Visualizer {
 
     /// Show the built-in scene (or Cover Wall) at `location`.
     pub fn load_preset(&self, location: Location) -> Result<()> {
+        self.start_with(&location)?;
+        self.send(Command::LoadScene(location))
+    }
+
+    /// Begin with the scene at `location` the next time the visualizer starts.
+    pub fn start_with(&self, location: &Location) -> Result<()> {
         let mut library = lock(&self.library);
         anyhow::ensure!(
-            library.folder.supports_source_inputs(&location),
+            library.folder.supports_source_inputs(location),
             PresetLoadError::InputsUnavailable
         );
-        library.folder.remember_at(&location);
-        drop(library);
-        self.send(Command::LoadScene(location))
+        library.folder.remember_at(location);
+        Ok(())
     }
 
     /// Show a scene the history already has.

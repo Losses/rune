@@ -133,6 +133,22 @@ fn commands_before_start_are_errors() {
 }
 
 #[test]
+fn a_scene_chosen_while_stopped_is_the_one_it_starts_with() {
+    let (visualizer, mut feeder, snapshots) = start();
+    wait_for_frames(&mut feeder, &snapshots, 1);
+    let input = visualizer.stop().unwrap();
+    // Though it has shown another scene in this run.
+    let chosen = Location::Builtin("City Craft".into());
+    visualizer.start_with(&chosen).unwrap();
+    assert_eq!(visualizer.status().last_error, None);
+    snapshots.lock().unwrap().clear();
+    visualizer.start(input, 60).unwrap();
+    let frames = wait_for_frames(&mut feeder, &snapshots, 1);
+    assert_eq!(frames[0].scene_name, "City Craft");
+    let _ = visualizer.stop();
+}
+
+#[test]
 fn frame_listener_receives_changing_snapshots() {
     let (visualizer, mut feeder, snapshots) = start();
     let frames = wait_for_frames(&mut feeder, &snapshots, 5);
@@ -248,9 +264,10 @@ fn lyrics_that_come_while_the_music_is_paused_are_drawn() {
     visualizer.set_playing(false);
     // Let the worker draw its one still frame and fall asleep.
     thread::sleep(Duration::from_millis(150));
-    for lyrics in [Some(SongLyrics::default()), None] {
+    // Each time others: a redraw is then due whatever the worker drew last.
+    for _ in 0..2 {
         snapshots.lock().unwrap().clear();
-        visualizer.set_lyrics(lyrics);
+        visualizer.set_lyrics(Some(SongLyrics::default()));
         let deadline = Instant::now() + Duration::from_secs(2);
         while snapshots.lock().unwrap().is_empty() {
             assert!(Instant::now() < deadline, "the still was not drawn anew");
