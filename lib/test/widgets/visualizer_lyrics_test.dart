@@ -9,12 +9,12 @@ import '../../bindings/bindings.dart';
 import '../../providers/visualizer_scenes.dart';
 import '../../widgets/visualizer/visualizer_lyrics.dart';
 
-List<LyricContentLine> _lines(String text, {int end = 5000}) => [
+List<LyricContentLine> _lines(String text, {int start = 0, int end = 5000}) => [
   LyricContentLine(
-    startTime: 0,
+    startTime: start,
     endTime: end,
     sections: [
-      LyricContentLineSection(startTime: 0, endTime: end, content: text),
+      LyricContentLineSection(startTime: start, endTime: end, content: text),
     ],
   ),
 ];
@@ -31,7 +31,7 @@ void main() {
   test('City Craft draws only lyrics whose letters it has', () {
     bool draws(String text) => sceneDrawsLyrics(kCityCraftScenePath, [
       ..._lines('One'),
-      ..._lines(text),
+      ..._lines(text, start: 3000),
     ]);
     for (final text in [
       '核融合炉にさ 飛び込んでみたら ー々',
@@ -53,6 +53,7 @@ void main() {
     }
     // A separate mark would be lost.
     expect(draws('か\u3099き\u3099'), isFalse);
+    expect(draws('Cafe\u0301 rendezvous'), isFalse);
     // The font has Cyrillic, but neither Љ nor љ.
     expect(draws('Љиљана'), isFalse);
   });
@@ -73,6 +74,24 @@ void main() {
       for (var rune = 0; rune <= 0x10ffff; rune++)
         if (pixelFontHas(rune) != has.contains(rune)) rune,
     ], isEmpty);
+  });
+
+  test('City Craft draws no lyrics with a translation of its own time', () {
+    LyricContentLine at(int start, String text) =>
+        _lines(text, start: start, end: start + 1000).single;
+    bool draws(List<LyricContentLine> lyrics) =>
+        sceneDrawsLyrics(kCityCraftScenePath, lyrics);
+    expect(draws([at(1000, 'Hello'), at(2000, 'World')]), isTrue);
+    expect(draws([at(1000, 'Hello'), at(1000, '你好')]), isFalse);
+    expect(
+      draws([at(1000, 'Hello'), at(5000, 'World'), at(1040, '你好')]),
+      isFalse,
+    );
+    // Nothing is lost of these.
+    expect(
+      draws([at(1000, 'Hello'), at(1000, ''), at(1000, 'hello!')]),
+      isTrue,
+    );
   });
 
   test('City Craft draws only lyrics that the visualizer takes whole', () {

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:collection/collection.dart';
 import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
 
@@ -15,13 +16,16 @@ const kCityCraftScenePath = 'builtin:City Craft';
 const _songLines = 2000;
 const _lineLetters = 240;
 
-/// Not the marks that only choose the look of an emoji or a kanji.
-final _letter = RegExp(
-  r'(?![\uFE00-\uFE0F\u{E0100}-\u{E01EF}])[\p{Alphabetic}\p{M}]',
+final _letter = RegExp(r'\p{Alphabetic}', unicode: true);
+
+/// The marks that belong on the letter before them, but not those that only
+/// choose the look of an emoji or a kanji.
+final _mark = RegExp(
+  r'(?![\uFE00-\uFE0F\u{E0100}-\u{E01EF}])\p{M}',
   unicode: true,
 );
 
-final _mark = RegExp(r'\p{M}', unicode: true);
+final _sign = RegExp(r'[^\p{L}\p{N}]', unicode: true);
 
 /// Where the characters of the font begin and end, in turns.
 final List<int> _fontEdges = () {
@@ -60,23 +64,45 @@ bool _canBeDrawn(LyricContentLine line) {
   if (line.sections.length > _lineLetters || text.runes.length > _lineLetters) {
     return false;
   }
+  // The scene cannot put a separate mark on its letter.
+  if (_mark.hasMatch(text)) return false;
   var letters = 0, lacking = 0;
   for (final match in _letter.allMatches(text)) {
     letters++;
-    final letter = match[0]!;
-    // The scene cannot put a separate mark on its letter.
-    if (!pixelFontHas(letter.runes.single) || _mark.hasMatch(letter)) lacking++;
+    if (!pixelFontHas(match[0]!.runes.single)) lacking++;
   }
   return lacking * 10 <= letters;
 }
 
+/// Whether some of [lyrics] begin together but differ, as a line and its
+/// translation do: the scene shows only the first of them.
+bool _haveTranslations(List<LyricContentLine> lyrics) {
+  final lines = lyrics.sortedBy((line) => line.startTime);
+  var (start, first) = (0, '');
+  for (final line in lines) {
+    final text = line.sections
+        .map((section) => section.content)
+        .join()
+        .replaceAll(_sign, '')
+        .toLowerCase();
+    if (text.isEmpty) continue;
+    if (first.isNotEmpty && line.startTime - start < 50) {
+      if (text != first) return true;
+    } else {
+      (start, first) = (line.startTime, text);
+    }
+  }
+  return false;
+}
+
 /// Whether the scene at [path] can draw all of [lyrics]: it needs their times,
-/// and letters that it has.
+/// one line at a time, and letters that it has.
 bool sceneDrawsLyrics(String? path, List<LyricContentLine> lyrics) =>
     path == kCityCraftScenePath &&
     lyrics.length <= _songLines &&
     lyrics.any((line) => line.startTime > 0 || line.endTime > 0) &&
-    lyrics.every(_canBeDrawn);
+    lyrics.every(_canBeDrawn) &&
+    !_haveTranslations(lyrics);
 
 /// Gives the visualizer the [lyrics] that its scene is to draw. It draws
 /// nothing itself.
