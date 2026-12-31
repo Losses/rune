@@ -3736,14 +3736,48 @@ pub(crate) fn tls_config(
 }
 
 /// Resolves an unmaterialized catalog track at playback time using paired peers.
-pub struct PairedAudioResolver(pub Weak<NodeContext>, pub String);
+pub struct PairedAudioResolver {
+    pub node: Weak<NodeContext>,
+    pub library_id: String,
+    held_library: Option<LibraryHandle>,
+}
+
+impl PairedAudioResolver {
+    pub fn new(node: Weak<NodeContext>, library_id: String) -> Self {
+        Self {
+            node,
+            library_id,
+            held_library: None,
+        }
+    }
+
+    async fn acquire_library(
+        node: &Weak<NodeContext>,
+        library_id: &str,
+        held_library: Option<LibraryHandle>,
+    ) -> Result<(Arc<NodeContext>, LibraryHandle)> {
+        let owner = node.upgrade().context("Node stopped")?;
+        if let Some(library) = held_library {
+            return Ok((owner, library));
+        }
+        let library = owner
+            .library_pool
+            .acquire(library_id.parse()?)
+            .await
+            .map_err(|error| {
+                Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+            })?;
+        Ok((owner, library))
+    }
+}
+
 impl PlaybackSourceResolver for PairedAudioResolver {
     fn resolve_track(
         &self,
         library_id: String,
         track: String,
     ) -> BoxFuture<'static, Result<LibraryTrackKey>> {
-        let node = self.0.clone();
+        let node = self.node.clone();
         Box::pin(async move {
             let owner = node.upgrade().context("Node stopped")?;
             let library_id = library_id.parse()?;
@@ -3768,66 +3802,63 @@ impl PlaybackSourceResolver for PairedAudioResolver {
         &self,
         library_id: String,
     ) -> BoxFuture<'static, Result<Option<LibraryPlaybackSource>>> {
-        let node = self.0.clone();
+        let node = self.node.clone();
         Box::pin(async move {
-            let owner = node.upgrade().context("Node stopped")?;
-            let library = owner
-                .library_pool
-                .acquire(library_id.parse()?)
-                .await
-                .map_err(|error| {
-                    Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
-                })?;
+            let (_owner, library) =
+                PairedAudioResolver::acquire_library(&node, &library_id, None).await?;
             Ok(Some(LibraryPlaybackSource {
                 fsio: library.fsio.clone(),
-                resolver: Arc::new(PairedAudioResolver(node, library_id)),
+                resolver: Arc::new(PairedAudioResolver {
+                    node,
+                    library_id,
+                    held_library: Some(library),
+                }),
             }))
         })
     }
     fn resolve_id(&self, file_uuid: Uuid) -> BoxFuture<'static, Result<Option<i32>>> {
-        let node = self.0.clone();
-        let library_id = self.1.clone();
+        let node = self.node.clone();
+        let library_id = self.library_id.clone();
+        let held_library = self.held_library.clone();
         Box::pin(async move {
-            let owner = node.upgrade().context("Node stopped")?;
-            let library = owner
-                .library_pool
-                .acquire(library_id.parse()?)
-                .await
-                .map_err(|error| {
-                    Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
-                })?;
+            let (_owner, library) =
+                PairedAudioResolver::acquire_library(&node, &library_id, held_library).await?;
             let ids = file_ids_by_uuid(library.main_db.as_ref(), &[file_uuid]).await?;
             Ok(ids.get(&file_uuid).copied())
         })
     }
     fn local_path(&self, id: i32) -> BoxFuture<'static, Result<Option<PathBuf>>> {
         Box::pin(resolve_materialized_path(
-            self.0.clone(),
-            self.1.clone(),
+            self.node.clone(),
+            self.library_id.clone(),
+            self.held_library.clone(),
             id,
         ))
     }
     fn requires_stream(&self, id: i32) -> BoxFuture<'static, Result<bool>> {
-        let node = self.0.clone();
-        let library_id = self.1.clone();
+        let node = self.node.clone();
+        let library_id = self.library_id.clone();
+        let held_library = self.held_library.clone();
         Box::pin(async move {
-            Ok(resolve_materialized_path(node, library_id, id)
-                .await?
-                .is_none())
+            let (_owner, library) =
+                PairedAudioResolver::acquire_library(&node, &library_id, held_library).await?;
+            Ok(materialized_path(
+                library.main_db.as_ref(),
+                &library.fsio,
+                Path::new(&library.media_root),
+                id,
+            )
+            .await?
+            .is_none())
         })
     }
     fn resolve(&self, id: i32) -> BoxFuture<'static, Result<RemoteAudioSource>> {
-        let node = self.0.clone();
-        let library_id = self.1.clone();
+        let node = self.node.clone();
+        let library_id = self.library_id.clone();
+        let held_library = self.held_library.clone();
         Box::pin(async move {
-            let owner = node.upgrade().context("Node stopped")?;
-            let library = owner
-                .library_pool
-                .acquire(library_id.parse()?)
-                .await
-                .map_err(|error| {
-                    Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
-                })?;
+            let (owner, library) =
+                PairedAudioResolver::acquire_library(&node, &library_id, held_library).await?;
             owner
                 .manager()?
                 .resolve_remote_audio(&library, owner.token.child_token(), id)
@@ -3836,7 +3867,7 @@ impl PlaybackSourceResolver for PairedAudioResolver {
     }
 
     fn resolve_service(&self, item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
-        let node = self.0.clone();
+        let node = self.node.clone();
         Box::pin(async move {
             let owner = node.upgrade().context("Node stopped")?;
             if let Some(binding) = held_service_binding(&owner, item.library_id)? {
@@ -3861,7 +3892,7 @@ impl PlaybackSourceResolver for PairedAudioResolver {
         &self,
         item: ServiceItem,
     ) -> BoxFuture<'static, Result<ServiceTarget>> {
-        let node = self.0.clone();
+        let node = self.node.clone();
         Box::pin(async move {
             let owner = node.upgrade().context("Node stopped")?;
             if let Some(binding) = held_service_binding(&owner, item.library_id)? {
@@ -3884,10 +3915,11 @@ impl PlaybackSourceResolver for PairedAudioResolver {
 async fn resolve_materialized_path(
     node: Weak<NodeContext>,
     library_id: String,
+    held_library: Option<LibraryHandle>,
     id: i32,
 ) -> Result<Option<PathBuf>> {
-    let owner = node.upgrade().context("Node stopped")?;
-    let library = owner.library_pool.acquire(library_id.parse()?).await?;
+    let (_owner, library) =
+        PairedAudioResolver::acquire_library(&node, &library_id, held_library).await?;
     materialized_path(
         library.main_db.as_ref(),
         &library.fsio,

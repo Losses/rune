@@ -8632,7 +8632,7 @@ mod lifecycle_tests {
             .pop()
             .context("missing scanned audio")?;
         let track_id: Uuid = file.source_uuid.parse()?;
-        let resolver = sync_worker::PairedAudioResolver(
+        let resolver = sync_worker::PairedAudioResolver::new(
             Arc::downgrade(&manager.global_params.node),
             manager
                 .global_params

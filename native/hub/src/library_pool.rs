@@ -132,6 +132,169 @@ struct Entry {
     last_released: Arc<StdMutex<Instant>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictReason {
+    Moved,
+    Released,
+}
+
+#[derive(Clone)]
+enum SharedOpenOutcome {
+    Opened(LibraryHandle),
+    MovedEvicted,
+    Failed(Arc<Error>),
+}
+
+#[derive(Debug)]
+struct SharedInitError(Arc<Error>);
+
+impl std::fmt::Display for SharedInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Library initialization failed")
+    }
+}
+
+impl std::error::Error for SharedInitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some((*self.0).as_ref())
+    }
+}
+
+enum InFlightOp {
+    Opening {
+        epoch: u64,
+        media_root: PathBuf,
+        rx: watch::Receiver<Option<SharedOpenOutcome>>,
+    },
+    Closing {
+        epoch: u64,
+        media_root: PathBuf,
+        rx: watch::Receiver<bool>,
+    },
+}
+
+#[derive(Default)]
+struct InFlightState {
+    ops: HashMap<Uuid, InFlightOp>,
+    evicted_epoch: HashMap<Uuid, (u64, EvictReason)>,
+    next_epoch: u64,
+}
+
+impl InFlightState {
+    fn next_epoch(&mut self) -> u64 {
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+        if self.next_epoch == 0 {
+            self.next_epoch = 1;
+        }
+        self.next_epoch
+    }
+
+    fn bump_evicted(&mut self, library_id: Uuid, reason: EvictReason) {
+        let epoch = self.next_epoch();
+        let merged_reason = match self.evicted_epoch.get(&library_id) {
+            Some((_, EvictReason::Released)) => EvictReason::Released,
+            _ => reason,
+        };
+        self.evicted_epoch
+            .insert(library_id, (epoch, merged_reason));
+    }
+
+    fn evicted_reason(&self, library_id: Uuid, epoch: u64) -> Option<EvictReason> {
+        self.evicted_epoch
+            .get(&library_id)
+            .and_then(|(evicted, reason)| (*evicted > epoch).then_some(*reason))
+    }
+
+    fn is_evicted(&self, library_id: Uuid, epoch: u64) -> bool {
+        self.evicted_reason(library_id, epoch).is_some()
+    }
+}
+
+struct OpenOpGuard {
+    in_flight: Arc<StdMutex<InFlightState>>,
+    library_id: Uuid,
+    epoch: u64,
+    tx: Option<watch::Sender<Option<SharedOpenOutcome>>>,
+}
+
+impl OpenOpGuard {
+    fn finish_locked(&mut self, state: &mut InFlightState, result: SharedOpenOutcome) {
+        if let Some(tx) = self.tx.take() {
+            if matches!(
+                state.ops.get(&self.library_id),
+                Some(InFlightOp::Opening { epoch, .. }) if *epoch == self.epoch
+            ) {
+                state.ops.remove(&self.library_id);
+            }
+            if !state.ops.contains_key(&self.library_id) {
+                state.evicted_epoch.remove(&self.library_id);
+            }
+            let _ = tx.send(Some(result));
+        }
+    }
+
+    fn finish(&mut self, result: SharedOpenOutcome) {
+        if self.tx.is_some() {
+            let in_flight = Arc::clone(&self.in_flight);
+            let mut state = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            self.finish_locked(&mut state, result);
+        }
+    }
+}
+
+impl Drop for OpenOpGuard {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            let in_flight = Arc::clone(&self.in_flight);
+            let mut state = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            self.finish_locked(
+                &mut state,
+                SharedOpenOutcome::Failed(Arc::new(anyhow::anyhow!(
+                    "Library initialization task exited unexpectedly"
+                ))),
+            );
+        }
+    }
+}
+
+struct CloseOpGuard {
+    in_flight: Arc<StdMutex<InFlightState>>,
+    library_id: Uuid,
+    epoch: u64,
+    tx: Option<watch::Sender<bool>>,
+}
+
+impl CloseOpGuard {
+    fn finish_locked(&mut self, state: &mut InFlightState) {
+        if let Some(tx) = self.tx.take() {
+            if matches!(
+                state.ops.get(&self.library_id),
+                Some(InFlightOp::Closing { epoch, .. }) if *epoch == self.epoch
+            ) {
+                state.ops.remove(&self.library_id);
+            }
+            if !state.ops.contains_key(&self.library_id) {
+                state.evicted_epoch.remove(&self.library_id);
+            }
+            let _ = tx.send(true);
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.tx.is_some() {
+            let in_flight = Arc::clone(&self.in_flight);
+            let mut state = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            self.finish_locked(&mut state);
+        }
+    }
+}
+
+impl Drop for CloseOpGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LibraryUse {
     Request,
@@ -168,6 +331,11 @@ impl LibraryHandle {
     /// The node-level pool owning this connection.
     pub fn pool(&self) -> Arc<LibraryPool> {
         self.pool.0.clone()
+    }
+
+    fn with_use(mut self, library_use: LibraryUse) -> Self {
+        self.library_use = library_use;
+        self
     }
 
     /// The same library for one request whose writes need `permit`: each write through its
@@ -278,7 +446,8 @@ pub struct LibraryPool {
     node_id: String,
     credentials: Option<Arc<CredentialStore>>,
     idle_timeout: Duration,
-    entries: Mutex<HashMap<Uuid, Entry>>,
+    entries: Arc<Mutex<HashMap<Uuid, Entry>>>,
+    in_flight: Arc<StdMutex<InFlightState>>,
     idle_notify: Arc<Notify>,
     library_opened: Arc<Notify>,
     active_scans: StdMutex<HashMap<Uuid, usize>>,
@@ -396,7 +565,8 @@ impl LibraryPool {
             node_id: node_id.to_owned(),
             credentials,
             idle_timeout,
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(StdMutex::new(InFlightState::default())),
             idle_notify: Arc::new(Notify::new()),
             library_opened: Arc::new(Notify::new()),
             active_scans: StdMutex::new(HashMap::new()),
@@ -658,18 +828,163 @@ impl LibraryPool {
         self: &Arc<Self>,
         library_id: Uuid,
         library_use: LibraryUse,
-        descriptor: Option<LibraryRecord>,
+        mut descriptor: Option<LibraryRecord>,
     ) -> Result<LibraryHandle> {
-        // Keep initialization alive if a worker is cancelled while waiting for it. Dropping
-        // the future while migrations are in flight would release the serialization lock
-        // before SQLite has necessarily stopped executing the migration statements.
-        let pool = self.clone();
-        tokio::spawn(async move {
-            pool.acquire_inner(library_id, library_use, descriptor)
-                .await
-        })
-        .await
-        .context("Library acquisition task failed")?
+        enum AcquireAction {
+            Ready(LibraryHandle),
+            WaitOpen(watch::Receiver<Option<SharedOpenOutcome>>),
+            WaitEvictedOpen(watch::Receiver<Option<SharedOpenOutcome>>),
+            WaitClose(watch::Receiver<bool>),
+            ResolveDescriptor,
+            Spawn(u64, watch::Sender<Option<SharedOpenOutcome>>, LibraryRecord),
+        }
+
+        loop {
+            let action = {
+                // Lock ordering: always acquire `entries` before `in_flight`.
+                // Neither lock is ever held across `.await`.
+                let entries = self.entries.lock().await;
+                if let Some(entry) = entries.get(&library_id) {
+                    let descriptor = descriptor.as_ref().unwrap_or(&entry.resources.descriptor);
+                    ensure!(
+                        descriptor.access_level() != Some(LibraryAccess::NotShared),
+                        "Library access revoked"
+                    );
+                    AcquireAction::Ready(self.handle_with_use(entry, library_use))
+                } else {
+                    let mut state = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    match state.ops.get(&library_id) {
+                        Some(InFlightOp::Opening { epoch, rx, .. }) => {
+                            if state.is_evicted(library_id, *epoch) {
+                                AcquireAction::WaitEvictedOpen(rx.clone())
+                            } else {
+                                AcquireAction::WaitOpen(rx.clone())
+                            }
+                        }
+                        Some(InFlightOp::Closing { rx, .. }) => {
+                            AcquireAction::WaitClose(rx.clone())
+                        }
+                        None => match descriptor.clone() {
+                            None => AcquireAction::ResolveDescriptor,
+                            Some(record) => {
+                                let media_root = record
+                                    .root(&self.config_dir)
+                                    .context("Catalog has no storage root")?;
+                                let epoch = state.next_epoch();
+                                let (tx, rx) = watch::channel(None);
+                                state.ops.insert(
+                                    library_id,
+                                    InFlightOp::Opening {
+                                        epoch,
+                                        media_root,
+                                        rx,
+                                    },
+                                );
+                                AcquireAction::Spawn(epoch, tx, record)
+                            }
+                        },
+                    }
+                }
+            };
+
+            match action {
+                AcquireAction::Ready(handle) => return Ok(handle),
+                AcquireAction::ResolveDescriptor => {
+                    descriptor = Some(self.registry().await?.catalog(library_id)?.clone());
+                }
+                AcquireAction::WaitEvictedOpen(mut rx) => {
+                    while rx.borrow_and_update().is_none() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    descriptor = None;
+                }
+                AcquireAction::WaitClose(mut rx) => {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    descriptor = None;
+                }
+                AcquireAction::WaitOpen(mut rx) => {
+                    let outcome = loop {
+                        if let Some(outcome) = rx.borrow_and_update().clone() {
+                            break outcome;
+                        }
+                        if rx.changed().await.is_err() {
+                            break SharedOpenOutcome::Failed(Arc::new(anyhow::anyhow!(
+                                "Library initialization task ended before reporting a result"
+                            )));
+                        }
+                    };
+                    match outcome {
+                        SharedOpenOutcome::Opened(handle) => {
+                            let descriptor = descriptor.as_ref().unwrap_or(&handle.descriptor);
+                            ensure!(
+                                descriptor.access_level() != Some(LibraryAccess::NotShared),
+                                "Library access revoked"
+                            );
+                            return Ok(handle.with_use(library_use));
+                        }
+                        SharedOpenOutcome::MovedEvicted => {
+                            descriptor = None;
+                            continue;
+                        }
+                        SharedOpenOutcome::Failed(error) => {
+                            return Err(Error::new(SharedInitError(error)));
+                        }
+                    }
+                }
+                AcquireAction::Spawn(epoch, tx, record) => {
+                    // Keep initialization alive if this caller is cancelled while waiting for it.
+                    // Dropping the future while migrations are in flight could leave SQLite
+                    // executing statements without serialization for this library.
+                    let pool = self.clone();
+                    let in_flight = Arc::clone(&self.in_flight);
+                    let outcome = tokio::spawn(async move {
+                        let mut guard = OpenOpGuard {
+                            in_flight,
+                            library_id,
+                            epoch,
+                            tx: Some(tx),
+                        };
+                        match pool
+                            .open_library_entry(
+                                library_id,
+                                library_use,
+                                Some(record),
+                                epoch,
+                                &mut guard,
+                            )
+                            .await
+                        {
+                            Ok(outcome) => Ok(outcome),
+                            Err(error) => {
+                                let shared = Arc::new(error);
+                                guard.finish(SharedOpenOutcome::Failed(Arc::clone(&shared)));
+                                Err(Arc::try_unwrap(shared)
+                                    .unwrap_or_else(|shared| Error::new(SharedInitError(shared))))
+                            }
+                        }
+                    })
+                    .await
+                    .context("Library acquisition task failed")??;
+                    match outcome {
+                        SharedOpenOutcome::Opened(handle) => return Ok(handle),
+                        SharedOpenOutcome::MovedEvicted => {
+                            descriptor = None;
+                            continue;
+                        }
+                        SharedOpenOutcome::Failed(error) => {
+                            return Err(Arc::try_unwrap(error)
+                                .unwrap_or_else(|shared| Error::new(SharedInitError(shared))));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Acquire a library for a WebSocket request with request-boundary errors.
@@ -694,24 +1009,14 @@ impl LibraryPool {
             })
     }
 
-    async fn acquire_inner(
+    async fn open_library_entry(
         self: &Arc<Self>,
         library_id: Uuid,
         library_use: LibraryUse,
         descriptor: Option<LibraryRecord>,
-    ) -> Result<LibraryHandle> {
-        let mut entries = self.entries.lock().await;
-        // A library that is already open needs no registry read: the handle comes from its
-        // entry, and the access check uses the record this call path already fetched or
-        // the one the entry was opened with.
-        if let Some(entry) = entries.get(&library_id) {
-            let descriptor = descriptor.as_ref().unwrap_or(&entry.resources.descriptor);
-            ensure!(
-                descriptor.access_level() != Some(LibraryAccess::NotShared),
-                "Library access revoked"
-            );
-            return Ok(self.handle_with_use(entry, library_use));
-        }
+        epoch: u64,
+        guard: &mut OpenOpGuard,
+    ) -> Result<SharedOpenOutcome> {
         let descriptor = match descriptor {
             Some(descriptor) => descriptor,
             None => self.registry().await?.catalog(library_id)?.clone(),
@@ -793,8 +1098,14 @@ impl LibraryPool {
             descriptor.fs.first(),
             Some(FsAdapter::WebDav { .. } | FsAdapter::S3 { .. })
         ) {
+            let fsio_check = Arc::clone(&fsio);
+            let path_check = path.clone();
+            let actual_mode =
+                task::spawn_blocking(move || check_storage_mode(&fsio_check, &path_check))
+                    .await
+                    .context("storage mode check task failed")??;
             ensure!(
-                check_storage_mode(&fsio, path)? == mode,
+                actual_mode == mode,
                 "Library database placement disagrees with its descriptor"
             );
         }
@@ -856,20 +1167,80 @@ impl LibraryPool {
             ui_users: 0,
             last_released: Arc::new(StdMutex::new(Instant::now())),
         };
-        let handle = self.handle_with_use(&entry, library_use);
-        let hook = self
-            .opened_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .map(|hook| (hook, self.handle_with_use(&entry, LibraryUse::Background)));
-        entries.insert(library_id, entry);
-        self.library_opened.notify_waiters();
-        drop(entries);
+
+        let (handle, hook, evicted_entry) = {
+            let mut entries = self.entries.lock().await;
+            let mut state = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(evict_reason) = state.evicted_reason(library_id, epoch) {
+                let outcome = match evict_reason {
+                    EvictReason::Moved => SharedOpenOutcome::MovedEvicted,
+                    EvictReason::Released => SharedOpenOutcome::Failed(Arc::new(anyhow::anyhow!(
+                        "Library was invalidated while opening"
+                    ))),
+                };
+                guard.finish_locked(&mut state, outcome);
+                let close_epoch = state.next_epoch();
+                let (close_tx, close_rx) = watch::channel(false);
+                state.ops.insert(
+                    library_id,
+                    InFlightOp::Closing {
+                        epoch: close_epoch,
+                        media_root: PathBuf::from(&entry.resources.media_root),
+                        rx: close_rx,
+                    },
+                );
+                let close_guard = CloseOpGuard {
+                    in_flight: Arc::clone(&self.in_flight),
+                    library_id,
+                    epoch: close_epoch,
+                    tx: Some(close_tx),
+                };
+                (None, None, Some((entry, close_guard, evict_reason)))
+            } else {
+                let handle = self.handle_with_use(&entry, library_use);
+                let hook = self
+                    .opened_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .map(|hook| (hook, self.handle_with_use(&entry, LibraryUse::Background)));
+                entries.insert(library_id, entry);
+                self.library_opened.notify_waiters();
+                guard.finish_locked(
+                    &mut state,
+                    SharedOpenOutcome::Opened(handle.clone().with_use(LibraryUse::Background)),
+                );
+                (Some(handle), hook, None)
+            }
+        };
+
+        if let Some((evicted_entry, mut close_guard, evict_reason)) = evicted_entry {
+            if let Err(error) = evicted_entry.resources.library_sync.clean_close().await {
+                log::warn!(
+                    "Could not cleanly close evicted library {library_id} sync store: {error:#}"
+                );
+            }
+            if let Err(error) = checkpoint_wal(&evicted_entry.resources.main_db).await {
+                log::warn!(
+                    "Could not checkpoint evicted library {library_id} before closing: {error:#}"
+                );
+            }
+            if let Err(error) = evicted_entry.resources.main_db.close_by_ref().await {
+                log::warn!("Could not close evicted library {library_id} database: {error:#}");
+            }
+            drop(evicted_entry);
+            close_guard.finish();
+            return match evict_reason {
+                EvictReason::Moved => Ok(SharedOpenOutcome::MovedEvicted),
+                EvictReason::Released => anyhow::bail!("Library was invalidated while opening"),
+            };
+        }
         if let Some((hook, opened)) = hook {
             hook(opened);
         }
-        Ok(handle)
+        handle
+            .map(SharedOpenOutcome::Opened)
+            .context("Library handle missing after open")
     }
 
     /// Open for the UI, reusing any connection already acquired in the background.
@@ -905,6 +1276,15 @@ impl LibraryPool {
             .is_some_and(|entry| Path::new(&entry.resources.media_root) != root)
         {
             entries.remove(&library_id);
+        }
+        let mut state = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let stale_op = match state.ops.get(&library_id) {
+            Some(InFlightOp::Opening { media_root, .. })
+            | Some(InFlightOp::Closing { media_root, .. }) => media_root != &root,
+            None => false,
+        };
+        if stale_op {
+            state.bump_evicted(library_id, EvictReason::Moved);
         }
         Ok(())
     }
@@ -961,11 +1341,18 @@ impl LibraryPool {
     /// Drop the pool's background-only connection after a record is removed.
     pub async fn release_background(&self, library_id: Uuid) {
         let mut entries = self.entries.lock().await;
+        let mut state = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if entries
             .get(&library_id)
             .is_some_and(|entry| entry.ui_users == 0)
         {
             entries.remove(&library_id);
+        }
+        if matches!(
+            state.ops.get(&library_id),
+            Some(InFlightOp::Opening { .. } | InFlightOp::Closing { .. })
+        ) {
+            state.bump_evicted(library_id, EvictReason::Released);
         }
     }
 
@@ -985,22 +1372,25 @@ impl LibraryPool {
     }
 
     pub(crate) async fn close_idle(&self) -> Result<()> {
-        let mut entries = self.entries.lock().await;
-        let idle: Vec<_> = entries
-            .iter()
-            .filter(|(_, entry)| {
-                entry.ui_users == 0
-                    && Arc::strong_count(&entry.resources) == 1
-                    && entry
-                        .last_released
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .elapsed()
-                        >= self.idle_timeout
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        Self::close_entries(&mut entries, idle).await
+        let detached = {
+            let mut entries = self.entries.lock().await;
+            let idle: Vec<_> = entries
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.ui_users == 0
+                        && Arc::strong_count(&entry.resources) == 1
+                        && entry
+                            .last_released
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .elapsed()
+                            >= self.idle_timeout
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            self.detach_for_close(&mut entries, idle)
+        };
+        self.close_detached_entries(detached).await
     }
 
     /// Close every library no handle still references, ignoring the idle clock.
@@ -1008,42 +1398,117 @@ impl LibraryPool {
     /// counter persisted before the process exits; the idle path would skip it
     /// because releasing the UI refreshes `last_released`.
     pub(crate) async fn close_all(&self) -> Result<()> {
-        let mut entries = self.entries.lock().await;
-        let (closeable, held): (Vec<_>, Vec<_>) = entries.keys().copied().partition(|id| {
-            entries
-                .get(id)
-                .is_some_and(|entry| Arc::strong_count(&entry.resources) == 1)
-        });
-        for id in held {
-            log::warn!("Library {id} is still in use at shutdown; leaving it open");
-        }
-        Self::close_entries(&mut entries, closeable).await
+        let detached = {
+            let mut entries = self.entries.lock().await;
+            let (closeable, held): (Vec<_>, Vec<_>) = entries.keys().copied().partition(|id| {
+                entries
+                    .get(id)
+                    .is_some_and(|entry| Arc::strong_count(&entry.resources) == 1)
+            });
+            for id in held {
+                log::warn!("Library {id} is still in use at shutdown; leaving it open");
+            }
+            self.detach_for_close(&mut entries, closeable)
+        };
+        self.close_detached_entries(detached).await
     }
 
-    async fn close_entries(entries: &mut HashMap<Uuid, Entry>, ids: Vec<Uuid>) -> Result<()> {
+    fn detach_for_close(
+        &self,
+        entries: &mut HashMap<Uuid, Entry>,
+        ids: Vec<Uuid>,
+    ) -> Vec<(Uuid, Entry, CloseOpGuard)> {
+        let mut detached = Vec::with_capacity(ids.len());
+        let mut state = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         for id in ids {
-            if let Some(entry) = entries.get(&id) {
-                entry
-                    .resources
-                    .library_sync
-                    .clean_close()
-                    .await
-                    .context("Failed to persist writer counter before closing library")?;
-                // Leave nothing only in -wal when the library is closed. A failure here is
-                // logged and must not keep the other idle libraries open.
-                if let Err(error) = checkpoint_wal(&entry.resources.main_db).await {
-                    log::warn!("Could not checkpoint library {id} before closing: {error:#}");
-                }
-                entry
-                    .resources
-                    .main_db
-                    .close_by_ref()
-                    .await
-                    .context("Failed to close library database")?;
+            if let Some(entry) = entries.remove(&id) {
+                let epoch = state.next_epoch();
+                let (tx, rx) = watch::channel(false);
+                state.ops.insert(
+                    id,
+                    InFlightOp::Closing {
+                        epoch,
+                        media_root: PathBuf::from(&entry.resources.media_root),
+                        rx,
+                    },
+                );
+                let guard = CloseOpGuard {
+                    in_flight: Arc::clone(&self.in_flight),
+                    library_id: id,
+                    epoch,
+                    tx: Some(tx),
+                };
+                detached.push((id, entry, guard));
             }
-            entries.remove(&id);
         }
-        Ok(())
+        detached
+    }
+
+    async fn close_detached_entries(
+        &self,
+        detached: Vec<(Uuid, Entry, CloseOpGuard)>,
+    ) -> Result<()> {
+        if detached.is_empty() {
+            return Ok(());
+        }
+        let entries_map = Arc::clone(&self.entries);
+        let in_flight = Arc::clone(&self.in_flight);
+        tokio::spawn(async move {
+            let mut first_error: Option<Error> = None;
+            for (id, entry, mut guard) in detached {
+                let close_result = async {
+                    entry
+                        .resources
+                        .library_sync
+                        .clean_close()
+                        .await
+                        .context("Failed to persist writer counter before closing library")?;
+                    // Leave nothing only in -wal when the library is closed. A failure here is
+                    // logged and must not keep the other idle libraries open.
+                    if let Err(error) = checkpoint_wal(&entry.resources.main_db).await {
+                        log::warn!("Could not checkpoint library {id} before closing: {error:#}");
+                    }
+                    entry
+                        .resources
+                        .main_db
+                        .close_by_ref()
+                        .await
+                        .context("Failed to close library database")?;
+                    Ok::<(), Error>(())
+                }
+                .await;
+
+                if let Err(error) = close_result {
+                    let evicted_entry = {
+                        let mut entries = entries_map.lock().await;
+                        let mut state = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.is_evicted(id, guard.epoch) {
+                            Some(entry)
+                        } else {
+                            entries.entry(id).or_insert(entry);
+                            guard.finish_locked(&mut state);
+                            None
+                        }
+                    };
+                    if let Some(entry) = evicted_entry {
+                        drop(entry);
+                        guard.finish();
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                } else {
+                    drop(entry);
+                    guard.finish();
+                }
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        })
+        .await
+        .context("Library close task failed")?
     }
 }
 
@@ -1077,6 +1542,11 @@ mod tests {
                 .await
                 .get(&library_id)
                 .map_or(0, |entry| entry.ui_users)
+        }
+
+        pub(crate) fn is_closing(&self, library_id: Uuid) -> bool {
+            let state = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(state.ops.get(&library_id), Some(InFlightOp::Closing { .. }))
         }
     }
     use crate::messages::OpenLibraryFailureKind;
@@ -1168,14 +1638,13 @@ mod tests {
         }
 
         async fn wait_closed(&self) -> Result<()> {
+            let id = self.descriptor.catalog_library_id().unwrap();
             wait_until("idle library to close", || async {
-                Ok((!self
-                    .pool
-                    .entries
-                    .lock()
-                    .await
-                    .contains_key(&self.descriptor.catalog_library_id().unwrap()))
-                .then_some(()))
+                Ok(
+                    (!self.pool.entries.lock().await.contains_key(&id)
+                        && !self.pool.is_closing(id))
+                    .then_some(()),
+                )
             })
             .await
         }
@@ -1717,15 +2186,15 @@ mod tests {
                 .unwrap();
             *entry.last_released.lock().unwrap() = Instant::now() - f.pool.idle_timeout;
         }
+        let id = f.descriptor.catalog_library_id().unwrap();
         let pool = f.pool.clone();
         let closing = tokio::spawn(async move { pool.close_idle().await });
-        wait_until("idle close to hold the library entry lock", || async {
-            Ok(f.pool.entries.try_lock().is_err().then_some(()))
+        wait_until("idle close to mark library as closing", || async {
+            Ok(f.pool.is_closing(id).then_some(()))
         })
         .await?;
         assert!(!closing.is_finished());
         let pool = f.pool.clone();
-        let id = f.descriptor.catalog_library_id().unwrap();
         let (started, started_rx) = oneshot::channel();
         let reopening = tokio::spawn(async move {
             let _ = started.send(());
@@ -1808,5 +2277,893 @@ mod tests {
         assert!(!f.pool.is_scanning(id));
         tokio_time::timeout(TEST_DEADLINE, wait).await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_flight_open_for_one_library_does_not_block_other_library_or_queries() -> Result<()>
+    {
+        let f = Fixture::new(false).await?;
+        let id_b = f.descriptor.catalog_library_id().unwrap();
+        let id_a = Uuid::new_v4();
+
+        // Simulate a slow in-flight initialization for library A.
+        let (tx_a, rx_a) = watch::channel(None);
+        let epoch_a = {
+            let mut state = f.pool.in_flight.lock().unwrap();
+            let epoch = state.next_epoch();
+            state.ops.insert(
+                id_a,
+                InFlightOp::Opening {
+                    epoch,
+                    media_root: f.dir.path().join("library-a"),
+                    rx: rx_a,
+                },
+            );
+            epoch
+        };
+        let mut guard_a = OpenOpGuard {
+            in_flight: Arc::clone(&f.pool.in_flight),
+            library_id: id_a,
+            epoch: epoch_a,
+            tx: Some(tx_a),
+        };
+
+        // Library B and pool metadata queries must complete immediately without waiting for A.
+        let b_handle = tokio_time::timeout(TEST_DEADLINE, f.pool.acquire(id_b)).await??;
+        assert_eq!(b_handle.library_id, id_b);
+        let ui_ids = tokio_time::timeout(TEST_DEADLINE, f.pool.ui_library_ids()).await?;
+        assert!(ui_ids.is_empty());
+        let served = tokio_time::timeout(TEST_DEADLINE, f.pool.served_library_ids()).await??;
+        assert!(served.contains(&id_b));
+
+        // Clean up simulated open for A.
+        guard_a.finish(SharedOpenOutcome::Failed(Arc::new(anyhow::anyhow!(
+            "cancelled"
+        ))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_share_in_flight_open_and_survive_timeout() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let (tx, rx) = watch::channel(None);
+        let epoch = {
+            let mut state = f.pool.in_flight.lock().unwrap();
+            let epoch = state.next_epoch();
+            state.ops.insert(
+                id,
+                InFlightOp::Opening {
+                    epoch,
+                    media_root: PathBuf::from(&f.root),
+                    rx,
+                },
+            );
+            epoch
+        };
+        let mut guard = OpenOpGuard {
+            in_flight: Arc::clone(&f.pool.in_flight),
+            library_id: id,
+            epoch,
+            tx: Some(tx),
+        };
+
+        // Caller 1 times out while waiting on the in-flight open.
+        let pool1 = Arc::clone(&f.pool);
+        let timed_out = tokio_time::timeout(Duration::from_millis(30), pool1.acquire(id)).await;
+        assert!(timed_out.is_err());
+
+        // Caller 2 joins the same in-flight open.
+        let pool2 = Arc::clone(&f.pool);
+        let (started, started_rx) = oneshot::channel();
+        let waiter2 = tokio::spawn(async move {
+            let _ = started.send(());
+            pool2.acquire(id).await
+        });
+        started_rx.await?;
+        wait_until("waiter 2 to subscribe to in-flight open", || async {
+            Ok(guard
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.receiver_count() >= 2)
+                .then_some(()))
+        })
+        .await?;
+        assert!(!waiter2.is_finished());
+
+        // Finish the open and ensure waiter 2 receives the shared handle cleanly.
+        let resources = f.open_resources().await?;
+        let entry = Entry {
+            resources: Arc::new(resources),
+            download_rules: Arc::default(),
+            cosmos: Arc::default(),
+            readings: Arc::default(),
+            ui_users: 0,
+            last_released: Arc::new(StdMutex::new(Instant::now())),
+        };
+        let handle = f.pool.handle_with_use(&entry, LibraryUse::Request);
+        f.pool.entries.lock().await.insert(id, entry);
+        guard.finish(SharedOpenOutcome::Opened(
+            handle.clone().with_use(LibraryUse::Background),
+        ));
+
+        let h2 = tokio_time::timeout(TEST_DEADLINE, waiter2).await???;
+        assert!(Arc::ptr_eq(&handle.main_db, &h2.main_db));
+        assert!(f.pool.in_flight.lock().unwrap().ops.is_empty());
+        assert!(f.pool.in_flight.lock().unwrap().evicted_epoch.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_acquire_does_not_poison_pool_or_in_flight_map() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let aside = f.dir.path().join("media.missing");
+        fs::rename(&f.root, &aside)?;
+
+        let first = f.pool.acquire(id).await;
+        assert!(first.is_err());
+        assert!(!f.pool.entries.lock().await.contains_key(&id));
+        assert!(!f.pool.in_flight.lock().unwrap().ops.contains_key(&id));
+
+        // Restoring the folder allows a clean retry.
+        fs::rename(&aside, &f.root)?;
+        let retried = f.pool.acquire(id).await?;
+        assert_eq!(retried.library_id, id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_preserve_missing_media_folder_error_chain() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let aside = f.dir.path().join("media.offline");
+        fs::rename(&f.root, &aside)?;
+
+        let (tx, rx) = watch::channel(None);
+        let epoch = {
+            let mut state = f.pool.in_flight.lock().unwrap();
+            let epoch = state.next_epoch();
+            state.ops.insert(
+                id,
+                InFlightOp::Opening {
+                    epoch,
+                    media_root: PathBuf::from(&f.root),
+                    rx,
+                },
+            );
+            epoch
+        };
+        let mut guard = OpenOpGuard {
+            in_flight: Arc::clone(&f.pool.in_flight),
+            library_id: id,
+            epoch,
+            tx: Some(tx),
+        };
+
+        let pool_w1 = Arc::clone(&f.pool);
+        let (s1, s1_rx) = oneshot::channel();
+        let waiter1 = tokio::spawn(async move {
+            let _ = s1.send(());
+            pool_w1.acquire(id).await
+        });
+        let pool_w2 = Arc::clone(&f.pool);
+        let (s2, s2_rx) = oneshot::channel();
+        let waiter2 = tokio::spawn(async move {
+            let _ = s2.send(());
+            pool_w2.acquire(id).await
+        });
+        s1_rx.await?;
+        s2_rx.await?;
+        wait_until("waiters to subscribe to in-flight open", || async {
+            Ok(guard
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.receiver_count() >= 3)
+                .then_some(()))
+        })
+        .await?;
+
+        let open_err = f
+            .pool
+            .open_library_entry(
+                id,
+                LibraryUse::Request,
+                Some(f.descriptor.clone()),
+                epoch,
+                &mut guard,
+            )
+            .await
+            .err()
+            .context("expected open_library_entry to fail for missing folder")?;
+        let shared = Arc::new(open_err);
+        guard.finish(SharedOpenOutcome::Failed(Arc::clone(&shared)));
+        let spawner_err =
+            Arc::try_unwrap(shared).unwrap_or_else(|shared| Error::new(SharedInitError(shared)));
+
+        let err1 = tokio_time::timeout(TEST_DEADLINE, waiter1)
+            .await??
+            .err()
+            .context("waiter 1 should fail")?;
+        let err2 = tokio_time::timeout(TEST_DEADLINE, waiter2)
+            .await??
+            .err()
+            .context("waiter 2 should fail")?;
+
+        for (label, error) in [
+            ("spawner", &spawner_err),
+            ("waiter1", &err1),
+            ("waiter2", &err2),
+        ] {
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.downcast_ref::<MediaFolderMissing>().is_some()),
+                "{label} lost MediaFolderMissing in error chain: {error:#}"
+            );
+            assert_eq!(
+                crate::utils::local_open_failure(error),
+                OpenLibraryFailureKind::MediaFolderMissing,
+                "{label} misclassified open failure"
+            );
+        }
+        assert!(f.pool.in_flight.lock().unwrap().ops.is_empty());
+        assert!(f.pool.in_flight.lock().unwrap().evicted_epoch.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_background_during_open_prevents_resurrection() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let (tx, rx) = watch::channel(None);
+        let epoch = {
+            let mut state = f.pool.in_flight.lock().unwrap();
+            let epoch = state.next_epoch();
+            state.ops.insert(
+                id,
+                InFlightOp::Opening {
+                    epoch,
+                    media_root: PathBuf::from(&f.root),
+                    rx,
+                },
+            );
+            epoch
+        };
+        let mut guard = OpenOpGuard {
+            in_flight: Arc::clone(&f.pool.in_flight),
+            library_id: id,
+            epoch,
+            tx: Some(tx),
+        };
+
+        let pool_waiter = Arc::clone(&f.pool);
+        let (started, started_rx) = oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let _ = started.send(());
+            pool_waiter.acquire(id).await
+        });
+        started_rx.await?;
+        wait_until("waiter to subscribe to in-flight open", || async {
+            Ok(guard
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.receiver_count() >= 2)
+                .then_some(()))
+        })
+        .await?;
+
+        f.pool.release_background(id).await;
+        assert!(
+            f.pool.in_flight.lock().unwrap().is_evicted(id, epoch),
+            "release_background must bump eviction epoch for an in-flight open"
+        );
+
+        let open_res = f
+            .pool
+            .open_library_entry(
+                id,
+                LibraryUse::Request,
+                Some(f.descriptor.clone()),
+                epoch,
+                &mut guard,
+            )
+            .await;
+        assert!(
+            open_res.is_err(),
+            "evicted open must return an error instead of resurrecting the entry"
+        );
+        assert!(
+            !f.pool.entries.lock().await.contains_key(&id),
+            "evicted open must not insert into entries"
+        );
+        assert!(
+            !f.pool.is_closing(id),
+            "evicted open must clear InFlightOp::Closing after closing the DB"
+        );
+        assert!(
+            !f.pool.in_flight.lock().unwrap().ops.contains_key(&id),
+            "in_flight ops must be clean after evicted open finishes"
+        );
+        assert!(
+            !f.pool
+                .in_flight
+                .lock()
+                .unwrap()
+                .evicted_epoch
+                .contains_key(&id),
+            "evicted_epoch must be pruned once no active Opening remains"
+        );
+
+        let waiter_res = tokio_time::timeout(TEST_DEADLINE, waiter).await??;
+        assert!(
+            waiter_res.is_err(),
+            "concurrent waiter must receive an error when its open is evicted"
+        );
+
+        let reopened = f.pool.acquire(id).await?;
+        assert_eq!(reopened.library_id, id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forget_moved_bumps_evicted_epoch_for_stale_in_flight_open() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+
+        // Case 1: in-flight open has a stale media_root path.
+        let (tx1, rx1) = watch::channel(None);
+        let epoch1 = {
+            let mut state = f.pool.in_flight.lock().unwrap();
+            let epoch = state.next_epoch();
+            state.ops.insert(
+                id,
+                InFlightOp::Opening {
+                    epoch,
+                    media_root: f.dir.path().join("old-location"),
+                    rx: rx1,
+                },
+            );
+            epoch
+        };
+        let mut guard1 = OpenOpGuard {
+            in_flight: Arc::clone(&f.pool.in_flight),
+            library_id: id,
+            epoch: epoch1,
+            tx: Some(tx1),
+        };
+        f.pool.forget_moved(id).await?;
+        assert!(
+            f.pool.in_flight.lock().unwrap().is_evicted(id, epoch1),
+            "forget_moved must evict an in-flight open with a stale media_root"
+        );
+        guard1.finish(SharedOpenOutcome::Failed(Arc::new(anyhow::anyhow!(
+            "stale"
+        ))));
+        assert!(
+            !f.pool
+                .in_flight
+                .lock()
+                .unwrap()
+                .evicted_epoch
+                .contains_key(&id)
+        );
+
+        // Case 2: in-flight open matches the current media_root path and must NOT be evicted.
+        let (tx2, rx2) = watch::channel(None);
+        let epoch2 = {
+            let mut state = f.pool.in_flight.lock().unwrap();
+            let epoch = state.next_epoch();
+            state.ops.insert(
+                id,
+                InFlightOp::Opening {
+                    epoch,
+                    media_root: PathBuf::from(&f.root),
+                    rx: rx2,
+                },
+            );
+            epoch
+        };
+        let mut guard2 = OpenOpGuard {
+            in_flight: Arc::clone(&f.pool.in_flight),
+            library_id: id,
+            epoch: epoch2,
+            tx: Some(tx2),
+        };
+        f.pool.forget_moved(id).await?;
+        assert!(
+            !f.pool.in_flight.lock().unwrap().is_evicted(id, epoch2),
+            "forget_moved must not evict an in-flight open matching the current media_root"
+        );
+        assert!(f.pool.in_flight.lock().unwrap().evicted_epoch.is_empty());
+        guard2.finish(SharedOpenOutcome::Failed(Arc::new(anyhow::anyhow!("done"))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acquire_ui_shares_unmoved_in_flight_open_without_evicting() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let (tx, rx) = watch::channel(None);
+        let epoch = {
+            let mut state = f.pool.in_flight.lock().unwrap();
+            let epoch = state.next_epoch();
+            state.ops.insert(
+                id,
+                InFlightOp::Opening {
+                    epoch,
+                    media_root: PathBuf::from(&f.root),
+                    rx,
+                },
+            );
+            epoch
+        };
+        let mut guard = OpenOpGuard {
+            in_flight: Arc::clone(&f.pool.in_flight),
+            library_id: id,
+            epoch,
+            tx: Some(tx),
+        };
+
+        let pool_ui = Arc::clone(&f.pool);
+        let ui_task = tokio::spawn(async move { pool_ui.acquire_ui(id).await });
+
+        wait_until("acquire_ui to subscribe to unmoved open", || async {
+            Ok(guard
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.receiver_count() >= 2)
+                .then_some(()))
+        })
+        .await?;
+        assert!(
+            !f.pool.in_flight.lock().unwrap().is_evicted(id, epoch),
+            "concurrent acquire_ui must not evict an unmoved cold in-flight open"
+        );
+        assert!(f.pool.in_flight.lock().unwrap().evicted_epoch.is_empty());
+
+        let opened = match f
+            .pool
+            .open_library_entry(
+                id,
+                LibraryUse::Request,
+                Some(f.descriptor.clone()),
+                epoch,
+                &mut guard,
+            )
+            .await?
+        {
+            SharedOpenOutcome::Opened(handle) => handle,
+            SharedOpenOutcome::MovedEvicted => panic!("unexpected MovedEvicted"),
+            SharedOpenOutcome::Failed(error) => return Err(Error::new(SharedInitError(error))),
+        };
+        let ui_handle = tokio_time::timeout(TEST_DEADLINE, ui_task).await???;
+        assert!(Arc::ptr_eq(&opened.main_db, &ui_handle.main_db));
+        assert_eq!(f.pool.ui_user_count(id).await, 1);
+        assert!(f.pool.in_flight.lock().unwrap().ops.is_empty());
+        assert!(f.pool.in_flight.lock().unwrap().evicted_epoch.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acquire_ui_retries_after_evicting_in_flight_open() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let media_root = f.dir.path().join("old-location");
+
+        let (tx, rx) = watch::channel(None);
+        let epoch = {
+            let mut state = f.pool.in_flight.lock().unwrap();
+            let epoch = state.next_epoch();
+            state.ops.insert(
+                id,
+                InFlightOp::Opening {
+                    epoch,
+                    media_root: media_root.clone(),
+                    rx,
+                },
+            );
+            epoch
+        };
+        let mut guard = OpenOpGuard {
+            in_flight: Arc::clone(&f.pool.in_flight),
+            library_id: id,
+            epoch,
+            tx: Some(tx),
+        };
+
+        let pool_ui = Arc::clone(&f.pool);
+        let ui_task = tokio::spawn(async move { pool_ui.acquire_ui(id).await });
+
+        wait_until("acquire_ui to evict stale in-flight open", || async {
+            Ok(f.pool
+                .in_flight
+                .lock()
+                .unwrap()
+                .is_evicted(id, epoch)
+                .then_some(()))
+        })
+        .await?;
+
+        // Finish the evicted open; it transitions through Closing and returns MovedEvicted.
+        let open_res = f
+            .pool
+            .open_library_entry(
+                id,
+                LibraryUse::Request,
+                Some(f.descriptor.clone()),
+                epoch,
+                &mut guard,
+            )
+            .await?;
+        assert!(
+            matches!(open_res, SharedOpenOutcome::MovedEvicted),
+            "move-evicted open should report MovedEvicted for media_root={media_root:?}"
+        );
+
+        // acquire_ui must wait for the evicted open and Closing to finish, then retry cleanly.
+        let ui_handle = tokio_time::timeout(TEST_DEADLINE, ui_task).await???;
+        assert_eq!(ui_handle.media_root, f.root);
+        assert_eq!(f.pool.ui_user_count(id).await, 1);
+        assert!(f.pool.in_flight.lock().unwrap().ops.is_empty());
+        assert!(f.pool.in_flight.lock().unwrap().evicted_epoch.is_empty());
+
+        f.pool.unregister_ui(id).await;
+        drop(ui_handle);
+        f.pool.close_all().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn evicted_closing_entry_is_not_resurrected_on_close_failure() -> Result<()> {
+        for use_release_background in [true, false] {
+            let f = Fixture::new(false).await?;
+            let id = f.descriptor.catalog_library_id().unwrap();
+            let mut resources = f.open_resources().await?;
+            if !use_release_background {
+                resources.media_root = f
+                    .dir
+                    .path()
+                    .join("old-location")
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            // Pre-close the DB so library_sync.clean_close() fails inside close_detached_entries.
+            resources.main_db.close_by_ref().await?;
+
+            let entry = Entry {
+                resources: Arc::new(resources),
+                download_rules: Arc::default(),
+                cosmos: Arc::default(),
+                readings: Arc::default(),
+                ui_users: 0,
+                last_released: Arc::new(StdMutex::new(Instant::now())),
+            };
+            f.pool.entries.lock().await.insert(id, entry);
+
+            let detached = {
+                let mut entries = f.pool.entries.lock().await;
+                f.pool.detach_for_close(&mut entries, vec![id])
+            };
+            assert!(f.pool.is_closing(id));
+
+            if use_release_background {
+                f.pool.release_background(id).await;
+            } else {
+                f.pool.forget_moved(id).await?;
+            }
+
+            let close_epoch = match f.pool.in_flight.lock().unwrap().ops.get(&id) {
+                Some(InFlightOp::Closing { epoch, .. }) => *epoch,
+                _ => panic!("expected InFlightOp::Closing"),
+            };
+            assert!(
+                f.pool.in_flight.lock().unwrap().is_evicted(id, close_epoch),
+                "eviction during Closing must bump evicted_epoch"
+            );
+
+            let close_res = f.pool.close_detached_entries(detached).await;
+            assert!(
+                close_res.is_err(),
+                "expected close_detached_entries to fail"
+            );
+            assert!(
+                !f.pool.entries.lock().await.contains_key(&id),
+                "evicted entry must not be resurrected on close failure"
+            );
+            assert!(f.pool.in_flight.lock().unwrap().ops.is_empty());
+            assert!(
+                !f.pool
+                    .in_flight
+                    .lock()
+                    .unwrap()
+                    .evicted_epoch
+                    .contains_key(&id),
+                "evicted_epoch must be pruned after Closing finishes"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_active_op_does_not_leak_evicted_epoch() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let mut resources = f.open_resources().await?;
+        resources.media_root = f
+            .dir
+            .path()
+            .join("old-location")
+            .to_string_lossy()
+            .into_owned();
+        let entry = Entry {
+            resources: Arc::new(resources),
+            download_rules: Arc::default(),
+            cosmos: Arc::default(),
+            readings: Arc::default(),
+            ui_users: 0,
+            last_released: Arc::new(StdMutex::new(Instant::now())),
+        };
+        f.pool.entries.lock().await.insert(id, entry);
+
+        f.pool.forget_moved(id).await?;
+        assert!(!f.pool.entries.lock().await.contains_key(&id));
+        assert!(f.pool.in_flight.lock().unwrap().evicted_epoch.is_empty());
+
+        let resources = f.open_resources().await?;
+        let entry = Entry {
+            resources: Arc::new(resources),
+            download_rules: Arc::default(),
+            cosmos: Arc::default(),
+            readings: Arc::default(),
+            ui_users: 0,
+            last_released: Arc::new(StdMutex::new(Instant::now())),
+        };
+        f.pool.entries.lock().await.insert(id, entry);
+
+        f.pool.release_background(id).await;
+        assert!(!f.pool.entries.lock().await.contains_key(&id));
+        assert!(f.pool.in_flight.lock().unwrap().evicted_epoch.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_descriptor_is_cleared_after_wait_evicted_open_and_wait_close() -> Result<()> {
+        // Case 1: WaitEvictedOpen clears stale descriptor and re-resolves the moved path.
+        {
+            let f = Fixture::new(false).await?;
+            let id = f.descriptor.catalog_library_id().unwrap();
+            let old_descriptor = f.descriptor.clone();
+            let old_root = PathBuf::from(&f.root);
+
+            let moved = f
+                .dir
+                .path()
+                .join("moved-open")
+                .to_string_lossy()
+                .into_owned();
+            fs::rename(&f.root, &moved)?;
+            let mode = check_storage_mode(&f.fsio, &moved)?;
+            let mut registry = LibraryRegistry::load(f.dir.path())?;
+            resolve_library(&f.fsio, &mut registry, &moved, "Test", mode).await?;
+            f.pool.invalidate_registry();
+
+            let (tx, rx) = watch::channel(None);
+            let epoch = {
+                let mut state = f.pool.in_flight.lock().unwrap();
+                let epoch = state.next_epoch();
+                state.ops.insert(
+                    id,
+                    InFlightOp::Opening {
+                        epoch,
+                        media_root: old_root,
+                        rx,
+                    },
+                );
+                state.bump_evicted(id, EvictReason::Moved);
+                epoch
+            };
+            let mut guard = OpenOpGuard {
+                in_flight: Arc::clone(&f.pool.in_flight),
+                library_id: id,
+                epoch,
+                tx: Some(tx),
+            };
+
+            let pool_waiter = Arc::clone(&f.pool);
+            let stale = old_descriptor.clone();
+            let waiter = tokio::spawn(async move {
+                pool_waiter
+                    .acquire_with_descriptor(id, LibraryUse::Request, Some(stale))
+                    .await
+            });
+            wait_until("waiter to subscribe to evicted open", || async {
+                Ok(guard
+                    .tx
+                    .as_ref()
+                    .is_some_and(|tx| tx.receiver_count() >= 2)
+                    .then_some(()))
+            })
+            .await?;
+
+            guard.finish(SharedOpenOutcome::MovedEvicted);
+            let handle = tokio_time::timeout(TEST_DEADLINE, waiter).await???;
+            assert_eq!(
+                handle.media_root, moved,
+                "WaitEvictedOpen must clear stale descriptor and open the new path"
+            );
+            drop(handle);
+            f.pool.close_all().await?;
+        }
+
+        // Case 2: WaitClose clears stale descriptor and re-resolves the moved path.
+        {
+            let f = Fixture::new(false).await?;
+            let id = f.descriptor.catalog_library_id().unwrap();
+            let old_descriptor = f.descriptor.clone();
+            let old_root = PathBuf::from(&f.root);
+
+            let moved = f
+                .dir
+                .path()
+                .join("moved-close")
+                .to_string_lossy()
+                .into_owned();
+            fs::rename(&f.root, &moved)?;
+            let mode = check_storage_mode(&f.fsio, &moved)?;
+            let mut registry = LibraryRegistry::load(f.dir.path())?;
+            resolve_library(&f.fsio, &mut registry, &moved, "Test", mode).await?;
+            f.pool.invalidate_registry();
+
+            let (tx, rx) = watch::channel(false);
+            let epoch = {
+                let mut state = f.pool.in_flight.lock().unwrap();
+                let epoch = state.next_epoch();
+                state.ops.insert(
+                    id,
+                    InFlightOp::Closing {
+                        epoch,
+                        media_root: old_root,
+                        rx,
+                    },
+                );
+                epoch
+            };
+            let mut guard = CloseOpGuard {
+                in_flight: Arc::clone(&f.pool.in_flight),
+                library_id: id,
+                epoch,
+                tx: Some(tx),
+            };
+
+            let pool_waiter = Arc::clone(&f.pool);
+            let stale = old_descriptor.clone();
+            let waiter = tokio::spawn(async move {
+                pool_waiter
+                    .acquire_with_descriptor(id, LibraryUse::Request, Some(stale))
+                    .await
+            });
+            wait_until("waiter to subscribe to closing op", || async {
+                Ok(guard
+                    .tx
+                    .as_ref()
+                    .is_some_and(|tx| tx.receiver_count() >= 2)
+                    .then_some(()))
+            })
+            .await?;
+
+            guard.finish();
+            let handle = tokio_time::timeout(TEST_DEADLINE, waiter).await???;
+            assert_eq!(
+                handle.media_root, moved,
+                "WaitClose must clear stale descriptor and open the new path"
+            );
+            drop(handle);
+            f.pool.close_all().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_open_waiter_retries_cleanly_after_forget_moved_eviction() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let old_descriptor = f.descriptor.clone();
+        let old_root = PathBuf::from(&f.root);
+
+        let (tx, rx) = watch::channel(None);
+        let epoch = {
+            let mut state = f.pool.in_flight.lock().unwrap();
+            let epoch = state.next_epoch();
+            state.ops.insert(
+                id,
+                InFlightOp::Opening {
+                    epoch,
+                    media_root: old_root.clone(),
+                    rx,
+                },
+            );
+            epoch
+        };
+        let mut guard = OpenOpGuard {
+            in_flight: Arc::clone(&f.pool.in_flight),
+            library_id: id,
+            epoch,
+            tx: Some(tx),
+        };
+
+        // Join as a WaitOpen waiter BEFORE forget_moved bumps evicted_epoch.
+        let pool_waiter = Arc::clone(&f.pool);
+        let stale = old_descriptor.clone();
+        let waiter = tokio::spawn(async move {
+            pool_waiter
+                .acquire_with_descriptor(id, LibraryUse::Request, Some(stale))
+                .await
+        });
+        wait_until("waiter to enter WaitOpen before eviction", || async {
+            Ok(guard
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.receiver_count() >= 2)
+                .then_some(()))
+        })
+        .await?;
+
+        // Move the library folder and update the registry, then evict the stale open.
+        let moved = f
+            .dir
+            .path()
+            .join("moved-wait-open")
+            .to_string_lossy()
+            .into_owned();
+        fs::rename(&f.root, &moved)?;
+        let mode = check_storage_mode(&f.fsio, &moved)?;
+        let mut registry = LibraryRegistry::load(f.dir.path())?;
+        resolve_library(&f.fsio, &mut registry, &moved, "Test", mode).await?;
+        f.pool.invalidate_registry();
+
+        f.pool.forget_moved(id).await?;
+        assert_eq!(
+            f.pool.in_flight.lock().unwrap().evicted_reason(id, epoch),
+            Some(EvictReason::Moved)
+        );
+
+        // Recreate old_root temporarily so open_library_entry reaches the eviction check cleanly.
+        fs::create_dir_all(&old_root)?;
+        let outcome = f
+            .pool
+            .open_library_entry(
+                id,
+                LibraryUse::Request,
+                Some(old_descriptor),
+                epoch,
+                &mut guard,
+            )
+            .await?;
+        assert!(matches!(outcome, SharedOpenOutcome::MovedEvicted));
+
+        // The pre-eviction WaitOpen waiter must retry with the updated descriptor and succeed.
+        let handle = tokio_time::timeout(TEST_DEADLINE, waiter).await???;
+        assert_eq!(handle.media_root, moved);
+        assert!(f.pool.in_flight.lock().unwrap().ops.is_empty());
+        assert!(f.pool.in_flight.lock().unwrap().evicted_epoch.is_empty());
+        drop(handle);
+        f.pool.close_all().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_init_error_formats_without_duplicating_inner_message() {
+        let inner = Error::new(MediaFolderMissing("/music".to_owned()));
+        let wrapped = Error::new(SharedInitError(Arc::new(inner)));
+        let formatted = format!("{wrapped:#}");
+        assert_eq!(
+            formatted,
+            "Library initialization failed: Media folder is missing: /music"
+        );
+        assert_eq!(
+            formatted.matches("Media folder is missing: /music").count(),
+            1
+        );
     }
 }

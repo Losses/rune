@@ -56,6 +56,10 @@ use tokio::task;
 use tokio::time as tokio_time;
 
 const SOURCE_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Dedicated deadline for opening/migrating a library before per-track audio source resolution.
+/// Separating this from [`SOURCE_START_TIMEOUT`] prevents slow cold library startup from being
+/// misclassified as a per-track unreachable source that cascades across the entire queue.
+const LIBRARY_INIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a host that was told to play a track may take to report on it, before the track counts
 /// as unreachable.
 const HOST_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -72,6 +76,17 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// Relaxed progress reporting cadence used when the local UI is hidden and no
 /// remote controllers are attached. Stays well below [`FROZEN_GAP`] (5s).
 const LOW_POWER_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+
+async fn bound_library_init<T>(
+    limit: Duration,
+    init: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio_time::timeout(limit, init).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!(RemoteAudioError::LibraryUnavailable)
+            .context("library did not initialize before the deadline")),
+    }
+}
 
 async fn bound_source_start<T>(
     limit: Duration,
@@ -2221,112 +2236,132 @@ impl PlayerInternal {
                 let source_future = async {
                     let mut fsio = fsio;
                     let mut resolver = resolver;
-                    let library_track_key =
-                        if let (PlayingItem::LibraryTrack { library_id, track }, Some(resolver)) =
-                            (&item.item, resolver.as_ref())
-                        {
-                            Some(
-                                resolver
-                                    .resolve_track(library_id.to_string(), track.clone())
-                                    .await?,
-                            )
-                        } else {
-                            None
-                        };
-                    if matches!(library_track_key, Some(LibraryTrackKey::Rune(_)))
-                        && let (PlayingItem::LibraryTrack { library_id, .. }, Some(root)) =
-                            (&item.item, resolver.as_ref())
-                        && let Some(library) = root.for_library(library_id.to_string()).await?
-                    {
+                    let (library_track_key, acquired_library) =
+                        bound_library_init(LIBRARY_INIT_TIMEOUT, async {
+                            let library_track_key = if let (
+                                PlayingItem::LibraryTrack { library_id, track },
+                                Some(resolver),
+                            ) = (&item.item, resolver.as_ref())
+                            {
+                                Some(
+                                    resolver
+                                        .resolve_track(library_id.to_string(), track.clone())
+                                        .await?,
+                                )
+                            } else {
+                                None
+                            };
+                            let acquired_library =
+                                if matches!(library_track_key, Some(LibraryTrackKey::Rune(_)))
+                                    && let (
+                                        PlayingItem::LibraryTrack { library_id, .. },
+                                        Some(root),
+                                    ) = (&item.item, resolver.as_ref())
+                                {
+                                    root.for_library(library_id.to_string()).await?
+                                } else {
+                                    None
+                                };
+                            Ok::<_, anyhow::Error>((library_track_key, acquired_library))
+                        })
+                        .await?;
+                    if let Some(library) = acquired_library {
                         fsio = library.fsio;
                         resolver = Some(library.resolver);
                     }
-                    let local_file_id =
-                        if let (Some(LibraryTrackKey::Rune(file_uuid)), Some(resolver)) =
-                            (&library_track_key, resolver.as_ref())
-                        {
-                            debug!("Resolving source identity for track load {index}");
-                            Some(
-                                resolver
-                                    .resolve_id(*file_uuid)
-                                    .await?
-                                    .context("library track no longer exists")?,
-                            )
-                        } else {
-                            None
-                        };
-                    let resolved_item = item.item.clone();
-                    match &resolved_item {
-                        PlayingItem::IndependentFile(_) => {
-                            let path = match &item.source {
-                                PlaybackSource::Local(path) => path.clone(),
-                                PlaybackSource::LibraryStream => {
-                                    bail!("library stream resolver unavailable")
-                                }
-                            };
-                            let source = open_local_source(fsio, path.clone())
-                                .await
-                                .with_context(|| format!("Failed to open file: {path:?}"))?;
-                            Ok((source.into(), path, resolved_item.clone()))
-                        }
-                        PlayingItem::LibraryTrack { .. }
-                            if matches!(library_track_key, Some(LibraryTrackKey::Rune(_))) =>
-                        {
-                            let path = if let (Some(id), Some(resolver)) =
-                                (local_file_id, resolver.as_ref())
+                    let track_source_future = async {
+                        let local_file_id =
+                            if let (Some(LibraryTrackKey::Rune(file_uuid)), Some(resolver)) =
+                                (&library_track_key, resolver.as_ref())
                             {
-                                let requires_stream = item
-                                    .source
-                                    .requires_stream_at_load(id, resolver.as_ref())
-                                    .await?;
-                                debug!(
-                                    "Track load {index} requires remote streaming: {requires_stream}"
-                                );
-                                if requires_stream {
-                                    let (source, path) = open_library_stream(resolver, id).await?;
-                                    return Ok((source.into(), path, resolved_item.clone()));
-                                }
-                                resolver
-                                    .local_path(id)
-                                    .await?
-                                    .context("current local audio is unavailable")?
+                                debug!("Resolving source identity for track load {index}");
+                                Some(
+                                    resolver
+                                        .resolve_id(*file_uuid)
+                                        .await?
+                                        .context("library track no longer exists")?,
+                                )
                             } else {
-                                match &item.source {
+                                None
+                            };
+                        let resolved_item = item.item.clone();
+                        match &resolved_item {
+                            PlayingItem::IndependentFile(_) => {
+                                let path = match &item.source {
                                     PlaybackSource::Local(path) => path.clone(),
                                     PlaybackSource::LibraryStream => {
                                         bail!("library stream resolver unavailable")
                                     }
-                                }
-                            };
-                            let source = open_local_source(fsio, path.clone())
-                                .await
-                                .with_context(|| format!("Failed to open file: {path:?}"))?;
-                            Ok((source.into(), path, resolved_item.clone()))
-                        }
-                        PlayingItem::LibraryTrack { library_id, .. }
-                            if matches!(library_track_key, Some(LibraryTrackKey::Service(_))) =>
-                        {
-                            let resolver = resolver
-                                .as_ref()
-                                .context("Service playback resolver unavailable")?;
-                            let item = ServiceItem {
-                                library_id: *library_id,
-                                track: match library_track_key.as_ref() {
-                                    Some(LibraryTrackKey::Service(track)) => track.clone(),
-                                    _ => bail!("Service track key unavailable"),
-                                },
-                            };
-                            match resolver.resolve_service(item.clone()).await? {
-                                ServiceTarget::LocalFile(path) => {
-                                    match open_local_source(Arc::clone(&fsio), path.clone()).await {
-                                        Ok(source) => {
-                                            Ok((source.into(), path, resolved_item.clone()))
+                                };
+                                let source = open_local_source(fsio, path.clone())
+                                    .await
+                                    .with_context(|| format!("Failed to open file: {path:?}"))?;
+                                Ok((source.into(), path, resolved_item.clone()))
+                            }
+                            PlayingItem::LibraryTrack { .. }
+                                if matches!(library_track_key, Some(LibraryTrackKey::Rune(_))) =>
+                            {
+                                let path = if let (Some(id), Some(resolver)) =
+                                    (local_file_id, resolver.as_ref())
+                                {
+                                    let requires_stream = item
+                                        .source
+                                        .requires_stream_at_load(id, resolver.as_ref())
+                                        .await?;
+                                    debug!(
+                                        "Track load {index} requires remote streaming: {requires_stream}"
+                                    );
+                                    if requires_stream {
+                                        let (source, path) =
+                                            open_library_stream(resolver, id).await?;
+                                        return Ok((source.into(), path, resolved_item.clone()));
+                                    }
+                                    resolver
+                                        .local_path(id)
+                                        .await?
+                                        .context("current local audio is unavailable")?
+                                } else {
+                                    match &item.source {
+                                        PlaybackSource::Local(path) => path.clone(),
+                                        PlaybackSource::LibraryStream => {
+                                            bail!("library stream resolver unavailable")
                                         }
-                                        Err(local_error) => {
-                                            warn!(
-                                                "Failed to open cached offline service file {path:?}: {local_error:#}; falling back to remote stream"
-                                            );
-                                            match resolver.resolve_service_remote(item).await {
+                                    }
+                                };
+                                let source = open_local_source(fsio, path.clone())
+                                    .await
+                                    .with_context(|| format!("Failed to open file: {path:?}"))?;
+                                Ok((source.into(), path, resolved_item.clone()))
+                            }
+                            PlayingItem::LibraryTrack { library_id, .. }
+                                if matches!(
+                                    library_track_key,
+                                    Some(LibraryTrackKey::Service(_))
+                                ) =>
+                            {
+                                let resolver = resolver
+                                    .as_ref()
+                                    .context("Service playback resolver unavailable")?;
+                                let item = ServiceItem {
+                                    library_id: *library_id,
+                                    track: match library_track_key.as_ref() {
+                                        Some(LibraryTrackKey::Service(track)) => track.clone(),
+                                        _ => bail!("Service track key unavailable"),
+                                    },
+                                };
+                                match resolver.resolve_service(item.clone()).await? {
+                                    ServiceTarget::LocalFile(path) => {
+                                        match open_local_source(Arc::clone(&fsio), path.clone())
+                                            .await
+                                        {
+                                            Ok(source) => {
+                                                Ok((source.into(), path, resolved_item.clone()))
+                                            }
+                                            Err(local_error) => {
+                                                warn!(
+                                                    "Failed to open cached offline service file {path:?}: {local_error:#}; falling back to remote stream"
+                                                );
+                                                match resolver.resolve_service_remote(item).await {
                                                 Ok(ServiceTarget::Stream(remote)) => {
                                                     let (source, remote_path) =
                                                         open_service_stream(remote)
@@ -2375,57 +2410,63 @@ impl PlayerInternal {
                                                     })
                                                 }
                                             }
+                                            }
                                         }
                                     }
-                                }
-                                ServiceTarget::Stream(remote) => {
-                                    let (source, path) = open_service_stream(remote).await?;
-                                    Ok((source.into(), path, resolved_item.clone()))
-                                }
-                                ServiceTarget::Hosted(track) => {
-                                    let path = track.path();
-                                    Ok((LoadedSource::Hosted(track), path, resolved_item.clone()))
+                                    ServiceTarget::Stream(remote) => {
+                                        let (source, path) = open_service_stream(remote).await?;
+                                        Ok((source.into(), path, resolved_item.clone()))
+                                    }
+                                    ServiceTarget::Hosted(track) => {
+                                        let path = track.path();
+                                        Ok((
+                                            LoadedSource::Hosted(track),
+                                            path,
+                                            resolved_item.clone(),
+                                        ))
+                                    }
                                 }
                             }
+                            PlayingItem::LibraryTrack { .. } => {
+                                bail!("library track resolver unavailable")
+                            }
+                            PlayingItem::Online(url, _) => {
+                                info!("Downloading from url: {url}");
+                                let ext = url.split('?').next().and_then(|u| u.rsplit('.').next());
+                                let (storage, provider) = AudioStorage::new();
+                                let reader = create_stream_from_url_in(url, provider).await?;
+                                let failed = Arc::new(Mutex::new(None));
+                                let audio =
+                                    storage.audio(&reader, failed.clone(), ext.map(str::to_owned));
+                                let reader = ManagedStream::new_with_failure(
+                                    reader,
+                                    CancellationToken::new(),
+                                    failed.clone(),
+                                );
+                                let mut decoder = probe_decoder(
+                                    reader,
+                                    ext.map(str::to_owned),
+                                    None,
+                                    OggLayoutMode::AssumeChained,
+                                )
+                                .await?;
+                                decoder.set_failure_sink(failed.clone());
+                                Ok((
+                                    AnySource::Online(decoder, failed, audio).into(),
+                                    PathBuf::new(),
+                                    resolved_item.clone(),
+                                ))
+                            }
+                            PlayingItem::Unknown => {
+                                bail!("Cannot load unknown item");
+                            }
                         }
-                        PlayingItem::LibraryTrack { .. } => {
-                            bail!("library track resolver unavailable")
-                        }
-                        PlayingItem::Online(url, _) => {
-                            info!("Downloading from url: {url}");
-                            let ext = url.split('?').next().and_then(|u| u.rsplit('.').next());
-                            let (storage, provider) = AudioStorage::new();
-                            let reader = create_stream_from_url_in(url, provider).await?;
-                            let failed = Arc::new(Mutex::new(None));
-                            let audio =
-                                storage.audio(&reader, failed.clone(), ext.map(str::to_owned));
-                            let reader = ManagedStream::new_with_failure(
-                                reader,
-                                CancellationToken::new(),
-                                failed.clone(),
-                            );
-                            let mut decoder = probe_decoder(
-                                reader,
-                                ext.map(str::to_owned),
-                                None,
-                                OggLayoutMode::AssumeChained,
-                            )
-                            .await?;
-                            decoder.set_failure_sink(failed.clone());
-                            Ok((
-                                AnySource::Online(decoder, failed, audio).into(),
-                                PathBuf::new(),
-                                resolved_item.clone(),
-                            ))
-                        }
-                        PlayingItem::Unknown => {
-                            bail!("Cannot load unknown item");
-                        }
-                    }
+                    };
+                    bound_source_start(SOURCE_START_TIMEOUT, track_source_future).await
                 };
                 let source_result = tokio::select! {
                     _ = load_cancel.cancelled() => Err(anyhow!("library closed")),
-                    result = bound_source_start(SOURCE_START_TIMEOUT, source_future) => result,
+                    result = source_future => result,
                 };
 
                 debug!(
@@ -5436,6 +5477,19 @@ mod stream_open_tests {
         assert_eq!(
             UnavailableReason::classify(&error),
             UnavailableReason::SourceUnreachable
+        );
+    }
+
+    #[tokio::test]
+    async fn library_init_timeout_uses_library_unavailable_reason() {
+        let error = bound_library_init(Duration::from_millis(1), async {
+            future::pending::<Result<()>>().await
+        })
+        .await
+        .expect_err("a library that never initializes must time out");
+        assert_eq!(
+            UnavailableReason::classify(&error),
+            UnavailableReason::LibraryUnavailable
         );
     }
 

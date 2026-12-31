@@ -951,7 +951,7 @@ impl PlayerSession {
         player
             .lock()
             .await
-            .set_source_resolver(Arc::new(PairedAudioResolver(
+            .set_source_resolver(Arc::new(PairedAudioResolver::new(
                 Arc::downgrade(node),
                 String::new(),
             )));

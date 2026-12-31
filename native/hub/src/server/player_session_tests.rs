@@ -9221,7 +9221,7 @@ impl GatedResolver {
         let (sender, gate) = watch::channel(true);
         (
             Arc::new(Self {
-                inner: Arc::new(crate::server::PairedAudioResolver(
+                inner: Arc::new(crate::server::PairedAudioResolver::new(
                     Arc::downgrade(node),
                     String::new(),
                 )),
