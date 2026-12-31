@@ -13,6 +13,8 @@ class RevealEffectController extends ChangeNotifier {
   RevealEffectContextState _effectContext;
   final GlobalKey _widgetKey = GlobalKey();
   Offset? _localPosition;
+  ScrollableState? _cachedScrollable;
+  bool _scrollableResolved = false;
 
   AnimationUnit get animationUnit => _animationUnit;
   bool get mouseReleased => _animationUnit.mouseReleased;
@@ -35,6 +37,11 @@ class RevealEffectController extends ChangeNotifier {
       _effectContext.startAnimation(_animationUnit);
     }
     _effectContext.forceRefresh();
+  }
+
+  void updateScrollable(ScrollableState? scrollable) {
+    _cachedScrollable = scrollable;
+    _scrollableResolved = true;
   }
 
   void updateMousePosition(
@@ -95,7 +102,22 @@ class RevealEffectController extends ChangeNotifier {
     double radius,
     Map<RenderBox, (Offset, Size)>? viewportCache,
   ) {
-    final scrollable = Scrollable.maybeOf(context);
+    final ScrollableState? scrollable;
+    if (_scrollableResolved) {
+      final cached = _cachedScrollable;
+      if (cached == null) {
+        scrollable = null;
+      } else if (cached.mounted) {
+        scrollable = cached;
+      } else {
+        scrollable = Scrollable.maybeOf(context);
+        _cachedScrollable = scrollable;
+      }
+    } else {
+      scrollable = Scrollable.maybeOf(context);
+      _cachedScrollable = scrollable;
+      _scrollableResolved = true;
+    }
     if (scrollable == null) return false;
     final viewportObject = scrollable.context.findRenderObject();
     if (viewportObject is! RenderBox ||
@@ -149,6 +171,8 @@ class RevealEffectController extends ChangeNotifier {
 
   @override
   dispose() {
+    _cachedScrollable = null;
+    _scrollableResolved = false;
     super.dispose();
     _effectContext.removeUnit(_animationUnit);
   }

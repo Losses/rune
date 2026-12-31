@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/scheduler.dart';
 
@@ -8,6 +9,7 @@ class LerpController {
   void Function(double) setter;
   Ticker? _ticker;
   Completer<void>? _completer;
+  Duration? _lastElapsed;
   double t;
 
   LerpController({
@@ -29,6 +31,7 @@ class LerpController {
   /// Let a new interaction take over without applying the remaining distance.
   void stop() {
     _ticker?.stop();
+    _lastElapsed = null;
     _completer?.complete();
     _completer = null;
   }
@@ -49,17 +52,25 @@ class LerpController {
   }
 
   void _onTick(Duration elapsed) {
+    final double rawDt;
+    if (_lastElapsed == null) {
+      rawDt = 1.0 / 60.0;
+    } else {
+      rawDt = (elapsed - _lastElapsed!).inMicroseconds / 1e6;
+      if (rawDt <= 0) return;
+    }
+    _lastElapsed = elapsed;
+    final dt = rawDt.clamp(0.0, 0.1);
+
     final currentValue = getter();
     final delta = (currentValue - _value).abs();
     if (delta < 0.01) {
       stop();
       if (delta > 0) setter(_value);
     } else {
-      double actualValue = lerpDouble(
-        currentValue,
-        _value,
-        delta < 0.1 ? t * 2 : t,
-      )!;
+      final baseT = (delta < 0.1 ? t * 2 : t).clamp(0.0, 1.0);
+      final alpha = 1.0 - math.pow(1.0 - baseT, dt * 60.0).toDouble();
+      final actualValue = lerpDouble(currentValue, _value, alpha)!;
       setter(actualValue);
     }
   }
