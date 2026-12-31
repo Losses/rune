@@ -461,29 +461,56 @@ fn breaths(text: &[Timed]) -> Vec<&[Timed]> {
 
 /// The parts of a line beside a street, each lit until the next one is sung.
 fn lit(text: &[Timed], start: f32, end: f32, longest: i32) -> Vec<Line> {
+    /// Less time than this is none: the words are not timed apart, or the next line begins before
+    /// they are sung.
+    const NONE: f32 = 0.1;
     let parts = breaths(text).into_iter().flat_map(|t| parts(t, longest));
-    let mut parts = parts.filter(|p| !p.is_empty()).peekable();
-    let begins = |rows: &Vec<Row>| Some(rows.first()?.letters.first()?.sung);
-    let mut out = Vec::new();
-    let mut from = parts
-        .peek()
-        .and_then(begins)
-        .map_or(start, |sung| start.max(sung - 1.0));
-    while let Some(rows) = parts.next() {
-        let to = parts
-            .peek()
-            .and_then(begins)
-            .map_or(end, |sung| sung.max(from));
-        out.push(Line {
-            start: from,
-            end: to.min(from + LONGEST),
-            rows,
-            towed: false,
-            site: None,
+    let mut parts: Vec<Vec<Row>> = parts.filter(|p| !p.is_empty()).collect();
+    let sung = |part: &Vec<Row>| Some(part.first()?.letters.first()?.sung);
+    // When each part begins, and when the last one ends.
+    let mut at: Vec<f32> = parts.iter().filter_map(sung).chain([end]).collect();
+    at[0] = start.max(at[0] - 1.0);
+    // A part without time takes some from those beside it.
+    let untimed: Vec<bool> = at.windows(2).map(|t| t[1] - t[0] < NONE).collect();
+    let mut needs = Vec::new();
+    for ((part, t), untimed) in parts.iter().zip(at.windows(2)).zip(&untimed) {
+        let letters: usize = part.iter().map(|r| r.letters.len()).sum();
+        needs.push(if *untimed {
+            (0.12 * letters as f32).clamp(0.5, 3.0)
+        } else {
+            (t[1] - t[0]).min(0.5)
         });
-        from = to;
     }
-    out
+    let less = ((end - start) / needs.iter().sum::<f32>()).min(1.0);
+    for n in (0..parts.len()).rev() {
+        at[n] = at[n].min(at[n + 1] - needs[n] * less);
+    }
+    at[0] = at[0].max(start);
+    for n in 1..parts.len() {
+        at[n] = at[n].max(at[n - 1] + needs[n - 1] * less);
+    }
+    for ((part, t), untimed) in parts.iter_mut().zip(at.windows(2)).zip(untimed) {
+        let total = part.iter().map(|r| r.width).sum::<i32>().max(1) as f32;
+        let mut before = 0;
+        for row in part {
+            for letter in &mut row.letters {
+                letter.sung = if untimed {
+                    t[0] + (t[1] - t[0]) * 0.92 * (before + letter.x) as f32 / total
+                } else {
+                    letter.sung.min(t[1]).max(t[0])
+                };
+            }
+            before += row.width;
+        }
+    }
+    let line = |(rows, t): (Vec<Row>, &[f32])| Line {
+        start: t[0],
+        end: t[1].min(t[0] + LONGEST),
+        rows,
+        towed: false,
+        site: None,
+    };
+    parts.into_iter().zip(at.windows(2)).map(line).collect()
 }
 
 fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
@@ -538,16 +565,7 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
             });
             continue;
         }
-        let mut shown = lit(&text, start, end, fit.row);
-        if shown.iter().any(|l| l.end - l.start < 0.1) {
-            // The words have no times that tell their parts apart, or the next line begins before
-            // the last ones are sung.
-            let end = end.min(start + LONGEST);
-            let mut text = text;
-            sing_evenly(&mut text, start, start + (end - start) * 0.92);
-            shown = lit(&text, start, end, fit.row);
-        }
-        lines.extend(shown);
+        lines.extend(lit(&text, start, end, fit.row));
     }
     pair_short(lines)
 }
@@ -1599,6 +1617,18 @@ mod tests {
             for letter in l.rows.iter().flat_map(|r| &r.letters) {
                 assert!((l.start - 0.01..=l.end + 0.01).contains(&letter.sung));
             }
+        }
+    }
+
+    #[test]
+    fn a_part_without_time_leaves_the_others_theirs() {
+        let words = [(1.0, 5.0, "光"), (10.0, 14.0, "夜"), (16.95, 17.0, "僕")];
+        let lines = set(vec![worded(1.0, 17.0, &words)]);
+        assert_eq!(lines.len(), 3);
+        for (l, sung) in lines.iter().zip([1.0, 10.0, 16.5]) {
+            assert!(l.start <= sung && sung < l.end);
+            assert!((l.rows[0].letters[0].sung - sung).abs() < 0.01);
+            assert!(l.end - l.start > 0.49);
         }
     }
 
