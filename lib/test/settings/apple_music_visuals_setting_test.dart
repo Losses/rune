@@ -90,7 +90,7 @@ void main() {
   ) async {
     await _show(tester, enabled: false, state: AppleMusicVisualsState.off);
     expect(tester.widget<SettingsBoxToggle>(toggle).value, isFalse);
-    expect(subtitle(tester), contains('Rune saves no audio'));
+    expect(subtitle(tester), contains("Rune doesn't save the audio"));
   });
 
   testWidgets('it can be turned off while Apple Music cannot play', (

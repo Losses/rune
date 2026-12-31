@@ -385,7 +385,7 @@
   "visualizerScenes": "Szenen",
   "visualizerScenesSubtitle": "Wählen Sie die Szenen für das Cover-Wand-Menü aus. Zum Neuanordnen ziehen.",
   "appleMusicVisuals": "Auf Apple Music reagieren",
-  "appleMusicVisualsSubtitle": "Visualisierungen folgen den Apple Music-Titeln, die Rune wiedergibt. Rune speichert kein Audio.",
+  "appleMusicVisualsSubtitle": "Zeigt Visualisierungen, die sich zu deinen Apple Music-Titeln bewegen. Rune speichert den Ton nicht.",
   "appleMusicVisualsNoSound": "Es kommt kein Ton an",
   "appleMusicVisualsNoSoundSubtitle": "Erlauben Sie Rune in den Systemeinstellungen unter „Datenschutz & Sicherheit“, Systemaudio aufzunehmen. Schalten Sie diese Einstellung danach aus und wieder ein.",
   "openSystemSettings": "Systemeinstellungen öffnen",

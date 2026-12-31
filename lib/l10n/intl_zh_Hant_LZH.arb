@@ -1558,7 +1558,7 @@
   "@appleMusicVisuals": {
     "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."
   },
-  "appleMusicVisualsSubtitle": "Rune 奏 Apple Music 之曲，則景隨之而動。Rune 不存其音。",
+  "appleMusicVisualsSubtitle": "示隨 Apple Music 之曲而動之景。Rune 不存其音。",
   "@appleMusicVisualsSubtitle": {
     "description": "Subtitle of the setting that lets visuals follow Apple Music. DNT: Rune, Apple Music."
   },

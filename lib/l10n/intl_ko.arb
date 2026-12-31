@@ -385,7 +385,7 @@
   "visualizerScenes": "장면",
   "visualizerScenesSubtitle": "커버 월 메뉴에 표시할 장면을 선택하고 끌어다 놓아 순서를 변경하세요.",
   "appleMusicVisuals": "Apple Music에 반응",
-  "appleMusicVisualsSubtitle": "Rune에서 재생하는 Apple Music 곡에 맞춰 비주얼이 움직입니다. Rune은 오디오를 저장하지 않습니다.",
+  "appleMusicVisualsSubtitle": "Apple Music 곡에 맞춰 움직이는 비주얼을 표시합니다. Rune은 오디오를 저장하지 않습니다.",
   "appleMusicVisualsNoSound": "소리가 들어오지 않음",
   "appleMusicVisualsNoSoundSubtitle": "[시스템 설정]의 [개인정보 보호 및 보안]에서 Rune의 시스템 오디오 녹음을 허용한 다음, 이 설정을 껐다가 다시 켜세요.",
   "openSystemSettings": "시스템 설정 열기",

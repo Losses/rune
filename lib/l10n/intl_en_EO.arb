@@ -385,7 +385,7 @@
   "visualizerScenes": "Scenoj",
   "visualizerScenesSubtitle": "Elektu la scenojn montratajn en la menuo de la kovrilmuro. Trenu por reordigi.",
   "appleMusicVisuals": "Reagi al Apple Music",
-  "appleMusicVisualsSubtitle": "Vidaĵoj sekvas la trakojn de Apple Music, kiujn Rune ludas. Rune konservas neniun sonon.",
+  "appleMusicVisualsSubtitle": "Montru vidaĵojn, kiuj moviĝas laŭ viaj trakoj de Apple Music. Rune ne konservas la sonon.",
   "appleMusicVisualsNoSound": "Neniu sono alvenas",
   "appleMusicVisualsNoSoundSubtitle": "Permesu al Rune registri la sisteman sonon en Sistemaj agordoj, sub Privateco kaj sekureco. Poste malŝaltu kaj reŝaltu ĉi tiun agordon.",
   "openSystemSettings": "Malfermi Sistemajn agordojn",

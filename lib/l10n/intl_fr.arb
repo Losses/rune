@@ -385,7 +385,7 @@
   "visualizerScenes": "Scènes",
   "visualizerScenesSubtitle": "Sélectionnez les scènes affichées dans le menu du mur de pochettes. Faites glisser pour réorganiser.",
   "appleMusicVisuals": "Réagir à Apple Music",
-  "appleMusicVisualsSubtitle": "Les visuels suivent les morceaux Apple Music lus par Rune. Rune ne conserve aucun son.",
+  "appleMusicVisualsSubtitle": "Affiche des visuels qui bougent au rythme de vos morceaux Apple Music. Rune ne conserve pas le son.",
   "appleMusicVisualsNoSound": "Aucun son ne parvient à Rune",
   "appleMusicVisualsNoSoundSubtitle": "Autorisez Rune à enregistrer l’audio du système dans Réglages Système, sous Confidentialité et sécurité. Désactivez ensuite ce réglage, puis réactivez-le.",
   "openSystemSettings": "Ouvrir Réglages Système",
