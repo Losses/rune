@@ -21,17 +21,25 @@ permissions:
 
 jobs:
   publish-nix-cache:
-    name: Nix Cache (${{ matrix.system }})
+    name: Nix Cache (${{ matrix.system }}, ${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - system: x86_64-linux
             runner: ubuntu-24.04
+            target: server
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+            target: desktop
           - system: aarch64-linux
             runner: ubuntu-24.04-arm
+            target: server
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+            target: desktop
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -62,11 +70,11 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h /
-          if [ ! -f /swapfile ]; then
-            sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-            sudo swapon /swapfile
+          if [ ! -f /nix-swapfile ]; then
+            sudo fallocate -l 16G /nix-swapfile || sudo dd if=/dev/zero of=/nix-swapfile bs=1M count=16384 status=none
+            sudo chmod 600 /nix-swapfile
+            sudo mkswap /nix-swapfile
+            sudo swapon /nix-swapfile
           fi
           free -h
 
@@ -88,19 +96,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          nix build --max-jobs 1 --cores 2 .#rune-server -o result-rune-server
-          nix build --max-jobs 1 --cores 2 .#rune-client -o result-rune-client
-          nix build --max-jobs 1 --cores 2 .#rune -o result-rune
+          if [[ "${{ matrix.target }}" == "server" ]]; then
+            nix build --max-jobs 1 --cores 2 .#rune-server -o result-rune-server
+            nix build --max-jobs 1 --cores 2 .#rune-client -o result-rune-client
+          else
+            nix build --max-jobs 1 --cores 2 .#rune -o result-rune
+          fi
 
       - name: Push runtime closures and pin revisions
         shell: bash
         env:
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_TOKEN }}
-          CHANNEL: ${{ steps.channel.outputs.channel }}
-          SYSTEM: ${{ matrix.system }}
         run: |
           set -euo pipefail
-          cachix push rune ./result-rune ./result-rune-server ./result-rune-client
-          cachix pin rune "rune-${SYSTEM}-${CHANNEL}" ./result-rune --keep-revisions 3
-          cachix pin rune "rune-server-${SYSTEM}-${CHANNEL}" ./result-rune-server --keep-revisions 3
-          cachix pin rune "rune-client-${SYSTEM}-${CHANNEL}" ./result-rune-client --keep-revisions 3
+          CHANNEL="${{ steps.channel.outputs.channel }}"
+          if [[ "${{ matrix.target }}" == "server" ]]; then
+            cachix push rune ./result-rune-server ./result-rune-client
+            cachix pin rune "rune-server-${{ matrix.system }}-${CHANNEL}" ./result-rune-server --keep-revisions 3
+            cachix pin rune "rune-client-${{ matrix.system }}-${CHANNEL}" ./result-rune-client --keep-revisions 3
+          else
+            cachix push rune ./result-rune
+            cachix pin rune "rune-${{ matrix.system }}-${CHANNEL}" ./result-rune --keep-revisions 3
+          fi
