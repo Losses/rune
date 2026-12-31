@@ -41,6 +41,7 @@ class _LegacyLibraryHub {
   final records = <String, LibraryRecordSummary>{};
   final needsInitialization = <String>{};
   final registrationFailures = <String, Exception>{};
+  final adoptLegacyRedirectCalls = <String, bool>{};
   String? lastOpen;
   Exception? openFailure;
 
@@ -51,8 +52,9 @@ class _LegacyLibraryHub {
         invalidRecords: const [],
         lastOpenRecord: lastOpen,
       ),
-      registerLocal: (path, alias, mode) async {
+      registerLocal: (path, alias, mode, {adoptLegacyRedirect = false}) async {
         expect(mode, isNull, reason: 'Migration must not initialize folders');
+        adoptLegacyRedirectCalls[path] = adoptLegacyRedirect;
         if (registrationFailures[path] case final error?) throw error;
         if (needsInitialization.contains(path)) {
           return const RegisterLibraryResponse(
@@ -92,7 +94,7 @@ void main() {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     late Directory profile;
-    late String older, latest, empty, slow, busy, missing;
+    late String older, latest, empty, slow, busy, missing, normA, normB, normASlash, normADot;
 
     setUpAll(() async {
       profile = await Directory.systemTemp.createTemp('rune-legacy');
@@ -103,6 +105,10 @@ void main() {
       slow = p.join(profile.path, 'Slow Library');
       busy = p.join(profile.path, 'Busy Library');
       missing = p.join(profile.path, 'Disconnected Drive');
+      normA = p.join(profile.path, 'music', 'a');
+      normB = p.join(profile.path, 'music', 'b');
+      normASlash = '$normA${p.separator}';
+      normADot = p.join(profile.path, 'music', '.', 'a');
       await Directory(empty).create();
       await File(p.join(profile.path, 'rune.gs')).writeAsString(
         jsonEncode({
@@ -115,6 +121,12 @@ void main() {
             missing,
           ],
           'ci.not.rune#legacy-open:library_path': [older, latest],
+          'ci.not.rune#legacy-norm:library_path': [
+            normASlash,
+            normB,
+            normA,
+            normADot,
+          ],
         }),
       );
     });
@@ -132,6 +144,9 @@ void main() {
         final hub = _LegacyLibraryHub()..needsInitialization.add(empty);
         final registry = await hub.start();
         expect(shouldOpenLibraryAtStartup(null, registry), isTrue);
+        expect(hub.adoptLegacyRedirectCalls[older], isTrue);
+        expect(hub.adoptLegacyRedirectCalls[latest], isTrue);
+        expect(hub.adoptLegacyRedirectCalls[empty], isTrue);
         expect(registry.records.map((record) => record.alias), [
           'Older Library',
           'Latest Library',
@@ -205,6 +220,51 @@ void main() {
         expect(await state.initialOpen, isTrue);
         expect(state.openLocalFolderPath, latest);
         expect(hub.lastOpen, latest);
+      },
+    );
+
+    test(
+      'deduplicates normalized paths and matches registered records',
+      () async {
+        StorageKeyManager.initialize('legacy-norm');
+        final registeredOrder = <String>[];
+        final records = <LibraryRecordSummary>[];
+        final registry = LibraryRegistryProvider(
+          loadRecords: () async => ListLibraryRecordsResponse(
+            records: records,
+            invalidRecords: const [],
+            lastOpenRecord: null,
+          ),
+          registerLocal:
+              (path, alias, mode, {adoptLegacyRedirect = false}) async {
+                expect(mode, isNull);
+                expect(adoptLegacyRedirect, isTrue);
+                registeredOrder.add(path);
+                final record = LibraryRecordSummary(
+                  shareSync: false,
+                  recordId: 'rec-${registeredOrder.length}',
+                  alias: alias,
+                  kind: LibraryRecordKindSummaryLocal(
+                    libraryId: 'lib-${registeredOrder.length}',
+                    path: p.normalize(path),
+                  ),
+                );
+                records.add(record);
+                return RegisterLibraryResponse(
+                  outcome: const RegisterLibraryOutcomeRegistered(),
+                  record: record,
+                );
+              },
+        );
+        addTearDown(registry.dispose);
+        await registry.ready;
+        await registry.migrateLegacyLocalHistory();
+
+        // Newest-first deduplication keeps normADot (replacing normASlash and
+        // normA) after normB in chronological order.
+        expect(registeredOrder, [normB, normADot]);
+        expect(registry.records, hasLength(2));
+        expect(registry.lastOpenRecordId, 'rec-2');
       },
     );
   });
@@ -523,9 +583,10 @@ void main() {
         lastOpenRecord: null,
       ),
       saveBookmark: (path) async => steps.add('bookmark $path'),
-      registerLocal: (path, alias, mode) async {
+      registerLocal: (path, alias, mode, {adoptLegacyRedirect = false}) async {
         expect(path, '/new/music');
         expect(alias, 'Music');
+        expect(adoptLegacyRedirect, isFalse);
         modes.add(mode);
         if (mode == null) {
           return const RegisterLibraryResponse(
@@ -599,4 +660,41 @@ void main() {
     expect(loadCount, 2);
     expect(provider.openRecord?.recordId, record.recordId);
   });
+
+  test(
+    'canonicalizeLegacyLocalPath normalizes Windows separators, casing, trailing slashes, and prefixes',
+    () {
+      const expected = r'd:\music\lossless';
+      expect(
+        canonicalizeLegacyLocalPath(r'D:\Music\Lossless', isWindows: true),
+        expected,
+      );
+      expect(
+        canonicalizeLegacyLocalPath(r'd:/music/lossless/', isWindows: true),
+        expected,
+      );
+      expect(
+        canonicalizeLegacyLocalPath(r'\\?\D:\MUSIC\Lossless\', isWindows: true),
+        expected,
+      );
+      expect(
+        canonicalizeLegacyLocalPath(
+          r'\\?\UNC\Server\Share\Music\',
+          isWindows: true,
+        ),
+        r'\\server\share\music',
+      );
+      expect(
+        canonicalizeLegacyLocalPath(
+          r'\\?\Unc\Server\Share\Music\',
+          isWindows: true,
+        ),
+        r'\\server\share\music',
+      );
+      expect(
+        canonicalizeLegacyLocalPath('/mnt/music/../music/flacs/', isWindows: false),
+        '/mnt/music/flacs',
+      );
+    },
+  );
 }

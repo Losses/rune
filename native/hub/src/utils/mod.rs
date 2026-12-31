@@ -96,7 +96,7 @@ use ::database::{
     library_registry::{
         CatalogPlacement, FsAdapter, InvalidRecord, LibraryRecord, LibraryRecordId,
         LibraryRegistry, ProtocolAdapter, RuneForwardMode, ServiceKind, SubsonicOpenMode,
-        resolve_library_with_db_root,
+        resolve_library_with_db_root_with_options,
     },
     playing_item::{MediaFileHandle, PlayingItemMetadataSummary},
 };
@@ -1630,13 +1630,14 @@ pub(crate) async fn register_local_library_on_node(
         }
         let mode = check_storage_mode(&fsio, path)?;
         let mut registry = LibraryRegistry::load(Path::new(&*config))?;
-        resolve_library_with_db_root(
+        resolve_library_with_db_root_with_options(
             &fsio,
             &mut registry,
             node.library_pool.db_root(),
             path,
             &request.alias,
             mode,
+            request.adopt_legacy_redirect,
         )
         .await
     }

@@ -1496,6 +1496,7 @@ async fn a_failed_open_leaves_a_binding_opened_during_its_save_open() -> Result<
             path: second_library_dir.path().to_string_lossy().into_owned(),
             alias: "Newer open".into(),
             mode: Some(LibraryInitializeMode::Portable),
+            adopt_legacy_redirect: false,
         },
         &node,
     )
@@ -3028,6 +3029,7 @@ async fn liked_requests_address_a_library_other_than_the_ui_library() -> Result<
             path: second_library_dir.path().to_string_lossy().into_owned(),
             alias: "Second liked library".into(),
             mode: Some(LibraryInitializeMode::Portable),
+            adopt_legacy_redirect: false,
         },
         &fixture.global_params.node,
     )
@@ -3138,6 +3140,7 @@ async fn the_lyrics_of_a_track_of_another_local_library_are_read_from_that_libra
             path: second_library_dir.path().to_string_lossy().into_owned(),
             alias: "Second lyrics library".into(),
             mode: Some(LibraryInitializeMode::Portable),
+            adopt_legacy_redirect: false,
         },
         &fixture.global_params.node,
     )
@@ -3474,6 +3477,7 @@ async fn valid_embedded_lyrics_win_over_a_broken_sidecar() -> Result<()> {
             path: second_library_dir.path().to_string_lossy().into_owned(),
             alias: "Embedded lyrics library".into(),
             mode: Some(LibraryInitializeMode::Portable),
+            adopt_legacy_redirect: false,
         },
         &fixture.global_params.node,
     )
@@ -6141,6 +6145,7 @@ async fn registered_open_helper_releases_its_ui_lease() -> Result<()> {
                     .to_owned(),
                 alias: "Lease test".into(),
                 mode: Some(LibraryInitializeMode::Portable),
+                adopt_legacy_redirect: false,
             },
             &source.global_params.node,
         ),
@@ -17515,6 +17520,7 @@ async fn a_library_whose_folder_was_moved_is_not_opened_as_an_empty_one() -> Res
             path: folder.to_string_lossy().into_owned(),
             alias: "Music".into(),
             mode: Some(LibraryInitializeMode::Portable),
+            adopt_legacy_redirect: false,
         },
         &node,
     )
@@ -17613,6 +17619,7 @@ async fn redirected_library_reopens_after_removal(remove_open: bool) -> Result<(
         path: folder.to_string_lossy().into_owned(),
         alias: "Redirected".into(),
         mode: Some(LibraryInitializeMode::Redirected),
+        adopt_legacy_redirect: false,
     };
     let original = register_local_library_on_node(&register, node)
         .await?
@@ -17729,6 +17736,7 @@ async fn library_records_register_open_and_preserve_previous_ui_on_failure() -> 
         path: selected.to_string_lossy().into_owned(),
         alias: "Selected".into(),
         mode: None,
+        adopt_legacy_redirect: false,
     };
     assert_eq!(
         register_local_library_on_node(&request, &node)
@@ -17792,6 +17800,7 @@ async fn library_records_register_open_and_preserve_previous_ui_on_failure() -> 
             path: second_path.to_string_lossy().into_owned(),
             alias: "Selected second".into(),
             mode: Some(LibraryInitializeMode::Portable),
+            adopt_legacy_redirect: false,
         },
         &node,
     )

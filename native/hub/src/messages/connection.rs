@@ -57,6 +57,8 @@ pub struct RegisterLocalLibraryRequest {
     pub alias: String,
     pub mode: Option<LibraryInitializeMode>,
     #[serde(default)]
+    pub adopt_legacy_redirect: bool,
+    #[serde(default)]
     pub call_id: Option<u64>,
 }
 

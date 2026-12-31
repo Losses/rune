@@ -371,7 +371,8 @@ void main() {
           lastOpenRecord: null,
         ),
         saveBookmark: (path) async => steps.add('bookmark $path'),
-        registerLocal: (path, alias, mode) async {
+        registerLocal:
+            (path, alias, mode, {adoptLegacyRedirect = false}) async {
           expect(path, '/picked/music');
           expect(alias, 'music');
           modes.add(mode);

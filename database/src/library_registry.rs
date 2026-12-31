@@ -1438,16 +1438,20 @@ pub(crate) async fn registry_write_guard() -> MutexGuard<'static, ()> {
 /// library. `None` when the file holds no catalog yet, so a new folder still gets a
 /// fresh identity. Recovery only runs SELECT queries and never migrates the catalog.
 async fn recorded_portable_namespace(fsio: &FsIo, db_file: &Path) -> Result<Option<Uuid>> {
-    use sea_orm::sqlx::{ConnectOptions, Connection, sqlite::SqliteConnectOptions};
     // A document-provider catalog has no local path of its own; SQLite needs the
     // one the provider exposes for it.
-    let path = fsio
+    let local_path = fsio
         .ensure_sqlite_path(db_file)
         .await
         .context("Failed to reach catalog to recover its identity")?;
+    recorded_local_sqlite_namespace(&local_path).await
+}
+
+async fn recorded_local_sqlite_namespace(local_path: &Path) -> Result<Option<Uuid>> {
+    use sea_orm::sqlx::{ConnectOptions, Connection, sqlite::SqliteConnectOptions};
     let readonly_result: Result<Option<Uuid>> = async {
         let mut connection = SqliteConnectOptions::new()
-            .filename(&path)
+            .filename(local_path)
             .read_only(true)
             .busy_timeout(Duration::from_secs(5))
             .connect()
@@ -1462,7 +1466,7 @@ async fn recorded_portable_namespace(fsio: &FsIo, db_file: &Path) -> Result<Opti
         Err(readonly_err) => {
             // An unclean shutdown in WAL mode leaves frames a read-only handle
             // cannot replay, the same limitation recorded_migrations works around.
-            let mut wal_os = path.as_os_str().to_os_string();
+            let mut wal_os = local_path.as_os_str().to_os_string();
             wal_os.push("-wal");
             if !PathBuf::from(wal_os).exists() {
                 return Err(readonly_err).context("Failed to open catalog to recover its identity");
@@ -1471,7 +1475,7 @@ async fn recorded_portable_namespace(fsio: &FsIo, db_file: &Path) -> Result<Opti
                 "Read-only identity check failed on WAL database ({readonly_err:#}); retrying with WAL recovery"
             );
             let mut connection = SqliteConnectOptions::new()
-                .filename(&path)
+                .filename(local_path)
                 .create_if_missing(false)
                 .busy_timeout(Duration::from_secs(5))
                 .connect()
@@ -1529,6 +1533,20 @@ pub async fn resolve_library_with_db_root(
     root: &str,
     alias: &str,
     mode: StorageMode,
+) -> Result<LibraryRecord> {
+    resolve_library_with_db_root_with_options(fsio, registry, db_root, root, alias, mode, false)
+        .await
+}
+
+/// Resolve a local library with explicit options for adopting unrecorded legacy redirected catalogs.
+pub async fn resolve_library_with_db_root_with_options(
+    fsio: &FsIo,
+    registry: &mut LibraryRegistry,
+    db_root: &Path,
+    root: &str,
+    alias: &str,
+    mode: StorageMode,
+    adopt_legacy_redirect: bool,
 ) -> Result<LibraryRecord> {
     let _guard = REGISTRY_WRITE.lock().await;
     registry.reload()?;
@@ -1595,9 +1613,34 @@ pub async fn resolve_library_with_db_root(
                     None => {
                         let path = redirected_db_dir(db_root, key).join(MAIN_DATABASE_FILE);
                         if path.try_exists()? {
-                            return Err(crate::error::OrphanedRedirectCatalog { path }.into());
+                            if !adopt_legacy_redirect {
+                                return Err(crate::error::OrphanedRedirectCatalog { path }.into());
+                            }
+                            if registry.invalid_records.iter().any(|invalid| {
+                                invalid.db_placement()
+                                    == Some(DbPlacement::Redirected { storage_key: key })
+                            }) {
+                                return Err(crate::error::OrphanedRedirectCatalog { path }.into());
+                            }
+                            let recovered = recorded_local_sqlite_namespace(&path).await?;
+                            if let Some(ns) = recovered {
+                                if registry
+                                    .libraries
+                                    .iter()
+                                    .chain(registry.invalid_records.iter())
+                                    .any(|entry| entry.catalog_library_id() == Some(ns))
+                                {
+                                    return Err(
+                                        crate::error::OrphanedRedirectCatalog { path }.into()
+                                    );
+                                }
+                                ns
+                            } else {
+                                Uuid::new_v4()
+                            }
+                        } else {
+                            Uuid::new_v4()
                         }
-                        Uuid::new_v4()
                     }
                 },
             };
@@ -4043,5 +4086,211 @@ mod tests {
             vec![recreated]
         );
         assert_eq!(registry_reads(&key), reads + 2);
+    }
+
+    async fn create_sqlite_with_namespace(path: &Path, namespace: Option<Uuid>) {
+        use sea_orm::sqlx::{ConnectOptions, Connection, sqlite::SqliteConnectOptions};
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut conn = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sea_orm::sqlx::query("CREATE TABLE sentinel (value TEXT NOT NULL)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sea_orm::sqlx::query("INSERT INTO sentinel (value) VALUES ('v1.1.0-catalog')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        if let Some(ns) = namespace {
+            sea_orm::sqlx::query("CREATE TABLE sync_meta (namespace BLOB NOT NULL)")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sea_orm::sqlx::query("INSERT INTO sync_meta (namespace) VALUES (?1)")
+                .bind(ns.as_bytes().as_slice())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_library_default_rejects_unrecorded_redirected_catalog() {
+        let dir = TempDir::new().unwrap();
+        let media = dir.path().join("media");
+        let db_root = dir.path().join("db");
+        fs::create_dir_all(media.join(".rune")).unwrap();
+        let storage_key = Uuid::new_v4();
+        let db_file = redirected_db_dir(&db_root, storage_key).join(MAIN_DATABASE_FILE);
+        create_sqlite_with_namespace(&db_file, None).await;
+        let redirect_file = media.join(".rune").join(".redirect");
+        fs::write(&redirect_file, storage_key.to_string()).unwrap();
+
+        let fsio = FsIo::new();
+        let mut registry = LibraryRegistry::load(dir.path()).unwrap();
+        let err = resolve_library_with_db_root(
+            &fsio,
+            &mut registry,
+            &db_root,
+            media.to_str().unwrap(),
+            "Legacy",
+            StorageMode::Redirected(storage_key),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::error::OrphanedRedirectCatalog>()
+                .is_some(),
+            "expected OrphanedRedirectCatalog, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_library_adopt_legacy_redirect_preserves_catalog_and_records_owned() {
+        let dir = TempDir::new().unwrap();
+        let media = dir.path().join("media");
+        let db_root = dir.path().join("db");
+        fs::create_dir_all(media.join(".rune")).unwrap();
+        let storage_key = Uuid::new_v4();
+        let expected_ns = Uuid::new_v4();
+        let db_file = redirected_db_dir(&db_root, storage_key).join(MAIN_DATABASE_FILE);
+        create_sqlite_with_namespace(&db_file, Some(expected_ns)).await;
+        let original_bytes = fs::read(&db_file).unwrap();
+        let redirect_file = media.join(".rune").join(".redirect");
+        fs::write(&redirect_file, storage_key.to_string()).unwrap();
+
+        let fsio = FsIo::new();
+        let mut registry = LibraryRegistry::load(dir.path()).unwrap();
+        let record = resolve_library_with_db_root_with_options(
+            &fsio,
+            &mut registry,
+            &db_root,
+            media.to_str().unwrap(),
+            "Legacy Redirect",
+            StorageMode::Redirected(storage_key),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(record.catalog_library_id(), Some(expected_ns));
+        assert_eq!(record.catalog, CatalogPlacement::Redirected(storage_key));
+        assert_eq!(record.protocol, ProtocolAdapter::Native);
+        assert_eq!(local_authority(&record), LegacyAuthority::Owned);
+        assert_eq!(
+            fs::read_to_string(&redirect_file).unwrap(),
+            storage_key.to_string()
+        );
+        assert_eq!(fs::read(&db_file).unwrap(), original_bytes);
+    }
+
+    #[tokio::test]
+    async fn resolve_library_adopt_legacy_redirect_rejects_conflicting_key_or_namespace() {
+        let dir = TempDir::new().unwrap();
+        let media = dir.path().join("media");
+        let db_root = dir.path().join("db");
+        fs::create_dir_all(media.join(".rune")).unwrap();
+        let storage_key = Uuid::new_v4();
+        let conflict_ns = Uuid::new_v4();
+        let db_file = redirected_db_dir(&db_root, storage_key).join(MAIN_DATABASE_FILE);
+        create_sqlite_with_namespace(&db_file, Some(conflict_ns)).await;
+
+        let fsio = FsIo::new();
+
+        // Case 1: invalid record already references the same redirected storage key.
+        let invalid_key_record = LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: String::new(),
+            library_id: Some(Uuid::new_v4()),
+            protocol: ProtocolAdapter::Native,
+            fs: Vec::new(),
+            catalog: CatalogPlacement::Redirected(storage_key),
+        };
+        write_registry_values(dir.path(), vec![to_value(&invalid_key_record)], None);
+        let mut registry = LibraryRegistry::load(dir.path()).unwrap();
+        assert_eq!(registry.invalid_records.len(), 1);
+        let err = resolve_library_with_db_root_with_options(
+            &fsio,
+            &mut registry,
+            &db_root,
+            media.to_str().unwrap(),
+            "Conflict Key",
+            StorageMode::Redirected(storage_key),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::error::OrphanedRedirectCatalog>()
+                .is_some(),
+            "expected OrphanedRedirectCatalog for storage key conflict, got: {err:#}"
+        );
+
+        // Case 2: active record already uses the recovered namespace.
+        let existing_ns_record = native_record(conflict_ns, "/existing");
+        write_registry_values(dir.path(), vec![to_value(&existing_ns_record)], None);
+        let mut registry = LibraryRegistry::load(dir.path()).unwrap();
+        let err = resolve_library_with_db_root_with_options(
+            &fsio,
+            &mut registry,
+            &db_root,
+            media.to_str().unwrap(),
+            "Conflict NS",
+            StorageMode::Redirected(storage_key),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::error::OrphanedRedirectCatalog>()
+                .is_some(),
+            "expected OrphanedRedirectCatalog for namespace conflict, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_library_adopt_legacy_redirect_mints_id_without_sync_meta() {
+        let dir = TempDir::new().unwrap();
+        let media = dir.path().join("media");
+        let db_root = dir.path().join("db");
+        fs::create_dir_all(media.join(".rune")).unwrap();
+        let storage_key = Uuid::new_v4();
+        let db_file = redirected_db_dir(&db_root, storage_key).join(MAIN_DATABASE_FILE);
+        create_sqlite_with_namespace(&db_file, None).await;
+        let original_bytes = fs::read(&db_file).unwrap();
+        let redirect_file = media.join(".rune").join(".redirect");
+        fs::write(&redirect_file, storage_key.to_string()).unwrap();
+
+        let fsio = FsIo::new();
+        let mut registry = LibraryRegistry::load(dir.path()).unwrap();
+        let record = resolve_library_with_db_root_with_options(
+            &fsio,
+            &mut registry,
+            &db_root,
+            media.to_str().unwrap(),
+            "Legacy Redirect No Sync Meta",
+            StorageMode::Redirected(storage_key),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let library_id = record
+            .catalog_library_id()
+            .expect("expected minted library id");
+        assert!(!library_id.is_nil());
+        assert_eq!(record.catalog, CatalogPlacement::Redirected(storage_key));
+        assert_eq!(record.protocol, ProtocolAdapter::Native);
+        assert_eq!(local_authority(&record), LegacyAuthority::Owned);
+        assert_eq!(
+            fs::read_to_string(&redirect_file).unwrap(),
+            storage_key.to_string()
+        );
+        assert_eq!(fs::read(&db_file).unwrap(), original_bytes);
     }
 }

@@ -42,6 +42,21 @@ bool needsLibraryRelogin(Object? error) => switch (error) {
   _ => false,
 };
 
+/// Canonicalizes a local library path for matching pre-registry history entries.
+String canonicalizeLegacyLocalPath(String path, {bool? isWindows}) {
+  if (isWindows ?? Platform.isWindows) {
+    var normalized = path;
+    if (normalized.length >= 8 &&
+        normalized.substring(0, 8).toLowerCase() == r'\\?\unc\') {
+      normalized = r'\\' + normalized.substring(8);
+    } else if (normalized.startsWith(r'\\?\')) {
+      normalized = normalized.substring(4);
+    }
+    return p.windows.normalize(normalized).toLowerCase();
+  }
+  return p.posix.normalize(path);
+}
+
 Future<LibraryRecordSummary?> registerAndOpenLocalFolder(
   BuildContext context,
   LibraryRegistryProvider registry,
@@ -80,8 +95,9 @@ class LibraryRegistryProvider extends ChangeNotifier {
     Future<RegisterLibraryResponse> Function(
       String path,
       String alias,
-      LibraryInitializeMode? mode,
-    )?
+      LibraryInitializeMode? mode, {
+      bool adoptLegacyRedirect,
+    })?
     registerLocal,
     Future<RegisterLibraryResponse> Function(String fingerprint, String alias)?
     registerRemote,
@@ -138,8 +154,9 @@ class LibraryRegistryProvider extends ChangeNotifier {
   final Future<RegisterLibraryResponse> Function(
     String,
     String,
-    LibraryInitializeMode?,
-  )?
+    LibraryInitializeMode?, {
+    bool adoptLegacyRedirect,
+  })?
   _registerLocal;
   final Future<RegisterLibraryResponse> Function(String, String)?
   _registerRemote;
@@ -234,15 +251,25 @@ class LibraryRegistryProvider extends ChangeNotifier {
         await settings.setValue(_legacyMigrationKey, true);
         return;
       }
-      pending = paths.toSet().toList();
+      final seen = <String>{};
+      final deduped = <String>[];
+      // Walk newest-first so deduplication keeps the newest entry for selection.
+      for (final path in paths.reversed) {
+        if (seen.add(canonicalizeLegacyLocalPath(path))) {
+          deduped.add(path);
+        }
+      }
+      pending = deduped.reversed.toList();
       await settings.setValue(_legacyMigrationKey, pending);
     }
 
     final retry = <String>[];
     for (final path in pending) {
+      final canonical = canonicalizeLegacyLocalPath(path);
       if (_records.any((record) {
         final kind = record.kind;
-        return kind is LibraryRecordKindSummaryLocal && kind.path == path;
+        return kind is LibraryRecordKindSummaryLocal &&
+            canonicalizeLegacyLocalPath(kind.path) == canonical;
       })) {
         continue;
       }
@@ -251,6 +278,7 @@ class LibraryRegistryProvider extends ChangeNotifier {
           path,
           p.basename(path),
           null,
+          adoptLegacyRedirect: true,
         );
         if (response.record != null) continue;
         // The hub reports a folder with no database as uninitialized, even
@@ -272,10 +300,10 @@ class LibraryRegistryProvider extends ChangeNotifier {
       final recordsByPath = {
         for (final record in _records)
           if (record.kind case LibraryRecordKindSummaryLocal(:final path))
-            path: record.recordId,
+            canonicalizeLegacyLocalPath(path): record.recordId,
       };
       _lastOpenRecordId = paths.reversed
-          .map((path) => recordsByPath[path])
+          .map((path) => recordsByPath[canonicalizeLegacyLocalPath(path)])
           .whereType<String>()
           .firstOrNull;
     }
@@ -365,8 +393,9 @@ class LibraryRegistryProvider extends ChangeNotifier {
   Future<RegisterLibraryResponse> registerLocalFolder(
     String path,
     String alias,
-    LibraryInitializeMode? mode,
-  ) async {
+    LibraryInitializeMode? mode, {
+    bool adoptLegacyRedirect = false,
+  }) async {
     final response = _registerLocal == null
         ? await _register(
             'RegisterLocalLibraryRequest',
@@ -375,10 +404,16 @@ class LibraryRegistryProvider extends ChangeNotifier {
               path: path,
               alias: alias,
               mode: mode,
+              adoptLegacyRedirect: adoptLegacyRedirect,
               callId: callId,
             ).sendSignalToRust(),
           )
-        : await _registerLocal(path, alias, mode);
+        : await _registerLocal(
+            path,
+            alias,
+            mode,
+            adoptLegacyRedirect: adoptLegacyRedirect,
+          );
     return _acceptRegisterResponse(response);
   }
 

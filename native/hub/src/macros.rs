@@ -1086,6 +1086,7 @@ mod node_request_loop_tests {
                 path: String::new(),
                 alias: String::new(),
                 mode: None,
+                adopt_legacy_redirect: false,
             },
             binary: Vec::new(),
         });

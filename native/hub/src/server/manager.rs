@@ -1759,6 +1759,7 @@ mod lifecycle_tests {
                 path: path.to_str().context("test library path")?.to_owned(),
                 alias: "Test local".into(),
                 mode: Some(LibraryInitializeMode::Portable),
+                adopt_legacy_redirect: false,
             },
             &node,
         )
@@ -2554,6 +2555,7 @@ mod lifecycle_tests {
                 path: root.to_string_lossy().into_owned(),
                 alias: "Removable".into(),
                 mode: Some(LibraryInitializeMode::Portable),
+                adopt_legacy_redirect: false,
             },
             &owner.global_params.node,
         )
@@ -2643,6 +2645,7 @@ mod lifecycle_tests {
                 path: root.to_string_lossy().into_owned(),
                 alias: "Removable".into(),
                 mode: Some(LibraryInitializeMode::Portable),
+                adopt_legacy_redirect: false,
             },
             &owner.global_params.node,
         )

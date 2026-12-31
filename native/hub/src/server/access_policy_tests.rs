@@ -2019,6 +2019,7 @@ mod access_policy_tests {
                     .into(),
                 alias: "Private Archive".into(),
                 mode: Some(LibraryInitializeMode::Portable),
+                adopt_legacy_redirect: false,
             },
             &pair.a.global_params.node,
         )
@@ -2120,6 +2121,7 @@ mod access_policy_tests {
                 path: later_dir.path().to_str().context("later path")?.into(),
                 alias: "Added Later Secret".into(),
                 mode: Some(LibraryInitializeMode::Portable),
+                adopt_legacy_redirect: false,
             },
             &pair.a.global_params.node,
         )
@@ -3725,6 +3727,7 @@ mod access_policy_tests {
                 path: folder.path().to_str().context("library path")?.to_owned(),
                 alias: "Closed".into(),
                 mode: Some(LibraryInitializeMode::Portable),
+                adopt_legacy_redirect: false,
             },
             &node,
         )
