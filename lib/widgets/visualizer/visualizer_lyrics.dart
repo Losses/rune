@@ -16,7 +16,7 @@ const kCityCraftScenePath = 'builtin:City Craft';
 const _songLines = 2000;
 const _lineLetters = 240;
 
-final _letter = RegExp(r'\p{Alphabetic}', unicode: true);
+final _letter = RegExp(r'[\p{Alphabetic}\p{N}]', unicode: true);
 
 /// The marks that belong on the letter before them, but not those that only
 /// choose the look of an emoji or a kanji.

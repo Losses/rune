@@ -51,6 +51,8 @@ void main() {
     for (final text in ['مرحبا', 'สวัสดี', 'नमस्ते', 'שלום my friend']) {
       expect(draws(text), isFalse, reason: text);
     }
+    // Nor other digits than ours.
+    expect(draws('١٢٣'), isFalse);
     // A separate mark would be lost.
     expect(draws('か\u3099き\u3099'), isFalse);
     expect(draws('Cafe\u0301 rendezvous'), isFalse);
