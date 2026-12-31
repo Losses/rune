@@ -34,9 +34,11 @@ class RevealEffectContextState extends State<RevealEffectContext>
     // refreshed once after layout, when pointer or geometry changes arrive.
     for (final unit in List<AnimationUnit>.of(_animationQueue)) {
       if (unit.cleanedUpForAnimation) {
+        unit.controller.notify();
         stopAnimation(unit);
+      } else {
+        unit.controller.notify();
       }
-      unit.controller.notify();
     }
 
     _paintedPosition = _currentPosition;
@@ -94,6 +96,9 @@ class RevealEffectContextState extends State<RevealEffectContext>
   void removeUnit(AnimationUnit unit) {
     _units.remove(unit);
     _animationQueue.remove(unit);
+    if (_animationQueue.isEmpty) {
+      _ticker?.stop();
+    }
   }
 
   void startAnimation(AnimationUnit unit) {
@@ -209,6 +214,7 @@ class RevealEffectContextState extends State<RevealEffectContext>
           unitLogicFrame / unit.pressAnimationSpeed;
 
       if (unit.mouseDownAnimateLogicFrame > 1) {
+        unit.mouseDownAnimateLogicFrame = 1.0;
         unit.cleanedUpForAnimation = true;
       }
     }

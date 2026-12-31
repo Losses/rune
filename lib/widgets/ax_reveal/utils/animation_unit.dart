@@ -26,6 +26,7 @@ class AnimationUnit {
     mouseDownAnimateCurrentFrame = 0;
     mouseDownAnimateLogicFrame = 0;
     mouseDownAnimateReleasedFrame = null;
+    mousePressed = false;
     mouseReleased = false;
     cleanedUpForAnimation = false;
   }

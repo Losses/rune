@@ -144,6 +144,10 @@ class RevealEffectController extends ChangeNotifier {
   void mouseDown() {
     _animationUnit.mousePressed = true;
     _animationUnit.mouseReleased = false;
+    _animationUnit.cleanedUpForAnimation = false;
+    _animationUnit.mouseDownAnimateStartFrame = null;
+    _animationUnit.mouseDownAnimateReleasedFrame = null;
+    _animationUnit.mouseDownAnimateLogicFrame = 0.0;
     _animationUnit.mouseDownAnimateCurrentFrame = _effectContext.currentFrame;
     _effectContext.startAnimation(_animationUnit);
   }

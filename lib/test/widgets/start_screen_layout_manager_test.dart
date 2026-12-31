@@ -184,5 +184,42 @@ void main() {
         expect(resets, 1);
       },
     );
+
+    testWidgets(
+      'per-frame trigger cap wakes items monotonically and waits until all finish',
+      (tester) async {
+        final manager = StartScreenLayoutManager(maxTriggersPerFrame: 4);
+        addTearDown(manager.dispose);
+
+        final triggeredOrder = <int>[];
+        for (var i = 0; i < 12; i++) {
+          final index = i;
+          manager.registerItem(
+            0,
+            0,
+            index,
+            () => triggeredOrder.add(index),
+          );
+        }
+
+        // First frame with high speed sweeps past all distances (max = 11.0).
+        // Per-frame cap must wake only the 4 closest items on frame 1.
+        manager.playAnimations(20.0);
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(triggeredOrder, [0, 1, 2, 3]);
+
+        // Frame 2 wakes the next 4 closest items.
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(triggeredOrder, [0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // Frame 3 wakes the final 4 items and finishes the wave.
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(triggeredOrder, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+        // Wave is now finished; registering another item skips animation.
+        final lateResult = manager.registerItem(0, 0, 20, () {});
+        expect(lateResult.skipAnimation, isTrue);
+      },
+    );
   });
 }

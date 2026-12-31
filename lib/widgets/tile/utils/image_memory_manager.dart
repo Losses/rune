@@ -40,12 +40,14 @@ class _DecodeTask {
   final Completer<ui.Image> completer;
   ImageDecodePriority priority;
   final int sequence;
+  final bool isPrewarm;
 
   _DecodeTask({
     required this.key,
     required this.completer,
     required this.priority,
     required this.sequence,
+    this.isPrewarm = false,
   });
 }
 
@@ -200,6 +202,45 @@ class ImageMemoryManager {
     return completer.future;
   }
 
+  /// Pre-warms the decoded memory cache for [path] at [size] without holding
+  /// a proxy reference. If already cached or in-flight, this is a no-op (aside
+  /// from upgrading queue priority). Decoded entries enter [_syncImageCache]
+  /// with refCount 0 and remain subject to capacity-only LRU eviction.
+  void prewarm(
+    String path,
+    int size, {
+    ImageDecodePriority priority = ImageDecodePriority.normal,
+  }) {
+    if (path.isEmpty || size <= 0) return;
+    final key = ImageKey(path, size);
+
+    if (_syncImageCache.containsKey(key)) return;
+
+    final existing = _imageCache[key];
+    if (existing != null) {
+      final queuedTask = _queuedTasks[key];
+      if (queuedTask != null && priority.index > queuedTask.priority.index) {
+        queuedTask.priority = priority;
+      }
+      return;
+    }
+
+    final completer = Completer<ui.Image>();
+    completer.future.ignore();
+    _imageCache[key] = completer;
+
+    final task = _DecodeTask(
+      key: key,
+      completer: completer,
+      priority: priority,
+      sequence: _nextSequence++,
+      isPrewarm: true,
+    );
+    _decodeQueue.add(task);
+    _queuedTasks[key] = task;
+    _drainDecodeQueue();
+  }
+
   Future<void> _loadAndCacheEmptyImage(Completer<ui.Image> completer) async {
     try {
       final ui.Codec codec = await ui.instantiateImageCodecFromBuffer(
@@ -243,7 +284,7 @@ class ImageMemoryManager {
       _queuedTasks.remove(bestTask.key);
 
       final holders = _proxyReference[bestTask.key];
-      if (holders == null || holders.isEmpty) {
+      if (!bestTask.isPrewarm && (holders == null || holders.isEmpty)) {
         _cancelTask(bestTask);
         continue;
       }

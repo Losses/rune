@@ -43,6 +43,14 @@ class StartItemRegisterResult {
 }
 
 class StartScreenLayoutManager with ChangeNotifier {
+  static const int defaultMaxTriggersPerFrame = 4;
+
+  final int maxTriggersPerFrame;
+
+  StartScreenLayoutManager({
+    this.maxTriggersPerFrame = defaultMaxTriggersPerFrame,
+  }) : assert(maxTriggersPerFrame > 0);
+
   final Map<String, StartGroupItemData> _items = {};
   final Map<int, Size> _groupSizes = {};
   double _currentAnimationDistance = 0;
@@ -169,19 +177,40 @@ class StartScreenLayoutManager with ChangeNotifier {
     final step = _animationSpeed * (elapsedMs.clamp(0.0, 100.0) / 16.0);
     _currentAnimationDistance += step;
 
-    // Find elements whose distance is less than _currentAnimationDistance
-    // and have not played their animation yet.
-    for (final item in _items.values) {
-      if ((item.distance < _currentAnimationDistance ||
-              _currentAnimationDistance > _maxDistance) &&
-          !item.played) {
-        item.startAnimation();
-        item.played = true;
-      }
+    // Collect elements whose distance is less than _currentAnimationDistance
+    // (or all remaining once the wave passes _maxDistance) and wake at most
+    // [maxTriggersPerFrame] per frame in monotonic distance order so a single
+    // slow frame cannot avalanche-mount the whole grid at once.
+    final eligible = _items.values
+        .where(
+          (item) =>
+              !item.played &&
+              (item.distance < _currentAnimationDistance ||
+                  _currentAnimationDistance > _maxDistance),
+        )
+        .toList()
+      ..sort((a, b) {
+        final byDistance = a.distance.compareTo(b.distance);
+        if (byDistance != 0) return byDistance;
+        final byGroup = a.groupId.compareTo(b.groupId);
+        if (byGroup != 0) return byGroup;
+        final byColumn = a.column.compareTo(b.column);
+        if (byColumn != 0) return byColumn;
+        return a.row.compareTo(b.row);
+      });
+
+    final triggerCount = min(eligible.length, maxTriggersPerFrame);
+    for (var i = 0; i < triggerCount; i++) {
+      final item = eligible[i];
+      item.played = true;
+      item.startAnimation();
     }
 
-    // Continue playing animations until all elements have played
-    if (_currentAnimationDistance > _maxDistance) {
+    final hasPendingItems = _items.values.any((item) => !item.played);
+
+    // Continue playing animations until the wave has passed _maxDistance and
+    // every registered item has actually been triggered.
+    if (_currentAnimationDistance > _maxDistance && !hasPendingItems) {
       _animationFinished = true;
       _lastFrameTimestamp = null;
     } else {

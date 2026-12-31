@@ -15,11 +15,71 @@ import '../bindings/bindings.dart';
 
 import 'ax_pressure.dart';
 import 'context_menu_wrapper.dart';
+import 'tile/constants/image_memory_manager.dart';
 import 'tile/flip_tile.dart';
 import 'tile/utils/sorted_cover_paths.dart';
 import 'ax_reveal/ax_reveal.dart';
 import 'ax_reveal/utils/reveal_config.dart';
 import 'start_screen/utils/internal_collection.dart';
+
+/// Deduplicates cover paths the same way [CollectionItem] does before passing
+/// them to [FlipTile].
+List<String> _filterDuplicateCoverPaths(List<String> input) {
+  final seen = <String>{};
+  var blankCount = 0;
+  final result = <String>[];
+
+  for (final item in input) {
+    if (item.trim().isEmpty) {
+      if (blankCount < 5) {
+        result.add(item);
+        blankCount++;
+      }
+    } else if (seen.add(item)) {
+      result.add(item);
+    }
+  }
+
+  return result;
+}
+
+/// Pre-warms the initial visible cover images for [collections] at the exact
+/// square pixel size used by [FlipTile] / [FastFlipCoverGrid]. Bounded to
+/// [maxPaths] unique decodes so large libraries do not flood the decode queue.
+void prewarmCollectionCovers(
+  Iterable<InternalCollection> collections, {
+  required double pixelRatio,
+  int maxPaths = 36,
+}) {
+  if (maxPaths <= 0) return;
+  final ratioScale = pixelRatio.ceil();
+  var scheduled = 0;
+
+  for (final collection in collections) {
+    if (scheduled >= maxPaths) break;
+    final paths = _filterDuplicateCoverPaths(
+      sortedCoverArtPaths(collection.coverArtMap),
+    );
+    if (paths.isEmpty) continue;
+
+    final gridCount = paths.length < 4
+        ? 1
+        : paths.length < 9
+            ? 2
+            : 3;
+    final cellSize = (120 / gridCount).ceil() * ratioScale;
+    final faceSlots = gridCount * gridCount;
+    var takenFromCollection = 0;
+
+    for (final path in paths) {
+      if (scheduled >= maxPaths || takenFromCollection >= faceSlots) break;
+      if (path.trim().isEmpty) continue;
+      imageMemoryManager.prewarm(path, cellSize);
+      scheduled++;
+      takenFromCollection++;
+    }
+  }
+}
 
 class CollectionItem extends StatefulWidget {
   final InternalCollection collection;

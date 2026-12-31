@@ -207,6 +207,11 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
             ),
           )
           .toList();
+
+      prewarmCollectionCovers(
+        groups.expand((g) => g.items),
+        pixelRatio: MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0,
+      );
     } else {
       // The Start group's tiles appear only once the animations play, so a
       // library without summaries plays them too.
@@ -300,39 +305,39 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
                                 },
                                 direction: Axis.horizontal,
                               ),
-                              ...(snapshot.data ?? const [])
-                                  .where((x) => x.items.isNotEmpty)
-                                  .map((item) {
-                                    if (item is Group<InternalCollection>) {
-                                      return StartGroup<InternalCollection>(
-                                        groupIndex: item.groupTitle.hashCode,
-                                        groupTitle: item.groupTitle,
-                                        groupLink: item.groupLink,
-                                        items: item.items,
-                                        constraints: trueConstraints,
-                                        groupLayoutVariation:
-                                            StartGroupGroupLayoutVariation
-                                                .stacked,
-                                        gridLayoutVariation:
-                                            StartGroupGridLayoutVariation
-                                                .square,
-                                        gapSize: defaultGapSize,
-                                        onTitleTap: item.groupLink != null
-                                            ? () => $push('/${item.groupLink}')
-                                            : null,
-                                        itemBuilder: (context, item) {
-                                          return CollectionItem(
-                                            collectionType: item.collectionType,
-                                            collection: item,
-                                            refreshList: () {},
-                                          );
-                                        },
-                                        direction: Axis.horizontal,
+                              for (final entry
+                                  in (snapshot.data ?? const [])
+                                      .where((x) => x.items.isNotEmpty)
+                                      .toList()
+                                      .asMap()
+                                      .entries)
+                                if (entry.value
+                                    case final Group<InternalCollection> item)
+                                  StartGroup<InternalCollection>(
+                                    groupIndex: entry.key + 1,
+                                    groupTitle: item.groupTitle,
+                                    groupLink: item.groupLink,
+                                    items: item.items,
+                                    constraints: trueConstraints,
+                                    groupLayoutVariation:
+                                        StartGroupGroupLayoutVariation.stacked,
+                                    gridLayoutVariation:
+                                        StartGroupGridLayoutVariation.square,
+                                    gapSize: defaultGapSize,
+                                    onTitleTap: item.groupLink != null
+                                        ? () => $push('/${item.groupLink}')
+                                        : null,
+                                    itemBuilder: (context, item) {
+                                      return CollectionItem(
+                                        collectionType: item.collectionType,
+                                        collection: item,
+                                        refreshList: () {},
                                       );
-                                    } else {
-                                      return Container();
-                                    }
-                                  }),
+                                    },
+                                    direction: Axis.horizontal,
+                                  )
+                                else
+                                  Container(),
                             ],
                           ),
                         ),

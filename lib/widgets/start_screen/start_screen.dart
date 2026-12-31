@@ -25,6 +25,7 @@ import '../../screens/collection/utils/group_title.dart';
 import '../../screens/collection/utils/collection_data_provider.dart';
 import '../../bindings/bindings.dart';
 
+import '../collection_item.dart';
 import '../infinite_list_loading.dart';
 import '../smooth_horizontal_scroll.dart';
 import '../navigation_bar/page_content_frame.dart';
@@ -139,6 +140,11 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
     if (data.pageError != null && !retry) return;
     await data.fetchData();
     if (!mounted || data.pageError != null) return;
+
+    prewarmCollectionCovers(
+      data.items.expand((group) => group.items),
+      pixelRatio: MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0,
+    );
 
     Timer(
       Duration(milliseconds: gridAnimationDelay),

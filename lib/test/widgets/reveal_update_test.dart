@@ -267,4 +267,61 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    're-pressing restarts ripple from 0 and reset clears mousePressed',
+    (tester) async {
+      final probeKey = GlobalKey<_ProbeState>();
+      await tester.pumpWidget(
+        FluentApp(
+          home: RevealEffectContext(
+            child: _Probe(key: probeKey),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final controller = probeKey.currentState!.controller!;
+      final contextState = tester.state<RevealEffectContextState>(
+        find.byType(RevealEffectContext),
+      );
+
+      // Press and advance 20 frames.
+      controller.mouseDown();
+      for (var i = 0; i < 20; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final midFrame = controller.mouseDownAnimateLogicFrame;
+      expect(midFrame, greaterThan(0.2));
+
+      // Re-press while active: must cleanly restart from 0.
+      controller.mouseDown();
+      expect(controller.mouseDownAnimateLogicFrame, 0.0);
+      expect(controller.animationUnit.mouseDownAnimateStartFrame, isNull);
+      expect(controller.animationUnit.mouseDownAnimateReleasedFrame, isNull);
+      expect(controller.animationUnit.cleanedUpForAnimation, isFalse);
+
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(controller.mouseDownAnimateLogicFrame, lessThan(midFrame));
+
+      // Hold past 60 frames: unit finishes and reset() clears mousePressed.
+      for (var i = 0; i < 70; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(controller.animationUnit.mousePressed, isFalse);
+      expect(controller.mouseDownAnimateLogicFrame, 0.0);
+      expect(contextState.hasActiveAnimations, isFalse);
+      expect(tester.binding.transientCallbackCount, 0);
+
+      // Removing the last active unit stops the ticker.
+      controller.mouseDown();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(contextState.hasActiveAnimations, isTrue);
+      contextState.removeUnit(controller.animationUnit);
+      expect(contextState.hasActiveAnimations, isFalse);
+      expect(tester.binding.transientCallbackCount, 0);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
