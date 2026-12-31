@@ -92,6 +92,10 @@ void main() {
       expect(draws([at(start, 'Hello'), at(start + 50, '你好')]), isFalse);
       expect(draws([at(start, 'Hello'), at(start + 51, '你好')]), isTrue);
     }
+    expect(
+      draws([at(5000, 'Hello'), at(5050, 'Hello'), at(5090, '你好')]),
+      isFalse,
+    );
     // Nothing is lost of these.
     expect(
       draws([at(1000, 'Hello'), at(1000, ''), at(1000, 'hello!')]),

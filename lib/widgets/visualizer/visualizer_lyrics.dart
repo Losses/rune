@@ -78,7 +78,7 @@ bool _canBeDrawn(LyricContentLine line) {
 /// translation do: the scene shows only the first of them.
 bool _haveTranslations(List<LyricContentLine> lyrics) {
   final lines = lyrics.sortedBy((line) => line.startTime);
-  var (start, first) = (0, '');
+  var (start, before) = (0, '');
   for (final line in lines) {
     final text = line.sections
         .map((section) => section.content)
@@ -86,11 +86,11 @@ bool _haveTranslations(List<LyricContentLine> lyrics) {
         .replaceAll(_sign, '')
         .toLowerCase();
     if (text.isEmpty) continue;
-    if (first.isNotEmpty && line.startTime - start <= 50) {
-      if (text != first) return true;
-    } else {
-      (start, first) = (line.startTime, text);
+    // The visualizer counts in seconds, where 50 ms can be a little less.
+    if (before.isNotEmpty && line.startTime - start <= 50 && text != before) {
+      return true;
     }
+    (start, before) = (line.startTime, text);
   }
   return false;
 }
