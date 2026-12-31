@@ -12,6 +12,7 @@ import '../../bindings/bindings.dart';
 import '../../providers/responsive_providers.dart';
 import '../../screens/lyrics/widgets/lyric_display.dart';
 import '../../screens/lyrics/widgets/lyric_line.dart';
+import '../../screens/lyrics/widgets/lyrics_backdrop.dart';
 import '../../screens/lyrics/widgets/native_lyrics_surface.dart';
 import '../../widgets/cover_wall_background/gradient_container.dart';
 import '../../widgets/cover_wall_background/unified_cover_wall_gl_surface.dart';
@@ -349,6 +350,73 @@ void main() {
       }
     },
   );
+
+  testWidgets('has no native surface over a scene, which has its own', (
+    tester,
+  ) async {
+    final interpolated = ValueNotifier<double>(1000.0);
+    addTearDown(interpolated.dispose);
+    final controllers = <_FakeGlController>[];
+    Future<void> show({required bool scene, bool wall = false}) async {
+      await tester.pumpWidget(
+        FluentApp(
+          home: ChangeNotifierProvider<ResponsiveProvider>(
+            create: (_) => _Desktop(),
+            child: LyricsSceneScope(
+              showing: scene,
+              child: UnifiedCoverWallGlScope(
+                handle: null,
+                isInitializing: wall,
+                child: LyricsDisplay(
+                  lyrics: [
+                    LyricContentLine(
+                      startTime: 0,
+                      endTime: 3000,
+                      sections: [
+                        LyricContentLineSection(
+                          startTime: 0,
+                          endTime: 3000,
+                          content: 'Line',
+                        ),
+                      ],
+                    ),
+                  ],
+                  currentTimeMilliseconds: 1000,
+                  activeLines: const [0],
+                  interpolatedTime: interpolated,
+                  enableNativeGl: true,
+                  glControllerFactory: () {
+                    controllers.add(_FakeGlController());
+                    return controllers.last;
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+
+    await show(scene: true);
+    expect(controllers, isEmpty);
+    expect(find.byType(LyricLine), findsOneWidget);
+
+    // The covers come back, and their surface takes a moment.
+    await show(scene: false, wall: true);
+    expect(controllers, isEmpty);
+    expect(find.byType(LyricLine), findsOneWidget);
+
+    await show(scene: false);
+    expect(controllers, hasLength(1));
+    expect(find.byType(NativeLyricsSurface), findsOneWidget);
+
+    await show(scene: true);
+    expect(controllers.single.isDisposed, isTrue);
+    expect(find.byType(NativeLyricsSurface), findsNothing);
+    expect(find.byType(LyricLine), findsOneWidget);
+  });
 
   testWidgets(
     'falls back to Flutter LyricLine when native GL channel throws MissingPluginException',

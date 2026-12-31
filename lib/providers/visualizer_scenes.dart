@@ -89,6 +89,7 @@ class VisualizerScenesProvider extends ChangeNotifier {
   /// Paths of scenes the user has disabled (e.g. `builtin:CRT Wall`).
   Set<String> get disabledScenePaths => Set.unmodifiable(_disabled);
   bool _log = false;
+  bool _behindLyrics = false;
   String? _lastScene;
   String? _pendingScene;
   bool? _gpu;
@@ -240,6 +241,7 @@ class VisualizerScenesProvider extends ChangeNotifier {
   /// after a restart (within a run, Rust remembers it).
   void setLastScene(String path) {
     if (path == _lastScene) return;
+    final resumed = resumesScene;
     _lastScene = path;
     if (path == kCoverWallScenePath) {
       _clearPendingScene();
@@ -250,6 +252,7 @@ class VisualizerScenesProvider extends ChangeNotifier {
       $settingsManager.setValue(kVisualizerScenePendingKey, path);
     }
     $settingsManager.setValue(kVisualizerLastSceneKey, path);
+    if (resumesScene != resumed) notifyListeners();
   }
 
   /// Marks [path] as actively compiling/initializing so that if the raster
@@ -273,6 +276,17 @@ class VisualizerScenesProvider extends ChangeNotifier {
     $settingsManager.removeValue<String>(kVisualizerScenePendingKey);
   }
 
+  /// Whether the user wants the scene behind the lyrics as well.
+  bool get behindLyrics => _behindLyrics;
+
+  /// Shows the scene behind the lyrics or not, and remembers it.
+  void setBehindLyrics(bool behindLyrics) {
+    if (behindLyrics == _behindLyrics) return;
+    _behindLyrics = behindLyrics;
+    $settingsManager.setValue(kVisualizerBehindLyricsKey, behindLyrics);
+    notifyListeners();
+  }
+
   void setLog(bool log) {
     if (log == _log) return;
     _log = log;
@@ -293,6 +307,9 @@ class VisualizerScenesProvider extends ChangeNotifier {
   Future<void> _load() async {
     try {
       _log = await $settingsManager.getValue<bool>(kVisualizerLogKey) ?? false;
+      _behindLyrics =
+          await $settingsManager.getValue<bool>(kVisualizerBehindLyricsKey) ??
+          false;
       _lastScene = await $settingsManager.getValue<String>(
         kVisualizerLastSceneKey,
       );

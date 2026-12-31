@@ -35,6 +35,7 @@ import '../../providers/responsive_providers.dart';
 import '../visualizer/visualizer_dark_theme.dart';
 import '../visualizer/lab/lab_mode_builder.dart';
 import '../../providers/visualizer_lab.dart';
+import '../../providers/visualizer_scenes.dart';
 
 import '../../bindings/bindings.dart';
 
@@ -230,13 +231,21 @@ class _RuneRouterFrameImplementationState
     final appTheme = FluentTheme.of(context);
     final cosmosDarkChrome = isCosmos && !appTheme.brightness.isDark;
 
+    final showsScenes =
+        path == '/cover_wall' ||
+        (path == '/lyrics' &&
+            context.select<VisualizerScenesProvider, bool>(
+              (p) => p.behindLyrics,
+            ));
+
     // The page behind the chrome is dark on the Cosmos, and on the cover wall
-    // while it shows a scene; the chrome over it is dark as well. The scene's
-    // theme is the inner one: a theme between it and the chrome would hide it.
+    // and the lyrics page while they show a scene; the chrome over it is dark
+    // as well. The scene's theme is the inner one: a theme between it and the
+    // chrome would hide it.
     Widget chromeTheme({required Widget child}) => FluentTheme(
       data: cosmosDarkChrome ? darkVariantOf(appTheme) : appTheme,
       child: VisualizerDarkTheme(
-        enabled: path == '/cover_wall',
+        enabled: showsScenes,
         child: child,
       ),
     );

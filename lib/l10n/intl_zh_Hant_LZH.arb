@@ -1554,6 +1554,14 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "lyricsScene": "詞後之景",
+  "@lyricsScene": {
+    "description": "Title of the setting that shows the visualizer's scene behind the lyrics."
+  },
+  "lyricsSceneSubtitle": "以曲護影壁末見之景，襯於詞後。",
+  "@lyricsSceneSubtitle": {
+    "description": "Subtitle of the setting that shows the visualizer's scene behind the lyrics."
+  },
   "appleMusicVisuals": "隨 Apple Music 而動",
   "@appleMusicVisuals": {
     "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."

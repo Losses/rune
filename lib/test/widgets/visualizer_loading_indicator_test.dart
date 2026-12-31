@@ -27,7 +27,11 @@ class _MemorySceneStore implements VisualizerSceneStore {
   Future<void> save(List<String> order, List<String> disabled) async {}
 }
 
-VisualizerFrameSignal _sampleCpuFrame(String sceneName, int frameIndex) {
+VisualizerFrameSignal _sampleCpuFrame(
+  String sceneName,
+  int frameIndex, {
+  bool isCoverWall = false,
+}) {
   return VisualizerFrameSignal(
     sceneName: sceneName,
     time: 1.0 + frameIndex * 0.016,
@@ -51,7 +55,7 @@ VisualizerFrameSignal _sampleCpuFrame(String sceneName, int frameIndex) {
     phase: 0.0,
     bpm: 120.0,
     onset: 0.0,
-    isCoverWall: false,
+    isCoverWall: isCoverWall,
     wantsCovers: false,
     musicFloats: List.filled(58, 0.0),
     inputs: List.filled(32, 0.0),
@@ -485,6 +489,60 @@ void main() {
 
       await tester.pump(const Duration(seconds: 1));
       expect(pollCalls, 3);
+
+      // A Cover Wall frame reaches the page before the status says so. The
+      // scene stays the one the page knows until the next poll, not for good.
+      VisualizerStatusResponse running(String path) => VisualizerStatusResponse(
+        runtime: const VisualizerRuntimeStatusRunning(
+          adapter: 'test',
+          transport: VisualizerTransport.flutterShader,
+        ),
+        targetFps: 60,
+        measuredFps: 60.0,
+        presetPath: path,
+        presetName: path,
+        presetCount: 1,
+        lastError: null,
+        inputs: VisualizerInputs.full,
+      );
+      nextStatus = running('builtin:City Craft');
+      controller.waiting.value = true;
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(scenes.sceneShowing, isTrue);
+      expect(scenes.resumesScene, isTrue);
+
+      nextStatus = running(kCoverWallScenePath);
+      frameStream.add(
+        RustSignalPack(
+          _sampleCpuFrame('Cover Wall', 1, isCoverWall: true),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(controller.scenePath.value, kCoverWallScenePath);
+      expect(scenes.sceneShowing, isFalse);
+      expect(scenes.resumesScene, isFalse);
+      final calls = pollCalls;
+      await tester.pump(const Duration(seconds: 1));
+      expect(pollCalls, calls);
+
+      // The same when the page knows of no scene and waits for none.
+      scenes.setLastScene('builtin:City Craft');
+      controller.scenePath.value = null;
+      frameStream.add(
+        RustSignalPack(
+          _sampleCpuFrame('Cover Wall', 2, isCoverWall: true),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(controller.scenePath.value, kCoverWallScenePath);
+      expect(scenes.resumesScene, isFalse);
     },
   );
 }

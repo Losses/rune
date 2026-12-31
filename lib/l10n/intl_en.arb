@@ -1618,6 +1618,14 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "lyricsScene": "Scenes behind lyrics",
+  "@lyricsScene": {
+    "description": "Title of the setting that shows the visualizer's scene behind the lyrics."
+  },
+  "lyricsSceneSubtitle": "Show the cover wall's last scene behind the lyrics.",
+  "@lyricsSceneSubtitle": {
+    "description": "Subtitle of the setting that shows the visualizer's scene behind the lyrics."
+  },
   "appleMusicVisuals": "React to Apple Music",
   "@appleMusicVisuals": {
     "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."
