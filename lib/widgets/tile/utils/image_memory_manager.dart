@@ -59,7 +59,6 @@ class _PrewarmBatch {
   final int maxPerFrame;
   final int maxActiveForPrewarm;
   bool cancelled = false;
-  bool scheduled = false;
 
   _PrewarmBatch({
     required this.token,
@@ -121,6 +120,8 @@ class ImageMemoryManager {
   int _cachedBytes = 0;
   int _activeDecodes = 0;
   int _nextSequence = 0;
+  bool _prewarmScheduled = false;
+  int _prewarmIdleScheduleCount = 0;
 
   static int _imageBytes(ui.Image image) => image.width * image.height * 4;
 
@@ -148,6 +149,12 @@ class ImageMemoryManager {
   @visibleForTesting
   int get pendingPrewarmCount =>
       _prewarmBatches.values.fold(0, (sum, batch) => sum + batch.pending.length);
+
+  @visibleForTesting
+  bool get isPrewarmScheduled => _prewarmScheduled;
+
+  @visibleForTesting
+  int get prewarmIdleScheduleCount => _prewarmIdleScheduleCount;
 
   /// Cancels any pending idle prewarm batch associated with [token].
   /// In-flight decodes already started continue cleanly and land in cache.
@@ -192,60 +199,86 @@ class ImageMemoryManager {
       maxActiveForPrewarm: maxActiveForPrewarm,
     );
     _prewarmBatches[token] = batch;
-    _schedulePrewarmAfterFrame(batch);
+    _schedulePrewarmAfterFrame();
   }
 
-  void _schedulePrewarmAfterFrame(_PrewarmBatch batch) {
-    if (batch.cancelled || batch.pending.isEmpty || batch.scheduled) return;
-    batch.scheduled = true;
+  bool _hasEligiblePrewarmBatch() {
+    for (final batch in _prewarmBatches.values) {
+      if (!batch.cancelled &&
+          batch.pending.isNotEmpty &&
+          _activeDecodes < batch.maxActiveForPrewarm) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _schedulePrewarmAfterFrame() {
+    if (_prewarmScheduled || !_hasEligiblePrewarmBatch()) return;
+    _prewarmScheduled = true;
     try {
       final binding = SchedulerBinding.instance;
       binding.addPostFrameCallback((_) {
-        if (batch.cancelled || batch.pending.isEmpty) {
-          batch.scheduled = false;
-          _prewarmBatches.remove(batch.token);
+        if (!_hasEligiblePrewarmBatch()) {
+          _prewarmScheduled = false;
+          _pruneInactivePrewarmBatches();
           return;
         }
+        _prewarmIdleScheduleCount++;
         binding.scheduleTask<void>(
-          () => _runPrewarmSlice(batch),
+          _runPrewarmSlice,
           Priority.idle,
           debugLabel: 'ImageMemoryManager.prewarm',
         );
       });
       binding.scheduleFrame();
     } catch (_) {
-      scheduleMicrotask(() => _runPrewarmSlice(batch));
+      scheduleMicrotask(_runPrewarmSlice);
     }
   }
 
-  void _runPrewarmSlice(_PrewarmBatch batch) {
-    batch.scheduled = false;
-    if (batch.cancelled || !identical(_prewarmBatches[batch.token], batch)) {
-      return;
-    }
+  void _pruneInactivePrewarmBatches() {
+    _prewarmBatches.removeWhere((_, batch) => batch.cancelled || batch.pending.isEmpty);
+  }
+
+  void _runPrewarmSlice() {
+    _prewarmScheduled = false;
+    if (_prewarmBatches.isEmpty) return;
 
     final stopwatch = Stopwatch()..start();
-    var enqueuedThisSlice = 0;
+    final batches = _prewarmBatches.values.toList(growable: false);
 
-    while (batch.pending.isNotEmpty &&
-        enqueuedThisSlice < batch.maxPerFrame &&
-        _activeDecodes < batch.maxActiveForPrewarm &&
-        stopwatch.elapsedMicroseconds < 2000) {
-      final key = batch.pending.removeFirst();
-      if (_syncImageCache.containsKey(key) || _imageCache.containsKey(key)) {
+    for (final batch in batches) {
+      if (batch.cancelled || !identical(_prewarmBatches[batch.token], batch)) {
+        _prewarmBatches.remove(batch.token);
         continue;
       }
-      _enqueuePrewarmKey(key);
-      enqueuedThisSlice++;
+      if (batch.pending.isEmpty) {
+        _prewarmBatches.remove(batch.token);
+        continue;
+      }
+      if (stopwatch.elapsedMicroseconds >= 2000) break;
+
+      var enqueuedThisSlice = 0;
+      while (batch.pending.isNotEmpty &&
+          enqueuedThisSlice < batch.maxPerFrame &&
+          _activeDecodes < batch.maxActiveForPrewarm &&
+          stopwatch.elapsedMicroseconds < 2000) {
+        final key = batch.pending.removeFirst();
+        if (_syncImageCache.containsKey(key) || _imageCache.containsKey(key)) {
+          continue;
+        }
+        _enqueuePrewarmKey(key);
+        enqueuedThisSlice++;
+      }
+
+      if (batch.pending.isEmpty) {
+        _prewarmBatches.remove(batch.token);
+      }
     }
 
-    if (batch.pending.isEmpty) {
-      _prewarmBatches.remove(batch.token);
-      return;
-    }
-
-    if (enqueuedThisSlice > 0 || _activeDecodes < batch.maxActiveForPrewarm) {
-      _schedulePrewarmAfterFrame(batch);
+    if (_hasEligiblePrewarmBatch()) {
+      _schedulePrewarmAfterFrame();
     }
   }
 
@@ -271,16 +304,8 @@ class ImageMemoryManager {
 
   void _resumeDeferredPrewarms() {
     if (_prewarmBatches.isEmpty) return;
-    final batches = _prewarmBatches.values.toList(growable: false);
-    for (final batch in batches) {
-      if (batch.cancelled || batch.pending.isEmpty) {
-        _prewarmBatches.remove(batch.token);
-        continue;
-      }
-      if (!batch.scheduled && _activeDecodes < batch.maxActiveForPrewarm) {
-        _schedulePrewarmAfterFrame(batch);
-      }
-    }
+    _pruneInactivePrewarmBatches();
+    _schedulePrewarmAfterFrame();
   }
 
   ImageProxy requireProxy() {

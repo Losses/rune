@@ -314,6 +314,102 @@ void main() {
     expect(started, ['1.jpg@120']);
   });
 
+  testWidgets(
+    'schedules zero idle callbacks while activeDecodes >= maxActiveForPrewarm',
+    (tester) async {
+      final started = <String>[];
+      final completers = <String, Completer<ui.Image>>{};
+      final manager = ImageMemoryManager.forTesting(
+        maxConcurrentDecodes: 4,
+        loader: (path, size) {
+          final key = '$path@$size';
+          started.add(key);
+          return (completers[key] = Completer<ui.Image>()).future;
+        },
+      );
+      final liveProxy = manager.requireProxy();
+      final tokenA = Object();
+      final tokenB = Object();
+
+      // Occupy 2 slots so activeDecodes == maxActiveForPrewarm (2).
+      unawaited(
+        manager.loadImage(
+          ImageKey('live1.jpg', 120),
+          liveProxy,
+          priority: ImageDecodePriority.high,
+        ),
+      );
+      unawaited(
+        manager.loadImage(
+          ImageKey('live2.jpg', 120),
+          liveProxy,
+          priority: ImageDecodePriority.high,
+        ),
+      );
+      expect(manager.activeDecodeCount, 2);
+
+      // Schedule multiple prewarm batches while slots are saturated.
+      manager.schedulePrewarm(
+        [(path: 'p1.jpg', size: 120), (path: 'p2.jpg', size: 120)],
+        token: tokenA,
+        maxPerFrame: 2,
+        maxActiveForPrewarm: 2,
+      );
+      manager.schedulePrewarm(
+        [(path: 'p3.jpg', size: 120)],
+        token: tokenB,
+        maxPerFrame: 2,
+        maxActiveForPrewarm: 2,
+      );
+
+      // Must NOT schedule any post-frame or Priority.idle callback while busy.
+      expect(manager.isPrewarmScheduled, isFalse);
+      expect(manager.prewarmIdleScheduleCount, 0);
+      expect(manager.pendingPrewarmCount, 3);
+
+      // Even after multiple frames and idle ticks, zero idle callbacks fire.
+      for (var i = 0; i < 5; i++) {
+        await tester.pump();
+        await tester.idle();
+      }
+      expect(manager.isPrewarmScheduled, isFalse);
+      expect(manager.prewarmIdleScheduleCount, 0);
+      expect(started, ['live1.jpg@120', 'live2.jpg@120']);
+
+      // Completing one live decode frees a slot and schedules exactly ONE
+      // idle slice for both pending batches.
+      completers['live1.jpg@120']!.complete(await _makeTestImage(8, 8));
+      await tester.pump();
+      await tester.pump();
+      await tester.idle();
+
+      expect(manager.prewarmIdleScheduleCount, 1);
+      expect(started, ['live1.jpg@120', 'live2.jpg@120', 'p1.jpg@120']);
+      expect(manager.activeDecodeCount, 2);
+
+      // Prewarm filled the slot back to maxActiveForPrewarm (2), so NO extra
+      // follow-up idle callback may be scheduled while still busy.
+      expect(manager.isPrewarmScheduled, isFalse);
+      for (var i = 0; i < 5; i++) {
+        await tester.pump();
+        await tester.idle();
+      }
+      expect(manager.prewarmIdleScheduleCount, 1);
+      expect(manager.pendingPrewarmCount, 2);
+
+      // Complete remaining decodes and clean up.
+      manager.cancelPrewarm(tokenA);
+      manager.cancelPrewarm(tokenB);
+      for (final entry in completers.entries) {
+        if (!entry.value.isCompleted) {
+          entry.value.complete(await _makeTestImage(8, 8));
+        }
+      }
+      liveProxy.dispose();
+      await tester.pump();
+    },
+  );
+
   test('prewarm size helper matches FastFlipCoverGrid FlipTile formula', () {
     expect(FastFlipCoverGrid.gridCountForPathCount(1), 1);
     expect(FastFlipCoverGrid.gridCountForPathCount(3), 1);
