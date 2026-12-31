@@ -675,6 +675,8 @@ pub struct UpdateContext<'a> {
     pub surface: Option<CpuSurface>,
     /// Optional encoded album cover bytes for CPU scenes that decode covers directly.
     pub cover_bytes: Option<&'a CoverBytes>,
+    /// The lyrics of the song that plays, for scenes that draw them.
+    pub lyrics: Option<&'a std::sync::Arc<crate::lyrics::SongLyrics>>,
 }
 
 impl UpdateContext<'_> {

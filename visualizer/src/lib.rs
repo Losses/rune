@@ -10,6 +10,7 @@ mod course;
 mod engine;
 mod inspect;
 mod lab;
+pub mod lyrics;
 mod moments;
 mod plan;
 mod presets;
@@ -269,6 +270,8 @@ struct Shared {
     music_listener: Mutex<Option<MusicListener>>,
     /// The app's accent colour (0xAARRGGBB) for scenes, or 0 before the app tells it.
     accent: AtomicU32,
+    /// The lyrics of the song that plays, while a scene is to draw them.
+    lyrics: Mutex<Option<Arc<lyrics::SongLyrics>>>,
     /// Render viewport width in physical pixels (default 1280).
     viewport_width: AtomicU32,
     /// Render viewport height in physical pixels (default 720).
@@ -551,6 +554,7 @@ impl Visualizer {
                 followed: AtomicBool::new(false),
                 music_listener: Mutex::new(None),
                 accent: AtomicU32::new(0),
+                lyrics: Mutex::new(None),
                 viewport_width: AtomicU32::new(1280),
                 viewport_height: AtomicU32::new(720),
                 quality_bits: AtomicU32::new(1.0_f32.to_bits()),
@@ -661,6 +665,11 @@ impl Visualizer {
     /// Follow the app's accent colour (0xAARRGGBB), which scenes may draw in.
     pub fn set_accent(&self, argb: u32) {
         self.shared.accent.store(argb, Ordering::Relaxed);
+    }
+
+    /// Let scenes that can draw the lyrics of the song that plays draw these; `None` for none.
+    pub fn set_lyrics(&self, lyrics: Option<lyrics::SongLyrics>) {
+        *lock(&self.shared.lyrics) = lyrics.map(Arc::new);
     }
 
     /// Update the viewport pixel dimensions, tier quality (`0.0..=1.0`) and device tier for
@@ -1636,6 +1645,7 @@ fn run(
         engine.set_song_seed(song_seed);
         engine.set_song(charts.song_time(), shared.playing.load(Ordering::Relaxed));
         engine.set_accent(shared.accent.load(Ordering::Relaxed));
+        engine.set_lyrics(lock(&shared.lyrics).clone());
         let now = Instant::now();
         if local_time.is_none_or(|(read_at, _)| now.duration_since(read_at) >= LOCAL_TIME_EVERY) {
             let reader = lock(&shared.local_time).clone();

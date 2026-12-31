@@ -561,6 +561,7 @@ mod tests {
             chart: None,
             surface: None,
             cover_bytes,
+            lyrics: None,
         };
         let floats = st.update(&mut ctx);
         let surf = ctx.surface.expect("Endless Subway must emit CpuSurface");
@@ -1002,6 +1003,7 @@ mod tests {
                     chart: None,
                     surface: None,
                     cover_bytes: None,
+                    lyrics: None,
                 };
                 pc.update(&mut ctx);
             };

@@ -47,6 +47,7 @@ pub(crate) fn frame_input<'a>(
         wall: base + Duration::from_secs_f64(time),
         local_time: Some(12.0),
         cover_bytes: None,
+        lyrics: None,
     }
 }
 
@@ -120,6 +121,7 @@ impl Parts {
             chart: None,
             surface: None,
             cover_bytes: None,
+            lyrics: None,
         }
     }
 }
