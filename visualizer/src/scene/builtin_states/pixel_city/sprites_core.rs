@@ -387,6 +387,61 @@ pub fn plane_full(
     TR
 }
 
+// ---------------------------------------------------------------- airship
+
+/// Half the length of the hull of an airship, and half its height.
+pub const AIRSHIP: (f32, f32) = (22.0, 7.5);
+
+/// Pixel `d` of an airship that heads for `wd`, round the middle of its hull; without the outline.
+pub fn airship_shape(d: (f32, f32), wd: (f32, f32), livery: usize) -> i32 {
+    let (half, tall) = AIRSHIP;
+    let (fx, fy) = (16.0 * (wd.0 - wd.1), -8.0 * (wd.0 + wd.1));
+    let far = fx.hypot(fy).max(1e-3);
+    let ahead = (fx / far, fy / far);
+    let along = d.0 * ahead.0 + d.1 * ahead.1;
+    // Upwards on the screen, whichever way it flies.
+    let across = (d.1 * ahead.0 - d.0 * ahead.1) * if ahead.0 < 0.0 { -1.0 } else { 1.0 };
+    let u = along / half;
+    let fin = (-1.08..-0.62).contains(&u);
+    if fin && across.abs() < 1.0 {
+        return p_col(livery, 1);
+    }
+    if u.abs() < 1.0 {
+        // Blunt ahead, pointed behind.
+        let wide = if u > 0.0 {
+            (1.0 - u * u).sqrt()
+        } else {
+            (1.0 - u * u).powf(0.8)
+        };
+        let v = across / (tall * wide).max(0.1);
+        if v.abs() <= 1.0 {
+            let ramp = if (-0.28..0.05).contains(&v) || u > 0.88 {
+                livery
+            } else {
+                R_WHITE
+            };
+            let light = match v {
+                v if v > 0.45 => 4,
+                v if v > -0.3 => 3,
+                v if v > -0.7 => 2,
+                _ => 1,
+            };
+            return p_col(ramp, light);
+        }
+    }
+    if fin && across.abs() < 8.0 - (u + 0.62).abs() * 4.0 && across.abs() < (-0.55 - u) * 30.0 {
+        return p_col(livery, if across > 0.0 { 3 } else { 2 });
+    }
+    TR
+}
+
+/// The cabin under the hull: whether `d` is in it, and in one of its windows.
+pub fn airship_cabin(d: (f32, f32)) -> Option<bool> {
+    let y = d.1 + AIRSHIP.1 + 2.5;
+    ((-5.0..5.0).contains(&d.0) && (-1.5..2.5).contains(&y))
+        .then(|| (0.0..1.0).contains(&y) && (d.0 + 5.0) as i32 % 3 != 0)
+}
+
 // ---------------------------------------------------------------- shared sprite helpers
 
 #[inline]

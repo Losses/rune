@@ -234,6 +234,16 @@ impl Timeline {
         qa + (self.events[lo].q - qa) * u
     }
 
+    /// [`Self::q_smooth`], going on as fast as before past the last event that is known.
+    pub fn q_ahead(&self, t: f32) -> f32 {
+        const PACE: f32 = 8.0;
+        let Some(last) = self.events.last().filter(|e| e.t < t) else {
+            return self.q_smooth(t);
+        };
+        let since = self.q_smooth(last.t - PACE);
+        last.q + (t - last.t) * (last.q - since) / PACE
+    }
+
     /// Find the latest kick/accent ages at `now` for camera shake & beat pulse.
     pub fn recent_pulses(&self, now: f32) -> (f32, f32, f32, f32) {
         let lo = self.events.partition_point(|e| e.t <= now);
@@ -489,6 +499,9 @@ pub enum SkyKind {
     Birds,
     Balloon,
     Ufo,
+    /// A small plane with a propeller.
+    Propeller,
+    Airship,
 }
 
 #[derive(Clone, Copy, Debug)]
