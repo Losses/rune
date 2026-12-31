@@ -1,8 +1,11 @@
 { pkgs, masterPkgs, androidPkgs, androidSdk, rust-bin,
-  prebuiltOpenSSL
+  prebuiltOpenSSL, withAndroid
 }:
 
 let
+  inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+  # Let Xcode supply clang, xcrun and the SDK instead of injecting Nix's SDK.
+  mkShell = if isDarwin then pkgs.mkShellNoCC else pkgs.mkShell;
   pinnedJDK = pkgs.jdk17;
 
   # Pinned toolchains. Bump these two lines to upgrade Rust / Flutter;
@@ -15,10 +18,20 @@ let
 
   pkgConfigShim = pkgs.callPackage ../packages/pkg-config-shim.nix { };
 
-  rustToolchain = rust-bin.stable.${rustVersion}.default.override {
+  rustHost = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+  rustTargets = pkgs.lib.unique ([ rustHost ]
+    ++ pkgs.lib.optionals isDarwin [ "aarch64-apple-darwin" "x86_64-apple-darwin" ]
+    ++ pkgs.lib.optionals withAndroid [
+      "armv7-linux-androideabi" "aarch64-linux-android" "i686-linux-android" "x86_64-linux-android"
+    ]);
+  rustToolchain = (rust-bin.stable.${rustVersion}.default.override {
     extensions = [ "rust-src" "rustfmt" "clippy" "rust-analyzer" ];
-    targets = [ "armv7-linux-androideabi" "aarch64-linux-android" "i686-linux-android" "x86_64-linux-android" ];
-  };
+    targets = builtins.filter (target: target != rustHost) rustTargets;
+  }).overrideAttrs (pkgs.lib.optionalAttrs isDarwin {
+    # rust-overlay otherwise puts Nix's clang ahead of Xcode even in mkShellNoCC.
+    depsHostHostPropagated = [ ];
+    propagatedBuildInputs = [ ];
+  });
 
   # cargokit (rinf's build layer) refuses to use a plain cargo: it always
   # locates `rustup` (hard-coding "$HOME/.cargo/bin" ahead of PATH) and
@@ -30,7 +43,7 @@ let
     case "$1" in
       toolchain)
         case "$2" in
-          list) echo "stable-x86_64-unknown-linux-gnu (default)" ;;
+          list) echo "stable-${rustHost} (default)" ;;
           install) echo "rustup-shim: toolchain is managed by Nix, skipping install of '$3'" ;;
           *) echo "rustup-shim: unsupported 'toolchain $2'" >&2; exit 1 ;;
         esac
@@ -38,12 +51,7 @@ let
       target)
         case "$2" in
           list)
-            printf '%s\n' \
-              x86_64-unknown-linux-gnu \
-              aarch64-linux-android \
-              armv7-linux-androideabi \
-              i686-linux-android \
-              x86_64-linux-android
+            printf '%s\n' ${pkgs.lib.escapeShellArgs rustTargets}
             ;;
           add) echo "rustup-shim: target is managed by Nix, skipping add of '$4'" ;;
           *) echo "rustup-shim: unsupported 'target $2'" >&2; exit 1 ;;
@@ -72,7 +80,8 @@ let
   # NDK setup
   ndkVersion = "27.1.12297006";
   ndkRoot = "${androidSdk}/share/android-sdk/ndk/${ndkVersion}";
-  toolchainPath = "${ndkRoot}/toolchains/llvm/prebuilt/linux-x86_64";
+  ndkHost = if isDarwin then "darwin-x86_64" else "linux-x86_64";
+  toolchainPath = "${ndkRoot}/toolchains/llvm/prebuilt/${ndkHost}";
   sysrootPath = "${toolchainPath}/sysroot";
   toolchainBinPath = "${toolchainPath}/bin";
   cmakeToolchainFile = "${ndkRoot}/build/cmake/android.toolchain.cmake";
@@ -82,7 +91,7 @@ let
   aapt2Path = "${androidSdk}/share/android-sdk/build-tools/${buildToolsVersion}/aapt2";
 
 in
-pkgs.mkShell {
+mkShell {
   name = "Rune Development Shell";
 
   buildInputs = with pkgs; [
@@ -96,17 +105,27 @@ pkgs.mkShell {
     pkgConfigShim
     pkg-config
     flutterPkg
-    android-studio
-    pinnedJDK
-    clang
     cmake
     pcre2
     ninja
     unzip
     curl
-    wayland
     eza
     fd
+    zstd.dev
+    sqlite.dev
+  ] ++ lib.optionals withAndroid [
+    android-studio
+    pinnedJDK
+  ] ++ lib.optionals isDarwin [
+    just
+    cocoapods
+    protobuf
+    protoc-gen-dart
+    create-dmg
+  ] ++ lib.optionals isLinux [
+    clang
+    wayland
     gtk3
     libpulseaudio
     pulseaudioFull
@@ -117,8 +136,6 @@ pkgs.mkShell {
     libGL
     alsa-lib.dev
     wayland.dev
-    zstd.dev
-    sqlite.dev
     util-linux.dev
     libsysprof-capture
     libayatana-appindicator
@@ -127,11 +144,12 @@ pkgs.mkShell {
   ];
 
   env = {
+    RUST_BACKTRACE = 1;
+    NIX_NIX_DEV_SHELL = "true";
+  } // pkgs.lib.optionalAttrs withAndroid {
     JAVA_HOME = "${pinnedJDK}";
     ANDROID_HOME = "${androidSdk}/share/android-sdk";
-    RUST_BACKTRACE = 1;
     ANDROID_NDK_PATH = ndkRoot;
-    NIX_NIX_DEV_SHELL = "true";
     NIX_ANDROID_NDK_ROOT = ndkRoot;
     NIX_CFLAGS = "-I${sysrootPath}/usr/include";
     NIX_CXXFLAGS = "-I${sysrootPath}/usr/include/c++/v1";
@@ -146,10 +164,24 @@ pkgs.mkShell {
   shellHook = ''
     alias ls=eza
     alias find=fd
-    flutter config --jdk-dir "${pinnedJDK}"
-    # Flutter's graphics backend loads the Vulkan loader at run time; without it
-    # it cannot draw.
-    export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (with pkgs; [ wayland fontconfig libxkbcommon libx11 libGL vulkan-loader ])}:$LD_LIBRARY_PATH
+    ${pkgs.lib.optionalString isDarwin ''
+      # CocoaPods needs UTF-8. LC_CTYPE and LC_ALL can override LANG.
+      export LANG="''${LANG:-en_US.UTF-8}"
+      for locale_var in LANG LC_CTYPE LC_ALL; do
+        case "''${!locale_var-}" in
+          ""|*[Uu][Tt][Ff]-8|*[Uu][Tt][Ff]8) ;;
+          *) export "$locale_var=en_US.UTF-8" ;;
+        esac
+      done
+      unset locale_var
+    ''}
+    ${pkgs.lib.optionalString withAndroid ''
+      flutter config --jdk-dir "${pinnedJDK}"
+    ''}
+    ${pkgs.lib.optionalString isLinux ''
+      # Flutter loads the Vulkan loader at run time on Linux.
+      export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (with pkgs; [ wayland fontconfig libxkbcommon libx11 libGL vulkan-loader ])}:$LD_LIBRARY_PATH
+    ''}
     # Keep user-installed cargo binaries (protoc-gen-prost, ...) reachable,
     # but AFTER the Nix toolchain so they can never shadow it (the Nix rinf
     # intentionally shadows the broken prebuilt one in ~/.cargo/bin).
@@ -182,6 +214,8 @@ pkgs.mkShell {
       echo "so it would bypass the Nix toolchain. Remove it to keep builds reproducible."
     fi
 
+    echo "Nix shell is ready for ${rustHost} development."
+  '' + pkgs.lib.optionalString withAndroid ''
     setup_android_env() {
       echo "Setting up environment for Android cross-compilation..."
       export _NATIVE_PATH=$PATH
@@ -210,7 +244,7 @@ pkgs.mkShell {
       export RUNE_NIX_INTEGRATION_TEST_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/rune/flutter-integration-test-android"
       rm -rf "$RUNE_NIX_INTEGRATION_TEST_DIR"
       mkdir -p "$RUNE_NIX_INTEGRATION_TEST_DIR"
-      cp -rL --no-preserve=mode "${flutterPkg}/packages/integration_test/android/." "$RUNE_NIX_INTEGRATION_TEST_DIR/"
+      ${pkgs.coreutils}/bin/cp -rL --no-preserve=mode "${flutterPkg}/packages/integration_test/android/." "$RUNE_NIX_INTEGRATION_TEST_DIR/"
 
       export PATH="${toolchainBinPath}:${androidSdk}/share/android-sdk/platform-tools:${androidSdk}/share/android-sdk/tools:${androidSdk}/share/android-sdk/tools/bin:$PATH"
       echo "Android environment is ready."
@@ -226,10 +260,7 @@ pkgs.mkShell {
     }
     export -f setup_android_env teardown_android_env
 
-    echo "--------------------------------------------------------"
-    echo "Nix shell is ready for native (x86) development."
     echo "To build for Android, run: setup_android_env"
     echo "To return to native mode, run: teardown_android_env"
-    echo "--------------------------------------------------------"
   '';
 }

@@ -13,7 +13,7 @@
           rev = "11d61eb729dc4be657f337445679a6f65c205261";
           hash = "sha256-HPYcbVLvdbm8Dd3hxG0t/LY/ZyZ0XhmGyuzrxylTATE=";
         }) {
-          system = prev.system;
+          system = prev.stdenv.hostPlatform.system;
           config.allowUnfree = true;
         }).flutter350;
         # Fix flutter/flutter#198207: stop retrying deferred semantics geometry

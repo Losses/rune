@@ -91,15 +91,19 @@ let
 
   rust-bin = rust-overlay.lib.mkRustBin { } pkgs.buildPackages;
 
+  mkDevShell = withAndroid: import ../devshells/default.devshell.nix {
+    inherit pkgs masterPkgs androidSdk androidPkgs rust-bin prebuiltOpenSSL withAndroid;
+  };
 in {
   devShells = {
-    default = import ../devshells/default.devshell.nix {
-      inherit pkgs masterPkgs androidSdk androidPkgs rust-bin prebuiltOpenSSL;
-    };
+    default = mkDevShell pkgs.stdenv.hostPlatform.isLinux;
+    android = mkDevShell true;
 
     cross = import ../devshells/cross.devshell.nix {
       inherit nixpkgs rust-overlay masterPkgs system;
     };
+  } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+    macos = mkDevShell false;
   };
 
   packages =
