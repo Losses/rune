@@ -1458,8 +1458,12 @@ mod tests {
     }
 
     #[test]
-    fn the_font_covers_japanese_chinese_and_latin() {
-        for c in "眠れない夜ヰ世界情緒这难aZé!".chars() {
+    fn the_font_covers_the_scripts_of_most_lyrics() {
+        let accents = "ÀÉÎÕÜÇçĘęŚŞİĞŘẾỘ가힣ЁжΩ";
+        for c in "眠れない夜ヰ世界情緒这难aZé!"
+            .chars()
+            .chain(accents.chars())
+        {
             assert!(glyph(c).is_some_and(|g| g.pixels().count() > 0), "{c}");
         }
         assert!(glyph('\u{10ffff}').is_none());
@@ -1468,7 +1472,7 @@ mod tests {
             let c = char::from_u32(font_u32(4 + n * ENTRY) as u32).unwrap();
             let g = glyph(c).unwrap();
             assert!(
-                g.pixels().all(|(x, y)| x >= 0 && (0..16).contains(&y)),
+                g.pixels().all(|(x, y)| x >= 0 && (0..EM).contains(&y)),
                 "{c}"
             );
         }
