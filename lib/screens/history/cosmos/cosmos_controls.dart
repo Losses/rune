@@ -344,10 +344,7 @@ class CosmosControls extends StatelessWidget {
           children: [
             for (final (i, item) in items.indexed) ...[
               if (i > 0) SizedBox(width: gap),
-              SizedBox(
-                width: cell,
-                child: HistoryEntrance(index: i + 1, child: item),
-              ),
+              SizedBox(width: cell, child: item),
             ],
           ],
         );

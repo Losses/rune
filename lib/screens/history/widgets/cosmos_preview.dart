@@ -19,7 +19,7 @@ import '../../../widgets/visualizer/visualizer_dark_theme.dart';
 import '../cosmos/cosmos_camera.dart';
 import '../cosmos/cosmos_map.dart';
 import '../cosmos/cosmos_sky.dart'
-    show cosmosStarFog, cosmosStarRadius, drawCosmosGuideRings;
+    show CosmosSky, cosmosStarFog, cosmosStarRadius, drawCosmosGuideRings;
 import 'history_metro.dart';
 import 'history_raw_widgets.dart' show HistoryStageLayoutScope;
 
@@ -203,6 +203,40 @@ class CosmosHeroSurface extends StatelessWidget {
   }
 }
 
+/// Wraps the single [GlobalKey]-backed [CosmosSky] inside a [Hero] so
+/// [cosmosHeroFlightShuttle] reparents that exact same Element/State instance
+/// between the fullscreen page and the Hero flight overlay with zero second
+/// painter, zero duplicate starfield, and zero crossfade handoff.
+class CosmosSkyHeroBridge extends StatelessWidget {
+  const CosmosSkyHeroBridge({
+    super.key,
+    required this.child,
+    required this.buildFlightSky,
+    required this.poseResolver,
+    required this.railWidth,
+    required this.lineRevealResolver,
+    required this.theme,
+    required this.textDirection,
+  });
+
+  final Widget child;
+  final Widget Function({
+    required CosmosCameraPose flightPose,
+    required double highlightBlend,
+    required double lineReveal,
+    required double railWidth,
+  })
+  buildFlightSky;
+  final CosmosCameraPose Function() poseResolver;
+  final double railWidth;
+  final double Function() lineRevealResolver;
+  final FluentThemeData theme;
+  final TextDirection textDirection;
+
+  @override
+  Widget build(BuildContext context) => child;
+}
+
 CosmosHeroSurface? _extractHeroSurface(BuildContext context) {
   final widget = context.widget;
   if (widget is Hero) {
@@ -215,10 +249,34 @@ CosmosHeroSurface? _extractHeroSurface(BuildContext context) {
   return null;
 }
 
+CosmosSkyHeroBridge? _extractHeroBridge(BuildContext context) {
+  final widget = context.widget;
+  if (widget is Hero) {
+    final child = widget.child;
+    if (child is CosmosSkyHeroBridge) return child;
+    if (child is RepaintBoundary && child.child is CosmosSkyHeroBridge) {
+      return child.child! as CosmosSkyHeroBridge;
+    }
+  }
+  return null;
+}
+
+CosmosSky? _extractShuttleSky(Widget widget) {
+  Widget? node = widget is Opacity ? widget.child : widget;
+  if (node is ClipRRect) node = node.child;
+  if (node is ColoredBox) node = node.child;
+  if (node is IgnorePointer) node = node.child;
+  if (node is FluentTheme) node = node.child;
+  if (node is Directionality) node = node.child;
+  if (node is CosmosSky) return node;
+  return null;
+}
+
 /// Extracts the interpolated [CosmosCameraPose] from a widget built by
 /// [cosmosHeroFlightShuttle] for frame-by-frame transition verification.
 @visibleForTesting
 CosmosCameraPose? debugCosmosShuttlePose(Widget widget) {
+  if (_extractShuttleSky(widget) case final sky?) return sky.flightPose;
   final inner = widget is Opacity ? widget.child : widget;
   if (inner is ClipRRect && inner.child is ColoredBox) {
     final colored = inner.child! as ColoredBox;
@@ -233,7 +291,19 @@ CosmosCameraPose? debugCosmosShuttlePose(Widget widget) {
   return null;
 }
 
-/// Extracts the crossfade opacity from a widget built by
+/// Extracts the highlight blend factor (`0.0..1.0`) from a single-instance
+/// [CosmosSky] Hero shuttle for frame-by-frame transition verification.
+@visibleForTesting
+double? debugCosmosShuttleHighlightBlend(Widget widget) =>
+    _extractShuttleSky(widget)?.highlightBlend;
+
+/// Extracts the connecting-line reveal factor (`0.0..1.0`) from a
+/// single-instance [CosmosSky] Hero shuttle.
+@visibleForTesting
+double? debugCosmosShuttleLineReveal(Widget widget) =>
+    _extractShuttleSky(widget)?.lineReveal;
+
+/// Extracts the shuttle opacity from a widget built by
 /// [cosmosHeroFlightShuttle] for frame-by-frame transition verification.
 @visibleForTesting
 double? debugCosmosShuttleOpacity(Widget widget) {
@@ -242,17 +312,15 @@ double? debugCosmosShuttleOpacity(Widget widget) {
   return null;
 }
 
-/// GPU-accelerated Hero shuttle that smoothly interpolates the rounded tile
-/// into the full-bleed dark backdrop while cutting the shared 3D starfield
-/// between the preview and destination [CosmosCameraPose] at 60fps.
+/// Single-instance Hero shuttle that reparents the live [GlobalKey]-backed
+/// [CosmosSky] directly inside the expanding/shrinking rounded card whenever
+/// the stage map is loaded.
 ///
 /// On [HeroFlightDirection.push], [fromHeroContext] is the overview tile and
 /// [toHeroContext] is the Cosmos stage (`animation`: 0.0 -> 1.0).
 /// On [HeroFlightDirection.pop], Flutter swaps the heroes: [fromHeroContext] is
 /// the Cosmos stage and [toHeroContext] is the overview tile (`animation`:
-/// 1.0 -> 0.0). Mapping `tileSurface` / `stageSurface` by [flightDirection]
-/// guarantees `t = 0.0` always equals the tile pose and `t = 1.0` always equals
-/// the live stage pose in both directions.
+/// 1.0 -> 0.0).
 Widget cosmosHeroFlightShuttle(
   BuildContext flightContext,
   Animation<double> animation,
@@ -270,13 +338,22 @@ Widget cosmosHeroFlightShuttle(
   final toSurface = _extractHeroSurface(toHeroContext);
   final tileSurface = isPush ? fromSurface : toSurface;
   final stageSurface = isPush ? toSurface : fromSurface;
+  final initialStageBridge = _extractHeroBridge(
+    isPush ? toHeroContext : fromHeroContext,
+  );
   final surface = (stageSurface != null && stageSurface.data.stars.isNotEmpty)
       ? stageSurface
       : tileSurface;
   final tilePose = tileSurface?.resolvePose() ?? kCosmosPreviewPose;
-  var trackedStagePose = stageSurface?.resolvePose() ?? kCosmosStagePose;
+  var trackedStagePose =
+      initialStageBridge?.poseResolver() ??
+      stageSurface?.resolvePose() ??
+      kCosmosStagePose;
   var lastRawT = animation.value;
   final tileShift = tileSurface?.parallaxShift?.value ?? 0.0;
+  final initialPopLineReveal = isPush
+      ? 0.0
+      : (initialStageBridge?.lineRevealResolver() ?? 0.0).clamp(0.0, 1.0);
   final fromHero = fromHeroContext.widget;
   final toHero = toHeroContext.widget;
   final fromChild = fromHero is Hero ? fromHero.child : fromHero;
@@ -289,11 +366,15 @@ Widget cosmosHeroFlightShuttle(
     builder: (context, _) {
       final t = curved.value;
       final rawT = animation.value;
+      final liveBridge = (isPush && toHeroContext.mounted)
+          ? (_extractHeroBridge(toHeroContext) ?? initialStageBridge)
+          : initialStageBridge;
       final liveStageSurface = (isPush && toHeroContext.mounted)
           ? (_extractHeroSurface(toHeroContext) ?? stageSurface)
           : stageSurface;
       if (isPush) {
-        final liveStagePose = liveStageSurface?.resolvePose();
+        final liveStagePose =
+            liveBridge?.poseResolver() ?? liveStageSurface?.resolvePose();
         final deltaT = (rawT - lastRawT).clamp(0.0, 1.0);
         if (liveStagePose != null && liveStagePose != trackedStagePose) {
           final blend = rawT >= 0.99
@@ -311,31 +392,56 @@ Widget cosmosHeroFlightShuttle(
         }
         lastRawT = rawT;
       }
-      final activeSurface = (liveStageSurface != null &&
-              liveStageSurface.data.stars.isNotEmpty)
-          ? liveStageSurface
-          : surface;
-      // Crossfade the unhighlighted shuttle with the real CosmosSky over the
-      // final portion of push and initial portion of pop so highlights,
-      // beacon, labels, and HUD transition smoothly instead of snapping.
-      final shuttleOpacity =
-          (1.0 -
-                  const Interval(
-                    0.65,
-                    1.0,
-                    curve: Curves.easeInOut,
-                  ).transform(rawT))
-              .clamp(0.0, 1.0);
       final radius = BorderRadius.lerp(
         BorderRadius.circular(Tile.defaultRadius),
         BorderRadius.zero,
         t,
       )!;
-      final Widget shuttleContent;
+      final pose = CosmosCameraPose.lerp(tilePose, trackedStagePose, t);
+      if (liveBridge != null) {
+        final highlightBlend = t.clamp(0.0, 1.0);
+        final railWidth = lerpDouble(
+          0.0,
+          liveBridge.railWidth,
+          highlightBlend,
+        )!;
+        final lineReveal = isPush
+            ? 0.0
+            : (initialPopLineReveal *
+                      const Interval(
+                        0.75,
+                        1.0,
+                        curve: Curves.easeInCubic,
+                      ).transform(rawT))
+                  .clamp(0.0, 1.0);
+        return ClipRRect(
+          borderRadius: radius,
+          child: ColoredBox(
+            color: kCosmosBackdropColor,
+            child: IgnorePointer(
+              child: FluentTheme(
+                data: liveBridge.theme,
+                child: Directionality(
+                  textDirection: liveBridge.textDirection,
+                  child: liveBridge.buildFlightSky(
+                    flightPose: pose,
+                    highlightBlend: highlightBlend,
+                    lineReveal: lineReveal,
+                    railWidth: railWidth,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+      final activeSurface =
+          (liveStageSurface != null && liveStageSurface.data.stars.isNotEmpty)
+          ? liveStageSurface
+          : surface;
       if (activeSurface != null) {
-        final pose = CosmosCameraPose.lerp(tilePose, trackedStagePose, t);
         final currentShift = lerpDouble(tileShift, 0.0, t)!;
-        shuttleContent = ClipRRect(
+        return ClipRRect(
           borderRadius: radius,
           child: ColoredBox(
             color: kCosmosBackdropColor,
@@ -356,27 +462,22 @@ Widget cosmosHeroFlightShuttle(
             ),
           ),
         );
-      } else {
-        shuttleContent = ClipRRect(
-          borderRadius: radius,
-          child: ColoredBox(
-            color: kCosmosBackdropColor,
-            child: RepaintBoundary(
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  Opacity(opacity: (1 - t).clamp(0.0, 1.0), child: tileChild),
-                  Opacity(opacity: t.clamp(0.0, 1.0), child: stageChild),
-                ],
-              ),
+      }
+      return ClipRRect(
+        borderRadius: radius,
+        child: ColoredBox(
+          color: kCosmosBackdropColor,
+          child: RepaintBoundary(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Opacity(opacity: (1 - t).clamp(0.0, 1.0), child: tileChild),
+                Opacity(opacity: t.clamp(0.0, 1.0), child: stageChild),
+              ],
             ),
           ),
-        );
-      }
-      if (shuttleOpacity < 1.0) {
-        return Opacity(opacity: shuttleOpacity, child: shuttleContent);
-      }
-      return shuttleContent;
+        ),
+      );
     },
   );
 }
