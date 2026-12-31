@@ -23,6 +23,20 @@ uniform sampler2D uSurface;
 //
 // State floats: [0] artW, [1] artH, [2] fracX, [3] fracY, [4] pxScale,
 // [5] screenW, [6] screenH (the physical canvas this art was drawn for).
+//
+// Lyrics of City Craft lie above the art in the same texture, one tile a line, as premultiplied
+// colour in the pixels of their font: [7] tiles, [8] texture width, [9] height, [10] texels per
+// font pixel, [11] font pixels of margin, then twelve floats a tile (`attach` in the scene's
+// lyrics.rs): [0..1] where it is in the art, [2..3] its size in texels, [4..7] font pixels per art
+// pixel (two rows of a matrix), [8] its first row in the texture.
+vec4 lyricTile(vec2 art, vec4 place, vec4 into, float row) {
+  vec2 q = art - place.xy;
+  vec2 font = vec2(dot(into.xy, q), dot(into.zw, q));
+  vec2 t = floor((font + uHead[2].w) * uHead[2].z);
+  if (t.x < 0.0 || t.y < 0.0 || t.x >= place.z || t.y >= place.w) return vec4(0.0);
+  return texture(uSurface, (vec2(t.x, row + t.y) + 0.5) / uHead[2].xy);
+}
+
 void main() {
   float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x
       + uFrame[0].x) * 0.0;
@@ -54,7 +68,22 @@ void main() {
   vec2 a = clamp(floor((p + off + 0.5) / pxScale), vec2(0.0), art - 1.0);
   // Use simple 2-arg `texture()` because Flutter's SkSL runtime stage rejects
   // `textureLod()` ("Only simple shader sampling is supported").
-  vec3 col = texture(uSurface, (a + 0.5) / art).rgb;
+  float tiles = h1.w;
+  vec2 sheet = tiles > 0.5 ? uHead[2].xy : art;
+  vec3 col = texture(uSurface, (a + 0.5) / sheet).rgb;
+  for (int i = 0; i < 4; i++) {
+    if (float(i) + 0.5 > tiles) break;
+    vec4 place = uHead[3 + 3 * i];
+    vec4 into = uHead[4 + 3 * i];
+    float row = uHead[5 + 3 * i].x;
+    // Four points of the pixel, as a font pixel is seldom a whole number of screen pixels.
+    vec2 at = p + off;
+    vec4 lyric = 0.25 * (lyricTile((at + vec2(0.25, 0.25)) / pxScale, place, into, row)
+        + lyricTile((at + vec2(0.75, 0.25)) / pxScale, place, into, row)
+        + lyricTile((at + vec2(0.25, 0.75)) / pxScale, place, into, row)
+        + lyricTile((at + vec2(0.75, 0.75)) / pxScale, place, into, row));
+    col = col * (1.0 - lyric.a) + lyric.rgb;
+  }
 
   fragColor = vec4(col + keepUniforms, 1.0);
 }

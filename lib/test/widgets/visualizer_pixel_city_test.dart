@@ -306,6 +306,75 @@ void main() {
     },
   );
 
+  test(
+    'City Craft draws a tile of lyrics from above the art over it',
+    () async {
+      // A tile of 12x6 texels, two a font pixel and one font pixel of margin,
+      // with its lower left font pixel at (40, 30) in the art: 4x1 font pixels
+      // with the margin around them, one font pixel to an art pixel.
+      const tileW = 12, tileH = 6, sheetH = _artH + tileH;
+      final art = _artSurface();
+      final sheet = Uint8List(_artW * sheetH * 4)..setRange(0, art.length, art);
+      for (var y = 0; y < tileH; y++) {
+        for (var x = 0; x < tileW; x++) {
+          final o = ((_artH + y) * _artW + x) * 4;
+          // Solid on the left, clear on the right.
+          if (x < tileW / 2) sheet.setRange(o, o + 4, [250, 10, 200, 255]);
+        }
+      }
+      final state = [
+        ..._state(fracX: 0, fracY: 0),
+        1.0, _artW.toDouble(), sheetH.toDouble(), 2.0, 1.0, //
+        40.0, 30.0, tileW.toDouble(), tileH.toDouble(), //
+        1.0, 0.0, 0.0, 1.0, //
+        _artH.toDouble(), 0.0, 0.0, 0.0,
+      ];
+      final renderer = PixelSurfaceRenderer(
+        onFrameReady: (_) {},
+        onPerfStats: (_) {},
+        pace: TierFramePace(),
+      );
+      addTearDown(renderer.dispose);
+      await renderer.prepareScene(SceneRegistry.cityCraft);
+      const size = ui.Size(320, 240);
+      for (var i = 0; i < 4; i++) {
+        renderer.renderFrame(
+          spec: SceneRegistry.cityCraft,
+          frame: _frameOf(index: i, state: state, artW: _artW, artH: sheetH),
+          surfaceBytes: sheet,
+          size: size,
+          devicePixelRatio: 1.0,
+          profile: TierProfile.forTier(VisualizerTier.t3),
+          frameTime: Duration(milliseconds: i * 100),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+      final recorder = ui.PictureRecorder();
+      renderer.paint(ui.Canvas(recorder), size);
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(320, 240);
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      picture.dispose();
+      image.dispose();
+      final bytes = data!.buffer.asUint8List();
+
+      for (var ay = 0; ay < 80; ay++) {
+        for (var ax = 0; ax < 106; ax++) {
+          final lyric = ax >= 39 && ax < 42 && ay >= 29 && ay < 32;
+          final want = lyric ? [250, 10, 200] : [2 * ax, 3 * ay, 77];
+          final o = ((239 - (ay * 3 + 1)) * 320 + ax * 3 + 1) * 4;
+          for (var c = 0; c < 3; c++) {
+            expect(
+              (bytes[o + c] - want[c]).abs(),
+              lessThanOrEqualTo(1),
+              reason: 'art pixel ($ax, $ay): ${bytes.sublist(o, o + 3)}',
+            );
+          }
+        }
+      }
+    },
+  );
+
   test('City Craft at T0 shows whole art pixels in order', () async {
     const viewSize = ui.Size(320, 240);
     final bytes = await _render(
