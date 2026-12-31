@@ -271,19 +271,22 @@ fn song_lyrics(request: &SetVisualizerLyricsRequest) -> Option<SongLyrics> {
         .lines
         .iter()
         .take(SONG_LINES)
-        .map(|line| LyricLine {
-            start: seconds(line.start_time),
-            end: seconds(line.end_time),
-            words: line
-                .sections
-                .iter()
-                .take(LINE_LETTERS)
-                .map(|word| LyricWord {
+        .map(|line| {
+            let mut left = LINE_LETTERS;
+            let words = line.sections.iter().take(LINE_LETTERS).map(|word| {
+                let text: String = word.content.chars().take(left).collect();
+                left -= text.chars().count();
+                LyricWord {
                     start: seconds(word.start_time),
                     end: seconds(word.end_time),
-                    text: word.content.chars().take(LINE_LETTERS).collect(),
-                })
-                .collect(),
+                    text,
+                }
+            });
+            LyricLine {
+                start: seconds(line.start_time),
+                end: seconds(line.end_time),
+                words: words.collect(),
+            }
         })
         .collect();
     let timed = lines.iter().any(|l| l.start > 0.0 || l.end > 0.0);
@@ -1137,11 +1140,12 @@ mod tests {
             LyricStyle::Projected
         );
         let mut long = line(1, 2);
-        long.sections[0].content = "a".repeat(9_999);
-        long.sections = vec![long.sections[0].clone(); 9_999];
-        let most = taken(vec![long; 3], false).unwrap();
-        assert_eq!(most.lines[2].words.len(), LINE_LETTERS);
-        assert_eq!(most.lines[2].words[9].text.len(), LINE_LETTERS);
+        long.sections[0].content = "a".repeat(LINE_LETTERS - 1);
+        long.sections = vec![long.sections[0].clone(); LINE_LETTERS + 9];
+        let words = &taken(vec![long], false).unwrap().lines[0].words;
+        let letters: Vec<usize> = words.iter().map(|w| w.text.len()).collect();
+        assert_eq!(letters[..3], [LINE_LETTERS - 1, 1, 0]);
+        assert_eq!(letters.len(), LINE_LETTERS);
         assert!(taken(Vec::new(), false).is_none());
         assert!(taken(vec![line(0, 0), line(0, 0)], false).is_none());
     }

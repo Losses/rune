@@ -246,15 +246,16 @@ struct Fit {
 }
 
 impl Fit {
-    /// For art `width` pixels across. A cell is 16 of them, and so far the second row is shifted.
-    /// A banner flies on while its line is sung, so it has less room. Both go in steps, since the
-    /// lines are set anew when they change.
-    fn of(width: usize) -> Self {
-        let width = i32::try_from(width).unwrap_or(i32::MAX);
+    /// For art of `(width, height)` pixels. A cell is 16 of them across, and so far the second row
+    /// is shifted. A banner flies on and up while its line is sung, a pixel for every two, so it
+    /// has less room. Both go in steps, since the lines are set anew when they change.
+    fn of((width, height): (usize, usize)) -> Self {
+        let [width, height] = [width, height].map(|n| i32::try_from(n.min(1 << 16)).unwrap_or(0));
+        let towed = (width - 100).min(2 * height - 158).clamp(0, TOWED_ROW);
         let cells = ((width - 28) / 16 - 1).clamp(ROW_CELLS.0, ROW_CELLS.1);
         Self {
             row: cells * EM + 1,
-            towed: ((width - 100).max(0) / (2 * EM) * (2 * EM)).min(TOWED_ROW),
+            towed: towed / (2 * EM) * (2 * EM),
         }
     }
 }
@@ -358,11 +359,12 @@ fn set_row(text: &[Timed]) -> Row {
 /// lacks too many of them to read the line.
 fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
     let mut out: Vec<Timed> = Vec::new();
-    let (mut had, mut lacked) = (0, 0);
+    let (mut had, mut lacked, mut left) = (0, 0, LINE_LETTERS);
     let whole = line.words.len() == 1;
     for word in line.words.iter().take(LINE_LETTERS) {
         let first = out.len();
-        for c in word.text.chars().take(LINE_LETTERS - out.len()) {
+        for c in word.text.chars().take(left) {
+            left -= 1;
             let c = if c.is_whitespace() { ' ' } else { c };
             if c.is_control() || c == ' ' && out.last().is_none_or(|l| l.0 == ' ') {
                 continue;
@@ -432,7 +434,8 @@ fn pair_short(lines: Vec<Line>) -> Vec<Line> {
 
 fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
     let known = |l: &&LyricLine| {
-        let words = l.words.iter().flat_map(|w| [w.start, w.end]);
+        let words = l.words.iter().take(LINE_LETTERS);
+        let words = words.flat_map(|w| [w.start, w.end]);
         [l.start, l.end]
             .into_iter()
             .chain(words)
@@ -741,9 +744,9 @@ pub struct View<X: Fn(f32) -> f32> {
 }
 
 impl CityLyrics {
-    /// The lyrics of `song` for art `width` pixels across.
-    pub fn new(song: Arc<SongLyrics>, width: usize) -> Self {
-        let fit = Fit::of(width);
+    /// The lyrics of `song` for `art` of that width and height.
+    pub fn new(song: Arc<SongLyrics>, art: (usize, usize)) -> Self {
+        let fit = Fit::of(art);
         Self {
             lines: set_lines(&song, fit),
             song,
@@ -760,9 +763,9 @@ impl CityLyrics {
         (self.lines.iter()).filter_map(|l| Some((l.start, l.site.as_ref()?.cells.as_slice())))
     }
 
-    /// Whether these are the lyrics of `song`, set for art `width` pixels across.
-    pub fn is_of(&self, song: &Arc<SongLyrics>, width: usize) -> bool {
-        Arc::ptr_eq(&self.song, song) && self.fit == Fit::of(width)
+    /// Whether these are the lyrics of `song`, set for `art` of that width and height.
+    pub fn is_of(&self, song: &Arc<SongLyrics>, art: (usize, usize)) -> bool {
+        Arc::ptr_eq(&self.song, song) && self.fit == Fit::of(art)
     }
 
     /// Whether there is a line to show.
@@ -1434,7 +1437,7 @@ mod tests {
             style: LyricStyle::Projected,
             lines,
         };
-        set_lines(&song, Fit::of(481))
+        set_lines(&song, Fit::of((481, 271)))
     }
 
     /// The glyphs of `lines` that can be seen, in the order they are shown.
@@ -1481,7 +1484,7 @@ mod tests {
             assert!(
                 l.rows
                     .iter()
-                    .all(|r| r.width <= Fit::of(481).row && !r.letters.is_empty())
+                    .all(|r| r.width <= Fit::of((481, 271)).row && !r.letters.is_empty())
             );
         }
         for pair in lines.windows(2) {
@@ -1506,7 +1509,7 @@ mod tests {
     fn a_row_does_not_break_inside_a_word_that_fits() {
         let words = "wonderful everything together";
         let all: Vec<Timed> = words.chars().map(|c| (c, glyph(c).unwrap(), 0.0)).collect();
-        let rows = break_rows(&all, Fit::of(481).row);
+        let rows = break_rows(&all, Fit::of((481, 271)).row);
         let lengths: Vec<usize> = rows.iter().map(|(r, _)| r.letters.len()).collect();
         let whole = |n: usize| words.split(' ').any(|w| w.len() == n) || n > 10;
         assert!(
@@ -1686,7 +1689,7 @@ mod tests {
                     .map(|n| line(n as f32 * 30.0, n as f32 * 30.0 + 5.0, text))
                     .collect(),
             };
-            let lines = set_lines(&song, Fit::of(width));
+            let lines = set_lines(&song, Fit::of((width, 271)));
             let widest = lines.iter().flat_map(|l| &l.rows).map(|r| r.width).max();
             assert!(widest.unwrap() <= cells * EM + 1);
             assert!(lines.iter().all(|l| !l.towed));
@@ -1705,7 +1708,7 @@ mod tests {
                 style: LyricStyle::Projected,
                 lines: lines.collect(),
             }),
-            481,
+            (481, 271),
         );
         assert_eq!(city.lines.len(), 6);
         for (n, l) in (0..).zip(&mut city.lines) {
@@ -1735,9 +1738,10 @@ mod tests {
             (221.0, 166.0),
             (201.0, 161.0),
             (136.0, 241.0),
+            (321.0, 91.0),
         ];
         for art in arts {
-            let longest = Fit::of(art.0 as usize).towed + 14;
+            let longest = Fit::of((art.0 as usize, art.1 as usize)).towed + 14;
             for w in [longest / 3, longest * 3 / 4, longest] {
                 for length in [1.6f32, 3.0, 5.0, 7.0] {
                     let h = EM + 8;

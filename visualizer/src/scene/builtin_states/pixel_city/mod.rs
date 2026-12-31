@@ -236,8 +236,12 @@ impl PixelCityState {
             ctx.frame.tier,
         );
         match ctx.lyrics {
-            Some(song) if self.lyrics.as_ref().is_some_and(|l| l.is_of(song, art_w)) => {}
-            song => self.lyrics = song.map(|s| CityLyrics::new(Arc::clone(s), art_w)),
+            Some(song)
+                if self
+                    .lyrics
+                    .as_ref()
+                    .is_some_and(|l| l.is_of(song, (art_w, art_h))) => {}
+            song => self.lyrics = song.map(|s| CityLyrics::new(Arc::clone(s), (art_w, art_h))),
         }
         let to_read = self.lyrics.as_ref().is_some_and(CityLyrics::has_lines);
         if to_read {
