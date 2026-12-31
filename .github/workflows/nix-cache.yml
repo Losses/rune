@@ -1,0 +1,94 @@
+name: Nix Binary Cache
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Retention channel (auto detects from tag; alpha for pre-releases/branches, stable for release tags)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - alpha
+          - stable
+
+permissions:
+  contents: read
+
+jobs:
+  publish-nix-cache:
+    name: Nix Cache (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          lfs: true
+
+      - name: Resolve channel
+        id: channel
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_CHANNEL" != "auto" ]]; then
+            channel="$INPUT_CHANNEL"
+          elif [[ "$REF" == refs/tags/v* && "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            channel="stable"
+          else
+            channel="alpha"
+          fi
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Cachix retention channel: ${channel}"
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Configure Cachix
+        uses: cachix/cachix-action@v18
+        with:
+          name: rune
+          authToken: '${{ secrets.CACHIX_TOKEN }}'
+          skipPush: true
+
+      - name: Build packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix build .#rune-server -o result-rune-server
+          nix build .#rune-client -o result-rune-client
+          nix build .#rune -o result-rune
+
+      - name: Push runtime closures and pin revisions
+        shell: bash
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_TOKEN }}
+          CHANNEL: ${{ steps.channel.outputs.channel }}
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          cachix push rune ./result-rune ./result-rune-server ./result-rune-client
+          cachix pin rune "rune-${SYSTEM}-${CHANNEL}" ./result-rune --keep-revisions 3
+          cachix pin rune "rune-server-${SYSTEM}-${CHANNEL}" ./result-rune-server --keep-revisions 3
+          cachix pin rune "rune-client-${SYSTEM}-${CHANNEL}" ./result-rune-client --keep-revisions 3

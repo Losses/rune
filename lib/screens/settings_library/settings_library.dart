@@ -486,7 +486,11 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
               ],
             ),
             if (libraryItems.isNotEmpty)
-              SettingsGroup(title: s.deviceLibraries, children: libraryItems),
+              SettingsGroup(
+                title: s.deviceLibraries,
+                itemSpacing: 0,
+                children: libraryItems,
+              ),
           ],
         ),
       ),
@@ -515,7 +519,7 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
         subtitle: S.of(context).invalidLibrarySettingsSubtitle,
         showActions: isSelected,
         actionsBuilder: (context) => Wrap(
-          spacing: 12,
+          spacing: 8,
           runSpacing: 8,
           children: [
             Button(
@@ -641,7 +645,7 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
         subtitle: subtitle,
         showActions: isSelectedLibrary,
         actionsBuilder: (context) => Wrap(
-          spacing: 12,
+          spacing: 8,
           runSpacing: 8,
           children: [
             Button(

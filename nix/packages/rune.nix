@@ -39,7 +39,13 @@ let
       mit
       asl20
     ];
-    maintainers = with lib.maintainers; [ losses ];
+    # Inline maintainer entry because `lib.maintainers.losses` is absent in the pinned nixpkgs revision.
+    maintainers = [
+      {
+        name = "Losses";
+        github = "Losses";
+      }
+    ];
   };
 
   # The lock files of the checkout, read as they are (`autoPubspecLock` turns
