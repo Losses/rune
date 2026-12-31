@@ -17,6 +17,8 @@ class NavigationAction extends Action<NavigationIntent> {
       return;
     }
 
+    // A flyout on top of the stack prevents $popTo from reusing a page.
+    $closeContextMenus();
     final currentPath = $router.path;
     if (intent.path == currentPath) {
       return;

@@ -67,7 +67,7 @@ bool $pop() {
       $history.removeLocalStatesForRoute(result.name);
     }
     // Menus left under the page go with it.
-    _closeContextMenus();
+    $closeContextMenus();
 
     final next = $history.currentPage;
 
@@ -142,7 +142,7 @@ Future<T?> $showModal<T extends Object?>(
   bool contentScrolls = false,
   bool useRootNavigator = true,
 }) async {
-  _closeContextMenus();
+  $closeContextMenus();
 
   // A dialog already open when the window shrinks stays mounted and scrolls,
   // so what the user typed survives. Dialogs with their own answer to a small
@@ -197,7 +197,7 @@ Future<T?> $showModal<T extends Object?>(
 /// opens a page does, before the page is pushed. A menu closes itself only
 /// after its item ran, which leaves its route and its history entry under the
 /// new page, so going back would reveal the menu instead of the page below.
-void _closeContextMenus() {
+void $closeContextMenus() {
   for (var top = $history.current; top is ContextMenuRouteEntry;) {
     $history.remove(top);
     top.pop();
@@ -206,7 +206,7 @@ void _closeContextMenus() {
 }
 
 Future<T?>? $push<T extends Object?>(String routeName, {Object? arguments}) {
-  _closeContextMenus();
+  $closeContextMenus();
 
   if (_openOnce.contains(routeName)) {
     if ($history.currentPage?.name == routeName || $popTo(routeName)) {
@@ -230,7 +230,7 @@ Future<T?>? $push<T extends Object?>(String routeName, {Object? arguments}) {
 }
 
 Future<T?>? $replace<T extends Object?>(String routeName, {Object? arguments}) {
-  _closeContextMenus();
+  $closeContextMenus();
 
   final navigation = $state();
 

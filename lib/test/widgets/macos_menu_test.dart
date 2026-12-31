@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../../main.dart' as app_main;
 import '../../providers/router_path.dart';
+import '../../utils/router/context_menu_route_entry.dart';
 import '../../utils/router/history.dart';
 import '../../utils/router/modal_route_entry.dart';
 import '../../utils/router/navigation.dart';
@@ -78,6 +79,32 @@ void main() {
       TargetPlatform.macOS,
     }),
   );
+
+  testWidgets('native Settings reuses the page beneath a context menu', (
+    tester,
+  ) async {
+    await tester.pumpWidget(NavigationShortcutManager(library()));
+    await showSettings();
+    await tester.pumpAndSettle();
+    final settings = $history.currentPage;
+    $push('/albums');
+    await tester.pumpAndSettle();
+
+    var closed = false;
+    $history.pushContextMenu(
+      ContextMenuRouteEntry(name: 'playback', pop: () => closed = true),
+    );
+    await showSettings();
+    await tester.pumpAndSettle();
+
+    expect(closed, isTrue);
+    expect($history.currentPage, same(settings));
+    expect($history.history.map((entry) => entry.name), [
+      '/library',
+      '/settings',
+    ]);
+    expect(find.text('/settings'), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets('native Settings respects library and modal navigation guards', (
     tester,
