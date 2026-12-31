@@ -1,3 +1,6 @@
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
@@ -36,6 +39,8 @@ void main() {
       'Ça va, garçon? Việt Nam',
       'Ёлка Ωμέγα',
       '♪ ... ♪ 123 👍',
+      'Hi🎵',
+      '🎵',
       '',
     ]) {
       expect(draws(text), isTrue, reason: text);
@@ -43,6 +48,36 @@ void main() {
     for (final text in ['مرحبا', 'สวัสดี', 'नमस्ते', 'שלום my friend']) {
       expect(draws(text), isFalse, reason: text);
     }
+    // The font has Cyrillic, but neither Љ nor љ.
+    expect(draws('Љиљана'), isFalse);
+  });
+
+  test('knows the characters of the font', () {
+    final font = ByteData.sublistView(
+      File(
+        'visualizer/src/scene/builtin_states/pixel_city/font/'
+        'fusion-pixel-12px-ja.bin',
+      ).readAsBytesSync(),
+    );
+    final has = {
+      for (var n = 0; n < font.getUint32(0, Endian.little); n++)
+        font.getUint32(4 + 12 * n, Endian.little),
+    };
+    expect(has, hasLength(greaterThan(38000)));
+    expect([
+      for (var rune = 0; rune <= 0x10ffff; rune++)
+        if (pixelFontHas(rune) != has.contains(rune)) rune,
+    ], isEmpty);
+  });
+
+  test('City Craft draws only lyrics that the visualizer takes whole', () {
+    bool draws(List<LyricContentLine> lyrics) =>
+        sceneDrawsLyrics(kCityCraftScenePath, lyrics);
+    expect(draws(_lines('a' * 240)), isTrue);
+    expect(draws(_lines('a' * 241)), isFalse);
+    final line = _lines('a').single;
+    expect(draws(List.filled(2000, line)), isTrue);
+    expect(draws(List.filled(2001, line)), isFalse);
   });
 
   testWidgets('sends the lyrics once, and takes them away', (tester) async {

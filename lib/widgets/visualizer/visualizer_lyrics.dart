@@ -1,33 +1,72 @@
+import 'dart:convert';
+
 import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart' hide listEquals;
 import '../../providers/visualizer_scenes.dart';
+import 'pixel_font_characters.dart';
 
 /// The path of the scene that draws the lyrics.
 const kCityCraftScenePath = 'builtin:City Craft';
 
-final _letter = RegExp(r'[\p{L}\p{M}]', unicode: true);
+/// The most that the visualizer takes: `SONG_LINES` and `LINE_LETTERS` in
+/// `visualizer/src/lyrics.rs`.
+const _songLines = 2000;
+const _lineLetters = 240;
 
-/// The letters that the font of the scene has: `pixel_city/lyrics.rs` leaves
-/// out a line that has too many others.
-final _drawnLetter = RegExp(
-  r'[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{scx=Han}'
-  r'\p{scx=Hiragana}\p{scx=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]',
-  unicode: true,
-);
+final _letter = RegExp(r'[\p{Alphabetic}\p{M}]', unicode: true);
 
+/// Where the characters of the font begin and end, in turns.
+final List<int> _fontEdges = () {
+  final edges = <int>[];
+  var edge = 0, gap = 0, shift = 0;
+  for (final byte in base64.decode(kPixelFontCharacters)) {
+    gap |= (byte & 127) << shift;
+    shift += 7;
+    if (byte > 127) continue;
+    edges.add(edge += gap);
+    gap = shift = 0;
+  }
+  return edges;
+}();
+
+/// Whether the font of City Craft has the character [rune].
+@visibleForTesting
+bool pixelFontHas(int rune) {
+  var from = 0, to = _fontEdges.length;
+  while (from < to) {
+    final middle = (from + to) ~/ 2;
+    if (_fontEdges[middle] <= rune) {
+      from = middle + 1;
+    } else {
+      to = middle;
+    }
+  }
+  return from.isOdd;
+}
+
+/// Whether the scene shows [line] whole, but for signs such as emoji. It leaves
+/// out what the font lacks, and a line that lacks more than a quarter of its
+/// letters; this asks for more, so that the page never loses a line.
 bool _canBeDrawn(LyricContentLine line) {
   final text = line.sections.map((section) => section.content).join();
-  final letters = _letter.allMatches(text).map((match) => match[0]!);
-  final lacking = letters.where((letter) => !_drawnLetter.hasMatch(letter));
-  return lacking.length * 10 <= letters.length;
+  if (line.sections.length > _lineLetters || text.runes.length > _lineLetters) {
+    return false;
+  }
+  var letters = 0, lacking = 0;
+  for (final match in _letter.allMatches(text)) {
+    letters++;
+    if (!pixelFontHas(match[0]!.runes.single)) lacking++;
+  }
+  return lacking * 10 <= letters;
 }
 
 /// Whether the scene at [path] can draw all of [lyrics]: it needs their times,
 /// and letters that it has.
 bool sceneDrawsLyrics(String? path, List<LyricContentLine> lyrics) =>
     path == kCityCraftScenePath &&
+    lyrics.length <= _songLines &&
     lyrics.any((line) => line.startTime > 0 || line.endTime > 0) &&
     lyrics.every(_canBeDrawn);
 
