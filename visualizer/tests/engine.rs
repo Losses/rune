@@ -3,7 +3,7 @@
 
 use std::f32::consts::TAU;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -257,6 +257,24 @@ fn lyrics_that_come_while_the_music_is_paused_are_drawn() {
             thread::sleep(Duration::from_millis(5));
         }
         thread::sleep(Duration::from_millis(80));
+    }
+
+    // Also when they change while the still is being drawn.
+    let visualizer = Arc::new(visualizer);
+    let (drawing, drawn) = (Arc::downgrade(&visualizer), Arc::new(AtomicUsize::new(0)));
+    let count = Arc::clone(&drawn);
+    visualizer.set_frame_listener(Some(Arc::new(move |_| {
+        if count.fetch_add(1, Ordering::Relaxed) == 0
+            && let Some(visualizer) = drawing.upgrade()
+        {
+            visualizer.set_lyrics(None);
+        }
+    })));
+    visualizer.set_lyrics(Some(SongLyrics::default()));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while drawn.load(Ordering::Relaxed) < 2 {
+        assert!(Instant::now() < deadline, "the still kept the old lyrics");
+        thread::sleep(Duration::from_millis(5));
     }
     let _ = visualizer.stop();
 }

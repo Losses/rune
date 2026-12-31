@@ -1396,6 +1396,7 @@ fn run(
     // The viewport (width, height, quality bits, tier) of the last frame drawn,
     // so a paused worker redraws when the window or tier changes under it.
     let mut drawn_viewport: Option<(u32, u32, u32, u8)> = None;
+    let mut drawn_lyrics: Option<Arc<lyrics::SongLyrics>> = None;
     let mut tracker = BeatTracker::new(sample_rate);
     // The track the tracker has heard (`PcmMarks`): the first sample of a new one starts it over.
     let mut tracker_source = 0u64;
@@ -1614,8 +1615,15 @@ fn run(
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let position = lock(&shared.playback).position;
+            // Their wake may have come while the last frame was drawn.
+            let lyrics = lock(&shared.lyrics).clone();
+            let same_lyrics = match (&lyrics, &drawn_lyrics) {
+                (Some(new), Some(drawn)) => Arc::ptr_eq(new, drawn),
+                (new, drawn) => new.is_none() && drawn.is_none(),
+            };
             if seen
-                && (drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
+                && (!same_lyrics
+                    || drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
                     || drawn_viewport != Some(viewport))
             {
                 still_drawn = false;
@@ -1650,7 +1658,8 @@ fn run(
         engine.set_song_seed(song_seed);
         engine.set_song(charts.song_time(), shared.playing.load(Ordering::Relaxed));
         engine.set_accent(shared.accent.load(Ordering::Relaxed));
-        engine.set_lyrics(lock(&shared.lyrics).clone());
+        drawn_lyrics = lock(&shared.lyrics).clone();
+        engine.set_lyrics(drawn_lyrics.clone());
         let now = Instant::now();
         if local_time.is_none_or(|(read_at, _)| now.duration_since(read_at) >= LOCAL_TIME_EVERY) {
             let reader = lock(&shared.local_time).clone();
