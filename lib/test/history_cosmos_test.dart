@@ -4224,10 +4224,34 @@ void main() {
       await tester.pump();
       final routeAnimation = (pushedRoute as ModalRoute<void>).animation!;
 
-      // Push flight: lineReveal must stay 0.0 across all Hero flight frames.
+      Color? outerBackdropColor() {
+        final page = find.byType(HistoryCosmosPage);
+        final colored = find.descendant(
+          of: page,
+          matching: find.byType(ColoredBox),
+        );
+        if (colored.evaluate().isEmpty) return null;
+        return tester.widget<ColoredBox>(colored.first).color;
+      }
+
+      // Push flight: lineReveal must stay 0.0 and outer backdrop must stay
+      // transparent across all Hero flight frames so the underlying route
+      // remains visible outside the expanding Hero card.
       final pushFrames = <({int ms, double t, String status, double reveal})>[];
+      var pushTransparentFrames = 0;
       var elapsed = 0;
       while (routeAnimation.status != AnimationStatus.completed) {
+        final backdrop = outerBackdropColor();
+        if (backdrop != null) {
+          expect(
+            backdrop,
+            Colors.transparent,
+            reason:
+                'Outer cosmos backdrop must be transparent during Hero push at '
+                '${elapsed}ms (t=${routeAnimation.value.toStringAsFixed(3)})',
+          );
+          pushTransparentFrames++;
+        }
         final reveal = currentLineReveal();
         if (reveal != null) {
           expect(
@@ -4247,11 +4271,21 @@ void main() {
         await tester.pump(const Duration(milliseconds: 40));
         elapsed += 40;
       }
+      expect(
+        pushTransparentFrames,
+        greaterThan(0),
+        reason: 'Expected to observe transparent outer backdrop during push',
+      );
+      expect(
+        outerBackdropColor(),
+        kCosmosBackdropColor,
+        reason: 'Outer cosmos backdrop must become solid once push settles',
+      );
 
       // Post-Hero draw-on: lineReveal must increase monotonically from 0 -> 1.
       final drawFrames = <({int afterMs, double reveal})>[];
       var lastReveal = 0.0;
-      for (var afterMs = 0; afterMs <= 360; afterMs += 40) {
+      for (var afterMs = 0; afterMs <= 560; afterMs += 40) {
         final reveal = currentLineReveal()!;
         expect(
           reveal,
@@ -4270,14 +4304,27 @@ void main() {
       );
 
       // Pop flight: lineReveal must retract monotonically from 1 -> 0 over
-      // rawT 1.0 -> 0.75 and remain 0.0 for the rest of the shrink-back flight.
+      // rawT 1.0 -> 0.75 and remain 0.0 for the rest of the shrink-back flight,
+      // while the outer backdrop stays transparent.
       navKey.currentState!.pop();
       await tester.pump();
       final popFrames = <({int ms, double t, double reveal})>[];
+      var popTransparentFrames = 0;
       var lastPopReveal = 1.0;
       var popMs = 0;
       while (routeAnimation.status != AnimationStatus.dismissed &&
           popMs <= 600) {
+        final backdrop = outerBackdropColor();
+        if (backdrop != null) {
+          expect(
+            backdrop,
+            Colors.transparent,
+            reason:
+                'Outer cosmos backdrop must be transparent during Hero pop at '
+                '${popMs}ms (t=${routeAnimation.value.toStringAsFixed(3)})',
+          );
+          popTransparentFrames++;
+        }
         final reveal = currentLineReveal();
         if (reveal != null) {
           expect(
@@ -4304,6 +4351,11 @@ void main() {
         await tester.pump(const Duration(milliseconds: 32));
         popMs += 32;
       }
+      expect(
+        popTransparentFrames,
+        greaterThan(0),
+        reason: 'Expected to observe transparent outer backdrop during pop',
+      );
       expect(
         popFrames.any((f) => f.reveal > 0.0 && f.reveal < 1.0),
         isTrue,

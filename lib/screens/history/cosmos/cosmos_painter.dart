@@ -251,13 +251,17 @@ class _SkyPainter extends CustomPainter {
     if (route != null && lineReveal > 0.0) {
       _path(canvas, route);
     } else if (route == null && seed != null && lineReveal > 0.0) {
-      final alphaScale = math.min(1.0, lineReveal * 1.4);
       for (final (i, index) in sky.nearby.take(6).indexed) {
+        final start = i * 0.07;
+        const span = 0.62;
+        final seg = Curves.easeOutCubic.transform(
+          ((lineReveal - start) / span).clamp(0.0, 1.0),
+        );
+        if (seg <= 0.0) continue;
         final to = _project(state._position(index));
         if (to == null) continue;
-        final end = lineReveal >= 1.0
-            ? to.point
-            : Offset.lerp(seed, to.point, lineReveal)!;
+        final alphaScale = math.min(1.0, seg * 1.4);
+        final end = seg >= 1.0 ? to.point : Offset.lerp(seed, to.point, seg)!;
         _line(
           canvas,
           seed,

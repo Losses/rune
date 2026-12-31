@@ -63,7 +63,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     with
         SingleTickerProviderStateMixin,
         HistoryScopedLoaderMixin<HistoryCosmosPage, CosmosMap> {
-  static const _lineRevealDuration = Duration(milliseconds: 280);
+  static const _lineRevealDuration = Duration(milliseconds: 520);
   static const _lineRevealCurve = Curves.easeOutCubic;
   static const _lineRetractInterval = Interval(
     0.75,
@@ -123,8 +123,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
           MediaQuery.accessibleNavigationOf(context);
       if (reduced) {
         _lineRevealController.value = 1.0;
-      } else {
-        unawaited(_lineRevealController.forward());
+      } else if (_lineRevealController.value < 1.0) {
+        unawaited(_lineRevealController.forward(from: 0.0));
       }
     } else if (status == AnimationStatus.forward &&
         ((_routeAnimation?.value ?? 0.0) == 0.0 || !_hasEntered)) {
@@ -322,12 +322,10 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
             showStars: showStars,
             starOpacity: starOpacity,
           );
-          return ColoredBox(
-            color: kCosmosBackdropColor,
-            child: PageContentFrame(
-              top: !overPivot,
-              bottom: false,
-              builder: (context) {
+          final pageContent = PageContentFrame(
+            top: !overPivot,
+            bottom: false,
+            builder: (context) {
                 final chrome = pageChromeOf(context);
                 final mediaPadding = MediaQuery.paddingOf(context);
                 final bottomInset = chrome.controller + mediaPadding.bottom;
@@ -627,7 +625,25 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                   ),
                 );
               },
-            ),
+          );
+          if (reduced || routeAnimation == null) {
+            return ColoredBox(
+              color: kCosmosBackdropColor,
+              child: pageContent,
+            );
+          }
+          return AnimatedBuilder(
+            animation: routeAnimation,
+            child: pageContent,
+            builder: (context, child) {
+              final settled =
+                  routeAnimation.status == AnimationStatus.completed &&
+                  routeAnimation.value >= 1.0;
+              return ColoredBox(
+                color: settled ? kCosmosBackdropColor : Colors.transparent,
+                child: child,
+              );
+            },
           );
         },
       ),
