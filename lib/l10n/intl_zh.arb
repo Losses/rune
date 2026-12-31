@@ -1400,7 +1400,7 @@
   "@cityLyrics": {
     "description": "Title of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
   },
-  "cityLyricsSubtitle": "City Craft 在歌詞頁顯示歌詞的方式。",
+  "cityLyricsSubtitle": "選擇 City Craft 在歌詞頁顯示歌詞的方式。",
   "@cityLyricsSubtitle": {
     "description": "Subtitle of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
   },

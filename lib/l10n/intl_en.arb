@@ -1622,7 +1622,7 @@
   "@cityLyrics": {
     "description": "Title of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
   },
-  "cityLyricsSubtitle": "How City Craft shows the lyrics on the lyrics page.",
+  "cityLyricsSubtitle": "Choose how City Craft shows lyrics on the lyrics page.",
   "@cityLyricsSubtitle": {
     "description": "Subtitle of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
   },
