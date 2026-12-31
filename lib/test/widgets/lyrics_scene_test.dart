@@ -486,6 +486,24 @@ void main() {
       expect(find.byType(LyricsDisplay), findsOneWidget);
     });
 
+    testWidgets('gives the scene the lyrics after the problem of another', (
+      tester,
+    ) async {
+      final page = await _Page.show(tester);
+      page.controller!.problem.value = 'no texture';
+      await tester.pump();
+      // The status knows of the city before the problem is gone.
+      page.controller!.scenePath.value = kCityCraftScenePath;
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, isEmpty);
+      page.controller!.problem.value = null;
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, ['One']);
+      expect(find.byType(LyricsDisplay), findsNothing);
+    });
+
     testWidgets('gives the scene no lyrics while it is covered', (
       tester,
     ) async {

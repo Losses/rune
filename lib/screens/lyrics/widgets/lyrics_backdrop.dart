@@ -77,9 +77,12 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
   bool _showing = false;
   // The path of the scene that shows, or that the page waits for.
   String? _scene;
-  // Whether the visualizer had a problem with this scene and these lyrics. It
-  // may work again without the lyrics, and fail again with them.
+  // Whether the visualizer has a problem, and may draw nothing.
   bool _failing = false;
+  // Whether the scene is to draw the lyrics, and those it failed to draw: it may
+  // work again without them, and fail again with them.
+  bool _drawsLyrics = false;
+  List<LyricContentLine>? _failedLyrics;
   bool _syncDue = false;
 
   @override
@@ -94,14 +97,6 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
   void dispose() {
     _controller.dispose();
     super.dispose();
-  }
-
-  @override
-  void didUpdateWidget(LyricsBackdrop oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!identical(widget.lyrics, oldWidget.lyrics)) {
-      _failing = _controller.problem.value != null;
-    }
   }
 
   /// The surface changes the controller while the page is built or taken down
@@ -119,10 +114,14 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
               ? _controller.waiting.value
               : path != kCoverWallScenePath);
       final scene = path ?? context.read<VisualizerScenesProvider>().lastScene;
-      final failing =
-          _controller.problem.value != null || (_failing && scene == _scene);
+      final failing = _controller.problem.value != null;
       if (showing == _showing && scene == _scene && failing == _failing) return;
       setState(() {
+        if (scene != _scene) {
+          _failedLyrics = null;
+        } else if (failing && _drawsLyrics) {
+          _failedLyrics = widget.lyrics;
+        }
         _showing = showing;
         _scene = scene;
         _failing = failing;
@@ -176,6 +175,7 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
     if (wanted != _hasSurface) {
       _showing = wanted;
       _failing = false;
+      _failedLyrics = null;
       _scene = context.read<VisualizerScenesProvider>().lastScene;
     }
     _hasSurface = wanted;
@@ -203,7 +203,9 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
         !_failing &&
         (lyrics == null
             ? _scene == kCityCraftScenePath
-            : sceneDrawsLyrics(_scene, lyrics));
+            : !identical(lyrics, _failedLyrics) &&
+                  sceneDrawsLyrics(_scene, lyrics));
+    _drawsLyrics = drawsLyrics;
     return VisualizerDarkTheme(
       child: StatusBarStyle(
         child: Stack(

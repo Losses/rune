@@ -43,6 +43,7 @@ void main() {
       '🎵',
       '❤️',
       'Oh ❤️',
+      '葛\u{E0100}飾',
       '',
     ]) {
       expect(draws(text), isTrue, reason: text);

@@ -15,9 +15,9 @@ const kCityCraftScenePath = 'builtin:City Craft';
 const _songLines = 2000;
 const _lineLetters = 240;
 
-/// Not the marks that only choose the look of an emoji.
+/// Not the marks that only choose the look of an emoji or a kanji.
 final _letter = RegExp(
-  r'(?![\uFE00-\uFE0F])[\p{Alphabetic}\p{M}]',
+  r'(?![\uFE00-\uFE0F\u{E0100}-\u{E01EF}])[\p{Alphabetic}\p{M}]',
   unicode: true,
 );
 
