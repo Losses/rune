@@ -463,31 +463,56 @@ fn breaths(text: &[Timed]) -> Vec<&[Timed]> {
 fn lit(text: &[Timed], start: f32, end: f32, longest: i32) -> Vec<Line> {
     /// Less time than this is none: the words are not timed apart, or the next line begins before
     /// they are sung.
-    const NONE: f32 = 0.1;
+    const NONE: f32 = 0.3;
     let parts = breaths(text).into_iter().flat_map(|t| parts(t, longest));
     let mut parts: Vec<Vec<Row>> = parts.filter(|p| !p.is_empty()).collect();
     let sung = |part: &Vec<Row>| Some(part.first()?.letters.first()?.sung);
     // When each part begins, and when the last one ends.
     let mut at: Vec<f32> = parts.iter().filter_map(sung).chain([end]).collect();
-    at[0] = start.max(at[0] - 1.0);
-    // A part without time takes some from those beside it.
     let untimed: Vec<bool> = at.windows(2).map(|t| t[1] - t[0] < NONE).collect();
-    let mut needs = Vec::new();
-    for ((part, t), untimed) in parts.iter().zip(at.windows(2)).zip(&untimed) {
-        let letters: usize = part.iter().map(|r| r.letters.len()).sum();
-        needs.push(if *untimed {
-            (0.12 * letters as f32).clamp(0.5, 3.0)
-        } else {
-            (t[1] - t[0]).min(0.5)
-        });
+    if untimed.first() == Some(&false) {
+        at[0] = start.max(at[0] - 1.0);
     }
-    let less = ((end - start) / needs.iter().sum::<f32>()).min(1.0);
+    // Parts without time take up to half of that of the part before them, and what they still lack
+    // from the one after them.
+    let mut n = 0;
+    while n < parts.len() {
+        let run = untimed[n..].iter().take_while(|&&u| u).count();
+        if run == 0 {
+            n += 1;
+            continue;
+        }
+        let next = n + run;
+        let needs = parts[n..next].iter().map(|part| {
+            let letters: usize = part.iter().map(|r| r.letters.len()).sum();
+            (0.12 * letters as f32).clamp(0.5, 3.0)
+        });
+        let needs: Vec<f32> = needs.collect();
+        let need: f32 = needs.iter().sum();
+        let earliest = if n == 0 {
+            start
+        } else {
+            (at[n - 1] + at[n]) / 2.0
+        };
+        let latest = at.get(next + 1).map_or(end, |&t| (at[next] + t) / 2.0);
+        let from = (at[next] - need).min(at[n]).max(earliest);
+        let to = (from + need).max(at[next]).min(latest);
+        at[next] = to;
+        let mut begins = from;
+        for (at, need_of_part) in at[n..next].iter_mut().zip(needs) {
+            *at = begins;
+            begins += (to - from) * need_of_part / need;
+        }
+        n = next;
+    }
+    // Where those beside them had little to give, the others make room as well.
+    let least = NONE.min((end - start) / parts.len() as f32);
     for n in (0..parts.len()).rev() {
-        at[n] = at[n].min(at[n + 1] - needs[n] * less);
+        at[n] = at[n].min(at[n + 1] - least);
     }
     at[0] = at[0].max(start);
     for n in 1..parts.len() {
-        at[n] = at[n].max(at[n - 1] + needs[n - 1] * less);
+        at[n] = at[n].max(at[n - 1] + least);
     }
     for ((part, t), untimed) in parts.iter_mut().zip(at.windows(2)).zip(untimed) {
         let total = part.iter().map(|r| r.width).sum::<i32>().max(1) as f32;
@@ -1629,6 +1654,59 @@ mod tests {
             assert!(l.start <= sung && sung < l.end);
             assert!((l.rows[0].letters[0].sung - sung).abs() < 0.01);
             assert!(l.end - l.start > 0.49);
+        }
+    }
+
+    #[test]
+    fn a_timed_part_before_clipped_ones_is_lit_when_it_is_sung() {
+        let (sung, clipped) = ("乙".repeat(16), "丙".repeat(32));
+        let words = [
+            (1.0, 1.0, "甲"),
+            (10.0, 13.0, &*sung),
+            (13.0, 16.0, &*clipped),
+        ];
+        let next = line(13.0, 14.0, "い");
+        let lines = set(vec![worded(1.0, 16.0, &words), next]);
+        assert!(ink(&lines) == ink_of(&format!("甲{sung}{clipped}い")));
+        let letter = &lines[1].rows[0].letters[0];
+        assert!(letter.glyph.bits.as_ptr() == glyph('乙').unwrap().bits.as_ptr());
+        assert!((letter.sung - 10.0).abs() < 0.01);
+        assert!(lines[1].start <= 10.0 && lines[1].end >= 11.4);
+        assert!(lines.iter().all(|l| l.end - l.start >= 0.7));
+    }
+
+    #[test]
+    fn no_word_is_lost_whatever_the_times_are() {
+        let mut seed = 7_u32;
+        let mut below = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        for case in 0..3000 {
+            let end = 2.0 + below(24) as f32;
+            let mut at = 1.0;
+            let mut words = Vec::new();
+            for _ in 0..1 + below(5) {
+                // Tied, close together, far apart, or after the line.
+                at += [0.0, 0.02, 0.4, 3.0, 9.0][below(5) as usize];
+                let long = [0.0, 0.3, 4.0][below(3) as usize];
+                words.push((at, at + long, "夜".repeat(1 + below(20) as usize)));
+            }
+            let text: String = words.iter().map(|w| w.2.as_str()).collect();
+            let words: Vec<_> = words.iter().map(|w| (w.0, w.1, &*w.2)).collect();
+            let lines = set(vec![worded(1.0, end, &words)]);
+            assert!(ink(&lines) == ink_of(&text), "{case}: {words:?} to {end}");
+            let mut last = 1.0;
+            for l in &lines {
+                let lit = l.end - l.start;
+                assert!(l.start >= last - 0.001 && l.end <= end + 0.001, "{case}");
+                let least = ((end - 1.0) / lines.len() as f32).min(0.3);
+                assert!(
+                    lit > least - 0.001 && lit <= LONGEST + 0.001,
+                    "{case}: {lit}"
+                );
+                last = l.end;
+            }
         }
     }
 
