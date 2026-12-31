@@ -24,11 +24,21 @@ class MainFlutterWindow: BitsdojoWindow {
     super.awakeFromNib()
   }
 
+  private var menuChannel: FlutterMethodChannel?
+
+  @IBAction private func showRuneSettings(_ sender: Any?) {
+    menuChannel?.invokeMethod("showSettings", arguments: nil)
+  }
+
   private func configureFlutterWindow() {
     let flutterViewController = FlutterViewController.init()
     let windowFrame = self.frame
     self.contentViewController = flutterViewController
     self.setFrame(windowFrame, display: true)
+
+    menuChannel = FlutterMethodChannel(
+      name: "ci.not.rune/menu",
+      binaryMessenger: flutterViewController.engine.binaryMessenger)
 
     let windowControlButtonChannel = FlutterMethodChannel(
       name: "not.ci.rune/window_control_button",
