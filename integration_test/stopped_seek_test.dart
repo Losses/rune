@@ -41,6 +41,7 @@ void main() {
             path: music.path,
             alias: 'Seek test',
             mode: LibraryInitializeMode.portable,
+            adoptLegacyRedirect: false,
             callId: callId,
           ).sendSignalToRust(),
         );
