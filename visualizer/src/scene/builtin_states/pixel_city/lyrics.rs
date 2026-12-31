@@ -1697,6 +1697,22 @@ mod tests {
     }
 
     #[test]
+    fn a_new_plan_lets_a_building_that_falls_land_in_its_time() {
+        let song = Arc::new(SongLyrics {
+            style: LyricStyle::Projected,
+            lines: vec![line(1.0, 5.0, "眠れない")],
+        });
+        let mut lyrics = CityLyrics::new(song, (481, 271));
+        let (timeline, layout) = (Timeline::new(), LayoutCache::new());
+        for (goes_on, kept) in [(true, Some(&5.3)), (false, None)] {
+            lyrics.holds = HashMap::from([((0, 0), 5.3), ((1, 0), 4.0), ((2, 0), 8.0)]);
+            lyrics.replan(5.1, goes_on, &timeline, &layout);
+            assert_eq!(lyrics.holds.get(&(0, 0)), kept);
+            assert_eq!(lyrics.holds.len(), usize::from(goes_on));
+        }
+    }
+
+    #[test]
     fn words_that_share_one_time_light_up_one_after_the_other() {
         let sung = |song: LyricLine| -> Vec<f32> {
             let lines = set(vec![song]);
