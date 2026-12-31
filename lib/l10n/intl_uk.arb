@@ -385,7 +385,7 @@
   "visualizerScenes": "Сцени",
   "visualizerScenesSubtitle": "Виберіть сцени для меню стіни обкладинок. Перетягніть, щоб змінити порядок.",
   "cityLyrics": "Текст пісні в City Craft",
-  "cityLyricsSubtitle": "Показувати текст пісні вздовж вулиць City Craft.",
+  "cityLyricsSubtitle": "Як City Craft показує текст на сторінці тексту пісні.",
   "cityLyricsProjected": "Проєкція",
   "cityLyricsStanding": "Стоячі літери",
   "lyricsScene": "Сцени за текстом пісні",

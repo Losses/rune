@@ -418,6 +418,7 @@ void main() {
       final page = await _Page.show(tester, scene: kCityCraftScenePath);
       // From the start, not only once the scene is there.
       expect(find.byType(LyricsDisplay), findsNothing);
+      expect(page.sung, ['One']);
       page.controller!.scenePath.value = kCityCraftScenePath;
       await tester.pump();
       await tester.pump();
@@ -453,6 +454,45 @@ void main() {
       expect(find.byType(LyricsDisplay), findsOneWidget);
     });
 
+    testWidgets('draws the lyrics itself while the scene cannot', (
+      tester,
+    ) async {
+      final page = await _Page.show(tester, scene: kCityCraftScenePath);
+      // The scene does not come in time.
+      await tester.pump(VisualizerController.waitLimit);
+      await tester.pump();
+      expect(page.sung, ['One', '']);
+      expect(find.byType(LyricsDisplay), findsOneWidget);
+      expect(find.byType(CoverWallBackground), findsOneWidget);
+
+      page.controller!.scenePath.value = kCityCraftScenePath;
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, ['One', '', 'One']);
+      expect(find.byType(LyricsDisplay), findsNothing);
+
+      page.controller!.problem.value = 'no shader';
+      await tester.pump();
+      await tester.pump();
+      expect(page.sung, ['One', '', 'One', '']);
+      expect(find.byType(LyricsDisplay), findsOneWidget);
+      expect(page.scrims, 1);
+    });
+
+    testWidgets('gives the scene no lyrics while it is covered', (
+      tester,
+    ) async {
+      final page = await _Page.show(tester, scene: kCityCraftScenePath);
+      page.controller!.scenePath.value = kCityCraftScenePath;
+      await tester.pump();
+      page.covered.value = true;
+      await tester.pump();
+      expect(page.sung, ['One', '']);
+      page.covered.value = false;
+      await tester.pump();
+      expect(page.sung, ['One', '', 'One']);
+    });
+
     testWidgets('gives the scene the lyrics of the next song', (tester) async {
       final page = await _Page.show(tester, scene: kCityCraftScenePath);
       page.controller!.scenePath.value = kCityCraftScenePath;
@@ -470,6 +510,8 @@ void main() {
       await tester.pump();
       expect(page.sung, ['One', '']);
       expect(page.scrims, 1);
+      // Without lyrics, but with the way back.
+      expect(find.byType(LyricsBackButton), findsOneWidget);
     });
   });
 
@@ -652,6 +694,9 @@ class _Page {
   var lyrics = Completer<List<LyricContentLine>>();
   VisualizerController? controller;
 
+  /// Whether another page is over it.
+  final covered = ValueNotifier(false);
+
   /// How often a surface was mounted, and how many there are now.
   int mounted = 0;
   int get surfaces => find.byType(_Surface).evaluate().length;
@@ -737,13 +782,18 @@ class _Page {
               data: MediaQuery.of(
                 context,
               ).copyWith(disableAnimations: lessMotion),
-              child: LyricsPage(
-                loadLyrics: (_) => page.lyrics.future,
-                onlineLyricsUpdates: updates.stream,
-                buildSceneSurface: (controller) => _Surface(page, controller),
-                loadScene: page.loaded.add,
-                sendSceneLyrics: (request) => page.sung.add(
-                  request.lines.map((l) => l.sections.single.content).join(),
+              child: ValueListenableBuilder(
+                valueListenable: page.covered,
+                builder: (context, covered, child) =>
+                    TickerMode(enabled: !covered, child: child!),
+                child: LyricsPage(
+                  loadLyrics: (_) => page.lyrics.future,
+                  onlineLyricsUpdates: updates.stream,
+                  buildSceneSurface: (controller) => _Surface(page, controller),
+                  loadScene: page.loaded.add,
+                  sendSceneLyrics: (request) => page.sung.add(
+                    request.lines.map((l) => l.sections.single.content).join(),
+                  ),
                 ),
               ),
             ),
@@ -757,6 +807,7 @@ class _Page {
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 2));
       await updates.close();
+      page.covered.dispose();
       page.scenes.dispose();
       page.status.dispose();
       tiers.dispose();

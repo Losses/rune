@@ -77,6 +77,8 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
   bool _showing = false;
   // The path of the scene that shows, or that the page waits for.
   String? _scene;
+  // Whether the visualizer has a problem, and may draw nothing.
+  bool _failing = false;
   bool _syncDue = false;
 
   @override
@@ -84,6 +86,7 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
     super.initState();
     _controller.scenePath.addListener(_onSceneChanged);
     _controller.waiting.addListener(_onSceneChanged);
+    _controller.problem.addListener(_onSceneChanged);
   }
 
   @override
@@ -107,10 +110,12 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
               ? _controller.waiting.value
               : path != kCoverWallScenePath);
       final scene = path ?? context.read<VisualizerScenesProvider>().lastScene;
-      if (showing == _showing && scene == _scene) return;
+      final failing = _controller.problem.value != null;
+      if (showing == _showing && scene == _scene && failing == _failing) return;
       setState(() {
         _showing = showing;
         _scene = scene;
+        _failing = failing;
       });
     });
   }
@@ -153,10 +158,10 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
   Widget build(BuildContext context) {
     final hasPlace = _hasPlaceForScene(context);
     final wanted =
+        hasPlace &&
         context.select<VisualizerScenesProvider, bool>(
           (p) => p.behindLyrics && p.showVisualizer && p.resumesScene,
-        ) &&
-        hasPlace;
+        );
     // A surface that begins waits in the dark for the scene it resumes.
     if (wanted != _hasSurface) {
       _showing = wanted;
@@ -184,6 +189,7 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
     // Until the lyrics are known, those of the page stay away as well.
     final drawsLyrics =
         _showing &&
+        !_failing &&
         (lyrics == null
             ? _scene == kCityCraftScenePath
             : sceneDrawsLyrics(_scene, lyrics));
@@ -197,8 +203,7 @@ class _LyricsBackdropState extends State<LyricsBackdrop> {
             ColoredBox(color: _showing ? Colors.black : Colors.transparent),
             widget.buildSurface(_controller),
             VisualizerLyrics(
-              controller: _controller,
-              lyrics: lyrics ?? const [],
+              lyrics: drawsLyrics ? lyrics ?? const [] : const [],
               send: widget.sendLyrics,
             ),
             if (_showing)

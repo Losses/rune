@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../utils/rune_log.dart';
 import '../../utils/playing_item.dart';
 import '../../utils/api/get_lyric_by_track_id.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
@@ -327,14 +328,12 @@ class _LyricsPageState extends State<LyricsPage>
           finish(lyrics);
           return lyrics;
         },
-        onError: (Object error, StackTrace stack) {
+        onError: (Object error) {
+          warn$('Could not read the lyrics: $error');
           finish(const []);
-          return Future<List<LyricContentLine>>.error(error, stack);
+          return const <LyricContentLine>[];
         },
       );
-      // Observe errors even if this load is superseded or cleared (for
-      // example when item capabilities flip to hidden before the next build).
-      future.ignore();
       _lyric = future;
     });
   }

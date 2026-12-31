@@ -364,7 +364,7 @@ void main() {
             create: (_) => _Desktop(),
             child: LyricsSceneScope(
               showing: scene,
-                drawsLyrics: false,
+              drawsLyrics: false,
               child: UnifiedCoverWallGlScope(
                 handle: null,
                 isInitializing: wall,

@@ -4,7 +4,6 @@ import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/visualizer_scenes.dart';
-import '../../widgets/visualizer/visualizer_controller.dart';
 import '../../widgets/visualizer/visualizer_lyrics.dart';
 
 List<LyricContentLine> _lines(String text, {int end = 5000}) => [
@@ -26,35 +25,41 @@ void main() {
     expect(sceneDrawsLyrics(null, _lines('1')), isFalse);
   });
 
-  testWidgets('sends the lyrics while City Craft is on screen', (tester) async {
-    final page = _Page(tester);
-    await page.show(_lines('1'));
-    expect(page.sent, isEmpty);
-
-    page.controller.scenePath.value = kCityCraftScenePath;
-    expect(page.sent, ['1']);
-    await page.show(_lines('2'));
-    expect(page.sent, ['1', '2']);
-    page.controller.scenePath.value = 'builtin:Armillary';
-    expect(page.sent, ['1', '2', '']);
+  test('City Craft draws only lyrics whose letters it has', () {
+    bool draws(String text) => sceneDrawsLyrics(kCityCraftScenePath, [
+      ..._lines('One'),
+      ..._lines(text),
+    ]);
+    for (final text in [
+      '核融合炉にさ 飛び込んでみたら ー々',
+      'カタカナ ﾊﾝｶｸ 가사 歌词',
+      'Ça va, garçon? Việt Nam',
+      'Ёлка Ωμέγα',
+      '♪ ... ♪ 123 👍',
+      '',
+    ]) {
+      expect(draws(text), isTrue, reason: text);
+    }
+    for (final text in ['مرحبا', 'สวัสดี', 'नमस्ते', 'שלום my friend']) {
+      expect(draws(text), isFalse, reason: text);
+    }
   });
 
-  testWidgets('takes them away while there are none, and once', (tester) async {
+  testWidgets('sends the lyrics once, and takes them away', (tester) async {
     final page = _Page(tester);
-    page.controller.scenePath.value = kCityCraftScenePath;
     await page.show(const []);
     expect(page.sent, isEmpty);
     final lines = _lines('1');
     await page.show(lines);
     await page.show(lines);
+    await page.show(_lines('2'));
     await page.show(const []);
-    await page.show(_lines('no times', end: 0));
-    expect(page.sent, ['1', '']);
+    await page.show(const []);
+    expect(page.sent, ['1', '2', '']);
   });
 
   testWidgets('follows the setting', (tester) async {
     final page = _Page(tester);
-    page.controller.scenePath.value = kCityCraftScenePath;
     await page.show(_lines('1'));
     page.scenes.setCityLyrics(CityLyrics.standing);
     expect(page.sent, ['1', '1 standing']);
@@ -65,7 +70,6 @@ void main() {
   ) async {
     final page = _Page(tester);
     final lines = _lines('1');
-    page.controller.scenePath.value = kCityCraftScenePath;
     await page.show(lines);
     await page.show(lines, covered: true);
     expect(page.sent, ['1', '']);
@@ -80,13 +84,11 @@ class _Page {
   _Page(this.tester) {
     addTearDown(() async {
       await tester.pumpWidget(const SizedBox());
-      controller.dispose();
       scenes.dispose();
     });
   }
 
   final WidgetTester tester;
-  final controller = VisualizerController();
   final scenes = _Scenes();
   final sent = <String>[];
 
@@ -97,7 +99,6 @@ class _Page {
           child: TickerMode(
             enabled: !covered,
             child: VisualizerLyrics(
-              controller: controller,
               lyrics: lyrics,
               send: (request) => sent.add(
                 [

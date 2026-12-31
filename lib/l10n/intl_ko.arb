@@ -385,7 +385,7 @@
   "visualizerScenes": "장면",
   "visualizerScenesSubtitle": "커버 월 메뉴에 표시할 장면을 선택하고 끌어다 놓아 순서를 변경하세요.",
   "cityLyrics": "City Craft에 가사 표시",
-  "cityLyricsSubtitle": "City Craft의 거리를 따라 가사를 표시합니다.",
+  "cityLyricsSubtitle": "가사 페이지에서 City Craft가 가사를 표시하는 방식입니다.",
   "cityLyricsProjected": "투영",
   "cityLyricsStanding": "입체",
   "lyricsScene": "가사 뒤에 장면 표시",
