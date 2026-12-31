@@ -318,8 +318,13 @@ void main() {
       for (var y = 0; y < tileH; y++) {
         for (var x = 0; x < tileW; x++) {
           final o = ((_artH + y) * _artW + x) * 4;
-          // Solid on the left, clear on the right.
-          if (x < tileW / 2) sheet.setRange(o, o + 4, [250, 10, 200, 255]);
+          // Solid on the left. On the right a glow, which adds light and
+          // covers nothing: its alpha is below its colour.
+          sheet.setRange(
+            o,
+            o + 4,
+            x < tileW / 2 ? [250, 10, 200, 255] : [20, 30, 40, 0],
+          );
         }
       }
       final state = [
@@ -361,7 +366,12 @@ void main() {
       for (var ay = 0; ay < 80; ay++) {
         for (var ax = 0; ax < 106; ax++) {
           final lyric = ax >= 39 && ax < 42 && ay >= 29 && ay < 32;
-          final want = lyric ? [250, 10, 200] : [2 * ax, 3 * ay, 77];
+          final glow = ax >= 42 && ax < 45 && ay >= 29 && ay < 32;
+          final want = lyric
+              ? [250, 10, 200]
+              : glow
+              ? [2 * ax + 20, 3 * ay + 30, 77 + 40]
+              : [2 * ax, 3 * ay, 77];
           final o = ((239 - (ay * 3 + 1)) * 320 + ax * 3 + 1) * 4;
           for (var c = 0; c < 3; c++) {
             expect(
