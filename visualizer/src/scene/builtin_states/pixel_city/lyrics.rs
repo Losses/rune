@@ -16,8 +16,8 @@ use super::world::{A_RAIL, CAT_NONE, CellData, K_ROAD, K_WATER, LayoutCache};
 /// Height of the font. A row of letters is as deep on the ground as a cell, and twelve font pixels
 /// are as long as one.
 const EM: i32 = 12;
-/// Longest row: eight cells, and the blank column after the last letter.
-const MAX_ROW: i32 = 8 * EM + 1;
+/// Fewest and most cells in the longest row.
+const ROW_CELLS: (i32, i32) = (4, 8);
 /// Most rows of a line at a time; a longer line comes in parts.
 const MAX_ROWS: usize = 2;
 /// From one row of standing letters to the next.
@@ -31,6 +31,9 @@ const LONGEST: f32 = 7.0;
 /// A line gets its place this long before it is sung: before anything stands there, and once the
 /// build front is known.
 const AHEAD: f32 = 9.0;
+/// No line that is sung has more letters, and no song more lines.
+const LINE_LETTERS: usize = 240;
+const SONG_LINES: usize = 2000;
 /// Longest line a plane tows, and the least time between two of them.
 const TOWED_ROW: i32 = 12 * EM;
 const TOWED_EVERY: f32 = 20.0;
@@ -132,6 +135,24 @@ struct Line {
     site: Option<Site>,
 }
 
+impl Line {
+    /// How long it takes to come and to go: less for a short line.
+    fn quick(&self) -> f32 {
+        ((self.end - self.start) / 4.0).clamp(0.4, 1.0)
+    }
+
+    /// How far it has gone after its end.
+    fn gone(&self, now: f32) -> f32 {
+        let quick = self.quick();
+        ((now - self.end - 0.2 * quick) / (0.9 * quick)).clamp(0.0, 1.0)
+    }
+
+    /// Whether some of it can be seen.
+    fn is_lit(&self, now: f32) -> bool {
+        now >= self.start - 1.3 * self.quick() && self.gone(now) < 1.0
+    }
+}
+
 /// A character of the font, and when it is sung.
 type Timed = (char, Glyph, f32);
 
@@ -219,14 +240,34 @@ fn trim(mut text: &[Timed]) -> &[Timed] {
     text
 }
 
-/// Break `text` into rows no longer than [`MAX_ROW`], where it reads best and as even as that
+/// How long the rows may be in a picture, in font pixels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fit {
+    /// Of a line beside a street, with the blank column after the last letter.
+    row: i32,
+    towed: i32,
+}
+
+impl Fit {
+    /// For art `width` pixels across. A cell is 16 of them, and so far the second row is shifted.
+    fn of(width: usize) -> Self {
+        let width = i32::try_from(width).unwrap_or(i32::MAX);
+        let cells = ((width - 28) / 16 - 1).clamp(ROW_CELLS.0, ROW_CELLS.1);
+        Self {
+            row: cells * EM + 1,
+            towed: (width - 54).clamp(0, TOWED_ROW),
+        }
+    }
+}
+
+/// Break `text` into rows no longer than `longest`, where it reads best and as even as that
 /// allows. With each row comes how bad the break before it is.
-fn break_rows(text: &[Timed]) -> Vec<(Row, i32)> {
+fn break_rows(text: &[Timed], longest: i32) -> Vec<(Row, i32)> {
     /// A row more costs as much as this unevenness.
     const ROW: i32 = 70;
     let text = trim(text);
     let total = width(text);
-    let aim = total / ((total + MAX_ROW - 1) / MAX_ROW).max(1);
+    let aim = total / ((total + longest - 1) / longest).max(1);
     // For each character: the least cost of the rows before it, and where the last of them begins.
     let mut best: Vec<(i32, usize)> = vec![(0, 0)];
     for to in 1..=text.len() {
@@ -239,7 +280,7 @@ fn break_rows(text: &[Timed]) -> Vec<(Row, i32)> {
             let w = width(trim(&text[from..to]));
             // One character fits, however wide it is.
             let cost = best[from].0.saturating_add((w - aim).abs() + ROW + here);
-            (w <= MAX_ROW || from + 1 == to).then_some((cost, from))
+            (w <= longest || from + 1 == to).then_some((cost, from))
         });
         best.push(from.min().unwrap_or((i32::MAX, to - 1)));
     }
@@ -260,27 +301,34 @@ fn break_rows(text: &[Timed]) -> Vec<(Row, i32)> {
 
 /// The rows of a line, in the parts that are shown one after the other. What is in brackets, such
 /// as a translation, does not share a part with the rest unless the whole line fits in one.
-fn parts(text: &[Timed]) -> Vec<Vec<Row>> {
+fn parts(text: &[Timed], longest: i32) -> Vec<Vec<Row>> {
     /// Shorter than this, brackets are a part of what is sung.
     const ASIDE: i32 = 4 * EM;
-    let whole = break_rows(text);
+    let whole = break_rows(text, longest);
     if whole.len() <= MAX_ROWS {
         return vec![whole.into_iter().map(|(row, _)| row).collect()];
     }
     let mut cuts = vec![0];
-    let opens = |n: &usize| "(（".contains(text[*n].0);
-    for open in (0..text.len()).filter(opens) {
-        let closes = |t: &Timed| ")）".contains(t.0);
-        let close = text[open..].iter().position(closes);
-        let end = close.map_or(text.len(), |n| open + n + 1);
-        if width(&text[open..end]) >= ASIDE {
-            cuts.extend([open, end]);
+    let mut open = None;
+    let mut depth = 0;
+    for (n, (c, ..)) in text.iter().enumerate() {
+        if "(（".contains(*c) {
+            open = open.or(Some(n));
+            depth += 1;
+        } else if ")）".contains(*c) && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                let from = open.take().unwrap_or(n);
+                if width(&text[from..=n]) >= ASIDE {
+                    cuts.extend([from, n + 1]);
+                }
+            }
         }
     }
     cuts.push(text.len());
     let mut out = Vec::new();
     for ends in cuts.windows(2).filter(|ends| ends[0] < ends[1]) {
-        let mut rows = break_rows(&text[ends[0]..ends[1]]);
+        let mut rows = break_rows(&text[ends[0]..ends[1]], longest);
         while !rows.is_empty() {
             // As few parts as there can be, and the next one begins where that reads best.
             let after = rows.len().div_ceil(MAX_ROWS) - 1;
@@ -315,12 +363,14 @@ fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
     let whole = line.words.len() == 1;
     for word in &line.words {
         let first = out.len();
-        for c in word.text.chars() {
+        for c in word.text.chars().take(LINE_LETTERS - out.len()) {
             let c = if c.is_whitespace() { ' ' } else { c };
             if c.is_control() || c == ' ' && out.last().is_none_or(|l| l.0 == ' ') {
                 continue;
             }
             match glyph(c) {
+                // It would lie on the letter after it.
+                Some(g) if g.advance == 0 => {}
                 Some(g) => out.push((c, g, 0.0)),
                 None => lacked += 1,
             }
@@ -340,6 +390,11 @@ fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
             x += g.advance;
         }
     }
+    let mut last = line.start;
+    for (.., sung) in &mut out {
+        last = sung.min(end).max(last);
+        *sung = last;
+    }
     (had > 0 && lacked * 4 <= had && !trim(&out).is_empty()).then_some(out)
 }
 
@@ -347,6 +402,7 @@ fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
 fn plain(line: &LyricLine) -> String {
     let words = line.words.iter().flat_map(|w| w.text.chars());
     words
+        .take(LINE_LETTERS)
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
@@ -374,9 +430,20 @@ fn pair_short(lines: Vec<Line>) -> Vec<Line> {
     out
 }
 
-fn set_lines(song: &SongLyrics) -> Vec<Line> {
+fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
+    let known = |l: &&LyricLine| {
+        let words = l.words.iter().flat_map(|w| [w.start, w.end]);
+        [l.start, l.end]
+            .into_iter()
+            .chain(words)
+            .all(f32::is_finite)
+    };
+    let mut sung: Vec<&LyricLine> = song.lines.iter().take(SONG_LINES).filter(known).collect();
+    // Lyrics without times come with all of them at zero.
+    if sung.iter().all(|l| l.start <= 0.0 && l.end <= 0.0) {
+        return Vec::new();
+    }
     // Of lines that begin together (a line and its translation) only the first is shown.
-    let mut sung: Vec<&LyricLine> = song.lines.iter().collect();
     sung.sort_by(|a, b| a.start.total_cmp(&b.start));
     sung.dedup_by(|b, a| b.start - a.start < 0.05 && !plain(a).is_empty());
     let mut times: HashMap<String, u32> = HashMap::new();
@@ -399,7 +466,7 @@ fn set_lines(song: &SongLyrics) -> Vec<Line> {
         };
         let start = line.start;
         let towed = times[&plain(line)] > 1
-            && width(trim(&text)) <= TOWED_ROW
+            && width(trim(&text)) <= fit.towed
             && end - start >= SHORT
             && start >= towed_until + TOWED_EVERY;
         if towed {
@@ -415,10 +482,14 @@ fn set_lines(song: &SongLyrics) -> Vec<Line> {
             continue;
         }
         let mut from = start;
-        let mut parts = parts(&text).into_iter().peekable();
+        let mut parts = parts(&text, fit.row).into_iter().peekable();
         while let Some(rows) = parts.next() {
             let next = parts.peek().and_then(|p| p.first()?.letters.first());
             let to = next.map_or(end, |l| l.sung.max(from));
+            // The next line begins before this part is sung.
+            if to - from < 0.05 && from > start {
+                continue;
+            }
             lines.push(Line {
                 start: from,
                 end: to,
@@ -591,7 +662,7 @@ fn find_site(
                 let (cx, cy) = corner_at(corner);
                 let cost = some(bad[0], 5000.0, 4000.0)
                     + some(bad[1], 200.0, 1400.0)
-                    + some(bad[2], 1000.0, 2000.0)
+                    + some(bad[2], 9000.0, 4000.0)
                     + some(bad[3], 900.0, 4000.0)
                     + some(bad[4], 0.0, 60.0)
                     + 1100.0 * (1.0 - kerb)
@@ -654,6 +725,7 @@ struct Light {
 /// Lyrics of one song in the city.
 pub struct CityLyrics {
     song: Arc<SongLyrics>,
+    fit: Fit,
     lines: Vec<Line>,
     /// When the building with this anchor may land.
     holds: HashMap<(i32, i32), f32>,
@@ -669,10 +741,13 @@ pub struct View<X: Fn(f32) -> f32> {
 }
 
 impl CityLyrics {
-    pub fn new(song: Arc<SongLyrics>) -> Self {
+    /// The lyrics of `song` for art `width` pixels across.
+    pub fn new(song: Arc<SongLyrics>, width: usize) -> Self {
+        let fit = Fit::of(width);
         Self {
-            lines: set_lines(&song),
+            lines: set_lines(&song, fit),
             song,
+            fit,
             holds: HashMap::new(),
             stamps: Vec::new(),
             shadow: Vec::new(),
@@ -685,17 +760,23 @@ impl CityLyrics {
         (self.lines.iter()).filter_map(|l| Some((l.start, l.site.as_ref()?.cells.as_slice())))
     }
 
-    /// Whether these are the lyrics of `song`.
-    pub fn is_of(&self, song: &Arc<SongLyrics>) -> bool {
-        Arc::ptr_eq(&self.song, song)
+    /// Whether these are the lyrics of `song`, set for art `width` pixels across.
+    pub fn is_of(&self, song: &Arc<SongLyrics>, width: usize) -> bool {
+        Arc::ptr_eq(&self.song, song) && self.fit == Fit::of(width)
     }
 
-    /// The build front jumped: only the line that is lit keeps its place.
-    pub fn replan(&mut self, now: f32, layout: &LayoutCache) {
+    /// Whether there is a line to show.
+    pub fn has_lines(&self) -> bool {
+        !self.lines.is_empty()
+    }
+
+    /// The build front jumped. The line that is lit keeps its place if the song goes on; after a
+    /// seek that place may be far off.
+    pub fn replan(&mut self, now: f32, goes_on: bool, layout: &LayoutCache) {
         self.holds.clear();
         for n in 0..self.lines.len() {
             let line = &mut self.lines[n];
-            if now < line.start - 1.2 || now > line.end + 1.2 {
+            if !goes_on || now < line.start - 1.2 || now > line.end + 1.2 {
                 line.site = None;
             }
             self.hold(n, layout);
@@ -810,15 +891,18 @@ impl CityLyrics {
         }
     }
 
-    /// The lines that are lit, the latest last.
+    /// The lines that are lit, the latest last. Of too many, those that are sung come first.
     pub fn tiles(&self, now: f32, below: &Below<'_>) -> Vec<Tile> {
-        let style = self.song.style;
-        let mut tiles: Vec<Tile> = (self.lines.iter().enumerate().rev())
-            .filter_map(|(n, line)| tile(line, n, style, now, below))
-            .take(MAX_TILES)
+        let mut lit: Vec<(f32, usize)> = (self.lines.iter().enumerate())
+            .filter(|(_, l)| l.site.is_some() && l.is_lit(now))
+            .map(|(n, l)| ((l.start - now).max(now - l.end).max(0.0), n))
             .collect();
-        tiles.reverse();
-        tiles
+        lit.sort_by(|a, b| a.0.total_cmp(&b.0));
+        lit.truncate(MAX_TILES);
+        lit.sort_by_key(|l| l.1);
+        lit.iter()
+            .filter_map(|&(_, n)| tile(&self.lines[n], n, self.song.style, now, below))
+            .collect()
     }
 }
 
@@ -838,11 +922,11 @@ fn standing(line: &Line, quick: f32, nth: usize, now: f32) -> (f32, f32) {
 
 fn tile(line: &Line, n: usize, style: LyricStyle, now: f32, below: &Below<'_>) -> Option<Tile> {
     let site = line.site.as_ref()?;
-    let quick = ((line.end - line.start) / 4.0).clamp(0.4, 1.0);
-    let gone = ((now - line.end - 0.2 * quick) / (0.9 * quick)).clamp(0.0, 1.0);
-    if now < line.start - 1.3 * quick || gone >= 1.0 {
+    if !line.is_lit(now) {
         return None;
     }
+    let quick = line.quick();
+    let gone = line.gone(now);
     let dark = below.night > 0.4;
     let stands = style == LyricStyle::Standing;
     let tint: [f32; 3] = match (dark, stands) {
@@ -1100,15 +1184,24 @@ pub fn attach(art: CpuSurface, tiles: &[Tile], state: &mut Vec<f32>) -> CpuSurfa
     let sizes = [width as f32, height as f32, FINE as f32, MARGIN as f32];
     state.push(tiles.len() as f32);
     state.extend(sizes);
-    let mut rgba = Vec::with_capacity(width * height * 4);
+    let art_height = art.height as usize;
+    let as_wide = art.width as usize == width;
+    let (mut rgba, narrow) = if as_wide {
+        (art.rgba, None)
+    } else {
+        (Vec::new(), Some((art.rgba, art.width as usize)))
+    };
+    rgba.reserve(width * height * 4 - rgba.len());
     let mut put = |bytes: &[u8], w: usize| {
         for row in bytes.chunks_exact(w * 4) {
             rgba.extend_from_slice(row);
             rgba.resize(rgba.len() + (width - w) * 4, 0);
         }
     };
-    put(&art.rgba, art.width as usize);
-    let mut row = art.height as usize;
+    if let Some((bytes, w)) = &narrow {
+        put(bytes, *w);
+    }
+    let mut row = art_height;
     for t in tiles {
         state.extend([t.at[0], t.at[1], t.width as f32, t.height as f32]);
         state.extend(t.into);
@@ -1337,10 +1430,28 @@ mod tests {
     }
 
     fn set(lines: Vec<LyricLine>) -> Vec<Line> {
-        set_lines(&SongLyrics {
+        let song = SongLyrics {
             style: LyricStyle::Projected,
             lines,
-        })
+        };
+        set_lines(&song, Fit::of(481))
+    }
+
+    /// The glyphs of `lines` that can be seen, in the order they are shown.
+    fn ink(lines: &[Line]) -> Vec<*const u8> {
+        let letters = lines.iter().flat_map(|l| &l.rows).flat_map(|r| &r.letters);
+        letters
+            .filter(|l| l.glyph.pixels().next().is_some())
+            .map(|l| l.glyph.bits.as_ptr())
+            .collect()
+    }
+
+    fn ink_of(text: &str) -> Vec<*const u8> {
+        let glyphs = text.chars().filter_map(glyph);
+        glyphs
+            .filter(|g| g.pixels().next().is_some())
+            .map(|g| g.bits.as_ptr())
+            .collect()
     }
 
     #[test]
@@ -1370,26 +1481,32 @@ mod tests {
             assert!(
                 l.rows
                     .iter()
-                    .all(|r| r.width <= MAX_ROW && !r.letters.is_empty())
+                    .all(|r| r.width <= Fit::of(481).row && !r.letters.is_empty())
             );
         }
         for pair in lines.windows(2) {
             assert_eq!(pair[0].end, pair[1].start);
         }
-        let letters: usize = lines
-            .iter()
-            .flat_map(|l| &l.rows)
-            .map(|r| r.letters.len())
-            .sum();
-        let ink = text.chars().filter(|c| *c != ' ').count();
-        assert!(letters >= ink && letters <= text.chars().count());
+        assert_eq!(ink(&lines), ink_of(text));
+        // Brackets in brackets, and one that is not closed, neither lose nor repeat a letter.
+        for text in [
+            "Hello this is a long line (outer (inner text here) tail) and after",
+            "Hello this is a long line (that never ends, and has (more in it",
+            "((AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA))",
+        ] {
+            assert_eq!(
+                ink(&set(vec![line(0.0, 7.0, text)])),
+                ink_of(text),
+                "{text}"
+            );
+        }
     }
 
     #[test]
     fn a_row_does_not_break_inside_a_word_that_fits() {
         let words = "wonderful everything together";
         let all: Vec<Timed> = words.chars().map(|c| (c, glyph(c).unwrap(), 0.0)).collect();
-        let rows = break_rows(&all);
+        let rows = break_rows(&all, Fit::of(481).row);
         let lengths: Vec<usize> = rows.iter().map(|(r, _)| r.letters.len()).collect();
         let whole = |n: usize| words.split(' ').any(|w| w.len() == n) || n > 10;
         assert!(
@@ -1515,6 +1632,92 @@ mod tests {
                 .all(|l| l.end > l.start && l.end - l.start <= LONGEST)
         );
         assert!(set(Vec::new()).is_empty());
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut word = line(1.0, 4.0, "眠れない");
+            word.words[0].start = bad;
+            assert!(set(vec![line(bad, 4.0, "あ"), line(1.0, bad, "い"), word]).is_empty());
+        }
+    }
+
+    #[test]
+    fn lines_that_make_no_sense_stay_small() {
+        for text in ["(", "\u{3099}", "か\u{3099}", "a", "（あ"] {
+            let text = text.repeat(10_000);
+            let lines = set(vec![line(0.0, 6.0, &text), line(9.0, 9.1, &text)]);
+            let letters = lines.iter().flat_map(|l| &l.rows).map(|r| r.letters.len());
+            assert!(letters.sum::<usize>() <= 2 * LINE_LETTERS);
+        }
+        let many = (0..10_000).map(|n| line(n as f32, n as f32 + 1.0, "あ"));
+        assert!(set(many.collect()).len() <= SONG_LINES);
+    }
+
+    #[test]
+    fn a_line_cut_short_by_the_next_one_stays_within_its_time() {
+        let mut long = line(0.0, 1.0, &"一".repeat(16));
+        long.end = 10.0;
+        long.words.push(LyricWord {
+            start: 8.0,
+            end: 9.0,
+            text: "(AAAAAAAA)".to_string(),
+        });
+        let lines = set(vec![long, line(3.0, 3.1, "short"), line(3.1, 6.0, "next")]);
+        assert!(lines.len() >= 3);
+        for l in &lines {
+            assert!(l.start < l.end, "{} to {}", l.start, l.end);
+            let mut sung = l.rows.iter().flat_map(|r| &r.letters).map(|l| l.sung);
+            assert!(sung.all(|t| (l.start..=l.end).contains(&t)));
+        }
+        assert!(lines.windows(2).all(|l| l[0].end <= l[1].start));
+    }
+
+    #[test]
+    fn a_narrow_picture_gets_short_rows() {
+        let text = "核融合炉に飛び込んでみたいと思う";
+        for (width, cells) in [(481, 8), (136, 5), (96, 4)] {
+            let song = SongLyrics {
+                style: LyricStyle::Projected,
+                lines: (0..9)
+                    .map(|n| line(n as f32 * 30.0, n as f32 * 30.0 + 5.0, text))
+                    .collect(),
+            };
+            let lines = set_lines(&song, Fit::of(width));
+            let widest = lines.iter().flat_map(|l| &l.rows).map(|r| r.width).max();
+            assert!(widest.unwrap() <= cells * EM + 1);
+            assert!(lines.iter().all(|l| !l.towed));
+        }
+    }
+
+    #[test]
+    fn the_line_that_is_sung_is_drawn_before_those_that_come() {
+        let texts = ["あい", "うえ", "おか", "きく", "けこ", "さし"];
+        let lines = (0..6).map(|n| {
+            let start = 5.0 + n as f32 * 0.08;
+            line(start, start + 0.08, &format!("{0}{0}{0}{0}{0}", texts[n]))
+        });
+        let mut city = CityLyrics::new(
+            Arc::new(SongLyrics {
+                style: LyricStyle::Projected,
+                lines: lines.collect(),
+            }),
+            481,
+        );
+        assert_eq!(city.lines.len(), 6);
+        for (n, l) in (0..).zip(&mut city.lines) {
+            l.site = Some(Site {
+                corner: (n, -n),
+                run: Run::Up,
+                cells: Vec::new(),
+            });
+        }
+        let below = Below {
+            origin: (0, 0),
+            width: 1,
+            depth: &[1],
+            night: 1.0,
+        };
+        let tiles = city.tiles(5.01, &below);
+        assert_eq!(tiles.len(), MAX_TILES);
+        assert_eq!(tiles[0].at[0], 0.0);
     }
 
     #[test]

@@ -230,14 +230,20 @@ impl PixelCityState {
             (style_choice - 1).clamp(0, 8)
         };
         self.timeline.rate = prm(ctx, PM_BUILD_SPEED, 1.0).clamp(0.4, 2.0);
+        let (art_w, art_h, px_scale) = Self::art_dimensions(
+            ctx.frame.resolution.0,
+            ctx.frame.resolution.1,
+            ctx.frame.tier,
+        );
         match ctx.lyrics {
-            Some(song) if self.lyrics.as_ref().is_some_and(|l| l.is_of(song)) => {}
-            song => self.lyrics = song.map(|s| CityLyrics::new(Arc::clone(s))),
+            Some(song) if self.lyrics.as_ref().is_some_and(|l| l.is_of(song, art_w)) => {}
+            song => self.lyrics = song.map(|s| CityLyrics::new(Arc::clone(s), art_w)),
         }
-        if self.lyrics.is_some() {
+        let to_read = self.lyrics.as_ref().is_some_and(CityLyrics::has_lines);
+        if to_read {
             self.timeline.rate *= LYRICS_PACE;
         }
-        let reading = if self.lyrics.is_some() { 1.0 } else { 0.0 };
+        let reading = if to_read { 1.0 } else { 0.0 };
         self.reading += (reading - self.reading).clamp(-dt, dt);
 
         // Bellamy-style local clock time-of-day sync.
@@ -278,6 +284,7 @@ impl PixelCityState {
             && self.last_song_seed != 0
             && ctx.frame.song_seed != self.last_song_seed;
         let jumped_back = self.last_eval_t >= 0.0 && eval_t < self.last_eval_t - 0.35;
+        let jumped_ahead = self.last_eval_t >= 0.0 && eval_t > self.last_eval_t + dt + 1.0;
         let chart_arrived = has_chart && !self.last_had_chart;
         let replanned = !ctx.frame.first && (song_switched || jumped_back || chart_arrived);
         if replanned {
@@ -338,11 +345,6 @@ impl PixelCityState {
             0.0
         };
 
-        let (art_w, art_h, px_scale) = Self::art_dimensions(
-            ctx.frame.resolution.0,
-            ctx.frame.resolution.1,
-            ctx.frame.tier,
-        );
         // As the next section is announced the picture looks further ahead along the build front:
         // this frame's drawing only, `cam_y` and what gets built do not change.
         let b = build_at(ctx.inputs, IN_BUILD);
@@ -373,16 +375,21 @@ impl PixelCityState {
         };
         self.layout.update(bx, bz, cfg);
 
+        // Unlike the city, lyrics stand still without a song's clock.
+        let lyric_t = ctx.frame.song + lead;
         if let Some(lyrics) = &mut self.lyrics {
-            if replanned {
-                lyrics.replan(eval_t, &self.layout);
+            if replanned || jumped_ahead {
+                let goes_on = !song_switched && !jumped_back && !jumped_ahead;
+                lyrics.replan(lyric_t, goes_on, &self.layout);
             }
-            let ahead = self.wall - eval_t;
-            let view = View {
-                cam_x: |t| sway(t + ahead),
-                art: (art_w, art_h),
-            };
-            lyrics.place(eval_t, &self.timeline, &self.layout, &view);
+            if ctx.frame.song > 0.0 {
+                let ahead = self.wall - lyric_t;
+                let view = View {
+                    cam_x: |t| sway(t + ahead),
+                    art: (art_w, art_h),
+                };
+                lyrics.place(lyric_t, &self.timeline, &self.layout, &view);
+            }
         }
 
         let budget = DetailBudget::for_tier(ctx.frame.tier);
@@ -401,7 +408,7 @@ impl PixelCityState {
         if let Some(lyrics) = &mut self.lyrics {
             let cam = (self.cam_x, self.cam_y);
             let art = (art_w as f32, art_h as f32);
-            lyrics.tow(eval_t, self.wall, cam, art, tod.night, &mut self.sky.objs);
+            lyrics.tow(lyric_t, self.wall, cam, art, tod.night, &mut self.sky.objs);
         }
 
         let shadow = 0.6 * (1.0 + 0.9 * tod.dusk.max(tod.dawn)) * (1.0 - 0.55 * tod.night);
@@ -493,7 +500,7 @@ impl PixelCityState {
                     width: art_w,
                     night: tod.night,
                 };
-                attach(surface, &lyrics.tiles(eval_t, &below), &mut state)
+                attach(surface, &lyrics.tiles(lyric_t, &below), &mut state)
             }
             None => surface,
         });
@@ -520,6 +527,8 @@ mod tests {
         resolution: (f32, f32),
         tier: DeviceTier,
         lyrics: Option<Arc<SongLyrics>>,
+        /// How far the song is ahead of the frames' time.
+        sought: f32,
     }
 
     impl Run {
@@ -535,6 +544,7 @@ mod tests {
                 resolution,
                 tier,
                 lyrics: None,
+                sought: 0.0,
             }
         }
 
@@ -555,7 +565,7 @@ mod tests {
                     covers: 0,
                     quality: 1.0,
                     tier: self.tier,
-                    song: t,
+                    song: t + self.sought,
                     song_seed: 42,
                 },
                 music: &self.music,
@@ -1393,12 +1403,56 @@ mod tests {
     }
 
     #[test]
+    fn after_a_seek_the_line_that_is_sung_is_in_the_picture() {
+        for style in [LyricStyle::Projected, LyricStyle::Standing] {
+            let mut run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
+            run.lyrics = song(style, 3.0);
+            let mut st = PixelCityState::default();
+            for n in 0..200 {
+                run.frame(&mut st, n, 0.1);
+            }
+            // Back into a line that had its place long ago, then ahead past what is planned.
+            for (n, to) in [(200, 5.0), (240, 26.0)] {
+                run.sought = to - n as f32 * 0.1;
+                for n in n..n + 4 {
+                    run.frame(&mut st, n, 0.1);
+                }
+                let (f, _) = run.frame(&mut st, n + 4, 0.1);
+                let shown = (0..f[7] as usize).filter(|t| {
+                    let at = &f[12 + 12 * t..];
+                    (0.0..f[0]).contains(&at[0]) && (0.0..f[1]).contains(&at[1])
+                });
+                assert!(shown.count() > 0, "{style:?}: nothing at {to} s");
+            }
+        }
+    }
+
+    #[test]
+    fn lyrics_without_times_leave_the_city_as_it_is() {
+        let mut run = Run::new(13.0, (1920.0, 1080.0), DeviceTier::T2);
+        let mut plain = PixelCityState::default();
+        let without: Vec<_> = (0..40).map(|n| run.frame(&mut plain, n, 0.1)).collect();
+        let mut untimed = SongLyrics::clone(&song(LyricStyle::Projected, 3.0).unwrap());
+        for line in &mut untimed.lines {
+            (line.start, line.end) = (0.0, 0.0);
+            (line.words[0].start, line.words[0].end) = (0.0, 0.0);
+        }
+        run.lyrics = Some(Arc::new(untimed));
+        let mut st = PixelCityState::default();
+        for (n, (floats, surface)) in (0..).zip(&without) {
+            let (f, s) = run.frame(&mut st, n, 0.1);
+            assert_eq!(&f, floats);
+            assert!(s.rgba == surface.rgba, "frame {n} differs");
+        }
+    }
+
+    #[test]
     fn lyrics_stand_beside_the_streets_and_buildings_wait_for_them() {
         for style in [LyricStyle::Projected, LyricStyle::Standing] {
             let mut run = Run::new(13.0, (1920.0, 1080.0), DeviceTier::T3);
             run.lyrics = song(style, 3.0);
             let mut st = PixelCityState::default();
-            let (mut places, mut on_road) = (HashSet::new(), 0);
+            let (mut places, mut on_road, mut waited) = (HashSet::new(), 0, 0);
             for n in 0..400 {
                 run.frame(&mut st, n, 0.1);
                 let lyrics = st.lyrics.as_ref().unwrap();
@@ -1406,9 +1460,19 @@ mod tests {
                     if places.insert(start.to_bits()) {
                         let cell = |c: &(i32, i32)| st.layout.get(c.0, c.1).kind == world::K_ROAD;
                         on_road += usize::from(cells.iter().any(cell));
+                        // What would be built on the site while its line is lit comes later.
+                        for c in cells {
+                            let cell = st.layout.get(c.0, c.1);
+                            let lands = st.timeline.schedule_cell(cell).0;
+                            if cell.cat != world::CAT_NONE && lands < start + 3.0 {
+                                assert!(lyrics.held(cell, lands) >= start + 3.0);
+                                waited += 1;
+                            }
+                        }
                     }
                 }
             }
+            assert!(waited > 0, "{style:?}: nothing had to wait");
             assert!(places.len() >= 10, "{style:?}: {}", places.len());
             assert_eq!(on_road, 0, "{style:?}");
         }
