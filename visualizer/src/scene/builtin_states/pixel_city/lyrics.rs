@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::lyrics::{LINE_LETTERS, LyricLine, LyricStyle, LyricWord, SONG_LINES, SongLyrics};
+use crate::lyrics::{LINE_LETTERS, LyricLine, LyricStyle, SONG_LINES, SongLyrics};
 use crate::scene::rv::CpuSurface;
 
 use super::palette::*;
@@ -29,7 +29,7 @@ const SHORT: f32 = 1.6;
 /// Longest a line stays lit without another.
 const LONGEST: f32 = 7.0;
 /// What lands sooner than this can be seen on its way down.
-const LANDS: f32 = 0.5;
+const LANDS: f32 = 0.8;
 /// A line gets its place this long before it is sung: before anything stands there, and once the
 /// build front is known.
 const AHEAD: f32 = 9.0;
@@ -362,9 +362,8 @@ fn set_row(text: &[Timed]) -> Row {
 fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
     let mut out: Vec<Timed> = Vec::new();
     let (mut had, mut lacked, mut left) = (0, 0, LINE_LETTERS);
-    // Words that all have the same time have none of their own.
-    let same = |pair: &[LyricWord]| (pair[0].start, pair[0].end) == (pair[1].start, pair[1].end);
-    let whole = line.words.windows(2).all(same);
+    // Words that all begin together have no times of their own.
+    let whole = line.words.windows(2).all(|w| w[0].start == w[1].start);
     for word in line.words.iter().take(LINE_LETTERS) {
         let first = out.len();
         for c in word.text.chars().take(left) {
@@ -876,7 +875,9 @@ impl CityLyrics {
     /// The build front jumped. The line that is lit keeps its place if the song goes on; after a
     /// seek that place may be far off.
     pub fn replan(&mut self, now: f32, goes_on: bool, timeline: &Timeline, layout: &LayoutCache) {
-        let mut held = HashMap::new();
+        // What is on its way down lands when it was to.
+        let mut held = self.holds.clone();
+        held.retain(|_, &mut t| goes_on && (now..now + LANDS).contains(&t));
         for n in 0..self.lines.len() {
             let line = &mut self.lines[n];
             if !goes_on || now < line.start - 1.2 || now > line.end + 1.2 {
@@ -1530,6 +1531,7 @@ fn tow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lyrics::LyricWord;
 
     fn line(start: f32, end: f32, text: &str) -> LyricLine {
         let words = vec![LyricWord {
@@ -1702,6 +1704,9 @@ mod tests {
             letters.map(|l| l.sung).collect()
         };
         let tied = worded(1.0, 7.0, &[(1.0, 1.0, "光"), (1.0, 1.0, "夜")]);
+        assert_eq!(sung(tied), sung(line(1.0, 7.0, "光夜")));
+        // A file that gives only the starts has the last word end with the line.
+        let tied = worded(1.0, 7.0, &[(1.0, 1.0, "光"), (1.0, 7.0, "夜")]);
         assert_eq!(sung(tied), sung(line(1.0, 7.0, "光夜")));
     }
 

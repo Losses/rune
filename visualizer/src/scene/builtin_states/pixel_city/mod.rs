@@ -1471,11 +1471,11 @@ mod tests {
             };
             for (x, z) in (x - 14..x + 14).flat_map(|x| (z - 14..z + 14).map(move |z| (x, z))) {
                 let cell = st.layout.get(x, z);
-                if cell.cat != world::CAT_BUILD {
+                if cell.cat == world::CAT_NONE {
                     continue;
                 }
                 let lands = lyrics.held(cell, st.timeline.schedule_cell(cell).0);
-                if lands < now - 0.2 {
+                if lands < now + 0.6 {
                     standing.insert((x, z));
                 } else {
                     assert!(
@@ -1511,7 +1511,7 @@ mod tests {
                         for c in cells {
                             let cell = st.layout.get(c.0, c.1);
                             let lands = st.timeline.schedule_cell(cell).0;
-                            let lands_now = n as f32 * 0.1 + 0.7;
+                            let lands_now = n as f32 * 0.1 + 1.0;
                             let coming = lands_now..start + 3.0;
                             if cell.cat != world::CAT_NONE && coming.contains(&lands) {
                                 assert!(lyrics.held(cell, lands) >= start + 3.0);
