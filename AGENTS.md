@@ -1,7 +1,7 @@
 # Rune Player — Agent Guidelines
 
 ## Quick Reference Commands
-- **Dev shell**: `nix develop` (run `setup_android_env` before Android cross-builds)
+- **Dev shell**: `nix develop` for native builds; for Android on Linux or macOS, enter `nix develop .#android` and run `setup_android_env`.
 - **Lint all**: `just lint`
 - **Rust lint**: `cargo fmt -- --check && cargo clippy -- -D warnings`
 - **Flutter lint**: `flutter analyze .`

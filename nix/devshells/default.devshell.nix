@@ -165,8 +165,15 @@ mkShell {
     alias ls=eza
     alias find=fd
     ${pkgs.lib.optionalString isDarwin ''
-      # CocoaPods requires UTF-8 even when launched from a non-interactive shell.
+      # CocoaPods needs UTF-8. LC_CTYPE and LC_ALL can override LANG.
       export LANG="''${LANG:-en_US.UTF-8}"
+      for locale_var in LANG LC_CTYPE LC_ALL; do
+        case "''${!locale_var-}" in
+          ""|*[Uu][Tt][Ff]-8|*[Uu][Tt][Ff]8) ;;
+          *) export "$locale_var=en_US.UTF-8" ;;
+        esac
+      done
+      unset locale_var
     ''}
     ${pkgs.lib.optionalString withAndroid ''
       flutter config --jdk-dir "${pinnedJDK}"
@@ -237,7 +244,7 @@ mkShell {
       export RUNE_NIX_INTEGRATION_TEST_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/rune/flutter-integration-test-android"
       rm -rf "$RUNE_NIX_INTEGRATION_TEST_DIR"
       mkdir -p "$RUNE_NIX_INTEGRATION_TEST_DIR"
-      cp -rL --no-preserve=mode "${flutterPkg}/packages/integration_test/android/." "$RUNE_NIX_INTEGRATION_TEST_DIR/"
+      ${pkgs.coreutils}/bin/cp -rL --no-preserve=mode "${flutterPkg}/packages/integration_test/android/." "$RUNE_NIX_INTEGRATION_TEST_DIR/"
 
       export PATH="${toolchainBinPath}:${androidSdk}/share/android-sdk/platform-tools:${androidSdk}/share/android-sdk/tools:${androidSdk}/share/android-sdk/tools/bin:$PATH"
       echo "Android environment is ready."

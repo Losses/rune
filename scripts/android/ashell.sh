@@ -5,8 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.." # repo root
 export ASE_CMD="$*"
-exec nix develop --command bash -c '
-  setup_android_env >/dev/null 2>&1
+exec nix develop .#android --command bash -ec '
+  setup_android_env >/dev/null
   export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
   eval "$ASE_CMD"
 '
