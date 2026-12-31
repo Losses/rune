@@ -1422,6 +1422,22 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "cityLyrics": "City Craft歌詞",
+  "@cityLyrics": {
+    "description": "Title of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
+  },
+  "cityLyricsSubtitle": "City Craft街路沿歌詞表示。",
+  "@cityLyricsSubtitle": {
+    "description": "Subtitle of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
+  },
+  "cityLyricsProjected": "投影",
+  "@cityLyricsProjected": {
+    "description": "Option of the City Craft lyrics setting: the lyrics are light on the ground."
+  },
+  "cityLyricsStanding": "立体",
+  "@cityLyricsStanding": {
+    "description": "Option of the City Craft lyrics setting: the lyrics are letters that stand in the city."
+  },
   "appleMusicVisuals": "Apple Music 反応",
   "@appleMusicVisuals": {
     "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."

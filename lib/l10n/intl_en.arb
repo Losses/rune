@@ -1618,6 +1618,22 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
+  "cityLyrics": "Lyrics in City Craft",
+  "@cityLyrics": {
+    "description": "Title of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
+  },
+  "cityLyricsSubtitle": "Show the lyrics along the streets of City Craft.",
+  "@cityLyricsSubtitle": {
+    "description": "Subtitle of the setting for how the scene City Craft shows the lyrics. DNT: City Craft."
+  },
+  "cityLyricsProjected": "Projected",
+  "@cityLyricsProjected": {
+    "description": "Option of the City Craft lyrics setting: the lyrics are light on the ground."
+  },
+  "cityLyricsStanding": "Standing",
+  "@cityLyricsStanding": {
+    "description": "Option of the City Craft lyrics setting: the lyrics are letters that stand in the city."
+  },
   "appleMusicVisuals": "React to Apple Music",
   "@appleMusicVisuals": {
     "description": "Title of a setting on macOS. When on, visuals follow the Apple Music tracks that Rune plays. DNT: Apple Music."
