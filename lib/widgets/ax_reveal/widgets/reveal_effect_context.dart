@@ -172,14 +172,14 @@ class RevealEffectContextState extends State<RevealEffectContext>
   void updateMousePosition(Offset? position) {
     _currentPosition = position;
     _mouseInBoundary = position != null;
+    if (_isUpdateScheduled) return;
 
     final scheduler = SchedulerBinding.instance;
     final stableGeometry =
         scheduler.schedulerPhase == SchedulerPhase.idle ||
         scheduler.schedulerPhase == SchedulerPhase.postFrameCallbacks;
     final hasActiveLight = _hasActiveLight;
-    if (!_isUpdateScheduled &&
-        !scheduler.hasScheduledFrame &&
+    if (!scheduler.hasScheduledFrame &&
         stableGeometry &&
         !hasActiveLight) {
       // Check an inactive pointer without requesting a frame first. Changed

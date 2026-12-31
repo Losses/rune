@@ -1,8 +1,14 @@
+import 'dart:math' as math;
+
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../utils/lerp_controller.dart';
 import '../../widgets/ax_pressure.dart';
+import '../../widgets/ax_reveal/ax_reveal.dart';
+import '../../widgets/ax_reveal/widgets/reveal_effect_context.dart';
 import '../../widgets/smooth_horizontal_scroll.dart';
 
 const _item = ValueKey('first tile');
@@ -42,6 +48,8 @@ Future<void> _wheel(WidgetTester tester, Offset delta) async {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   for (final reduced in [false, true]) {
     testWidgets(
       'a group jump outlives a lazy extent estimate (reduced: $reduced)',
@@ -473,4 +481,238 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
+
+  test(
+    'LerpController smoothing is frame-rate independent across 60/120/144 Hz',
+    () {
+      (double value, Duration elapsed) runAtFrameInterval(
+        Duration step,
+        Duration total,
+      ) {
+        final vsync = _ManualTickerProvider();
+        var value = 0.0;
+        final controller = LerpController(
+          initialValue: 0.0,
+          getter: () => value,
+          setter: (v) => value = v,
+          vsync: vsync,
+        );
+        addTearDown(controller.dispose);
+        controller.lerp(1000.0);
+        // Prime _lastElapsed at zero so all refresh rates start from value 0.0.
+        vsync.tick(Duration.zero);
+        value = 0.0;
+        var elapsed = Duration.zero;
+        while (elapsed + step <= total) {
+          elapsed += step;
+          vsync.tick(elapsed);
+        }
+        return (value, elapsed);
+      }
+
+      const total = Duration(milliseconds: 120);
+      // 60 Hz: 7 x 16667us = 116.669 ms
+      // 120 Hz: 14 x 8333us = 116.662 ms
+      // 144 Hz: 17 x 6944us = 118.048 ms
+      final (at60, elapsed60) = runAtFrameInterval(
+        const Duration(microseconds: 16667),
+        total,
+      );
+      final (at120, elapsed120) = runAtFrameInterval(
+        const Duration(microseconds: 8333),
+        total,
+      );
+      final (at144, elapsed144) = runAtFrameInterval(
+        const Duration(microseconds: 6944),
+        total,
+      );
+
+      double expectedAt(Duration elapsed) =>
+          1000.0 *
+          (1.0 -
+              math.exp(
+                -(elapsed.inMicroseconds / Duration.microsecondsPerSecond) /
+                    0.060,
+              ));
+
+      // Each refresh rate matches the analytical exponential curve closely.
+      expect(at60, closeTo(expectedAt(elapsed60), 0.1));
+      expect(at120, closeTo(expectedAt(elapsed120), 0.1));
+      expect(at144, closeTo(expectedAt(elapsed144), 0.1));
+
+      // Tight cross-rate agreement (difference comes only from step quantization).
+      expect((at60 - at120).abs(), lessThan(0.5));
+      expect((at120 - at144).abs(), lessThan(5.0));
+      expect((at60 - at144).abs(), lessThan(5.0));
+
+      // Snappy half-life: >= 50% of target distance covered within 3 frames at 60 Hz (50.001 ms).
+      final (halfLifeAt60, _) = runAtFrameInterval(
+        const Duration(microseconds: 16667),
+        const Duration(milliseconds: 51),
+      );
+      expect(halfLifeAt60, greaterThanOrEqualTo(500.0));
+    },
+  );
+
+  test(
+    'LerpController reverses immediately mid-glide with zero overshoot',
+    () {
+      final vsync = _ManualTickerProvider();
+      var value = 0.0;
+      final controller = LerpController(
+        initialValue: 0.0,
+        getter: () => value,
+        setter: (v) => value = v,
+        vsync: vsync,
+      );
+      addTearDown(controller.dispose);
+      controller.lerp(600.0);
+      vsync.tick(const Duration(milliseconds: 16));
+      vsync.tick(const Duration(milliseconds: 32));
+      final beforeReverse = value;
+      expect(beforeReverse, greaterThan(0.0));
+      expect(beforeReverse, lessThan(600.0));
+
+      final target = beforeReverse - 120.0;
+      controller.lerp(target);
+      vsync.tick(const Duration(milliseconds: 48));
+      expect(value, lessThan(beforeReverse));
+      expect(value, greaterThanOrEqualTo(target));
+
+      for (var ms = 64; ms <= 600; ms += 16) {
+        vsync.tick(Duration(milliseconds: ms));
+        expect(value, greaterThanOrEqualTo(target - 0.001));
+      }
+      expect(value, closeTo(target, 0.01));
+    },
+  );
+
+  test(
+    'LerpController clamps a 100ms frame hitch to a 33.33ms step',
+    () {
+      final vsync = _ManualTickerProvider();
+      var value = 0.0;
+      final controller = LerpController(
+        initialValue: 0.0,
+        getter: () => value,
+        setter: (v) => value = v,
+        vsync: vsync,
+      );
+      addTearDown(controller.dispose);
+      controller.lerp(1000.0);
+      // Establish _lastElapsed with the initial frame.
+      vsync.tick(Duration.zero);
+      final afterInitial = value;
+      final remaining = 1000.0 - afterInitial;
+
+      // Simulate a 100ms single-frame hitch.
+      vsync.tick(const Duration(milliseconds: 100));
+      final hitchStep = value - afterInitial;
+      final maxExpectedAlpha = 1.0 - math.exp(-(1.0 / 30.0) / 0.060);
+      expect(hitchStep / remaining, closeTo(maxExpectedAlpha, 0.001));
+    },
+  );
+
+  test(
+    'LerpController free-spin wheel burst produces smooth bounded steps',
+    () {
+      final vsync = _ManualTickerProvider();
+      var value = 0.0;
+      final controller = LerpController(
+        initialValue: 0.0,
+        getter: () => value,
+        setter: (v) => value = v,
+        vsync: vsync,
+      );
+      addTearDown(controller.dispose);
+      final steps = <double>[];
+      var target = 0.0;
+      for (var i = 1; i <= 15; i++) {
+        target += 60.0;
+        controller.lerp(target);
+        final prev = value;
+        vsync.tick(Duration(milliseconds: i * 16));
+        steps.add(value - prev);
+      }
+      expect(steps, everyElement(greaterThan(0.0)));
+      // Steady one-way burst steps stay bounded well below a full multi-notch jump.
+      expect(steps, everyElement(lessThan(80.0)));
+    },
+  );
+
+  testWidgets(
+    'AxReveal RepaintBoundary isolates child CustomPaint during hover and scroll updates',
+    (tester) async {
+      var paintCount = 0;
+      await tester.pumpWidget(
+        FluentApp(
+          home: RevealEffectContext(
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 200,
+                height: 200,
+                child: AxReveal(
+                  child: CustomPaint(
+                    painter: _CountingPainter(() => paintCount++),
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(paintCount, 1);
+
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(20, 20));
+      await mouse.moveTo(const Offset(40, 40));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      for (var i = 0; i < 6; i++) {
+        final pos = Offset(40.0 + i * 15, 40.0 + i * 10);
+        await tester.sendEventToBinding(
+          PointerScrollEvent(position: pos, scrollDelta: const Offset(0, 40)),
+        );
+        await mouse.moveTo(pos);
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      await tester.pumpAndSettle();
+      expect(paintCount, 1);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+}
+
+class _ManualTickerProvider implements TickerProvider {
+  Ticker? _ticker;
+  TickerCallback? _onTick;
+
+  @override
+  Ticker createTicker(TickerCallback onTick) {
+    _onTick = onTick;
+    _ticker = Ticker(onTick);
+    return _ticker!;
+  }
+
+  void tick(Duration elapsed) {
+    if (_ticker?.isActive ?? false) _onTick?.call(elapsed);
+  }
+}
+
+class _CountingPainter extends CustomPainter {
+  final VoidCallback onPaint;
+  _CountingPainter(this.onPaint);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    onPaint();
+    canvas.drawRect(Offset.zero & size, Paint()..color = Colors.black);
+  }
+
+  @override
+  bool shouldRepaint(covariant _CountingPainter oldDelegate) => false;
 }
