@@ -413,8 +413,8 @@ void main() {
             ],
           );
           await _open(tester, open);
-          Future<void> choose(String text) async {
-            for (final label in [text, 'Confirm']) {
+          Future<void> choose(String text, {bool confirm = true}) async {
+            for (final label in [text, if (confirm) 'Confirm']) {
               await tester.ensureVisible(find.text(label));
               await tester.pumpAndSettle();
               await tester.tap(find.text(label));
@@ -422,7 +422,7 @@ void main() {
             }
           }
 
-          await choose('Rune device');
+          await choose('Rune device', confirm: false);
           if (step == 'libraries') await choose('Device 0');
           final (first, last) = step == 'libraries'
               ? ('Library 0', 'Library 7')

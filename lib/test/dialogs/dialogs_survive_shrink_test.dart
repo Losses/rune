@@ -425,8 +425,6 @@ void main() {
       afterOpen: (tester) async {
         await tester.tap(find.text('WebDAV'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Confirm'));
-        await tester.pumpAndSettle();
       },
       providers: [
         ChangeNotifierProvider(
