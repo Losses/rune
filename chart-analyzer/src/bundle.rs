@@ -459,15 +459,21 @@ fn unit(name: &str, v: f64) -> Result<(), String> {
 }
 
 fn unit_all(name: &str, v: &[f64]) -> Result<(), String> {
-    v.iter()
-        .enumerate()
-        .try_for_each(|(i, &x)| unit(&format!("{name}[{i}]"), x))
+    for (i, &x) in v.iter().enumerate() {
+        if !(x.is_finite() && (0.0..=1.0).contains(&x)) {
+            return Err(format!("{name}[{i}] is not between 0 and 1: {x}"));
+        }
+    }
+    Ok(())
 }
 
 fn finite_all(name: &str, v: &[f64]) -> Result<(), String> {
-    v.iter()
-        .enumerate()
-        .try_for_each(|(i, &x)| finite(&format!("{name}[{i}]"), x))
+    for (i, &x) in v.iter().enumerate() {
+        if !x.is_finite() {
+            return Err(format!("{name}[{i}] is not finite: {x}"));
+        }
+    }
+    Ok(())
 }
 
 fn valid_denominator(d: u32) -> bool {
@@ -632,16 +638,36 @@ impl AnalysisBundle {
                 }
             }
         }
-        for (name, events) in [
-            ("low", &m.streams.low.events),
-            ("mid", &m.streams.mid.events),
-            ("high", &m.streams.high.events),
-            ("harmonic", &m.streams.harmonic.events),
-            ("phrase", &m.streams.phrase.events),
+        for (t_name, strength_name, events) in [
+            (
+                "streams.low.t",
+                "streams.low.strength",
+                &m.streams.low.events,
+            ),
+            (
+                "streams.mid.t",
+                "streams.mid.strength",
+                &m.streams.mid.events,
+            ),
+            (
+                "streams.high.t",
+                "streams.high.strength",
+                &m.streams.high.events,
+            ),
+            (
+                "streams.harmonic.t",
+                "streams.harmonic.strength",
+                &m.streams.harmonic.events,
+            ),
+            (
+                "streams.phrase.t",
+                "streams.phrase.strength",
+                &m.streams.phrase.events,
+            ),
         ] {
             for e in events {
-                finite(&format!("streams.{name}.t"), e[0])?;
-                unit(&format!("streams.{name}.strength"), e[1])?;
+                finite(t_name, e[0])?;
+                unit(strength_name, e[1])?;
             }
         }
         for l in &m.lead {
@@ -740,22 +766,22 @@ impl AnalysisBundle {
             }
         }
         for (name, curve) in [
-            ("loudness", &c.loudness),
-            ("brightness", &c.brightness),
-            ("percussive", &c.percussive),
-            ("beat_conf", &c.beat_conf),
-            ("drum_weight", &c.drum_weight),
-            ("anticipation", &c.anticipation),
+            ("curves.loudness", &c.loudness),
+            ("curves.brightness", &c.brightness),
+            ("curves.percussive", &c.percussive),
+            ("curves.beat_conf", &c.beat_conf),
+            ("curves.drum_weight", &c.drum_weight),
+            ("curves.anticipation", &c.anticipation),
         ] {
-            unit_all(&format!("curves.{name}"), curve)?;
+            unit_all(name, curve)?;
         }
         for (name, curve) in [
-            ("feel", &c.feel),
-            ("harmonic_change", &c.harmonic_change),
-            ("note_density", &c.note_density),
-            ("swell", &c.swell),
+            ("curves.feel", &c.feel),
+            ("curves.harmonic_change", &c.harmonic_change),
+            ("curves.note_density", &c.note_density),
+            ("curves.swell", &c.swell),
         ] {
-            finite_all(&format!("curves.{name}"), curve)?;
+            finite_all(name, curve)?;
         }
         Ok(())
     }
@@ -829,6 +855,53 @@ impl AnalysisBundle {
             loudness_p10: c.loudness_p10,
             silent_spans: c.silent_spans.clone(),
             kick_rolls: t.kick_rolls.clone(),
+        }
+    }
+
+    /// The chart of this bundle, consuming the bundle so large vectors and strings are moved
+    /// without cloning. Produces output identical to [`Self::to_chart`].
+    pub fn into_chart(self) -> Chart {
+        let (t, m, s, c) = (self.tempo, self.motion, self.structure, self.curves);
+        Chart {
+            version: CHART_VERSION,
+            title: self.title,
+            audio: self.audio,
+            duration: self.duration,
+            analysis_seconds: self.analysis_seconds,
+            analyzer: ANALYZER.to_string(),
+            tempo: ChartTempo {
+                bpm: t.bpm,
+                confidence: t.confidence,
+                feel: t.feel_hz,
+                motion_octave: t.motion_octave,
+            },
+            beats: m.beats,
+            meter: Meter {
+                beats_per_bar: m.meter.beats_per_bar,
+                confidence: m.meter.confidence,
+            },
+            meter_tree: None,
+            sections: s.sections,
+            streams: m.streams,
+            lead: m.lead,
+            curves: Curves {
+                hop: c.hop,
+                loudness: c.loudness,
+                brightness: c.brightness,
+                percussive: c.percussive,
+                beat_conf: c.beat_conf,
+                feel: c.feel,
+                harmonic_change: c.harmonic_change,
+                note_density: c.note_density,
+                swell: c.swell,
+                drum_weight: c.drum_weight,
+            },
+            drum_weight: t.song_drum_weight,
+            lra: round_to(self.basic.lra_lu, 2),
+            section_loudness_lu: s.section_loudness_lu,
+            loudness_p10: c.loudness_p10,
+            silent_spans: c.silent_spans,
+            kick_rolls: t.kick_rolls,
         }
     }
 }
@@ -1397,6 +1470,66 @@ mod tests {
                 "the two curves differ"
             );
         }
+    }
+    #[test]
+    fn into_chart_matches_to_chart_bit_exact() {
+        let bundle = analyze_bundle(&music(18.0));
+        bundle.validate().expect("valid");
+        let cloned = bundle.to_chart();
+        let owned = bundle.into_chart();
+        assert_eq!(owned, cloned);
+        assert_eq!(
+            serde_json::to_vec(&owned).unwrap(),
+            serde_json::to_vec(&cloned).unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_reports_exact_error_messages_for_streams_curves_and_basic() {
+        let good = analyze_bundle(&music(18.0));
+        good.validate().expect("valid");
+
+        let mut b = good.clone();
+        b.motion.streams.low.events.push([f64::NAN, 0.5]);
+        assert_eq!(
+            b.validate().unwrap_err(),
+            "streams.low.t is not finite: NaN"
+        );
+
+        let mut b = good.clone();
+        b.motion.streams.phrase.events.push([1.0, 1.5]);
+        assert_eq!(
+            b.validate().unwrap_err(),
+            "streams.phrase.strength is not between 0 and 1: 1.5"
+        );
+
+        let mut b = good.clone();
+        b.curves.loudness[3] = 1.2;
+        assert_eq!(
+            b.validate().unwrap_err(),
+            "curves.loudness[3] is not between 0 and 1: 1.2"
+        );
+
+        let mut b = good.clone();
+        b.curves.swell[2] = f64::INFINITY;
+        assert_eq!(
+            b.validate().unwrap_err(),
+            "curves.swell[2] is not finite: inf"
+        );
+
+        let mut b = good.clone();
+        b.basic.band_energy_6[0] = 2.0;
+        assert_eq!(
+            b.validate().unwrap_err(),
+            "basic.band_energy_6[0] is not between 0 and 1: 2"
+        );
+
+        let mut b = good;
+        b.basic.loudness_percentiles_lu[1] = f64::NEG_INFINITY;
+        assert_eq!(
+            b.validate().unwrap_err(),
+            "basic.loudness_percentiles_lu[1] is not finite: -inf"
+        );
     }
 }
 

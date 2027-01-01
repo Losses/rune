@@ -1224,6 +1224,35 @@ impl Chart {
         chart.finish()
     }
 
+    /// The chart of an owned analysis bundle, moving its curves, streams, beats, sections, and
+    /// anticipation instead of cloning them. Output is identical to [`Chart::from_bundle`].
+    pub fn from_bundle_owned(mut bundle: chart_analyzer::AnalysisBundle) -> Self {
+        let valid = bundle.validate().is_ok();
+        let segments: Vec<MeterSeg> = bundle
+            .motion
+            .meter_segments
+            .iter()
+            .map(|s| MeterSeg {
+                start: s.start,
+                end: s.end,
+                beats_per_bar: s.beats_per_bar,
+                beat_quarter_num: s.beat_quarter_num,
+                beat_quarter_den: s.beat_quarter_den,
+                confidence: s.confidence,
+            })
+            .collect();
+        let anticipation = std::mem::take(&mut bundle.curves.anticipation);
+        let mut chart = Self::from_analysis(bundle.into_chart());
+        let fallback = std::mem::replace(&mut chart.meter_segments, segments);
+        if !valid || chart.check_meter().is_err() {
+            chart.meter_segments = fallback;
+        }
+        if valid && chart.sections.len() >= 2 && anticipation.len() == chart.curves.loudness.len() {
+            chart.anticipation = anticipation;
+        }
+        chart.finish()
+    }
+
     /// The chart with what is made from the rest of it: one meter of quarter-note beats if it has
     /// no meter segments, the anticipation of its sections if it has none (and has a loudness
     /// curve to be as long as), and the quarter notes before each beat. Every way to a chart ends
@@ -2791,7 +2820,7 @@ impl ChartFollower {
             let chart = match analysis.run(&cancel) {
                 Ok(bundle) => {
                     info!("Analysed {name} in {:.2?}", start.elapsed());
-                    Some(Chart::from_bundle(&bundle))
+                    Some(Chart::from_bundle_owned(bundle))
                 }
                 Err(e) if e.downcast_ref::<Cancelled>().is_some() => {
                     info!("Analysis of {name} cancelled");
