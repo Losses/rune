@@ -5796,6 +5796,7 @@ dependencies = [
  "once_cell",
  "rand 0.10.3",
  "raw-window-handle",
+ "realfft",
  "reqwest 0.12.18",
  "rodio",
  "rtrb",

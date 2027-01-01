@@ -34,6 +34,7 @@ rodio = { version = "0.23.0", default-features = false, features = [
     "symphonia-flac",
     "symphonia-isomp4",
 ] }
+realfft = "3.4.0"
 rustfft = "6.2.0"
 rtrb = "0.3.2"
 tokio-util = "0.7.11"

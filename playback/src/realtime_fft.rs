@@ -25,9 +25,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 use rodio::{ChannelCount, Sample, SampleRate, Source, source::SeekError};
 use rtrb::{Consumer, Producer, RingBuffer};
-use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use simple_channel::{SimpleChannel, SimpleReceiver, SimpleSender};
 
 /// Number of sub-sampled mono points in the sliding `flame_visualization` FFT window.
@@ -482,17 +482,18 @@ impl<S: Source> Source for FftTapSource<S> {
 }
 
 /// Synchronous `flame_visualization` DSP core that maintains a 12 ms sub-sampled mono sliding
-/// window and computes a 512-point linear magnitude FFT weighted in the frequency domain by a
+/// window and computes a 512-point linear magnitude real FFT weighted in the frequency domain by a
 /// symmetric Nuttall window without per-frame FFT planning or scratch allocations.
 pub(crate) struct SpectrumAnalyzer {
     fft_size: usize,
     sample_rate: u32,
     frame_stride: usize,
     frames_until_sample: usize,
-    fft: Arc<dyn Fft<f32>>,
+    fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
-    fft_buf: Vec<Complex<f32>>,
-    scratch: Vec<Complex<f32>>,
+    fft_input: Vec<f32>,
+    fft_output: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
     magnitudes: Vec<f32>,
     ring: Vec<f32>,
     ring_pos: usize,
@@ -509,9 +510,11 @@ impl SpectrumAnalyzer {
     pub(crate) fn with_config(fft_size: usize, sample_rate: u32) -> Self {
         let fft_size = fft_size.max(2);
         let sample_rate = sample_rate.max(1);
-        let mut planner = FftPlanner::<f32>::new();
+        let mut planner = RealFftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(fft_size);
-        let scratch_len = fft.get_inplace_scratch_len();
+        let fft_input = fft.make_input_vec();
+        let fft_output = fft.make_output_vec();
+        let fft_scratch = fft.make_scratch_vec();
         let window = build_nuttall_window(fft_size);
 
         Self {
@@ -521,8 +524,9 @@ impl SpectrumAnalyzer {
             frames_until_sample: 0,
             fft,
             window,
-            fft_buf: vec![Complex::new(0.0, 0.0); fft_size],
-            scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+            fft_input,
+            fft_output,
+            fft_scratch,
             magnitudes: vec![0.0; fft_size],
             ring: vec![0.0; fft_size],
             ring_pos: 0,
@@ -606,40 +610,49 @@ impl SpectrumAnalyzer {
         if pad == 0 {
             let tail = &self.ring[self.ring_pos..];
             let head = &self.ring[..self.ring_pos];
-            let mut idx = 0;
-            for &sample in tail {
-                self.fft_buf[idx] = Complex::new(sample, 0.0);
-                idx += 1;
-            }
-            for &sample in head {
-                self.fft_buf[idx] = Complex::new(sample, 0.0);
-                idx += 1;
-            }
+            let tail_len = tail.len();
+            self.fft_input[..tail_len].copy_from_slice(tail);
+            self.fft_input[tail_len..].copy_from_slice(head);
         } else {
-            for slot in &mut self.fft_buf[..pad] {
-                *slot = Complex::new(0.0, 0.0);
-            }
-            for i in 0..self.ring_filled {
-                self.fft_buf[pad + i] = Complex::new(self.ring[i], 0.0);
-            }
+            self.fft_input[..pad].fill(0.0);
+            self.fft_input[pad..].copy_from_slice(&self.ring[..self.ring_filled]);
         }
 
-        self.fft
-            .process_with_scratch(&mut self.fft_buf, &mut self.scratch);
+        if self
+            .fft
+            .process_with_scratch(
+                &mut self.fft_input,
+                &mut self.fft_output,
+                &mut self.fft_scratch,
+            )
+            .is_err()
+        {
+            out.fill(0.0);
+            return true;
+        }
 
-        // Weight linear magnitudes by the symmetric Nuttall window in the frequency domain and
-        // normalize by the frame peak so the flame rises symmetrically in the center.
+        // Compute linear magnitudes on the non-redundant half spectrum (0..=fft_size/2), mirror
+        // conjugate-symmetric raw magnitudes before applying the symmetric Nuttall frequency
+        // window (window[n - 1 - i] == window[i]), and normalize by the frame peak so the flame
+        // rises symmetrically in the center.
+        let half = self.fft_size / 2;
+        let mirror_end = self.fft_size - half;
         let mut max_value = 0.0_f32;
-        for i in 0..self.fft_size {
-            let raw = self.fft_buf[i].norm();
-            let weighted = if raw.is_finite() {
-                raw * self.window[i]
-            } else {
-                0.0
-            };
+        for i in 0..=half {
+            let raw = self.fft_output[i].norm();
+            let finite_raw = if raw.is_finite() { raw } else { 0.0 };
+            let weighted = finite_raw * self.window[i];
             self.magnitudes[i] = weighted;
             if weighted > max_value {
                 max_value = weighted;
+            }
+            if i >= 1 && i < mirror_end {
+                let mirror_idx = self.fft_size - i;
+                let mirror_weighted = finite_raw * self.window[mirror_idx];
+                self.magnitudes[mirror_idx] = mirror_weighted;
+                if mirror_weighted > max_value {
+                    max_value = mirror_weighted;
+                }
             }
         }
 
@@ -1833,5 +1846,117 @@ mod tests {
         fft.release_worker();
         let _ = wait_for_active_flame(&receiver).await;
         assert_eq!(fft.emitted_frames(), 2);
+    }
+
+    #[test]
+    fn realfft_spectrum_matches_complex_rustfft_reference() {
+        use rustfft::FftPlanner;
+
+        fn reference_compute(analyzer: &SpectrumAnalyzer) -> Vec<f32> {
+            let fft_size = analyzer.fft_size;
+            let mut out = vec![0.0_f32; fft_size];
+            if analyzer.ring_filled == 0 {
+                return out;
+            }
+            let mut planner = FftPlanner::<f32>::new();
+            let fft = planner.plan_fft_forward(fft_size);
+            let mut fft_buf = vec![Complex::new(0.0, 0.0); fft_size];
+            let pad = fft_size - analyzer.ring_filled;
+            if pad == 0 {
+                let tail = &analyzer.ring[analyzer.ring_pos..];
+                let head = &analyzer.ring[..analyzer.ring_pos];
+                let mut idx = 0;
+                for &sample in tail {
+                    fft_buf[idx] = Complex::new(sample, 0.0);
+                    idx += 1;
+                }
+                for &sample in head {
+                    fft_buf[idx] = Complex::new(sample, 0.0);
+                    idx += 1;
+                }
+            } else {
+                for i in 0..analyzer.ring_filled {
+                    fft_buf[pad + i] = Complex::new(analyzer.ring[i], 0.0);
+                }
+            }
+            let mut scratch = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
+            fft.process_with_scratch(&mut fft_buf, &mut scratch);
+
+            let mut magnitudes = vec![0.0_f32; fft_size];
+            let mut max_value = 0.0_f32;
+            for i in 0..fft_size {
+                let raw = fft_buf[i].norm();
+                let weighted = if raw.is_finite() {
+                    raw * analyzer.window[i]
+                } else {
+                    0.0
+                };
+                magnitudes[i] = weighted;
+                if weighted > max_value {
+                    max_value = weighted;
+                }
+            }
+            if max_value <= SILENCE_EPSILON || !max_value.is_finite() {
+                return out;
+            }
+            let inv_max = 1.0 / max_value;
+            for (dst, &v) in out.iter_mut().zip(magnitudes.iter()) {
+                *dst = (v * inv_max).clamp(0.0, 1.0);
+            }
+            out
+        }
+
+        let sample_rate = 48_000;
+        let stride = SpectrumAnalyzer::stride_for_rate(sample_rate);
+        let mut cases: Vec<(&str, Vec<f32>)> = Vec::new();
+        cases.push((
+            "sine_partial_fill",
+            sine_interleaved(440.0, sample_rate, 1, stride * 128, 0.6),
+        ));
+        cases.push((
+            "sine_full_ring",
+            sine_interleaved(1_000.0, sample_rate, 1, stride * 700, 0.8),
+        ));
+        let mut multi_tone = Vec::with_capacity(stride * 600);
+        for i in 0..(stride * 600) {
+            let t = i as f32 / sample_rate as f32;
+            multi_tone.push(
+                0.35 * (TAU * 110.0 * t).sin()
+                    + 0.25 * (TAU * 440.0 * t).sin()
+                    + 0.2 * (TAU * 2_500.0 * t).sin()
+                    + 0.1 * (TAU * 11_000.0 * t).sin(),
+            );
+        }
+        cases.push(("multi_tone_wrapped", multi_tone));
+        let mut impulse = vec![0.0_f32; stride * 512];
+        impulse[stride * 200] = 1.0;
+        cases.push(("impulse", impulse));
+        cases.push(("silence", vec![0.0_f32; stride * 512]));
+
+        let mut analyzer = SpectrumAnalyzer::new(sample_rate);
+        let mut actual = Vec::new();
+        let mut overall_max_diff = 0.0_f32;
+        for (name, pcm) in cases {
+            analyzer.reset();
+            analyzer.push_interleaved(&pcm, 1);
+            let actual_silent = analyzer.compute_into(&mut actual);
+            let expected = reference_compute(&analyzer);
+            let expected_silent = expected.iter().all(|&v| v == 0.0);
+            assert_eq!(
+                actual_silent, expected_silent,
+                "silence flag mismatch on {name}"
+            );
+            let max_diff = actual
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            overall_max_diff = overall_max_diff.max(max_diff);
+            assert!(
+                max_diff < 1e-5,
+                "case {name} exceeded parity tolerance: max_abs_diff={max_diff:e}"
+            );
+        }
+        assert!(overall_max_diff < 1e-5);
     }
 }
