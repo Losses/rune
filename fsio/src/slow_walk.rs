@@ -63,6 +63,17 @@ impl FileIo for SlowWalkIo {
         self.inner.open_async(path, open_mode).await
     }
 
+    async fn open_with_size_async(
+        &self,
+        path: &Path,
+        open_mode: OpenMode,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        self.inner
+            .open_with_size_async(path, open_mode, known_size)
+            .await
+    }
+
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
         self.inner.read(path)
     }

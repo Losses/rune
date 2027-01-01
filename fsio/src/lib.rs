@@ -302,6 +302,18 @@ pub trait FileIo: Send + Sync {
         path: &Path,
         open_mode: OpenMode,
     ) -> Result<Box<dyn FileStream>, FileIoError>;
+    /// Async counterpart to [`FileIo::open_with_size`]. Backends that otherwise
+    /// issue a separate `stat` during open (such as OpenDAL) can skip it when
+    /// `known_size` is `Some(size)` with `size > 0`.
+    async fn open_with_size_async(
+        &self,
+        path: &Path,
+        open_mode: OpenMode,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        let _ = known_size;
+        self.open_async(path, open_mode).await
+    }
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError>;
     fn read_to_string(&self, path: &Path) -> Result<String, FileIoError>;
     async fn write(&self, path: &Path, contents: &[u8]) -> Result<(), FileIoError>;

@@ -142,12 +142,29 @@ pub async fn materialized_path<C: ConnectionTrait>(
     root: &Path,
     id: i32,
 ) -> Result<Option<PathBuf>> {
+    Ok(materialized_path_with_size(db, fsio, root, id)
+        .await?
+        .map(|(path, _)| path))
+}
+
+pub async fn materialized_path_with_size<C: ConnectionTrait>(
+    db: &C,
+    fsio: &FsIo,
+    root: &Path,
+    id: i32,
+) -> Result<Option<(PathBuf, Option<u64>)>> {
     let Some(row) = media_files::Entity::find_by_id(id).one(db).await? else {
         return Ok(None);
     };
+    let size = row
+        .content_size
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|&value| value > 0);
     let fsio = fsio.clone();
     let root = root.to_path_buf();
-    task::spawn_blocking(move || row_path(&fsio, &root, &row)).await?
+    Ok(task::spawn_blocking(move || row_path(&fsio, &root, &row))
+        .await??
+        .map(|path| (path, size)))
 }
 
 /// Resolve local availability, origin, canonical local path, and remote content

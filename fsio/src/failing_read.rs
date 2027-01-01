@@ -234,6 +234,20 @@ impl FileIo for FailingReadIo {
         Ok(self.fault.wrap(stream, open_mode))
     }
 
+    async fn open_with_size_async(
+        &self,
+        path: &Path,
+        open_mode: OpenMode,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        self.fault.check(path, DocumentOperation::Open)?;
+        let stream = self
+            .inner
+            .open_with_size_async(path, open_mode, known_size)
+            .await?;
+        Ok(self.fault.wrap(stream, open_mode))
+    }
+
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
         self.inner.read(path)
     }

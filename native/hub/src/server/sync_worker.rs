@@ -22,7 +22,9 @@ use anyhow::Error;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use database::actions::cover_art::BodyIntegritySweep;
-use database::actions::file::{ManagedAudioVerifier, file_ids_by_uuid, materialized_path};
+use database::actions::file::{
+    ManagedAudioVerifier, file_ids_by_uuid, materialized_path, materialized_path_with_size,
+};
 use database::actions::library::clean_local_orphans;
 use database::actions::logging::{LogLevel, insert_log};
 use database::credentials::CredentialStore;
@@ -3835,6 +3837,17 @@ impl PlaybackSourceResolver for PairedAudioResolver {
             id,
         ))
     }
+    fn local_path_with_size(
+        &self,
+        id: i32,
+    ) -> BoxFuture<'static, Result<Option<playback::player::LocalPathWithSize>>> {
+        Box::pin(resolve_materialized_path_with_size(
+            self.node.clone(),
+            self.library_id.clone(),
+            self.held_library.clone(),
+            id,
+        ))
+    }
     fn requires_stream(&self, id: i32) -> BoxFuture<'static, Result<bool>> {
         let node = self.node.clone();
         let library_id = self.library_id.clone();
@@ -3918,9 +3931,22 @@ async fn resolve_materialized_path(
     held_library: Option<LibraryHandle>,
     id: i32,
 ) -> Result<Option<PathBuf>> {
+    Ok(
+        resolve_materialized_path_with_size(node, library_id, held_library, id)
+            .await?
+            .map(|(path, _)| path),
+    )
+}
+
+async fn resolve_materialized_path_with_size(
+    node: Weak<NodeContext>,
+    library_id: String,
+    held_library: Option<LibraryHandle>,
+    id: i32,
+) -> Result<Option<(PathBuf, Option<u64>)>> {
     let (_owner, library) =
         PairedAudioResolver::acquire_library(&node, &library_id, held_library).await?;
-    materialized_path(
+    materialized_path_with_size(
         library.main_db.as_ref(),
         &library.fsio,
         Path::new(&library.media_root),

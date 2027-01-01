@@ -19,7 +19,7 @@ use crate::opendal_fs::shared_tls_config;
 use crate::OpenDalConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 pub(crate) const RETRY_MAX_TIMES: usize = 3;
 pub(crate) const RETRY_MIN_DELAY: Duration = Duration::from_millis(200);
@@ -210,5 +210,15 @@ mod tests {
 
         assert!(Arc::ptr_eq(&t1, &t2));
         assert!(!Arc::ptr_eq(&t1, &t3));
+    }
+
+    #[test]
+    fn read_timeout_leaves_room_for_retry_inside_startup_budget() {
+        use super::{CONNECT_TIMEOUT, READ_TIMEOUT, RETRY_MIN_DELAY};
+        use std::time::Duration;
+
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(READ_TIMEOUT, Duration::from_secs(12));
+        assert!(READ_TIMEOUT * 2 + RETRY_MIN_DELAY < Duration::from_secs(30));
     }
 }

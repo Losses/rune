@@ -161,7 +161,8 @@ impl OpenDalFsIo {
     }
 
     /// Runs an async operation on `self.handle`: directly when already on that
-    /// runtime, or spawned onto it otherwise.
+    /// runtime, or spawned onto it otherwise. Dropping the returned future aborts
+    /// any spawned task so cancelled or timed-out requests do not leak permits.
     async fn run_on_handle<T, F>(&self, operation: &str, future: F) -> Result<T, FileIoError>
     where
         T: Send + 'static,
@@ -170,10 +171,11 @@ impl OpenDalFsIo {
         if Handle::try_current().ok().map(|h| h.id()) == Some(self.handle.id()) {
             future.await
         } else {
-            self.handle
-                .spawn(future)
-                .await
-                .map_err(|_| remote_error(operation))?
+            let handle = self.handle.spawn(future);
+            let mut guard = AbortOnDrop(Some(handle.abort_handle()));
+            let result = handle.await;
+            guard.0 = None;
+            result.map_err(|_| remote_error(operation))?
         }
     }
 
@@ -438,6 +440,16 @@ fn path_string(key: &str) -> String {
     key.to_string()
 }
 
+struct AbortOnDrop(Option<task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(abort) = self.0.take() {
+            abort.abort();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{classify_open_error, path_to_key, OpenDalErrorKind};
@@ -560,6 +572,74 @@ mod tests {
             bytes: Buffer::from(vec![7u8; 32]),
         };
         assert_eq!(window.read_into(50, &mut buf), 0);
+    }
+
+    #[test]
+    fn abort_on_drop_cancels_spawned_task_when_future_is_dropped() {
+        use super::{OpenDalConfig, OpenDalFsIo};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let target_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let caller_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let fs = OpenDalFsIo::new(
+            OpenDalConfig::WebDav {
+                endpoint: "http://127.0.0.1:9".into(),
+                root: "/".into(),
+                username: String::new(),
+                password: String::new(),
+            },
+            target_rt.handle().clone(),
+        )
+        .unwrap();
+
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        let completed = Arc::new(AtomicBool::new(false));
+
+        struct DropNotifier(Arc<Notify>);
+        impl Drop for DropNotifier {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        caller_rt.block_on(async {
+            let started_task = started.clone();
+            let dropped_task = dropped.clone();
+            let completed_task = completed.clone();
+            {
+                let op = fs.run_on_handle("test", async move {
+                    let _notifier = DropNotifier(dropped_task);
+                    started_task.notify_one();
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    completed_task.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+                tokio::pin!(op);
+                tokio::select! {
+                    _ = started.notified() => {}
+                    res = &mut op => panic!("task finished unexpectedly: {res:?}"),
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(2), dropped.notified())
+                .await
+                .expect("spawned task should be aborted when run_on_handle future is dropped");
+        });
+
+        assert!(!completed.load(Ordering::SeqCst));
     }
 }
 
@@ -801,6 +881,31 @@ impl FileIo for OpenDalFsIo {
         let this = self.clone();
         self.run_on_handle("open", async move { this.open_key_async(&key).await })
             .await
+    }
+
+    async fn open_with_size_async(
+        &self,
+        path: &Path,
+        open_mode: OpenMode,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        if open_mode != OpenMode::Read {
+            return Err(FileIoError::NotSupported("remote write access".into()));
+        }
+        let key = self.key(path)?;
+        let this = self.clone();
+        match known_size.filter(|&size| size > 0) {
+            Some(size) => {
+                self.run_on_handle("open", async move {
+                    this.open_key_with_size_async(&key, size).await
+                })
+                .await
+            }
+            None => {
+                self.run_on_handle("open", async move { this.open_key_async(&key).await })
+                    .await
+            }
+        }
     }
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
         let key = self.key(path)?;

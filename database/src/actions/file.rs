@@ -8,8 +8,8 @@ mod integrity;
 
 pub use access::{
     AudioAvailability, AudioOrigin, ResolvedFileAccess, audio_availability, audio_origin,
-    is_materialized, materialized_path, remote_required_ids, resolve_files_access,
-    resolve_local_id,
+    is_materialized, materialized_path, materialized_path_with_size, remote_required_ids,
+    resolve_files_access, resolve_local_id,
 };
 pub(super) use content::index_cached_download;
 pub use content::{

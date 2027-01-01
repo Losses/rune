@@ -514,6 +514,8 @@ pub enum ServiceTarget {
     Hosted(HostedTrack),
 }
 
+pub type LocalPathWithSize = (PathBuf, Option<u64>);
+
 pub trait PlaybackSourceResolver: Send + Sync {
     fn resolve_track(
         &self,
@@ -541,6 +543,15 @@ pub trait PlaybackSourceResolver: Send + Sync {
     }
     fn local_path(&self, _id: i32) -> BoxFuture<'static, Result<Option<PathBuf>>> {
         Box::pin(async { Ok(None) })
+    }
+    /// Resolve a track's path together with its cached byte length when
+    /// available in the database without extra network I/O.
+    fn local_path_with_size(
+        &self,
+        id: i32,
+    ) -> BoxFuture<'static, Result<Option<LocalPathWithSize>>> {
+        let path = self.local_path(id);
+        Box::pin(async move { Ok(path.await?.map(|path| (path, None))) })
     }
     fn requires_stream(&self, _id: i32) -> BoxFuture<'static, Result<bool>> {
         Box::pin(async { Ok(false) })

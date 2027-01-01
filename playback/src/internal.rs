@@ -117,24 +117,34 @@ where
     .context("decoder probe task failed")?
 }
 
-async fn open_local_source(fsio: Arc<FsIo>, path: PathBuf) -> Result<AnySource> {
+async fn open_local_source(
+    fsio: Arc<FsIo>,
+    path: PathBuf,
+    known_size: Option<u64>,
+) -> Result<AnySource> {
     let remote = fsio.storage() == StorageLocation::Remote;
-    let open_path = path.clone();
-    let stream = task::spawn_blocking(move || fsio.open(&open_path, OpenMode::Read))
-        .await
-        .context("audio file open task failed")?
-        .map_err(|error| {
-            if remote {
-                return match error {
-                    FileIoError::PermissionDenied(_) => anyhow!(RemoteAudioError::AccessRevoked),
-                    error @ (FileIoError::Remote(_) | FileIoError::PathNotFound(_)) => {
-                        anyhow!(RemoteAudioError::unreachable(error))
-                    }
-                    other => anyhow::Error::new(other),
-                };
-            }
-            anyhow::Error::new(error)
-        })?;
+    let stream = if remote {
+        fsio.open_with_size_async(&path, OpenMode::Read, known_size)
+            .await
+    } else {
+        let open_path = path.clone();
+        task::spawn_blocking(move || fsio.open_with_size(&open_path, OpenMode::Read, known_size))
+            .await
+            .context("audio file open task failed")?
+    }
+    .map_err(|error| {
+        if remote {
+            return match error {
+                FileIoError::PermissionDenied(_) => anyhow!(RemoteAudioError::AccessRevoked),
+                error @ (FileIoError::Remote(_) | FileIoError::PathNotFound(_)) => {
+                    anyhow!(RemoteAudioError::unreachable(error))
+                }
+                other => anyhow::Error::new(other),
+            };
+        }
+        anyhow::Error::new(error)
+    })?;
+    let known_len = known_size.filter(|&size| size > 0).or_else(|| stream.len());
     let failure = Arc::new(Mutex::new(None));
     let stream = if remote {
         Box::new(FailureTrackingFile {
@@ -153,7 +163,7 @@ async fn open_local_source(fsio: Arc<FsIo>, path: PathBuf) -> Result<AnySource> 
     let mut decoder = match probe_decoder(
         BufReader::with_capacity(64 * 1024, stream),
         extension.map(str::to_owned),
-        None,
+        known_len,
         ogg_layout_mode,
     )
     .await
@@ -372,11 +382,13 @@ async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, Pa
     Ok((AnySource::Online(decoder, failed, audio), PathBuf::new()))
 }
 
-/// What a load brings: audio this player decodes, or a track that a platform host plays.
+/// What a load brings: audio this player decodes, a track that a platform host plays,
+/// or a remote track whose open was deferred for a paused startup restore.
 #[derive(Debug)]
 pub enum LoadedSource {
     Audio(AnySource),
     Hosted(HostedTrack),
+    Deferred,
 }
 
 impl From<AnySource> for LoadedSource {
@@ -808,6 +820,7 @@ struct PendingLoad {
     position: LoadPosition,
     play: bool,
     restore_position: Option<Duration>,
+    is_restore: bool,
     completions: Vec<CommandCompletion>,
 }
 
@@ -1137,6 +1150,9 @@ pub(crate) struct PlayerInternal {
     // Whether the load in flight starts playing when it completes. Play and Pause change it
     // while the track is still loading.
     play_when_loaded: bool,
+    // Whether the load in flight originated from a startup Restore command.
+    // Restore loads defer remote opens when paused and degrade silently on failure.
+    active_load_is_restore: bool,
     debounce_timer: Option<Instant>,
     cancellation_token: CancellationToken,
     playback_mode: PlaybackMode,
@@ -1272,6 +1288,7 @@ impl PlayerInternal {
             loading_position: None,
             load_generation: 0,
             play_when_loaded: false,
+            active_load_is_restore: false,
             debounce_timer: None,
             cancellation_token,
             playback_mode: PlaybackMode::Sequential,
@@ -1481,7 +1498,7 @@ impl PlayerInternal {
                             self.send_playlist_updated()?;
                             self.set_playback_mode(mode)?;
                             self.failure_chain_signaled = false;
-                            self.load_at(index, false, false, Some(position))?;
+                            self.load_at_inner(index, false, false, Some(position), false, true)?;
                         },
                         PlayerCommand::RestoreTagged { entries, index, position, mode, revision } => {
                             self.last_pause_report = None;
@@ -1503,7 +1520,7 @@ impl PlayerInternal {
                             self.send_playlist_updated()?;
                             self.set_playback_mode(mode)?;
                             self.failure_chain_signaled = false;
-                            self.load_at(index, false, false, Some(position))?;
+                            self.load_at_inner(index, false, false, Some(position), false, true)?;
                         },
                         PlayerCommand::Load { index } => {
                             self.last_pause_report = None;
@@ -1529,6 +1546,7 @@ impl PlayerInternal {
                             let Some(position) = self.loading_position.take() else { continue };
                             let playlist_index = position.playlist_index;
                             let play = self.play_when_loaded;
+                            let is_restore = mem::take(&mut self.active_load_is_restore);
                             self.state = InternalPlaybackState::Stopped;
                             if let Some(pending) = self.pending_load.take() {
                                 debug!("Load completed after a newer request; starting index {}", pending.position.playlist_index);
@@ -1538,7 +1556,14 @@ impl PlayerInternal {
                                 // The pending load answers a newer request the user made, so it
                                 // starts over rather than continue the chain it interrupts.
                                 self.failure_chain_signaled = false;
-                                self.load_at(Some(index), pending.play, mapped, pending.restore_position)?;
+                                self.load_at_inner(
+                                    Some(index),
+                                    pending.play,
+                                    mapped,
+                                    pending.restore_position,
+                                    false,
+                                    pending.is_restore,
+                                )?;
                                 continue;
                             }
                             let mut refused_by = None;
@@ -1570,6 +1595,16 @@ impl PlayerInternal {
                                         LoadedSource::Hosted(hosted) if play => {
                                             self.start_hosted(hosted, track, start.unwrap_or_default())?;
                                         }
+                                        LoadedSource::Deferred if play => {
+                                            self.load_at_inner(
+                                                Some(index),
+                                                true,
+                                                mapped,
+                                                start,
+                                                false,
+                                                false,
+                                            )?;
+                                        }
                                         // A hosted track that comes up paused waits as a local one
                                         // does, and the first play loads it again for its host.
                                         source => {
@@ -1583,6 +1618,26 @@ impl PlayerInternal {
                                             }
                                         }
                                     }
+                                }
+                                Err(e) if is_restore && !play => {
+                                    warn!("Failed to restore track at startup; keeping it paused without skipping: {e:?}");
+                                    let start = self.restore_position.take().unwrap_or_default();
+                                    let reason = UnavailableReason::classify(&e);
+                                    self.event_sender.send(PlayerEvent::Log(InternalLog {
+                                        domain: "playback".into(),
+                                        error: format!("failed to restore the track: {e:#}"),
+                                        item: Some(item.clone()),
+                                        failure: Some(reason),
+                                        answered: true,
+                                        chain_continuation: false,
+                                    }))?;
+                                    if playlist_index < self.playlist.len() {
+                                        let (index, mapped) = self.cursor_for_position(playlist_index, position.mapped);
+                                        let track = LoadedTrack { item, index, mapped, playlist_index, path };
+                                        self.release_host()?;
+                                        self.loaded_paused(track, start)?;
+                                    }
+                                    self.complete_ready_loads();
                                 }
                                 Err(e) => {
                                     error!("Failed to load track: {e:?}");
@@ -2312,7 +2367,7 @@ impl PlayerInternal {
         mapped: bool,
         restore_position: Option<Duration>,
     ) -> Result<()> {
-        self.load_at_inner(index, play, mapped, restore_position, false)
+        self.load_at_inner(index, play, mapped, restore_position, false, false)
     }
 
     fn load_at_inner(
@@ -2322,6 +2377,7 @@ impl PlayerInternal {
         mapped: bool,
         restore_position: Option<Duration>,
         continuing: bool,
+        is_restore: bool,
     ) -> Result<()> {
         if self.state == InternalPlaybackState::Loading {
             if let Some(index) = index {
@@ -2344,6 +2400,7 @@ impl PlayerInternal {
                     },
                     play,
                     restore_position,
+                    is_restore,
                     completions: self.current_completion.take().into_iter().collect(),
                 });
             }
@@ -2376,6 +2433,8 @@ impl PlayerInternal {
             self.load_generation = self.load_generation.wrapping_add(1);
             let generation = self.load_generation;
             self.play_when_loaded = play;
+            self.active_load_is_restore = is_restore;
+            let defer_remote_open = is_restore && !play;
             self.restore_position = restore_position;
             self.loading_position = Some(LoadPosition {
                 playlist_index: mapped_index,
@@ -2449,6 +2508,7 @@ impl PlayerInternal {
                                 None
                             };
                         let resolved_item = item.item.clone();
+                        let remote_storage = fsio.storage() == StorageLocation::Remote;
                         match &resolved_item {
                             PlayingItem::IndependentFile(_) => {
                                 let path = match &item.source {
@@ -2457,7 +2517,15 @@ impl PlayerInternal {
                                         bail!("library stream resolver unavailable")
                                     }
                                 };
-                                let source = open_local_source(fsio, path.clone())
+                                if defer_remote_open && remote_storage {
+                                    debug!("Deferring remote open for paused restore: {path:?}");
+                                    return Ok((
+                                        LoadedSource::Deferred,
+                                        path,
+                                        resolved_item.clone(),
+                                    ));
+                                }
+                                let source = open_local_source(fsio, path.clone(), None)
                                     .await
                                     .with_context(|| format!("Failed to open file: {path:?}"))?;
                                 Ok((source.into(), path, resolved_item.clone()))
@@ -2465,7 +2533,7 @@ impl PlayerInternal {
                             PlayingItem::LibraryTrack { .. }
                                 if matches!(library_track_key, Some(LibraryTrackKey::Rune(_))) =>
                             {
-                                let path = if let (Some(id), Some(resolver)) =
+                                let (path, known_size) = if let (Some(id), Some(resolver)) =
                                     (local_file_id, resolver.as_ref())
                                 {
                                     let requires_stream = item
@@ -2476,23 +2544,42 @@ impl PlayerInternal {
                                         "Track load {index} requires remote streaming: {requires_stream}"
                                     );
                                     if requires_stream {
+                                        if defer_remote_open {
+                                            debug!(
+                                                "Deferring remote stream open for paused restore (track {id})"
+                                            );
+                                            return Ok((
+                                                LoadedSource::Deferred,
+                                                PathBuf::new(),
+                                                resolved_item.clone(),
+                                            ));
+                                        }
                                         let (source, path) =
                                             open_library_stream(resolver, id).await?;
                                         return Ok((source.into(), path, resolved_item.clone()));
                                     }
                                     resolver
-                                        .local_path(id)
+                                        .local_path_with_size(id)
                                         .await?
                                         .context("current local audio is unavailable")?
                                 } else {
-                                    match &item.source {
+                                    let path = match &item.source {
                                         PlaybackSource::Local(path) => path.clone(),
                                         PlaybackSource::LibraryStream => {
                                             bail!("library stream resolver unavailable")
                                         }
-                                    }
+                                    };
+                                    (path, None)
                                 };
-                                let source = open_local_source(fsio, path.clone())
+                                if defer_remote_open && remote_storage {
+                                    debug!("Deferring remote open for paused restore: {path:?}");
+                                    return Ok((
+                                        LoadedSource::Deferred,
+                                        path,
+                                        resolved_item.clone(),
+                                    ));
+                                }
+                                let source = open_local_source(fsio, path.clone(), known_size)
                                     .await
                                     .with_context(|| format!("Failed to open file: {path:?}"))?;
                                 Ok((source.into(), path, resolved_item.clone()))
@@ -2515,8 +2602,12 @@ impl PlayerInternal {
                                 };
                                 match resolver.resolve_service(item.clone()).await? {
                                     ServiceTarget::LocalFile(path) => {
-                                        match open_local_source(Arc::clone(&fsio), path.clone())
-                                            .await
+                                        match open_local_source(
+                                            Arc::clone(&fsio),
+                                            path.clone(),
+                                            None,
+                                        )
+                                        .await
                                         {
                                             Ok(source) => {
                                                 Ok((source.into(), path, resolved_item.clone()))
@@ -2553,6 +2644,7 @@ impl PlayerInternal {
                                                     let source = open_local_source(
                                                         fsio,
                                                         fallback_path.clone(),
+                                                        None,
                                                     )
                                                     .await
                                                     .with_context(|| {
@@ -3283,7 +3375,7 @@ impl PlayerInternal {
         };
         info!("Opening the audio output again at {position:?}");
         self.failure_chain_signaled = false;
-        self.load_at_inner(Some(index), true, mapped, Some(position), true)
+        self.load_at_inner(Some(index), true, mapped, Some(position), true, false)
     }
 
     // How to load the current track again: the way it was loaded, while that still leads to it,
@@ -3346,6 +3438,7 @@ impl PlayerInternal {
         self.flush_abandoned_listen();
         self.load_generation = self.load_generation.wrapping_add(1);
         self.loading_position = None;
+        self.active_load_is_restore = false;
         if let Some(pending) = self.pending_load.take() {
             Self::complete_completions(pending.completions, Err(PlayerCommandError::Superseded));
         }
@@ -5482,7 +5575,7 @@ mod stream_open_tests {
     }
 
     async fn decode_opendal_asset(fsio: Arc<FsIo>) -> Result<()> {
-        let source = open_local_source(fsio, PathBuf::from("startup_0.ogg")).await?;
+        let source = open_local_source(fsio, PathBuf::from("startup_0.ogg"), None).await?;
         let duration = source
             .total_duration()
             .context("decoded duration missing")?;
@@ -5554,7 +5647,7 @@ mod stream_open_tests {
     async fn a_local_open_failure_is_not_a_remote_source_failure() -> Result<()> {
         let fsio = Arc::new(FsIo::new());
         assert_eq!(fsio.storage(), StorageLocation::Local);
-        let error = open_local_source(fsio, PathBuf::from("/no/such/dir/missing.ogg"))
+        let error = open_local_source(fsio, PathBuf::from("/no/such/dir/missing.ogg"), None)
             .await
             .expect_err("a missing local file must fail the source");
         anyhow::ensure!(
@@ -5581,7 +5674,7 @@ mod stream_open_tests {
                 username: "user".into(),
                 password: "wrong".into(),
             })?;
-            let error = open_local_source(fsio, PathBuf::from("startup_0.ogg"))
+            let error = open_local_source(fsio, PathBuf::from("startup_0.ogg"), None)
                 .await
                 .expect_err("rejected credentials must fail the source");
             anyhow::ensure!(
@@ -11261,13 +11354,17 @@ mod playback_state_tests {
                     let library_id = Uuid::new_v4();
                     let tracks = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
                     let first = library_item(library_id, tracks[0]);
-                    commands_sender.send(restore(
-                        library_id,
-                        &tracks,
-                        0,
-                        12.0,
-                        PlaybackMode::RepeatAll,
-                    ))?;
+                    commands_sender.send(PlayerCommand::Restore {
+                        tracks: library_tracks(library_id, &tracks),
+                        index: None,
+                        position: Duration::from_secs(12),
+                        mode: PlaybackMode::RepeatAll,
+                    })?;
+                    commands_sender.send(PlayerCommand::LoadAtPosition {
+                        index: 0,
+                        position: Duration::from_secs(12),
+                        play: true,
+                    })?;
 
                     let mut unavailable_items = Vec::new();
                     let mut saw_end = false;
@@ -12208,6 +12305,280 @@ mod playback_state_tests {
         let post_seek =
             adjusted_position(Some(&health), || Duration::from_millis(500), None, false);
         assert_eq!(post_seek, Duration::from_millis(350));
+    }
+
+    #[tokio::test]
+    async fn paused_remote_restore_defers_open_until_play() -> Result<()> {
+        use fsio::{OpenDalConfig, test_fixtures::WebDavFixture};
+        use tokio::runtime::Handle;
+
+        let fixture = WebDavFixture::start(vec![(
+            "startup_0.ogg".into(),
+            include_bytes!("../../assets/startup_0.ogg").to_vec(),
+        )])
+        .await?;
+        let fsio = Arc::new(FsIo::new_opendal(
+            OpenDalConfig::WebDav {
+                endpoint: fixture.endpoint.clone(),
+                root: "/dav/library/".into(),
+                username: "user".into(),
+                password: "pass".into(),
+            },
+            Handle::current(),
+        )?);
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (event_sender, mut events) = mpsc::unbounded_channel();
+        let mut internal = PlayerInternal::new(
+            commands,
+            event_sender,
+            CancellationToken::new(),
+            commands_sender.clone(),
+            fsio,
+            PcmTap::new(),
+            Arc::new(RwLock::new(None)),
+            Arc::new(TestOutputs::default()),
+        );
+        let item = PlayingItem::IndependentFile("startup_0.ogg".into());
+        let saved_position = Duration::from_millis(1_500);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                commands_sender.send(PlayerCommand::Restore {
+                    tracks: vec![(
+                        item.clone(),
+                        PlaybackSource::Local(PathBuf::from("startup_0.ogg")),
+                    )],
+                    index: Some(0),
+                    position: saved_position,
+                    mode: PlaybackMode::Sequential,
+                })?;
+                let event = run_until_track_state(&mut internal, &mut events).await?;
+                assert!(
+                    matches!(&event, PlayerEvent::Loaded { item: loaded, position, .. }
+                        if *loaded == item && *position == saved_position),
+                    "{event:?}"
+                );
+                assert_eq!(internal.state, InternalPlaybackState::Stopped);
+                assert!(internal.output_stale);
+                assert_eq!(internal.restore_position, Some(saved_position));
+                assert!(
+                    fixture.stat_requests().is_empty(),
+                    "paused remote restore should not issue stat requests: {:?}",
+                    fixture.stat_requests()
+                );
+                assert!(
+                    fixture.write_requests().is_empty(),
+                    "paused remote restore should not issue write requests"
+                );
+
+                // Sending Play should open the deferred remote file and start playback cleanly.
+                let runner = task::spawn_local(async move {
+                    let _ = internal.run().await;
+                    internal
+                });
+                let play = completed_command(&commands_sender, PlayerCommand::Play);
+                let playing_at = expect_playing(&mut events, &item).await?;
+                assert_about(playing_at, saved_position);
+                assert_eq!(tokio_time::timeout(TEST_DEADLINE, play).await??, Ok(()));
+                assert!(
+                    !fixture.stat_requests().is_empty(),
+                    "play after paused remote restore should open the remote file"
+                );
+                assert!(
+                    fixture.write_requests().is_empty(),
+                    "play after paused remote restore should not issue write requests"
+                );
+                commands_sender.send(PlayerCommand::Stop)?;
+                runner.abort();
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn restore_upgraded_by_play_propagates_failure() -> Result<()> {
+        use futures::future::BoxFuture;
+
+        struct GatedFailingRestoreResolver {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl PlaybackSourceResolver for GatedFailingRestoreResolver {
+            fn resolve_id(&self, _file_uuid: Uuid) -> BoxFuture<'static, Result<Option<i32>>> {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Err(anyhow!(RemoteAudioError::LibraryUnavailable))
+                })
+            }
+
+            fn resolve(&self, _id: i32) -> BoxFuture<'static, Result<RemoteAudioSource>> {
+                Box::pin(async { Err(anyhow!(RemoteAudioError::LibraryUnavailable)) })
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (event_sender, mut events) = mpsc::unbounded_channel();
+        let mut internal = PlayerInternal::new(
+            commands,
+            event_sender,
+            CancellationToken::new(),
+            commands_sender.clone(),
+            Arc::new(FsIo::new_noop()),
+            PcmTap::new(),
+            Arc::new(RwLock::new(Some(Arc::new(GatedFailingRestoreResolver {
+                started: started.clone(),
+                release: release.clone(),
+            })))),
+            Arc::new(TestOutputs::default()),
+        );
+        let library_id = Uuid::new_v4();
+        let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
+        let first_item = library_item(library_id, file_uuids[0]);
+        let saved_position = Duration::from_secs(2);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                commands_sender.send(PlayerCommand::Restore {
+                    tracks: library_tracks(library_id, &file_uuids),
+                    index: Some(0),
+                    position: saved_position,
+                    mode: PlaybackMode::Sequential,
+                })?;
+                let runner = task::spawn_local(async move {
+                    let _ = internal.run().await;
+                    internal
+                });
+                // Wait until the restore load is in flight before upgrading it with Play.
+                tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
+                let play = completed_command(&commands_sender, PlayerCommand::Play);
+                for _ in 0..10 {
+                    task::yield_now().await;
+                }
+                release.notify_one();
+
+                let mut saw_unavailable = false;
+                tokio_time::timeout(TEST_DEADLINE, async {
+                    while let Some(event) = events.recv().await {
+                        if let PlayerEvent::Unavailable(item, reason) = event {
+                            assert_eq!(item, first_item);
+                            assert_eq!(reason, UnavailableReason::LibraryUnavailable);
+                            saw_unavailable = true;
+                            break;
+                        }
+                    }
+                })
+                .await?;
+                assert!(
+                    saw_unavailable,
+                    "restore upgraded by Play must emit Unavailable on failure"
+                );
+                assert_eq!(
+                    tokio_time::timeout(TEST_DEADLINE, play).await??,
+                    Err(PlayerCommandError::SourceUnavailable)
+                );
+                commands_sender.send(PlayerCommand::Stop)?;
+                runner.abort();
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn failed_restore_degrades_silently_without_unavailable_or_skip() -> Result<()> {
+        use futures::future::BoxFuture;
+
+        struct FailingRestoreResolver;
+
+        impl PlaybackSourceResolver for FailingRestoreResolver {
+            fn resolve_id(&self, _file_uuid: Uuid) -> BoxFuture<'static, Result<Option<i32>>> {
+                Box::pin(async { Err(anyhow!(RemoteAudioError::LibraryUnavailable)) })
+            }
+
+            fn resolve(&self, _id: i32) -> BoxFuture<'static, Result<RemoteAudioSource>> {
+                Box::pin(async { Err(anyhow!(RemoteAudioError::LibraryUnavailable)) })
+            }
+        }
+
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (event_sender, mut events) = mpsc::unbounded_channel();
+        let mut internal = PlayerInternal::new(
+            commands,
+            event_sender,
+            CancellationToken::new(),
+            commands_sender.clone(),
+            Arc::new(FsIo::new_noop()),
+            PcmTap::new(),
+            Arc::new(RwLock::new(Some(Arc::new(FailingRestoreResolver)))),
+            Arc::new(TestOutputs::default()),
+        );
+        let library_id = Uuid::new_v4();
+        let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
+        let first_item = library_item(library_id, file_uuids[0]);
+        let saved_position = Duration::from_secs(2);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                commands_sender.send(PlayerCommand::Restore {
+                    tracks: library_tracks(library_id, &file_uuids),
+                    index: Some(0),
+                    position: saved_position,
+                    mode: PlaybackMode::Sequential,
+                })?;
+                let runner = task::spawn_local(async move {
+                    let _ = internal.run().await;
+                    internal
+                });
+                let mut saw_log_answered = false;
+                let mut saw_loaded_first = false;
+                tokio_time::timeout(TEST_DEADLINE, async {
+                    while let Some(event) = events.recv().await {
+                        match event {
+                            PlayerEvent::Unavailable(item, reason) => {
+                                panic!(
+                                    "restore failure must not emit Unavailable: {item:?} {reason:?}"
+                                );
+                            }
+                            PlayerEvent::Log(log) => {
+                                assert!(
+                                    log.answered,
+                                    "restore failure log must be marked answered"
+                                );
+                                assert!(
+                                    !log.chain_continuation,
+                                    "restore failure must not start a failure chain"
+                                );
+                                saw_log_answered = true;
+                            }
+                            PlayerEvent::Loaded {
+                                item,
+                                index,
+                                position,
+                                ..
+                            } => {
+                                assert_eq!(index, 0, "restore failure must not skip to next track");
+                                assert_eq!(item, first_item);
+                                assert_eq!(position, saved_position);
+                                saw_loaded_first = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await?;
+                assert!(saw_log_answered);
+                assert!(saw_loaded_first);
+                commands_sender.send(PlayerCommand::Stop)?;
+                runner.abort();
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
     }
 
     // Hosted tracks, which a platform host plays. The fake host records the batches it is sent

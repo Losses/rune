@@ -184,6 +184,19 @@ impl FileIo for CountingIo {
         Ok(self.wrap(stream, path, open_mode))
     }
 
+    async fn open_with_size_async(
+        &self,
+        path: &Path,
+        open_mode: OpenMode,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn FileStream>, FileIoError> {
+        let stream = self
+            .inner
+            .open_with_size_async(path, open_mode, known_size)
+            .await?;
+        Ok(self.wrap(stream, path, open_mode))
+    }
+
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
         let bytes = self.inner.read(path)?;
         self.counter.add(path, bytes.len() as u64);
