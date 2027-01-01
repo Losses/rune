@@ -523,16 +523,19 @@ fn is_whole(line: &LyricLine) -> bool {
     line.words.windows(2).all(|w| w[0].start == w[1].start)
 }
 
-/// The words of `line` that have a letter among those that are shown.
+/// The words of `line` that have a letter among those that are shown. Signs that the font lacks are
+/// not, as in `timed`.
 fn shown_words(line: &LyricLine) -> impl Iterator<Item = &LyricWord> {
+    let is_drawn =
+        |c: char| !c.is_whitespace() && !c.is_control() && glyph(c).is_some_and(|g| g.advance > 0);
     let mut left = LINE_LETTERS;
     line.words.iter().take(LINE_LETTERS).filter(move |word| {
         let shown = word.text.chars().take(left);
-        let (letters, blanks) = shown.fold((0, 0), |(letters, blanks), c| {
-            (letters + 1, blanks + usize::from(c.is_whitespace()))
+        let (letters, drawn) = shown.fold((0, false), |(letters, drawn), c| {
+            (letters + 1, drawn || is_drawn(c))
         });
         left -= letters;
-        letters > blanks
+        drawn
     })
 }
 
@@ -2566,7 +2569,9 @@ mod tests {
         for long in ["夜空", &long] {
             let without = end((4.0, 4.0, ""), long);
             assert!(without <= 2.0 + LONGEST);
-            assert_eq!(end((20.0, 30.0, " "), long), without);
+            for unseen in [" ", "\u{1f3b5}", "\u{7}"] {
+                assert_eq!(end((20.0, 30.0, unseen), long), without, "{unseen:?}");
+            }
         }
         assert_eq!(end((20.0, 30.0, "星"), &long), 2.0 + LONGEST);
         assert_eq!(end((20.0, 30.0, "星"), "夜空"), 30.0);
