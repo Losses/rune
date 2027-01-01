@@ -6058,7 +6058,7 @@ void main() {
   );
 
   testWidgets(
-    'CosmosIdentity and CosmosControls stay at opacity 0.0 during Hero pop',
+    'CosmosIdentity, CosmosControls, and CosmosSidebar stay at opacity 0.0 during Hero pop',
     (tester) async {
       final library = _Library();
       final history = HistoryScopeProvider(initialScope: _scope);
@@ -6137,6 +6137,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(ancestorOpacity(find.byType(CosmosIdentity)), 1.0);
       expect(ancestorOpacity(find.byType(CosmosControls)), 1.0);
+      expect(ancestorOpacity(find.byType(CosmosSidebar)), 1.0);
 
       // Start Hero pop (AnimationStatus.reverse) and verify zero peek-out.
       unawaited(controller.reverse(from: 1.0));
@@ -6153,6 +6154,11 @@ void main() {
           0.0,
           reason: 'CosmosControls peeked out during Hero pop at t=$t',
         );
+        expect(
+          ancestorOpacity(find.byType(CosmosSidebar)),
+          0.0,
+          reason: 'CosmosSidebar peeked out during Hero pop at t=$t',
+        );
       }
 
       // Verify dismissed state (t = 0.0) also stays at 0.0.
@@ -6168,21 +6174,28 @@ void main() {
         0.0,
         reason: 'CosmosControls peeked out at dismissed state',
       );
+      expect(
+        ancestorOpacity(find.byType(CosmosSidebar)),
+        0.0,
+        reason: 'CosmosSidebar peeked out at dismissed state',
+      );
 
       // Interrupt pop by pushing back in while t > 0.62 (0.85 -> forward).
-      // Identity and controls must remain 0.0 during forward and smoothly
-      // return to 1.0 after completed settles.
+      // Identity, controls, and sidebar must remain 0.0 during forward and
+      // smoothly return to 1.0 after completed settles.
       controller.value = 1.0;
       await tester.pump();
       await tester.pumpAndSettle();
       expect(ancestorOpacity(find.byType(CosmosIdentity)), 1.0);
       expect(ancestorOpacity(find.byType(CosmosControls)), 1.0);
+      expect(ancestorOpacity(find.byType(CosmosSidebar)), 1.0);
 
       unawaited(controller.reverse(from: 1.0));
       controller.value = 0.85;
       await tester.pump();
       expect(ancestorOpacity(find.byType(CosmosIdentity)), 0.0);
       expect(ancestorOpacity(find.byType(CosmosControls)), 0.0);
+      expect(ancestorOpacity(find.byType(CosmosSidebar)), 0.0);
 
       unawaited(controller.forward(from: 0.85));
       await tester.pump();
@@ -6195,6 +6208,11 @@ void main() {
         ancestorOpacity(find.byType(CosmosControls)),
         0.0,
         reason: 'CosmosControls snapped on pop-interrupted-by-push at t=0.85',
+      );
+      expect(
+        ancestorOpacity(find.byType(CosmosSidebar)),
+        0.0,
+        reason: 'CosmosSidebar snapped on pop-interrupted-by-push at t=0.85',
       );
 
       controller.value = 0.95;
@@ -6209,18 +6227,24 @@ void main() {
         0.0,
         reason: 'CosmosControls snapped during forward recovery at t=0.95',
       );
+      expect(
+        ancestorOpacity(find.byType(CosmosSidebar)),
+        0.0,
+        reason: 'CosmosSidebar snapped during forward recovery at t=0.95',
+      );
 
       unawaited(controller.forward(from: 0.95));
       await tester.pumpAndSettle();
       expect(ancestorOpacity(find.byType(CosmosIdentity)), 1.0);
       expect(ancestorOpacity(find.byType(CosmosControls)), 1.0);
+      expect(ancestorOpacity(find.byType(CosmosSidebar)), 1.0);
 
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
   testWidgets(
-    'CosmosIdentity and CosmosControls stay at 0.0 when push is interrupted by pop',
+    'CosmosIdentity, CosmosControls, and CosmosSidebar stay at 0.0 when push is interrupted by pop',
     (tester) async {
       final library = _Library();
       final history = HistoryScopeProvider(initialScope: _scope);
@@ -6299,6 +6323,7 @@ void main() {
       await tester.pump();
       expect(ancestorOpacity(find.byType(CosmosIdentity)), 0.0);
       expect(ancestorOpacity(find.byType(CosmosControls)), 0.0);
+      expect(ancestorOpacity(find.byType(CosmosSidebar)), 0.0);
 
       unawaited(controller.reverse(from: 0.5));
       for (final t in [0.4, 0.2, 0.0]) {
@@ -6313,6 +6338,11 @@ void main() {
           ancestorOpacity(find.byType(CosmosControls)),
           0.0,
           reason: 'CosmosControls peeked out during interrupted push at t=$t',
+        );
+        expect(
+          ancestorOpacity(find.byType(CosmosSidebar)),
+          0.0,
+          reason: 'CosmosSidebar peeked out during interrupted push at t=$t',
         );
       }
 
