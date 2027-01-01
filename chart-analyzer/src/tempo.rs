@@ -9,7 +9,7 @@ use std::mem;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use crate::front::{EPS, FPS};
-use crate::np::{argmax, argmin, hanning, mean, round_half_even, std};
+use crate::np::{argmax, hanning, mean, round_half_even, std};
 use crate::operators::{AcfEngine, AcfNorm, PadMode};
 use crate::params::Params;
 use crate::prior::SanitizedPrior;
@@ -77,13 +77,14 @@ fn acf_lags(p: &Params) -> usize {
 pub fn window_acfs(odf: &[f64], p: &Params) -> Windows {
     let (w, step) = (tempo_window(p), (p.tempo_step * FPS) as usize);
     let max_lag = acf_lags(p);
+    let last_start = odf.len().saturating_sub(w) + 1;
+    let n_win = last_start.max(1).div_ceil(step);
     let mut out = Windows {
-        acfs: vec![],
-        centers: vec![],
-        act: vec![],
+        acfs: Vec::with_capacity(n_win),
+        centers: Vec::with_capacity(n_win),
+        act: Vec::with_capacity(n_win),
     };
     let mut engine = AcfEngine::new();
-    let last_start = odf.len().saturating_sub(w) + 1;
     for s in (0..last_start.max(1)).step_by(step) {
         let seg = &odf[s..(s + w).min(odf.len())];
         let mut row = Vec::new();
@@ -111,27 +112,41 @@ fn tempo_lags(p: &Params) -> Vec<usize> {
 /// lags are returned with the scores.
 pub fn tempo_scores(acfs: &[Vec<f64>], p: &Params) -> (Vec<usize>, Vec<Vec<f64>>) {
     let lags = tempo_lags(p);
-    let mut out = vec![vec![0.0; lags.len()]; acfs.len()];
-    for &(m, wgt) in &p.multiples {
-        let s = if m > 1.0 {
-            MULTIPLE_SEARCH_HALF_WIDTH * (m - 1.0)
+    let n_lags = lags.len();
+    let mut out = vec![vec![0.0; n_lags]; acfs.len()];
+    // Precompute the float search bounds per `(multiple, lag)` once so the window loop stays
+    // cache-local while preserving the exact per-lag summation order over `p.multiples`.
+    let mut bounds = Vec::with_capacity(p.multiples.len() * n_lags);
+    for &(m, _) in &p.multiples {
+        let s_trunc = if m > 1.0 {
+            (MULTIPLE_SEARCH_HALF_WIDTH * (m - 1.0)).trunc()
         } else {
             0.0
         };
-        for (j, &lag) in lags.iter().enumerate() {
+        for &lag in &lags {
             let c = round_half_even(m * lag as f64);
-            for (row, acf) in out.iter_mut().zip(acfs) {
+            bounds.push(((c - s_trunc).max(0.0), c + s_trunc + 1.0));
+        }
+    }
+    for (row, acf) in out.iter_mut().zip(acfs) {
+        let end = acf.len() as f64;
+        for (mi, &(_, wgt)) in p.multiples.iter().enumerate() {
+            let m_bounds = &bounds[mi * n_lags..(mi + 1) * n_lags];
+            for (score, &(lo_f, hi_raw)) in row.iter_mut().zip(m_bounds) {
                 // A multiple past the end of the autocorrelation has no evidence (and no panic);
                 // the range is checked on the float so a huge one is skipped, not saturated.
-                let end = acf.len() as f64;
-                let (lo, hi) = ((c - s.trunc()).max(0.0), (c + s.trunc() + 1.0).min(end));
-                if lo < hi {
-                    let (lo, hi) = (lo as usize, hi as usize);
-                    row[j] += wgt
-                        * acf[lo..hi]
+                let hi_f = hi_raw.min(end);
+                if lo_f < hi_f {
+                    let (lo, hi) = (lo_f as usize, hi_f as usize);
+                    let peak = if hi == lo + 1 {
+                        acf[lo]
+                    } else {
+                        acf[lo..hi]
                             .iter()
                             .copied()
-                            .fold(f64::NEG_INFINITY, f64::max);
+                            .fold(f64::NEG_INFINITY, f64::max)
+                    };
+                    *score += wgt * peak;
                 }
             }
         }
@@ -160,38 +175,43 @@ pub fn feel(flux: &[f64], p: &Params) -> Feel {
     let freqs: Vec<(usize, f64)> = (0..=w / 2)
         .map(|k| (k, k as f64 * val))
         .filter(|&(_, f)| f >= p.feel_band.0 && f <= p.feel_band.1)
+        .map(|(k, f)| (k, f.ln()))
         .collect();
     let win = hanning(w);
     let fft = cached_r2c_plan(w);
-    let mut seg = Vec::with_capacity(w);
     let mut input = vec![0.0; w];
     let mut spectrum = fft.make_output_vec();
     let mut scratch = fft.make_scratch_vec();
+    let last_start = (flux.len().saturating_sub(w) + 1).max(1);
+    let n_win = last_start.div_ceil(step);
+    let half_w = w as f64 / 2.0;
     let mut out = Feel {
-        values: vec![],
-        centers: vec![],
-        act: vec![],
+        values: Vec::with_capacity(n_win),
+        centers: Vec::with_capacity(n_win),
+        act: Vec::with_capacity(n_win),
     };
-    for s0 in (0..(flux.len().saturating_sub(w) + 1).max(1)).step_by(step) {
-        seg.clear();
-        seg.extend_from_slice(&flux[s0..(s0 + w).min(flux.len())]);
-        seg.resize(w, 0.0);
-        let m = mean(&seg);
-        seg.iter_mut()
+    for s0 in (0..last_start).step_by(step) {
+        let take = (s0 + w).min(flux.len()) - s0;
+        input[..take].copy_from_slice(&flux[s0..s0 + take]);
+        input[take..].fill(0.0);
+        let m = mean(&input);
+        input
+            .iter_mut()
             .zip(&win)
             .for_each(|(v, h)| *v = (*v - m) * h);
-        input.copy_from_slice(&seg);
+        // Compute activity before the FFT mutates `input` in place.
+        let act = std(&input);
         fft.process_with_scratch(&mut input, &mut spectrum, &mut scratch)
             .unwrap_or_default();
         let (mut weighted, mut total) = (0.0, 0.0);
-        for &(k, f) in &freqs {
+        for &(k, ln_f) in &freqs {
             let p = spectrum[k].norm_sqr();
-            weighted += p * f.ln();
+            weighted += p * ln_f;
             total += p;
         }
         out.values.push((weighted / (total + EPS)).exp());
-        out.centers.push((s0 as f64 + w as f64 / 2.0) / FPS);
-        out.act.push(std(&seg));
+        out.centers.push((s0 as f64 + half_w) / FPS);
+        out.act.push(act);
     }
     out
 }
@@ -279,6 +299,23 @@ pub fn tempo_diag(odf: &[f64], song_feel: f64, w_song: f64, p: &Params) -> (Temp
     tempo_diag_with_prior(odf, song_feel, w_song, None, p)
 }
 
+/// Index of the lag nearest to `target`, matching `argmin(|l - target|)` without allocating.
+fn nearest_lag_index(lags: &[usize], target: f64) -> usize {
+    if lags.is_empty() {
+        return 0;
+    }
+    let mut best_i = 0;
+    let mut best_d = (lags[0] as f64 - target).abs();
+    for (i, &l) in lags.iter().enumerate().skip(1) {
+        let d = (l as f64 - target).abs();
+        if d < best_d {
+            best_d = d;
+            best_i = i;
+        }
+    }
+    best_i
+}
+
 /// The octave `challenger` of the song's choice `j` that a tempo hint `(bpm, confidence)` moves the
 /// choice to, with the centre of the prior it was chosen with (log2 bpm); `None` when the choice
 /// stays. Only an octave (twice or half the tempo, a lag the search has: `octave_lag_exists`) whose whole-song
@@ -303,16 +340,8 @@ fn prior_challenger(
     if top <= EPS {
         return None;
     }
-    let near = |target: f64| {
-        argmin(
-            &lags
-                .iter()
-                .map(|&l| (l as f64 - target).abs())
-                .collect::<Vec<_>>(),
-        )
-    };
     let slow = slow_peak(lags, total, lags[j]);
-    let fast = near(lags[j] as f64 / 2.0);
+    let fast = nearest_lag_index(lags, lags[j] as f64 / 2.0);
     // The slow candidate exists where `slow_peak` found a lag within a frame of twice the lag
     // (the range test of `octave_lag_exists` would drop a peak one frame past the end).
     let slow_exists = (lags[slow] as f64 - 2.0 * lags[j] as f64).abs() <= 1.0;
@@ -376,27 +405,23 @@ pub fn tempo_diag_with_prior(
     let (j_prior, j_flat) = (j, argmax(&total));
     // The semantic prior's tempo hint, at the choice of the song's octave: it can only trade the
     // choice for a close octave, and then the path follows the new centre.
-    let mut path_prior = prior.clone();
+    let mut shifted_prior: Option<Vec<f64>> = None;
     let mut prior_shifted = false;
     if let Some(hint) = sem.and_then(|s| s.tempo_hint_bpm)
         && let Some((c, eff)) = prior_challenger(&lags, &bpm, &total, j, j_flat, hint, p)
     {
         j = c;
         prior_shifted = true;
-        path_prior = bpm
-            .iter()
-            .map(|b| (-0.5 * ((b.log2() - eff) / p.prior_tempo_sigma_oct).powi(2)).exp())
-            .collect();
+        shifted_prior = Some(
+            bpm.iter()
+                .map(|b| (-0.5 * ((b.log2() - eff) / p.prior_tempo_sigma_oct).powi(2)).exp())
+                .collect(),
+        );
     }
     let mut feel_fast_fired = false;
     if song_feel >= p.feel_fast && bpm[j] < p.fast_below {
         let half = lags[j] as f64 / 2.0;
-        let double = argmin(
-            &lags
-                .iter()
-                .map(|&l| (l as f64 - half).abs())
-                .collect::<Vec<_>>(),
-        );
+        let double = nearest_lag_index(&lags, half);
         if octave_lag_exists(&lags, half) {
             j = double;
             feel_fast_fired = true;
@@ -405,7 +430,7 @@ pub fn tempo_diag_with_prior(
     // `feel_fast` took the choice back to the tempo prior's own: nothing of the hint is left.
     if prior_shifted && j == j_prior {
         prior_shifted = false;
-        path_prior = prior.clone();
+        shifted_prior = None;
     }
     let mut octave = octave_evidence(
         &lags,
@@ -416,7 +441,8 @@ pub fn tempo_diag_with_prior(
         song_feel,
     );
     octave.prior_shifted = prior_shifted;
-    let path = tempo_path(&scores, &act, &bpm, Some(&path_prior), j, p);
+    let path_prior = shifted_prior.as_deref().unwrap_or(&prior);
+    let path = tempo_path(&scores, &act, &bpm, Some(path_prior), j, p);
     // The slow candidate's path leaves the prior out: it acted in the song-level choice (it is
     // centred above 120 bpm so that the faster reading wins a tie), and applied again per window
     // it would undo a choice that went against it.
@@ -468,31 +494,37 @@ fn tempo_path(
     home: usize,
     p: &Params,
 ) -> Vec<usize> {
-    let home = bpm[home].log2();
-    let anchor: Vec<f64> = bpm
+    let n_win = scores.len();
+    let n_lags = bpm.len();
+    let log_bpm: Vec<f64> = bpm.iter().map(|b| b.log2()).collect();
+    let home = log_bpm[home];
+    let anchor: Vec<f64> = log_bpm
         .iter()
-        .map(|b| (-0.5 * ((b.log2() - home) / p.anchor_width).powi(2)).exp())
+        .map(|&lb| (-0.5 * ((lb - home) / p.anchor_width).powi(2)).exp())
         .collect();
     // Each window's evidence as log-probabilities over the lags; quiet windows say less.
     let act_max = act.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let emit: Vec<Vec<f64>> = scores
-        .iter()
-        .zip(act)
-        .map(|(row, a)| {
-            let ev: Vec<f64> = (0..bpm.len())
-                .map(|j| row[j] * prior.map_or(1.0, |q| q[j]) * anchor[j])
-                .collect();
-            let top = ev.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let weight = a / (act_max + EPS);
-            ev.iter()
-                .map(|e| (e / (top + EPS)).max(p.evidence_floor).ln() * weight)
-                .collect()
-        })
-        .collect();
-    // The windows are `tempo_step` apart, which `viterbi` reads from `p` (the path is found in
-    // continuous time, see `viterbi_dt`; a default step is a unit window and changes no bit).
-    let log_bpm: Vec<f64> = bpm.iter().map(|b| b.log2()).collect();
-    viterbi(&emit, &log_bpm, p)
+    let mut emit = Vec::with_capacity(n_win * n_lags);
+    let mut ev = vec![0.0; n_lags];
+    for (row, &a) in scores.iter().zip(act) {
+        let mut top = f64::NEG_INFINITY;
+        for (j, slot) in ev.iter_mut().enumerate() {
+            let v = row[j] * prior.map_or(1.0, |q| q[j]) * anchor[j];
+            *slot = v;
+            if v > top {
+                top = v;
+            }
+        }
+        let weight = a / (act_max + EPS);
+        let denom = top + EPS;
+        for &e in &ev {
+            emit.push((e / denom).max(p.evidence_floor).ln() * weight);
+        }
+    }
+    // The windows are `tempo_step` apart, which `viterbi_dt_flat` reads from `p` (the path is
+    // found in continuous time, see `viterbi_dt`; a default step is a unit window and changes no
+    // bit).
+    viterbi_dt_flat(&emit, n_win, &log_bpm, p.tempo_change, window_dt(p))
 }
 
 /// Whether a lag of `target` frames (twice or half a lag of the search) is one the search has:
@@ -517,16 +549,8 @@ fn octave_evidence(
     song_feel: f64,
 ) -> OctaveEvidence {
     let [j_prior, j_final, j_flat] = js;
-    let near = |target: f64| {
-        argmin(
-            &lags
-                .iter()
-                .map(|&l| (l as f64 - target).abs())
-                .collect::<Vec<_>>(),
-        )
-    };
     let j_slow = slow_peak(lags, total, lags[j_final]);
-    let j_fast = near(lags[j_final] as f64 / 2.0);
+    let j_fast = nearest_lag_index(lags, lags[j_final] as f64 / 2.0);
     let ratio = |j: usize| total[j] / (total[j_final] + EPS);
     OctaveEvidence {
         bpm: bpm.to_vec(),
@@ -556,40 +580,65 @@ fn window_dt(p: &Params) -> f64 {
 /// The best path through the windows' `emit` log-probabilities (windows by lags), paying
 /// `tempo_change` per octave squared of change between consecutive windows; `log_bpm` is the
 /// octave of every lag. The windows are `window_dt(p)` apart.
-fn viterbi(emit: &[Vec<f64>], log_bpm: &[f64], p: &Params) -> Vec<usize> {
-    viterbi_dt(emit, log_bpm, p.tempo_change, window_dt(p))
-}
-
-/// [`viterbi`] in continuous time: the octave of the tempo is a random walk whose variance grows
-/// with time, so a window `dt` long holds `dt` times the evidence of a unit window, and a change
-/// of `d` octaves in it costs `tempo_change d^2 / dt` (a tempo that goes the same way over twice the
-/// time pays half; a ramp of any number of steps pays the same). With `dt` of exactly 1 the
-/// two factors are IEEE identities (`x * 1.0` and `x / 1.0` are `x`), so the path of a unit step is
-/// the discrete one to the bit.
+#[cfg(test)]
 fn viterbi_dt(emit: &[Vec<f64>], log_bpm: &[f64], tempo_change: f64, dt: f64) -> Vec<usize> {
     let n = log_bpm.len();
-    let mut best: Vec<f64> = emit[0].iter().map(|e| e * dt).collect();
-    let mut back = vec![vec![0usize; n]; emit.len()];
+    let mut flat = Vec::with_capacity(emit.len() * n);
+    for row in emit {
+        flat.extend_from_slice(row);
+    }
+    viterbi_dt_flat(&flat, emit.len(), log_bpm, tempo_change, dt)
+}
+
+/// [`viterbi_dt`] over a flat row-major `emit` matrix (`n_win` by `log_bpm.len()`): the octave of
+/// the tempo is a random walk whose variance grows with time, so a window `dt` long holds `dt`
+/// times the evidence of a unit window, and a change of `d` octaves in it costs
+/// `tempo_change d^2 / dt` (a tempo that goes the same way over twice the time pays half; a ramp
+/// of any number of steps pays the same). With `dt` of exactly 1 the two factors are IEEE
+/// identities (`x * 1.0` and `x / 1.0` are `x`), so the path of a unit step is the discrete one to
+/// the bit.
+fn viterbi_dt_flat(
+    emit: &[f64],
+    n_win: usize,
+    log_bpm: &[f64],
+    tempo_change: f64,
+    dt: f64,
+) -> Vec<usize> {
+    let n = log_bpm.len();
+    // Precompute the loop-invariant transition penalty matrix in row-major `[to][from]` order
+    // using the exact expression from the original inner loop for bit-exact parity.
+    let mut cost = vec![0.0; n * n];
+    for (to, &lb_to) in log_bpm.iter().enumerate() {
+        let row = &mut cost[to * n..(to + 1) * n];
+        for (dst, &lb_from) in row.iter_mut().zip(log_bpm) {
+            *dst = tempo_change * (lb_from - lb_to).powi(2) / dt;
+        }
+    }
+    let mut best: Vec<f64> = emit[..n].iter().map(|e| e * dt).collect();
+    let mut back = vec![0usize; n_win * n];
     let mut next = vec![0.0; n];
-    for w in 1..emit.len() {
+    for w in 1..n_win {
+        let emit_row = &emit[w * n..(w + 1) * n];
+        let back_row = &mut back[w * n..(w + 1) * n];
         for to in 0..n {
+            let row_cost = &cost[to * n..(to + 1) * n];
             // The first of the equal best predecessors, as np.argmax.
             let (mut arg, mut top) = (0, f64::NEG_INFINITY);
-            for from in 0..n {
-                let cand = best[from] - tempo_change * (log_bpm[from] - log_bpm[to]).powi(2) / dt;
+            for (from, (&b, &c)) in best.iter().zip(row_cost).enumerate() {
+                let cand = b - c;
                 if cand > top {
                     (arg, top) = (from, cand);
                 }
             }
-            back[w][to] = arg;
-            next[to] = top + emit[w][to] * dt;
+            back_row[to] = arg;
+            next[to] = top + emit_row[to] * dt;
         }
         mem::swap(&mut best, &mut next);
     }
-    let mut path = vec![0; emit.len()];
-    path[emit.len() - 1] = argmax(&best);
-    for w in (1..emit.len()).rev() {
-        path[w - 1] = back[w][path[w]];
+    let mut path = vec![0; n_win];
+    path[n_win - 1] = argmax(&best);
+    for w in (1..n_win).rev() {
+        path[w - 1] = back[w * n + path[w]];
     }
     path
 }
@@ -600,6 +649,14 @@ pub fn dp_beats(odf: &[f64], period: &[f64], tightness: f64) -> Vec<usize> {
     let n = odf.len();
     let mut score = odf.to_vec();
     let mut back = vec![usize::MAX; n];
+    // Run-gated penalty cache: only populates when consecutive frames share the exact same `p`,
+    // eliminating repeated `ln()` calls on constant/piecewise-constant tempo with zero overhead on
+    // continuously varying tempo.
+    let mut prev_p_bits: Option<u64> = None;
+    let mut penalties: Vec<f64> = Vec::new();
+    let mut cached_lo = 0usize;
+    let mut cached_hi = 0usize;
+    let mut cache_active = false;
     for t in 0..n {
         let p = period[t];
         let lo = round_half_even(p / 2.0) as usize;
@@ -607,12 +664,38 @@ pub fn dp_beats(odf: &[f64], period: &[f64], tightness: f64) -> Vec<usize> {
             continue;
         }
         let hi = (round_half_even(2.0 * p) as usize).min(t);
+        let p_bits = p.to_bits();
         let (mut best, mut best_cand) = (f64::NEG_INFINITY, 0);
-        for off in lo..=hi {
-            let cand = t - off;
-            let v = score[cand] - tightness * (off as f64 / p).ln().powi(2);
-            if v > best {
-                (best, best_cand) = (v, cand);
+        if prev_p_bits == Some(p_bits) {
+            if !cache_active || lo < cached_lo || hi > cached_hi {
+                if penalties.len() <= hi {
+                    penalties.resize(hi + 1, 0.0);
+                }
+                for (i, slot) in penalties[lo..=hi].iter_mut().enumerate() {
+                    let off = lo + i;
+                    *slot = tightness * (off as f64 / p).ln().powi(2);
+                }
+                cached_lo = lo;
+                cached_hi = hi;
+                cache_active = true;
+            }
+            for (i, &pen) in penalties[lo..=hi].iter().enumerate() {
+                let off = lo + i;
+                let cand = t - off;
+                let v = score[cand] - pen;
+                if v > best {
+                    (best, best_cand) = (v, cand);
+                }
+            }
+        } else {
+            prev_p_bits = Some(p_bits);
+            cache_active = false;
+            for off in lo..=hi {
+                let cand = t - off;
+                let v = score[cand] - tightness * (off as f64 / p).ln().powi(2);
+                if v > best {
+                    (best, best_cand) = (v, cand);
+                }
             }
         }
         if best > 0.0 {
@@ -682,14 +765,7 @@ fn slow_peak(lags: &[usize], total: &[f64], lag: usize) -> usize {
         }
     }
     // Nothing within a frame (twice the lag is past the range): the nearest lag, as before.
-    best.unwrap_or_else(|| {
-        argmin(
-            &lags
-                .iter()
-                .map(|&l| (l as f64 - target).abs())
-                .collect::<Vec<_>>(),
-        )
-    })
+    best.unwrap_or_else(|| nearest_lag_index(lags, target))
 }
 
 #[cfg(test)]
