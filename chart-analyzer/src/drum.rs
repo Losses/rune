@@ -143,6 +143,44 @@ pub fn merge_events(events: &[[f64; 2]], gap: f64) -> Vec<[f64; 2]> {
     out
 }
 
+/// Computes the median of `buf` in place (same bits as `np::median`).
+fn median_in_place(buf: &mut [f64]) -> f64 {
+    if buf.is_empty() {
+        return 0.0;
+    }
+    let n = buf.len();
+    let mid = n / 2;
+    let (left, &mut upper, _) = buf.select_nth_unstable_by(mid, f64::total_cmp);
+    if n % 2 == 1 {
+        upper
+    } else {
+        let lower = left.iter().copied().max_by(f64::total_cmp).unwrap_or(upper);
+        (lower + upper) / 2.0
+    }
+}
+
+fn weight_at_with_buf(
+    t: f64,
+    w_song: f64,
+    measured: &[[f64; 2]],
+    shares: &[f64],
+    prior: Option<&SanitizedPrior>,
+    p: &Params,
+    buf: &mut Vec<f64>,
+) -> f64 {
+    let half = p.drum_window / 2.0;
+    let lo = measured.partition_point(|e| e[0] < t - half);
+    let hi = measured.partition_point(|e| e[0] <= t + half);
+    let w_window = if hi > lo {
+        buf.clear();
+        buf.extend_from_slice(&shares[lo..hi]);
+        fused_drum_weight(median_in_place(buf), prior, p)
+    } else {
+        0.0
+    };
+    w_song.max(w_window)
+}
+
 /// The drum weight at time `t`: the larger of the song's `w_song` and the window's, the drum
 /// weight of the median of `shares` (the windowed mid-band shares at the `measured` events, one
 /// each) over the events within `drum_window / 2` seconds either side of `t`, 0 with none. The
@@ -157,15 +195,8 @@ pub fn weight_at(
     prior: Option<&SanitizedPrior>,
     p: &Params,
 ) -> f64 {
-    let half = p.drum_window / 2.0;
-    let lo = measured.partition_point(|e| e[0] < t - half);
-    let hi = measured.partition_point(|e| e[0] <= t + half);
-    let w_window = if hi > lo {
-        fused_drum_weight(median(&shares[lo..hi]), prior, p)
-    } else {
-        0.0
-    };
-    w_song.max(w_window)
+    let mut buf = Vec::new();
+    weight_at_with_buf(t, w_song, measured, shares, prior, p, &mut buf)
 }
 
 /// The drum weight of each of `times` (s): [`weight_at`] with the `measured` events (the stream
@@ -186,9 +217,10 @@ pub fn weight_curve(
         return vec![1.0; times.len()];
     }
     let shares = window_shares(f, nf, MEASURE_BAND, measured, gap);
+    let mut buf = Vec::new();
     times
         .iter()
-        .map(|&t| weight_at(t, w_song, measured, &shares, prior, p))
+        .map(|&t| weight_at_with_buf(t, w_song, measured, &shares, prior, p, &mut buf))
         .collect()
 }
 
@@ -215,8 +247,11 @@ pub fn relabel(
         return s;
     }
     let shares = window_shares(f, nf, MEASURE_BAND, measured, gap);
-    let weight = |t: f64| weight_at(t, w_song, measured, &shares, prior, p);
-    let keep = |e: &[f64; 2]| ((e[1] * weight(e[0])) as f32) >= p.pick_floor;
+    let mut buf = Vec::new();
+    let mut keep = |e: &[f64; 2]| {
+        let w = weight_at_with_buf(e[0], w_song, measured, &shares, prior, p, &mut buf);
+        ((e[1] * w) as f32) >= p.pick_floor
+    };
     let mut harmonic = s.harmonic;
     let mut mid = vec![];
     for e in s.mid {
@@ -227,10 +262,12 @@ pub fn relabel(
         }
     }
     harmonic.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let low = s.low.into_iter().filter(|e| keep(e)).collect();
+    let high = s.high.into_iter().filter(|e| keep(e)).collect();
     Streams {
-        low: s.low.into_iter().filter(&keep).collect(),
+        low,
         mid,
-        high: s.high.into_iter().filter(&keep).collect(),
+        high,
         harmonic: merge_events(&harmonic, p.drum_merge),
     }
 }

@@ -188,20 +188,30 @@ impl Stft {
     /// Makes frame `t` into `row`; the samples it covers outside the song are 0.
     fn frame(&mut self, t: usize) {
         let start = (t * self.hop) as isize - (self.n / 2) as isize - self.base as isize;
+        let buf_len = self.buf.len();
         let (lo, hi) = (
             start.max(0) as usize,
             (start + self.n as isize).max(0) as usize,
         );
-        self.flat = is_flat(&self.buf[lo.min(self.buf.len())..hi.min(self.buf.len())]);
-        for (j, v) in self.input.iter_mut().enumerate() {
-            let i = start + j as isize;
-            let s = if i >= 0 && (i as usize) < self.buf.len() {
-                self.buf[i as usize]
-            } else {
-                0.0
-            };
-            *v = (s * self.win[j]) as f64;
+        let src_lo = lo.min(buf_len);
+        let src_hi = hi.min(buf_len);
+        self.flat = is_flat(&self.buf[src_lo..src_hi]);
+        let lead = if start < 0 {
+            (-start as usize).min(self.n)
+        } else {
+            0
+        };
+        let copy_len = src_hi - src_lo;
+        self.input[..lead].fill(0.0);
+        let mid_end = lead + copy_len;
+        for ((dst, &s), &w) in self.input[lead..mid_end]
+            .iter_mut()
+            .zip(&self.buf[src_lo..src_hi])
+            .zip(&self.win[lead..mid_end])
+        {
+            *dst = (s * w) as f64;
         }
+        self.input[mid_end..].fill(0.0);
         let done =
             self.fft
                 .process_with_scratch(&mut self.input, &mut self.output, &mut self.scratch);
@@ -647,25 +657,43 @@ impl Hpss {
         let pm = &self.hpss_scratch.pm;
         let energy_p = &mut self.hpss_scratch.energy_p;
         let energy_h = &mut self.hpss_scratch.energy_h;
-        let mut harmonic = Vec::new();
+        let frames = to - from;
+        self.l.data.reserve(frames * bins);
+        self.lp.data.reserve(frames * bins);
+        self.lh.data.reserve(frames * bins);
+        self.e.p.reserve(frames);
+        self.e.h.reserve(frames);
+        self.e.low.reserve(frames);
+        self.e.mid.reserve(frames);
+        self.e.high.reserve(frames);
+        self.e.h_low.reserve(frames);
+        self.e.h_mid.reserve(frames);
+        self.e.h_high.reserve(frames);
+        let mut harmonic = if self.harmonic_superflux.is_some() {
+            Vec::with_capacity(bins)
+        } else {
+            Vec::new()
+        };
+        let scale_h = (N / 4) as f64;
         for t in from..to {
+            let src_off = (t - lo) * bins;
+            let pm_off = (t - from) * bins;
+            let chunk_row = &chunk[src_off..src_off + bins];
+            let hm_row = &hm[src_off..src_off + bins];
+            let pm_row = &pm[pm_off..pm_off + bins];
             harmonic.clear();
+            let with_harm = self.harmonic_superflux.is_some();
             for b in 0..bins {
-                let i = (t - lo) * bins + b;
-                let (v, h2, p2) = (
-                    chunk[i],
-                    hm[i] * hm[i],
-                    pm[i - (from - lo) * bins] * pm[i - (from - lo) * bins],
-                );
+                let (v, h2, p2) = (chunk_row[b], hm_row[b] * hm_row[b], pm_row[b] * pm_row[b]);
                 let mask = h2 / (h2 + p2 + EPS32);
                 let (h, p) = (v * mask, v * (1.0 - mask));
                 (energy_p[b], energy_h[b]) = (p * p, h * h);
                 self.l.data.push((self.compression * v).ln_1p());
                 self.lp.data.push((self.compression * p).ln_1p());
                 self.lh.data.push((self.compression * h).ln_1p());
-                if self.harmonic_superflux.is_some() {
+                if with_harm {
                     // The raw magnitude, as the full-mix SuperFlux reads it.
-                    harmonic.push(f64::from(h) * (N / 4) as f64);
+                    harmonic.push(f64::from(h) * scale_h);
                 }
             }
             if let Some(stage) = &mut self.harmonic_superflux {
@@ -834,7 +862,7 @@ struct ChromaTimbreStage {
     /// The pitch class of the bins that vote, MIDI number mod 12.
     pitch_class: Vec<Option<usize>>,
     bands: [ops::Range<usize>; TIMBRE_BANDS],
-    dct: Vec<Vec<f64>>,
+    dct: [[f64; TIMBRE_BANDS]; TIMBRE_COEFFS],
     chroma_compression: f32,
     timbre_floor: f32,
     loud_floor: f32,
@@ -869,13 +897,10 @@ impl ChromaTimbreStage {
             .iter()
             .map(|&hz| (0..TIMBRE_BANDS).find(|&k| hz >= edges[k] && hz < edges[k + 1]))
             .collect();
-        let dct = (1..=TIMBRE_COEFFS)
-            .map(|j| {
-                (0..TIMBRE_BANDS)
-                    .map(|k| (PI / 24.0 * (k as f64 + 0.5) * j as f64).cos())
-                    .collect()
-            })
-            .collect();
+        let dct: [[f64; TIMBRE_BANDS]; TIMBRE_COEFFS] = array::from_fn(|j| {
+            let jj = (j + 1) as f64;
+            array::from_fn(|k| (PI / 24.0 * (k as f64 + 0.5) * jj).cos())
+        });
         let bins = f.len();
         let pitch = PitchStage::new(&pitch_class, &f, params);
         ChromaTimbreStage {

@@ -257,9 +257,11 @@ fn half_window() -> usize {
 fn windowed(k_power: &[f64], half: usize) -> Vec<f64> {
     let n = k_power.len();
     let mut prefix = Vec::with_capacity(n + 1);
-    prefix.push(0.0);
+    let mut acc = 0.0;
+    prefix.push(acc);
     for &p in k_power {
-        prefix.push(prefix[prefix.len() - 1] + p);
+        acc += p;
+        prefix.push(acc);
     }
     (0..n)
         .map(|i| {
@@ -328,7 +330,7 @@ pub fn song_loudness(k_power: &[f64], range_db: f64) -> SongLoudness {
 /// 0 where none is. The chart's `loudness_p10`: on the scale of the curve the chart carries, so that
 /// `audible` divides a loudness of that curve by it.
 pub fn p10_of_voiced(curve: &[f64], voiced: &[bool]) -> f64 {
-    let kept: Vec<f64> = curve
+    let mut kept: Vec<f64> = curve
         .iter()
         .zip(voiced)
         .filter_map(|(&v, &on)| on.then_some(v))
@@ -336,7 +338,7 @@ pub fn p10_of_voiced(curve: &[f64], voiced: &[bool]) -> f64 {
     if kept.is_empty() {
         0.0
     } else {
-        crate::np::percentile(&kept, LRA_LOW_PERCENTILE)
+        crate::np::percentile_in_place(&mut kept, LRA_LOW_PERCENTILE)
     }
 }
 
@@ -348,7 +350,11 @@ pub fn p10_of_voiced(curve: &[f64], voiced: &[bool]) -> f64 {
 pub fn silent_spans(k_power: &[f64], gate: f64) -> Vec<[f64; 2]> {
     let mut spans: Vec<[f64; 2]> = vec![];
     let mut start: Option<usize> = None;
-    for (i, &mean) in s_weighted(k_power).iter().enumerate() {
+    let dt = 1.0 / CFPS;
+    let alpha = 1.0 - (-dt / S_WEIGHTING_S).exp();
+    let mut mean = k_power.first().copied().unwrap_or(0.0);
+    for (i, &p) in k_power.iter().enumerate() {
+        mean += alpha * (p - mean);
         let quiet = lufs(mean) <= gate;
         match (quiet, start) {
             (true, None) => start = Some(i),

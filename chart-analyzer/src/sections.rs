@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 use crate::chart::{Beat, Section};
 use crate::front::{CFPS, EPS, EPS32};
-use crate::ndimage::{maximum_filter1d, uniform_filter1d};
+use crate::ndimage::{maximum_filter1d, reflect};
 use crate::np::{median, pairwise_sum, round_half_even, round_to, searchsorted};
 use crate::params::Params;
 
@@ -28,8 +28,14 @@ const LABELS: usize = 26;
 
 /// `zscore(X)` of a `float32` column summed `pairwise` (or in order, as numpy sums down the
 /// columns of a 2-D array): the values minus their mean over their standard deviation plus
-/// `EPS`, in `f32`.
-fn zscore_f32(column: &[f32], pairwise: bool) -> Vec<f32> {
+/// `EPS`, in `f32`. Writes into `out` via `write` using reusable `centred` and `squares` buffers.
+fn zscore_f32_into(
+    column: &[f32],
+    pairwise: bool,
+    centred: &mut Vec<f32>,
+    squares: &mut Vec<f32>,
+    mut write: impl FnMut(usize, f32),
+) {
     let n = column.len() as f32;
     let sum = |v: &[f32]| {
         if pairwise {
@@ -39,18 +45,36 @@ fn zscore_f32(column: &[f32], pairwise: bool) -> Vec<f32> {
         }
     };
     let mean = sum(column) / n;
-    let centred: Vec<f32> = column.iter().map(|&v| v - mean).collect();
-    let squares: Vec<f32> = centred.iter().map(|&d| d * d).collect();
-    let std = (sum(&squares) / n).sqrt();
-    centred.iter().map(|&d| d / (std + EPS32)).collect()
+    centred.clear();
+    centred.extend(column.iter().map(|&v| v - mean));
+    squares.clear();
+    squares.extend(centred.iter().map(|&d| d * d));
+    let denom = (sum(squares) / n).sqrt() + EPS32;
+    for (i, &d) in centred.iter().enumerate() {
+        write(i, d / denom);
+    }
 }
 
-/// `zscore(X)` of a `float64` column, summed in order.
-fn zscore_f64(column: &[f64]) -> Vec<f64> {
+/// `zscore(X)` of a `float32` column returning a new `Vec<f32>`.
+#[cfg(test)]
+fn zscore_f32(column: &[f32], pairwise: bool) -> Vec<f32> {
+    let mut out = vec![0.0f32; column.len()];
+    let mut centred = Vec::with_capacity(column.len());
+    let mut squares = Vec::with_capacity(column.len());
+    zscore_f32_into(column, pairwise, &mut centred, &mut squares, |i, v| {
+        out[i] = v;
+    });
+    out
+}
+
+/// `zscore(X)` of a `float64` column, summed in order, writing directly via `write`.
+fn zscore_f64_into(column: &[f64], mut write: impl FnMut(usize, f64)) {
     let n = column.len() as f64;
     let mean = column.iter().fold(0.0, |s, &x| s + x) / n;
-    let std = (column.iter().fold(0.0, |s, &x| s + (x - mean) * (x - mean)) / n).sqrt();
-    column.iter().map(|&v| (v - mean) / (std + EPS)).collect()
+    let denom = (column.iter().fold(0.0, |s, &x| s + (x - mean) * (x - mean)) / n).sqrt() + EPS;
+    for (i, &v) in column.iter().enumerate() {
+        write(i, (v - mean) / denom);
+    }
 }
 
 /// The feature of every coarse frame: `zscore` of the chroma and of the timbre and twice that of
@@ -61,21 +85,29 @@ pub fn feature_stack(
     loud01: &[f64],
     params: &Params,
 ) -> Vec<Feature> {
-    let mut stack = vec![[0.0; FEATURES]; chroma.len()];
+    let n = chroma.len();
+    let mut stack = vec![[0.0; FEATURES]; n];
+    let mut col_f32 = Vec::with_capacity(n);
+    let mut centred = Vec::with_capacity(n);
+    let mut squares = Vec::with_capacity(n);
+    let mut col_f64 = Vec::with_capacity(n);
     for c in 0..12 {
-        let column: Vec<f32> = chroma.iter().map(|row| row[c] as f32).collect();
-        for (row, z) in stack.iter_mut().zip(zscore_f32(&column, false)) {
-            row[c] = f64::from(z);
-        }
-        let column: Vec<f64> = timbre.iter().map(|row| row[c]).collect();
-        for (row, z) in stack.iter_mut().zip(zscore_f64(&column)) {
-            row[12 + c] = z;
-        }
+        col_f32.clear();
+        col_f32.extend(chroma.iter().map(|row| row[c] as f32));
+        zscore_f32_into(&col_f32, false, &mut centred, &mut squares, |i, z| {
+            stack[i][c] = f64::from(z);
+        });
+        col_f64.clear();
+        col_f64.extend(timbre.iter().map(|row| row[c]));
+        zscore_f64_into(&col_f64, |i, z| {
+            stack[i][12 + c] = z;
+        });
     }
-    let column: Vec<f32> = loud01.iter().map(|&v| v as f32).collect();
-    for (row, z) in stack.iter_mut().zip(zscore_f32(&column, true)) {
-        row[24] = params.loud_weight * f64::from(z);
-    }
+    col_f32.clear();
+    col_f32.extend(loud01.iter().map(|&v| v as f32));
+    zscore_f32_into(&col_f32, true, &mut centred, &mut squares, |i, z| {
+        stack[i][24] = params.loud_weight * f64::from(z);
+    });
     stack
 }
 
@@ -98,6 +130,7 @@ fn dot(a: &Feature, b: &Feature) -> f64 {
 }
 
 /// `np.linspace(-1, 1, num)`.
+#[cfg(test)]
 fn linspace_unit(num: usize) -> Vec<f64> {
     let step = 2.0 / (num - 1) as f64;
     let mut out: Vec<f64> = (0..num).map(|i| i as f64 * step + -1.0).collect();
@@ -123,29 +156,57 @@ pub fn novelty(x: &[Feature], k: usize) -> Vec<f64> {
         })
         .collect();
     let m = 2 * k;
-    let g: Vec<f64> = linspace_unit(m)
-        .iter()
-        .map(|v| (-0.5 * (v * 2.0) * (v * 2.0)).exp())
-        .collect();
-    // The kernel: its taper, positive where both indices are on the same side of the middle.
-    let kernel: Vec<f64> = (0..m * m)
-        .map(|j| {
-            let (a, b) = (j / m, j % m);
-            let sign = if (a < k) == (b < k) { 1.0 } else { -1.0 };
-            sign * (g[a] * g[b])
+    let step = 2.0 / (m - 1) as f64;
+    let g: Vec<f64> = (0..m)
+        .map(|i| {
+            let v = if i + 1 == m {
+                1.0
+            } else {
+                i as f64 * step + -1.0
+            };
+            (-0.5 * (v * 2.0) * (v * 2.0)).exp()
         })
         .collect();
+    // The kernel: its taper, positive where both indices are on the same side of the middle.
+    let mut kernel = vec![0.0; m * m];
+    for a in 0..m {
+        let ga = g[a];
+        let a_left = a < k;
+        let row = a * m;
+        for b in a..m {
+            let sign = if a_left == (b < k) { 1.0 } else { -1.0 };
+            let val = sign * (ga * g[b]);
+            kernel[row + b] = val;
+            kernel[b * m + a] = val;
+        }
+    }
     let mut sim = vec![0.0; n * m];
     for p in 0..n {
         let max_d = m.min(n - p);
-        for d in 0..max_d {
-            sim[p * m + d] = dot(&unit[p], &unit[p + d]);
+        let row = &mut sim[p * m..p * m + max_d];
+        let up = &unit[p];
+        for (d, slot) in row.iter_mut().enumerate() {
+            *slot = dot(up, &unit[p + d]);
         }
     }
     let mut at = vec![0usize; m];
     let mut window = vec![0.0; m * m];
-    let mut nov: Vec<f64> = (0..n)
-        .map(|i| {
+    let mut nov: Vec<f64> = Vec::with_capacity(n);
+    for i in 0..n {
+        if i >= k && i + k <= n {
+            // Interior frame: no edge clamping or indirection needed.
+            let base = (i - k) * m;
+            for a in 0..m {
+                let sim_row = base + a * m;
+                let win_a = a * m;
+                for b in a..m {
+                    let s = sim[sim_row + (b - a)];
+                    let val = s * kernel[win_a + b];
+                    window[win_a + b] = val;
+                    window[b * m + a] = val;
+                }
+            }
+        } else {
             for (a, slot) in at.iter_mut().enumerate() {
                 *slot = (i as isize + a as isize - k as isize).clamp(0, n as isize - 1) as usize;
             }
@@ -156,13 +217,14 @@ pub fn novelty(x: &[Feature], k: usize) -> Vec<f64> {
                 for b in a..m {
                     let hi = at[b];
                     let s = sim[sim_row + (hi - lo)];
-                    window[win_a + b] = s * kernel[win_a + b];
-                    window[b * m + a] = s * kernel[b * m + a];
+                    let val = s * kernel[win_a + b];
+                    window[win_a + b] = val;
+                    window[b * m + a] = val;
                 }
             }
-            pairwise_sum(&window).max(0.0)
-        })
-        .collect();
+        }
+        nov.push(pairwise_sum(&window).max(0.0));
+    }
     let top = nov.iter().copied().fold(f64::NEG_INFINITY, f64::max) + EPS;
     nov.iter_mut().for_each(|v| *v /= top);
     nov
@@ -269,44 +331,50 @@ pub fn sections_smoothed(i: &SectionInput, params: &Params, window: Option<usize
     bounds.extend(&cuts);
     bounds.push(n);
     let mut prototypes: Vec<Feature> = vec![];
+    let mut proto_units: Vec<Feature> = vec![];
     let mut labels: Vec<usize> = vec![];
     let mut out = vec![];
+    let mut inside: Vec<f32> = vec![];
+    let mut c_start = 0usize;
     for w in bounds.windows(2).filter(|w| w[1] > w[0]) {
         let (a, b) = (w[0], w[1]);
         let mean = mean_feature(&u, a, b);
         let length = norm(&mean) + EPS;
         let v = mean.map(|x| x / length);
-        let sims: Vec<f64> = prototypes
-            .iter()
-            .map(|p| {
-                let length = norm(p) + EPS;
-                dot(&v, &p.map(|x| x / length))
-            })
-            .collect();
-        let j = sims
-            .iter()
-            .enumerate()
-            .fold(None, |best: Option<usize>, (j, &s)| match best {
-                Some(b) if sims[b] >= s => Some(b),
-                _ => Some(j),
-            });
-        match j {
-            Some(j) if sims[j] > params.same_section => {
+        let mut best: Option<(usize, f64)> = None;
+        for (j, pu) in proto_units.iter().enumerate() {
+            let s = dot(&v, pu);
+            match best {
+                Some((_, bs)) if bs >= s => {}
+                _ => best = Some((j, s)),
+            }
+        }
+        match best {
+            Some((j, s)) if s > params.same_section => {
                 labels.push(j);
                 prototypes[j].iter_mut().zip(&v).for_each(|(p, x)| *p += x);
+                let pl = norm(&prototypes[j]) + EPS;
+                proto_units[j] = prototypes[j].map(|x| x / pl);
             }
             _ => {
                 labels.push(prototypes.len());
                 prototypes.push(v);
+                let pl = norm(&v) + EPS;
+                proto_units.push(v.map(|x| x / pl));
             }
         }
         let label = labels[labels.len() - 1];
         let start = if a == 0 { 0.0 } else { unit_t[a] };
         let end = if b >= n { i.duration } else { unit_t[b] };
-        let inside: Vec<f32> = (0..nc)
-            .filter(|&c| i.ctimes[c] >= start && i.ctimes[c] < end)
-            .map(|c| i.loud01[c] as f32)
-            .collect();
+        inside.clear();
+        while c_start < nc && i.ctimes[c_start] < start {
+            c_start += 1;
+        }
+        let mut c = c_start;
+        while c < nc && i.ctimes[c] < end {
+            inside.push(i.loud01[c] as f32);
+            c += 1;
+        }
         out.push(Section {
             start: round_to(start, 3),
             end: round_to(end, 3),
@@ -337,13 +405,28 @@ fn smooth(u: &mut [Feature]) {
 
 /// `uniform_filter1d(U, size, axis=0)`; a `size` of 0 or 1 leaves the features as they are.
 fn smooth_by(u: &mut [Feature], size: usize) {
-    if size <= 1 {
+    let n = u.len();
+    if size <= 1 || n == 0 {
         return;
     }
+    let before = size / 2;
+    let after = size - before - 1;
+    let mut column = Vec::with_capacity(n);
+    let mut buf = Vec::with_capacity(before + n + after);
+    let size_f = size as f64;
     for c in 0..FEATURES {
-        let column: Vec<f64> = u.iter().map(|row| row[c]).collect();
-        for (row, v) in u.iter_mut().zip(uniform_filter1d(&column, size)) {
-            row[c] = v;
+        column.clear();
+        column.extend(u.iter().map(|row| row[c]));
+        buf.clear();
+        buf.extend((-(before as isize)..0).map(|i| column[reflect(i, n)]));
+        buf.extend_from_slice(&column);
+        buf.extend((n..n + after).map(|i| column[reflect(i as isize, n)]));
+        let mut sum: f64 = buf[..size.min(buf.len())].iter().sum();
+        for (i, row) in u.iter_mut().enumerate() {
+            row[c] = sum / size_f;
+            if i + size < buf.len() {
+                sum += buf[i + size] - buf[i];
+            }
         }
     }
 }
@@ -370,11 +453,15 @@ pub fn phrase_starts(
     params: &Params,
 ) -> Vec<[f64; 2]> {
     let step = 1.max((params.phrase_unit * CFPS) as usize);
-    let starts: Vec<usize> = (0..stack.len()).step_by(step).collect();
-    let units: Vec<Feature> = starts
-        .iter()
-        .map(|&a| mean_feature(stack, a, (a + step).min(stack.len())))
-        .collect();
+    let count = stack.len().div_ceil(step);
+    let mut starts = Vec::with_capacity(count);
+    let mut units = Vec::with_capacity(count);
+    let mut a = 0;
+    while a < stack.len() {
+        starts.push(a);
+        units.push(mean_feature(stack, a, (a + step).min(stack.len())));
+        a += step;
+    }
     let nov = novelty(&units, params.phrase_kernel);
     peaks(&nov, params.phrase_radius, params.phrase_threshold)
         .into_iter()
