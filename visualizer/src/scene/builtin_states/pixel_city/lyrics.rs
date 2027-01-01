@@ -874,7 +874,7 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
     // One with times of its own words is lit for as long as they are sung.
     let end_of = |n: usize, line: &LyricLine| {
         let words = shown_words(line).filter(|_| !is_whole(line));
-        let starts = words.skip(1).map(|w| w.start);
+        let starts = words.map(|w| w.start);
         let longest = starts.fold(line.start, f32::max) + LONGEST;
         last_of(n, line).min(held_until(n, line).map_or(longest, |t| longest.max(t)))
     };
@@ -2570,6 +2570,11 @@ mod tests {
         }
         assert_eq!(end((20.0, 30.0, "星"), &long), 2.0 + LONGEST);
         assert_eq!(end((20.0, 30.0, "星"), "夜空"), 30.0);
+        // The only one that is shown keeps its time.
+        let late = worded(1.0, 30.0, &[(1.0, 2.0, ""), (20.0, 30.0, "星")]);
+        let lines = set(vec![late, line(30.0, 32.0, "い")]);
+        assert_eq!(lines[0].rows[0].letters[0].sung, 20.0);
+        assert!(lines[0].end > 21.0);
     }
 
     #[test]
