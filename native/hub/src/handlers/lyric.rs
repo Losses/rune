@@ -263,12 +263,16 @@ impl Signal for ClearOnlineLyricsCacheRequest {
         _: &Self,
     ) -> Result<Option<Self::Response>> {
         let _guard = node.online_lyrics_update.lock().await;
+        let before_enabled = node.online_lyrics.allowed();
         let clear_result = node.online_lyrics.clear_cache().await;
         let stats = match &clear_result {
             Ok(stats) => *stats,
             Err(_) => node.online_lyrics.cache_stats().await,
         };
         let enabled = node.online_lyrics.allowed();
+        if enabled != before_enabled {
+            node.item_capabilities_changed();
+        }
         node.gui_broadcaster
             .broadcast(&OnlineLyricsSettingsUpdated {
                 enabled,

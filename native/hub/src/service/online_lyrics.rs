@@ -139,11 +139,19 @@ pub(crate) fn ensure_cache_epoch(config_dir: &Path) -> std::io::Result<Option<St
     Ok(Some(epoch))
 }
 
+/// Persisted consent state returned when `rotate_cache_epoch` updates `consent.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RotatedConsent {
+    pub(crate) enabled: bool,
+    pub(crate) cache_epoch: String,
+}
+
 /// Rotates `cache_epoch` in `consent.json` while preserving `enabled`, used by `clear_cache()`.
 /// Returns `Ok(None)` if `consent.json` does not exist so clearing cache never creates consent.
 /// Returns `Err` on unreadable I/O errors; on corrupt JSON writes `enabled: false` with a fresh
-/// epoch and emits a sanitized warning.
-pub(crate) fn rotate_cache_epoch(config_dir: &Path) -> std::io::Result<Option<String>> {
+/// epoch and emits a sanitized warning, returning the persisted `enabled` flag so callers can
+/// synchronize live state.
+pub(crate) fn rotate_cache_epoch(config_dir: &Path) -> std::io::Result<Option<RotatedConsent>> {
     ensure_real_config_folder(config_dir)?;
     let bytes = match std::fs::read(consent_path(config_dir)) {
         Ok(bytes) => bytes,
@@ -162,7 +170,10 @@ pub(crate) fn rotate_cache_epoch(config_dir: &Path) -> std::io::Result<Option<St
     };
     let new_epoch = Uuid::new_v4().to_string();
     write_consent(config_dir, enabled, new_epoch.clone())?;
-    Ok(Some(new_epoch))
+    Ok(Some(RotatedConsent {
+        enabled,
+        cache_epoch: new_epoch,
+    }))
 }
 
 /// Persists `enabled: false` with a fresh `cache_epoch` before factory reset deletes directories,
@@ -390,7 +401,9 @@ mod tests {
         );
 
         // rotate_cache_epoch keeps enabled=true and issues a distinct UUID.
-        let ep2 = rotate_cache_epoch(dir.path()).unwrap().unwrap();
+        let rotated2 = rotate_cache_epoch(dir.path()).unwrap().unwrap();
+        assert!(rotated2.enabled);
+        let ep2 = rotated2.cache_epoch;
         assert_ne!(ep2, ep1);
         assert!(allowed(dir.path()));
         assert_eq!(
@@ -400,7 +413,9 @@ mod tests {
 
         // rotate_cache_epoch also preserves enabled=false.
         set_allowed(dir.path(), false).unwrap();
-        let ep3 = rotate_cache_epoch(dir.path()).unwrap().unwrap();
+        let rotated3 = rotate_cache_epoch(dir.path()).unwrap().unwrap();
+        assert!(!rotated3.enabled);
+        let ep3 = rotated3.cache_epoch;
         assert_ne!(ep3, ep2);
         assert!(!allowed(dir.path()));
         assert_eq!(
@@ -458,7 +473,9 @@ mod tests {
         // fresh epoch.
         std::fs::write(consent_path(dir.path()), b"{broken").unwrap();
         assert_eq!(read_cache_epoch(dir.path()), ConsentCacheEpoch::Unreadable);
-        let reset_ep = rotate_cache_epoch(dir.path()).unwrap().unwrap();
+        let rotated = rotate_cache_epoch(dir.path()).unwrap().unwrap();
+        assert!(!rotated.enabled);
+        let reset_ep = rotated.cache_epoch;
         assert!(!allowed(dir.path()));
         assert_eq!(
             read_cache_epoch(dir.path()),

@@ -1358,6 +1358,54 @@ impl CacheUsage {
     }
 }
 
+fn ensure_real_dir_if_exists(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to traverse symlinked cache directory {}",
+                path.display()
+            ),
+        )),
+        Ok(meta) if !meta.file_type().is_dir() => Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("expected cache directory {}", path.display()),
+        )),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_real_entry_file_if_exists(path: &Path) -> std::io::Result<Option<u64>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid cache entry path {}", path.display()),
+            ))
+        }
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn validate_entry_path_chain(
+    config_dir: &Path,
+    cache_dir: &Path,
+    entry_path: &Path,
+) -> std::io::Result<Option<u64>> {
+    let (base, parents) = managed_cache_target(config_dir, cache_dir);
+    let _ = validate_managed_dir_chain(base, parents)?;
+    let _ = ensure_real_dir_if_exists(&entries_dir(cache_dir))?;
+    let shard = entry_path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "entry path has no parent"))?;
+    let _ = ensure_real_dir_if_exists(shard)?;
+    ensure_real_entry_file_if_exists(entry_path)
+}
+
 /// Writes an entry atomically and returns `(path, new_size_bytes, previous_size_bytes)`.
 /// When `expected_epoch` is `Some` and `epoch.json` does not yet exist, writes the epoch stamp
 /// first so a crash can never leave unstamped cache entries behind.
@@ -1367,18 +1415,13 @@ fn write_entry_file(
     entry: &DiskEntry,
     expected_epoch: Option<&str>,
 ) -> std::io::Result<(PathBuf, u64, Option<u64>)> {
-    let (base, parents) = managed_cache_target(config_dir, cache_dir);
-    let _ = validate_managed_dir_chain(base, parents)?;
     let root = cache_root(cache_dir);
     let entries = entries_dir(cache_dir);
     let path = cache_entry_path(cache_dir, &entry.key);
     let shard = path
         .parent()
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "entry path has no parent"))?;
-    let previous_size = fs::metadata(&path)
-        .ok()
-        .filter(|meta| meta.is_file())
-        .map(|meta| meta.len());
+    let previous_size = validate_entry_path_chain(config_dir, cache_dir, &path)?;
     fs::create_dir_all(cache_dir)?;
     create_private_dir(&root)?;
     if let Some(epoch) = expected_epoch {
@@ -1411,6 +1454,34 @@ enum ReadEntryOutcome {
 }
 
 fn read_entry_file_outcome(path: &Path, expected_key: &str) -> ReadEntryOutcome {
+    if let Some(shard) = path.parent() {
+        if let Some(entries) = shard.parent() {
+            match ensure_real_dir_if_exists(entries) {
+                Ok(false) => return ReadEntryOutcome::MissingOrInvalid,
+                Ok(true) => {}
+                Err(error) => {
+                    log::warn!("Refused to read cached online lyrics entry: {error}");
+                    return ReadEntryOutcome::IoError(error);
+                }
+            }
+        }
+        match ensure_real_dir_if_exists(shard) {
+            Ok(false) => return ReadEntryOutcome::MissingOrInvalid,
+            Ok(true) => {}
+            Err(error) => {
+                log::warn!("Refused to read cached online lyrics entry: {error}");
+                return ReadEntryOutcome::IoError(error);
+            }
+        }
+    }
+    match ensure_real_entry_file_if_exists(path) {
+        Ok(None) => return ReadEntryOutcome::MissingOrInvalid,
+        Ok(Some(_)) => {}
+        Err(error) => {
+            log::warn!("Refused to read cached online lyrics entry: {error}");
+            return ReadEntryOutcome::IoError(error);
+        }
+    }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -1485,6 +1556,7 @@ impl DiskScan {
 /// corrupt/wrong-version `.json` files. Distinguishes missing directory, complete scan, and
 /// partial scan on read errors so callers never undercount usage.
 fn scan_disk_entries(
+    config_dir: &Path,
     cache_dir: &Path,
     remove_invalid_and_temps: bool,
     usage: Option<&CacheUsage>,
@@ -1492,7 +1564,40 @@ fn scan_disk_entries(
     if let Some(usage) = usage {
         usage.record_scan();
     }
+    let (base, parents) = managed_cache_target(config_dir, cache_dir);
+    match validate_managed_dir_chain(base, parents) {
+        Ok(false) => {
+            if let Some(usage) = usage {
+                usage.set_exact(0, 0);
+            }
+            return DiskScan::Missing;
+        }
+        Ok(true) => {}
+        Err(error) => {
+            log::warn!("Refused to scan online lyrics cache directory: {error}");
+            if let Some(usage) = usage {
+                usage.initialized.store(false, Ordering::Release);
+            }
+            return DiskScan::Partial(Vec::new());
+        }
+    }
     let root = entries_dir(cache_dir);
+    match ensure_real_dir_if_exists(&root) {
+        Ok(false) => {
+            if let Some(usage) = usage {
+                usage.set_exact(0, 0);
+            }
+            return DiskScan::Missing;
+        }
+        Ok(true) => {}
+        Err(error) => {
+            log::warn!("Refused to scan online lyrics entries directory: {error}");
+            if let Some(usage) = usage {
+                usage.initialized.store(false, Ordering::Release);
+            }
+            return DiskScan::Partial(Vec::new());
+        }
+    }
     let shards = match fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -1537,7 +1642,7 @@ fn scan_disk_entries(
             had_read_error = true;
             continue;
         };
-        if !shard_type.is_dir() {
+        if shard_type.is_symlink() || !shard_type.is_dir() {
             continue;
         }
         let files = match fs::read_dir(&shard_path) {
@@ -1559,6 +1664,13 @@ fn scan_disk_entries(
             let path = file.path();
             let name = file.file_name();
             let name = name.to_string_lossy();
+            let Ok(file_type) = file.file_type() else {
+                had_read_error = true;
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_file() {
+                continue;
+            }
             if name.ends_with(".tmp") {
                 if remove_invalid_and_temps {
                     let _ = fs::remove_file(&path);
@@ -1568,7 +1680,7 @@ fn scan_disk_entries(
             if !name.ends_with(".json") {
                 continue;
             }
-            let meta = match file.metadata() {
+            let meta = match fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(_) => {
@@ -1576,7 +1688,7 @@ fn scan_disk_entries(
                     continue;
                 }
             };
-            if !meta.is_file() {
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
             let bytes = match fs::read(&path) {
@@ -1635,12 +1747,13 @@ fn stats_from_scanned(entries: &[ScannedEntry]) -> OnlineLyricsCacheStats {
 }
 
 fn evict_entries_if_needed(
+    config_dir: &Path,
     cache_dir: &Path,
     keep_path: Option<&Path>,
     limits: CacheLimits,
     usage: &CacheUsage,
 ) {
-    let scan = scan_disk_entries(cache_dir, true, Some(usage));
+    let scan = scan_disk_entries(config_dir, cache_dir, true, Some(usage));
     let is_complete = matches!(scan, DiskScan::Complete(_));
     let mut entries = scan.into_entries();
     let mut total_count = entries.len();
@@ -1775,7 +1888,7 @@ fn migrate_legacy_file(
         }
     }
     if usage.needs_eviction(limits) {
-        evict_entries_if_needed(cache_dir, None, limits, usage);
+        evict_entries_if_needed(config_dir, cache_dir, None, limits, usage);
     }
     if io_error_count > 0 {
         if let Some(first) = first_io_error {
@@ -2301,7 +2414,7 @@ impl OnlineLyrics {
             if validate_managed_dir_chain(base, parents).is_err() {
                 return OnlineLyricsCacheStats::default();
             }
-            let scan = scan_disk_entries(&cache_dir, false, Some(&usage));
+            let scan = scan_disk_entries(&config_dir, &cache_dir, false, Some(&usage));
             if aligned_ok && matches!(scan, DiskScan::Missing) {
                 let _life = lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
                 cache.clear();
@@ -2334,6 +2447,7 @@ impl OnlineLyrics {
         let cache_dir = self.cache_dir.clone();
         let io_lock = Arc::clone(&self.io_lock);
         let lifecycle = Arc::clone(&self.lifecycle);
+        let allowed = Arc::clone(&self.allowed);
         let epoch = Arc::clone(&self.epoch);
         let cancel = Arc::clone(&self.cancel);
         let cache_generation = Arc::clone(&self.cache_generation);
@@ -2350,8 +2464,9 @@ impl OnlineLyrics {
             let fallback_entries = entries_dir(&fallback_cache_dir);
             let fallback_epoch_file = epoch_file_path(&fallback_cache_dir);
 
-            let (rotated_epoch, rotate_err) = match online_lyrics::rotate_cache_epoch(&config_dir) {
-                Ok(ep) => (ep, None),
+            let (rotated_consent, rotate_err) = match online_lyrics::rotate_cache_epoch(&config_dir)
+            {
+                Ok(rotated) => (rotated, None),
                 Err(err) => (None, Some(err)),
             };
             let legacy_err = online_lyrics::remove_legacy_cache_files(&config_dir).err();
@@ -2371,12 +2486,16 @@ impl OnlineLyrics {
                 replace_cancel_token(&cancel);
                 cache.clear();
                 clear_in_flight_map(&in_flight);
+                if let Some(rotated) = &rotated_consent {
+                    allowed.store(rotated.enabled, Ordering::SeqCst);
+                }
                 *active_cache_epoch
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = rotated_epoch;
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    rotated_consent.map(|rotated| rotated.cache_epoch);
                 epoch_aligned.store(false, Ordering::Release);
             }
-            let scan = scan_disk_entries(&cache_dir, false, Some(&usage));
+            let scan = scan_disk_entries(&config_dir, &cache_dir, false, Some(&usage));
             if let Some(err) = rotate_err {
                 return Err(
                     anyhow::Error::new(err).context("could not rotate online lyrics cache epoch")
@@ -2495,7 +2614,7 @@ impl OnlineLyrics {
                     .unwrap_or_else(PoisonError::into_inner) = None;
                 epoch_aligned.store(false, Ordering::Release);
             }
-            let _ = scan_disk_entries(&cache_dir, false, Some(&usage));
+            let _ = scan_disk_entries(&config_dir, &cache_dir, false, Some(&usage));
             verify_absent(&cache_folder, "online lyrics cache folder", cache_err)?;
             if fallback_cache_dir != cache_dir {
                 verify_absent(
@@ -2859,6 +2978,7 @@ impl OnlineLyrics {
                             usage.record_write(new_size, prev_size);
                             if usage.needs_eviction(limits) {
                                 evict_entries_if_needed(
+                                    &config_dir,
                                     &cache_dir,
                                     Some(&written_path),
                                     limits,
@@ -5441,7 +5561,8 @@ mod tests {
         };
         let new_epoch = online_lyrics::rotate_cache_epoch(&config_dir)
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .cache_epoch;
         assert_ne!(old_epoch, new_epoch);
 
         // Lock both `entries/` and shard directories so purge fails to delete cached files.
@@ -5704,5 +5825,131 @@ mod tests {
             Some(Lyrics::Plain("kept across restart".into()))
         );
         assert!(http2.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_cache_with_corrupt_consent_disables_live_allowed_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let cache_dir = dir.path().join("cache");
+        online_lyrics::set_allowed(&config_dir, true).unwrap();
+
+        let s = song(200);
+        let http = Arc::new(FakeLrclib::default());
+        http.answer(
+            "/api/get",
+            Some((
+                200,
+                r#"{"duration":200,"instrumental":false,"plainLyrics":"before corrupt","syncedLyrics":null}"#,
+            )),
+        );
+        let lyrics = OnlineLyrics::new(
+            &config_dir,
+            &cache_dir,
+            http.lrclib(),
+            Arc::new(SteppedClock::new(17_000_000)),
+        );
+        assert!(lyrics.allowed());
+        assert!(lyrics.lyrics_of(&s).await.is_some());
+        assert_eq!(http.asked().len(), 1);
+
+        // Corrupt consent.json during the enabled session; clear_cache repairs it to enabled=false
+        // and must synchronize live self.allowed immediately so no further lookups occur.
+        fs::write(
+            kept_lyrics_folder(&config_dir).join("consent.json"),
+            b"{corrupt consent",
+        )
+        .unwrap();
+        let stats = lyrics.clear_cache().await.unwrap();
+        assert_eq!(stats, OnlineLyricsCacheStats::default());
+        assert!(!lyrics.allowed());
+        assert!(!online_lyrics::allowed(&config_dir));
+
+        assert_eq!(lyrics.lyrics_of(&s).await, None);
+        assert_eq!(http.asked().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_entries_or_shard_dir_is_rejected_on_scan_read_write_and_unlinked_on_clear() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let cache_dir = dir.path().join("cache");
+        let external = dir.path().join("external");
+        let external_shard = external.join("aa");
+        fs::create_dir_all(&external_shard).unwrap();
+        let ext_tmp = external_shard.join("keep.tmp");
+        let ext_json = external_shard.join("keep.json");
+        fs::write(&ext_tmp, b"temp-sentinel").unwrap();
+        fs::write(&ext_json, b"{not-v2-sentinel").unwrap();
+
+        online_lyrics::set_allowed(&config_dir, true).unwrap();
+        let ConsentCacheEpoch::Present(epoch) = online_lyrics::read_cache_epoch(&config_dir) else {
+            panic!("expected Present cache_epoch");
+        };
+        write_cache_epoch_stamp(&config_dir, &cache_dir, &epoch).unwrap();
+
+        // Case 1: entries/ itself is a symlink to an external directory.
+        let entries_link = entries_dir(&cache_dir);
+        symlink(&external, &entries_link).unwrap();
+
+        let s = song(200);
+        let entry = DiskEntry {
+            version: CACHE_ENTRY_FORMAT,
+            key: s.cache_key(),
+            lyrics: Some(Lyrics::Plain("should not write".into())),
+            fetched_at: 18_000_000,
+            accessed_at: 18_000_000,
+        };
+        assert!(write_entry_file(&config_dir, &cache_dir, &entry, Some(&epoch)).is_err());
+        let entry_path = cache_entry_path(&cache_dir, &entry.key);
+        assert!(matches!(
+            read_entry_file_outcome(&entry_path, &entry.key),
+            ReadEntryOutcome::IoError(_)
+        ));
+        let usage = CacheUsage::default();
+        let scan = scan_disk_entries(&config_dir, &cache_dir, true, Some(&usage));
+        assert!(matches!(scan, DiskScan::Partial(ref items) if items.is_empty()));
+        assert_eq!(fs::read(&ext_tmp).unwrap(), b"temp-sentinel");
+        assert_eq!(fs::read(&ext_json).unwrap(), b"{not-v2-sentinel");
+
+        // Clearing cache safely unlinks the entries/ symlink without touching external contents.
+        let lyrics = OnlineLyrics::new(
+            &config_dir,
+            &cache_dir,
+            Arc::new(FakeLrclib::default()).lrclib(),
+            Arc::new(SteppedClock::new(18_000_000)),
+        );
+        lyrics.clear_cache().await.unwrap();
+        assert!(fs::symlink_metadata(&entries_link).is_err());
+        assert_eq!(fs::read(&ext_tmp).unwrap(), b"temp-sentinel");
+        assert_eq!(fs::read(&ext_json).unwrap(), b"{not-v2-sentinel");
+
+        // Case 2: a shard directory inside entries/ is a symlink to an external directory.
+        let ConsentCacheEpoch::Present(epoch2) = online_lyrics::read_cache_epoch(&config_dir)
+        else {
+            panic!("expected Present cache_epoch");
+        };
+        write_cache_epoch_stamp(&config_dir, &cache_dir, &epoch2).unwrap();
+        fs::create_dir_all(entries_dir(&cache_dir)).unwrap();
+        let shard_link = entry_path.parent().unwrap().to_path_buf();
+        symlink(&external_shard, &shard_link).unwrap();
+
+        assert!(write_entry_file(&config_dir, &cache_dir, &entry, Some(&epoch2)).is_err());
+        assert!(matches!(
+            read_entry_file_outcome(&entry_path, &entry.key),
+            ReadEntryOutcome::IoError(_)
+        ));
+        let scan2 = scan_disk_entries(&config_dir, &cache_dir, true, Some(&usage));
+        assert!(scan2.entries().is_empty());
+        assert_eq!(fs::read(&ext_tmp).unwrap(), b"temp-sentinel");
+        assert_eq!(fs::read(&ext_json).unwrap(), b"{not-v2-sentinel");
+
+        lyrics.clear_cache().await.unwrap();
+        assert!(fs::symlink_metadata(&shard_link).is_err());
+        assert_eq!(fs::read(&ext_tmp).unwrap(), b"temp-sentinel");
+        assert_eq!(fs::read(&ext_json).unwrap(), b"{not-v2-sentinel");
     }
 }
