@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 
-use crate::lyrics::{LINE_LETTERS, LyricLine, LyricStyle, SONG_LINES, SongLyrics};
+use crate::lyrics::{LINE_LETTERS, LyricLine, LyricStyle, LyricWord, SONG_LINES, SongLyrics};
 use crate::scene::rv::CpuSurface;
 
 use super::CAMERA_PACE;
@@ -24,6 +24,8 @@ const ROW_CELLS: (i32, i32) = (3, 8);
 const CUT_CELLS: i32 = 2;
 /// From here on a site is so bad that the letters are cut by the edge, or worse.
 const CUT: f32 = 10_000.0;
+/// Words in scraps are as bad as letters that are cut by the edge for this many pixels.
+const TORN: f32 = CUT + 40.0 * 1000.0;
 /// Most rows of a line at a time; a longer line comes in parts.
 const MAX_ROWS: usize = 2;
 /// Smaller pictures than this have room for one row at a time.
@@ -36,6 +38,9 @@ const STANDING_RISE: f32 = 1.2;
 const SET_BACK: f32 = 3.0;
 /// Shorter than this, a line shares its place with its neighbour.
 const SHORT: f32 = 1.6;
+/// Less time than this is none: the words are not timed apart, or the next line begins before they
+/// are sung.
+const NONE: f32 = 0.3;
 /// Longest a line stays lit without another.
 const LONGEST: f32 = 7.0;
 /// What lands sooner than this can be seen on its way down.
@@ -184,8 +189,9 @@ impl Line {
     }
 }
 
-/// A character of the font, and when it is sung.
-type Timed = (char, Glyph, f32);
+/// A character of the font, when it is sung, and for the first of a word with a time of its own, how
+/// long nothing was sung before it.
+type Timed = (char, Glyph, f32, Option<f32>);
 
 /// Words that belong to the one after them.
 const LEANING: &[&str] = &[
@@ -209,7 +215,7 @@ fn break_cost(text: &[Timed], at: usize) -> i32 {
     let kind = |c: char| match c {
         '\u{3041}'..='\u{309f}' => Kind::Hiragana,
         '\u{30a0}'..='\u{30ff}' => Kind::Katakana,
-        '\u{3400}'..='\u{9fff}' => Kind::Kanji,
+        '々' | '\u{3400}'..='\u{9fff}' => Kind::Kanji,
         _ if c.is_alphanumeric() || c == '\'' || c == '’' => Kind::Latin,
         _ => Kind::Other,
     };
@@ -236,7 +242,7 @@ fn break_cost(text: &[Timed], at: usize) -> i32 {
             (false, false) => -45,
         };
     }
-    if "ぁぃぅぇぉっゃゅょァィゥェォッャュョー、。，」』）,.)!?！？…".contains(b)
+    if "ぁぃぅぇぉっゃゅょァィゥェォッャュョー々、。，」』）,.)!?！？…".contains(b)
         || "「『（(".contains(a)
     {
         return 200;
@@ -257,8 +263,29 @@ fn break_cost(text: &[Timed], at: usize) -> i32 {
     }
 }
 
+/// Whether a break before character `at` is in a word, as far as the letters tell.
+fn cuts_word(text: &[Timed], at: usize) -> bool {
+    let (a, b) = (text[at - 1].0, text[at].0);
+    // What follows a word written in kanji ends it, unless it is a particle.
+    let ends = matches!(a, '々' | '\u{3400}'..='\u{9fff}')
+        && matches!(b, '\u{3041}'..='\u{309f}')
+        && !"はがをにでともへのやよ".contains(b);
+    ends || break_cost(text, at) >= 90
+}
+
 fn width(text: &[Timed]) -> i32 {
-    text.iter().map(|(_, g, _)| g.advance).sum()
+    text.iter().map(|(_, g, ..)| g.advance).sum()
+}
+
+/// When the first letter of `text` is sung.
+fn begins(text: &[Timed]) -> Option<f32> {
+    text.iter().find(|t| t.0 != ' ').map(|t| t.2)
+}
+
+/// Whether both sides of a cut before character `at` can be read while they are sung, until `end`.
+fn leaves_time(text: &[Timed], at: usize, end: f32) -> bool {
+    let ends = begins(text).zip(begins(&text[at..]));
+    ends.is_some_and(|(first, next)| next - first >= PART && end - next >= PART)
 }
 
 fn trim(mut text: &[Timed]) -> &[Timed] {
@@ -361,9 +388,40 @@ fn break_rows(text: &[Timed], longest: i32) -> Vec<(Row, i32)> {
     rows
 }
 
-/// The rows of a line, in the parts that are shown one after the other. What is in brackets, such
-/// as a translation, does not share a part with the rest unless the whole line fits in one.
-fn parts(text: &[Timed], fit: Fit) -> Vec<Vec<Row>> {
+/// Cut `text` at the blanks that its writer set between phrases, as in `光の中 影が`, but only where
+/// the phrases have no room together and each has time enough. Scripts that set a blank after each
+/// word tell nothing by it.
+fn phrases(text: &[Timed], fit: Fit, end: f32) -> Vec<&[Timed]> {
+    let wide = |t: &Timed| matches!(t.0, '々' | '\u{3041}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}');
+    let mut out = Vec::new();
+    let (mut from, mut last) = (0, None);
+    let fits = |t: &[Timed]| break_rows(t, fit.row).len() <= fit.rows;
+    for n in 1..text.len().saturating_sub(1) {
+        let between = wide(&text[n - 1]) || wide(&text[n + 1]);
+        if text[n].0 != ' ' || !between || break_cost(text, n) > 0 {
+            continue;
+        }
+        if let Some(at) = last.filter(|_| !fits(&text[from..n])) {
+            out.push(&text[from..at]);
+            from = at;
+            last = None;
+        }
+        if leaves_time(&text[from..], n - from, end) {
+            last = Some(n);
+        }
+    }
+    if let Some(at) = last.filter(|_| !fits(&text[from..])) {
+        out.push(&text[from..at]);
+        from = at;
+    }
+    out.push(&text[from..]);
+    out
+}
+
+/// The rows of a line that is over at `end`, in the parts that are shown one after the other. What
+/// is in brackets, such as a translation, does not share a part with the rest unless the whole line
+/// fits in one.
+fn parts(text: &[Timed], fit: Fit, end: f32) -> Vec<Vec<Row>> {
     /// Shorter than this, brackets are a part of what is sung.
     const ASIDE: i32 = 4 * EM;
     let whole = break_rows(text, fit.row);
@@ -388,9 +446,47 @@ fn parts(text: &[Timed], fit: Fit) -> Vec<Vec<Row>> {
         }
     }
     cuts.push(text.len());
+    let pieces = cuts.windows(2).filter(|ends| ends[0] < ends[1]);
+    let pieces: Vec<(&[Timed], f32)> = pieces
+        .map(|ends| {
+            let end = begins(&text[ends[1]..]).unwrap_or(end);
+            (&text[ends[0]..ends[1]], end)
+        })
+        .collect();
+    let by_phrase = pieces.iter().flat_map(|&(t, end)| phrases(t, fit, end));
+    let by_phrase = share_out(by_phrase, fit);
+    let as_written = share_out(pieces.iter().map(|&(t, _)| t), fit);
+    if hurried(&by_phrase, end) > hurried(&as_written, end) {
+        as_written
+    } else {
+        by_phrase
+    }
+}
+
+/// How many of the parts of a line that is over at `end` have no time to be lit, so that words lose
+/// theirs, and how many are a letter or two that are gone before they are read.
+fn hurried(parts: &[Vec<Row>], end: f32) -> (usize, usize) {
+    let sung = |part: &Vec<Row>| Some(part.first()?.letters.first()?.sung);
+    let at: Vec<f32> = parts.iter().filter_map(sung).chain([end]).collect();
+    let long: Vec<f32> = at.windows(2).map(|t| t[1] - t[0]).collect();
+    let letters = |part: &Vec<Row>| part.iter().map(|r| r.letters.len()).sum::<usize>();
+    let scraps = long
+        .iter()
+        .zip(parts)
+        .filter(|(t, p)| **t < PART && letters(p) < 3);
+    (long.iter().filter(|&&t| t < NONE).count(), scraps.count())
+}
+
+/// The rows of each piece, in parts that have room for them. No two pieces share one.
+fn share_out<'a>(pieces: impl Iterator<Item = &'a [Timed]>, fit: Fit) -> Vec<Vec<Row>> {
     let mut out = Vec::new();
-    for ends in cuts.windows(2).filter(|ends| ends[0] < ends[1]) {
-        let mut rows = break_rows(&text[ends[0]..ends[1]], fit.row);
+    for piece in pieces {
+        let mut rows = break_rows(piece, fit.row);
+        // The blank before a phrase is kept, for when the rows are set anew.
+        if let Some((row, _)) = rows.first_mut() {
+            let blanks = piece.iter().take_while(|t| t.0 == ' ');
+            row.text.splice(..0, blanks.copied());
+        }
         while !rows.is_empty() {
             // As few parts as there can be, and the next one begins where that reads best.
             let after = rows.len().div_ceil(fit.rows) - 1;
@@ -408,7 +504,7 @@ fn set_row(text: &[Timed]) -> Row {
     let mut x = 0;
     let letters = text
         .iter()
-        .map(|&(_, glyph, sung)| {
+        .map(|&(_, glyph, sung, _)| {
             let letter = Letter { x, glyph, sung };
             x += glyph.advance;
             letter
@@ -456,6 +552,8 @@ fn timed(line: &LyricLine, end: f32, pace: f32) -> Option<Vec<Timed>> {
     let mut out: Vec<Timed> = Vec::new();
     let (mut had, mut lacked, mut left) = (0, 0, LINE_LETTERS);
     let whole = is_whole(line);
+    // When the word before is over, if it says so.
+    let mut over = None;
     for word in line.words.iter().take(LINE_LETTERS) {
         let first = out.len();
         for c in word.text.chars().take(left) {
@@ -467,13 +565,21 @@ fn timed(line: &LyricLine, end: f32, pace: f32) -> Option<Vec<Timed>> {
             match glyph(c) {
                 // It would lie on the letter after it.
                 Some(g) if g.advance == 0 => {}
-                Some(g) => out.push((c, g, 0.0)),
+                Some(g) => out.push((c, g, 0.0, None)),
                 None => lacked += usize::from(c.is_alphabetic()),
             }
             had += 1;
         }
         let to = word.end.clamp(word.start, end.max(word.start));
+        // A blank before the word is not sung.
+        let first = first + out[first..].iter().take_while(|l| l.0 == ' ').count();
         sing_evenly(&mut out[first..], word.start, to);
+        if let Some(letter) = out.get_mut(first).filter(|_| !whole) {
+            letter.3 = Some((word.start - over.unwrap_or(word.start)).max(0.0));
+        }
+        if first < out.len() {
+            over = Some(to).filter(|&to| to > word.start);
+        }
     }
     if whole {
         // It is sung a little faster than its time allows.
@@ -484,7 +590,7 @@ fn timed(line: &LyricLine, end: f32, pace: f32) -> Option<Vec<Timed>> {
         sing_evenly(&mut out, line.start, line.start + long);
     }
     let mut last = line.start;
-    for (.., sung) in &mut out {
+    for (_, _, sung, _) in &mut out {
         last = sung.min(end).max(last);
         *sung = last;
     }
@@ -518,7 +624,7 @@ fn pair_short(lines: Vec<Line>, fit: Fit) -> Vec<Line> {
                 last.end = line.end;
                 last.rest = line.rest;
                 if let (Some(row), Some(blank)) = (last.rows.last_mut(), glyph(' ')) {
-                    row.text.push((' ', blank, line.start));
+                    row.text.push((' ', blank, line.start, None));
                 }
                 last.rows.extend(line.rows);
             }
@@ -532,47 +638,86 @@ fn pair_short(lines: Vec<Line>, fit: Fit) -> Vec<Line> {
 fn sing_evenly(text: &mut [Timed], from: f32, to: f32) {
     let total = width(text).max(1) as f32;
     let mut x = 0;
-    for (_, g, sung) in text {
+    for (_, g, sung, _) in text {
         *sung = from + (to - from) * x as f32 / total;
         x += g.advance;
     }
 }
 
-/// Cut a line that is sung for long where the singer pauses, so that no piece is lit for longer
-/// than a line may be.
-fn breaths(text: &[Timed]) -> Vec<&[Timed]> {
+/// Cut a line that is sung for long, so that no piece is lit for longer than a line may be: where
+/// the singer pauses, or else where it reads best. With each piece comes when it is over.
+fn breaths(text: &[Timed], end: f32) -> Vec<(&[Timed], f32)> {
+    /// A shorter wait than this is no pause.
+    const PAUSE: f32 = 0.5;
+    /// What may be a note that is held in a word is a pause only if it is longer than this.
+    const HELD: f32 = 2.0;
     let text = trim(text);
-    let long = |t: &[Timed]| {
-        t.last()
-            .zip(t.first())
-            .is_some_and(|(b, a)| b.2 - a.2 > LONGEST - 1.0)
+    let (Some(first), Some(last)) = (text.first(), text.last()) else {
+        return Vec::new();
     };
-    if !long(text) {
-        return vec![text];
+    let long = last.2 - first.2;
+    if long <= LONGEST - 1.0 {
+        return vec![(text, end)];
     }
-    // Not inside a word, unless that is all there is.
-    let pause = |&n: &usize| (break_cost(text, n) < 90, text[n].2 - text[n - 1].2);
-    let cut = (1..text.len()).max_by(|a, b| {
-        let (a, b) = (pause(a), pause(b));
-        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+    // From one letter to the next, most of the time.
+    let mut gaps: Vec<f32> = text.windows(2).map(|t| t[1].2 - t[0].2).collect();
+    gaps.sort_by(f32::total_cmp);
+    let usual = gaps[gaps.len() / 2];
+    let middle = (first.2 + last.2 + usual) / 2.0;
+    let has_words = text.iter().any(|t| t.3.is_some());
+    let worth = |n: usize| {
+        let cost = break_cost(text, n);
+        // Within a word of the song, its letters have no times.
+        let between = !has_words || text[n].3.is_some() || cost <= -45;
+        // Many files do not tell a pause from a held note: their words last until the next one.
+        // Between phrases it does not matter which of them it is.
+        let held = text[n].2 - text[n - 1].2 - usual;
+        let least = if cost <= 20 { PAUSE } else { HELD };
+        let held = if between && held >= least { held } else { 0.0 };
+        let silent = text[n].3.filter(|&t| t >= PAUSE).unwrap_or(0.0);
+        (
+            [!cuts_word(text, n), between, leaves_time(text, n, end)],
+            silent.max(held),
+            [-45, 20].iter().filter(|&&most| cost <= most).count(),
+            -(text[n].2 - middle).abs(),
+        )
+    };
+    let cut = (1..text.len()).max_by(|&a, &b| {
+        let (a, b) = (worth(a), worth(b));
+        (a.0.cmp(&b.0))
+            .then(a.1.total_cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.total_cmp(&b.3))
     });
-    let (before, after) = text.split_at(cut.unwrap_or(text.len()));
-    [breaths(before), breaths(after)].concat()
+    // A bad cut is worse than a piece that is lit for longer than it should be.
+    let good = |&n: &usize| worth(n).0 == [true; 3];
+    let Some(cut) = cut.filter(good) else {
+        return vec![(text, end)];
+    };
+    let (before, after) = text.split_at(cut);
+    let next = begins(after).unwrap_or(end);
+    [breaths(before, next), breaths(after, end)].concat()
 }
 
 /// The parts of a line beside a street, each lit until the next one is sung.
 fn lit(text: &[Timed], start: f32, end: f32, fit: Fit) -> Vec<Line> {
-    /// Less time than this is none: the words are not timed apart, or the next line begins before
-    /// they are sung.
-    const NONE: f32 = 0.3;
-    let parts = breaths(text).into_iter().flat_map(|t| parts(t, fit));
-    let mut parts: Vec<Vec<Row>> = parts.filter(|p| !p.is_empty()).collect();
+    let set = |pieces: Vec<(&[Timed], f32)>| -> Vec<Vec<Row>> {
+        let parts = pieces.into_iter().flat_map(|(t, end)| parts(t, fit, end));
+        parts.filter(|p| !p.is_empty()).collect()
+    };
+    let (mut parts, whole) = (set(breaths(text, end)), set(vec![(trim(text), end)]));
+    if hurried(&whole, end).0 < hurried(&parts, end).0 {
+        parts = whole;
+    }
     let sung = |part: &Vec<Row>| Some(part.first()?.letters.first()?.sung);
     // When each part begins, and when the last one ends.
     let mut at: Vec<f32> = parts.iter().filter_map(sung).chain([end]).collect();
     let untimed: Vec<bool> = at.windows(2).map(|t| t[1] - t[0] < NONE).collect();
+    let last_sung = |part: &Vec<Row>| Some(part.last()?.letters.last()?.sung);
     if untimed.first() == Some(&false) {
-        at[0] = start.max(at[0] - 1.0);
+        // It comes a little early, but not so that it has to go before it is sung.
+        let long = parts.first().and_then(last_sung).map_or(0.0, |t| t - at[0]);
+        at[0] = start.max(at[0] - (LONGEST - NONE - long).clamp(0.0, 1.0));
     }
     // Parts without time take up to half of that of the part before them, and what they still lack
     // from the one after them.
@@ -640,16 +785,42 @@ fn lit(text: &[Timed], start: f32, end: f32, fit: Fit) -> Vec<Line> {
             }
         }
     }
-    let line = |(rows, t): (Vec<Row>, &[f32])| Line {
-        start: t[0],
-        end: t[1].min(t[0] + LONGEST),
-        rest: None,
-        rows,
-        towed: false,
-        site: None,
-        sure: false,
+    // A word can be followed by a long silence, but letters that are sung evenly go on to the end.
+    let evenly = text.iter().all(|t| t.3.is_none());
+    let line = |(rows, t): (Vec<Row>, &[f32])| {
+        let long = last_sung(&rows).map_or(0.0, |sung| sung - t[0]);
+        let longest = if evenly {
+            f32::MAX
+        } else {
+            LONGEST.max(long + PART)
+        };
+        Line {
+            start: t[0],
+            end: t[1].min(t[0] + longest),
+            rest: None,
+            rows,
+            towed: false,
+            site: None,
+            sure: false,
+        }
     };
     parts.into_iter().zip(at.windows(2)).map(line).collect()
+}
+
+/// Whether a word is cut in two, or a letter or two are on their own for a moment only. One that is
+/// held can be on its own.
+fn is_torn(parts: &[Line]) -> bool {
+    let rows: Vec<&Row> = parts.iter().flat_map(|p| &p.rows).collect();
+    let cut = |a: &Row, b: &Row| {
+        let ends = a.text.last().zip(b.text.first());
+        ends.is_some_and(|(&a, &b)| cuts_word(&[a, b], 1))
+    };
+    let letters = |p: &Line| p.rows.iter().map(|r| r.letters.len()).sum::<usize>();
+    (parts.len() > 1
+        && parts
+            .iter()
+            .any(|p| letters(p) < 3 && p.end - p.start < PART))
+        || rows.windows(2).any(|r| cut(r[0], r[1]))
 }
 
 fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
@@ -673,23 +844,45 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
     for line in &sung {
         *times.entry(plain(line)).or_default() += 1;
     }
-    // A line without an end is over when the next one begins. One with times of its own words is
-    // lit for as long as they are sung.
-    let end_of = |n: usize, line: &LyricLine| {
+    // A line without an end is over when the next one begins.
+    let last_of = |n: usize, line: &LyricLine| {
         let next = sung.get(n + 1).map_or(f32::MAX, |l| l.start);
-        let words = line.words.iter().skip(1).map(|w| w.start);
-        let longest = words.fold(line.start, f32::max) + LONGEST;
         let end = Some(line.end.min(next)).filter(|&end| end > line.start);
-        end.unwrap_or(next).min(longest)
+        end.unwrap_or(next)
+    };
+    // When the last word is over, if it says so. Many files have it go on until the next line, or
+    // for ever.
+    let held_until = |n: usize, line: &LyricLine| {
+        let next = sung.get(n + 1).map_or(f32::MAX, |l| l.start);
+        let last = line.words.last().filter(|_| !is_whole(line))?;
+        let says = last.end < next - 0.01 && last.end - last.start <= 2.0 * LONGEST;
+        says.then_some(last.end)
+    };
+    // One with times of its own words is lit for as long as they are sung.
+    let end_of = |n: usize, line: &LyricLine| {
+        let words: &[LyricWord] = if is_whole(line) { &[] } else { &line.words };
+        let starts = words.iter().skip(1).map(|w| w.start);
+        let longest = starts.fold(line.start, f32::max) + LONGEST;
+        last_of(n, line).min(held_until(n, line).map_or(longest, |t| longest.max(t)))
     };
     let pace = pace_of((sung.iter().enumerate()).map(|(n, &line)| (line, end_of(n, line))));
     let mut lines = Vec::new();
     let mut towed_until = f32::MIN;
     for (n, line) in sung.iter().enumerate() {
-        let end = end_of(n, line);
-        let Some(text) = timed(line, end, pace).filter(|_| end > line.start) else {
+        let mut end = end_of(n, line);
+        let Some(mut text) = timed(line, end, pace).filter(|_| end > line.start) else {
             continue;
         };
+        let needs = width(&text) as f32 * pace;
+        // A long line that is sung slowly takes more time than that, as the others tell.
+        if is_whole(line) && pace < f32::MAX {
+            let slow = line.start + (needs + REST).min(2.0 * LONGEST);
+            let slow = slow.min(last_of(n, line));
+            if slow > end {
+                end = slow;
+                text = timed(line, end, pace).unwrap_or(text);
+            }
+        }
         let start = line.start;
         let towed = times[&plain(line)] > 1
             && end - start <= LONGEST
@@ -710,8 +903,11 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
             });
             continue;
         }
-        lines.extend(lit(&text, start, end, fit));
-        let needs = width(&text) as f32 * pace;
+        let mut parts = lit(&text, start, end, fit);
+        if let (Some(last), Some(over)) = (parts.last_mut(), held_until(n, line)) {
+            last.end = last.end.max(over.min(end));
+        }
+        lines.extend(parts);
         if let Some(last) = lines.last_mut() {
             let in_break = is_whole(line) && needs < end - start - 0.3;
             last.rest = in_break.then(|| start + needs.max(0.5) + REST);
@@ -1291,6 +1487,7 @@ impl CityLyrics {
                 let least = if tiny { 0.0 } else { PART };
                 if let Some(last) = parts.last_mut() {
                     last.rest = rest;
+                    last.end = end;
                 }
                 if parts.len() > 1 && parts.iter().any(|p| p.end - p.start < least) {
                     continue;
@@ -1299,12 +1496,22 @@ impl CityLyrics {
                 let Some(at) = parts.iter().position(|p| p.end > now) else {
                     continue;
                 };
+                // Scraps are harder to read than a whole line that lies badly.
+                let torn = is_torn(&parts[at..]);
+                if best.0 < CUT && torn {
+                    continue;
+                }
                 let this = shape(&parts[at]);
                 if this == tried {
                     continue;
                 }
                 tried = this;
                 let (site, cost, good) = self.site_for(n, &parts[at], now, timeline, layout, view);
+                let (cost, good) = if torn {
+                    (cost + TORN, false)
+                } else {
+                    (cost, good)
+                };
                 if good || cost < best.0 {
                     best = (cost, site, Some((at, parts)));
                 }
@@ -1896,7 +2103,6 @@ fn tow(
 mod tests {
     use super::super::world::WorldConfig;
     use super::*;
-    use crate::lyrics::LyricWord;
 
     fn line(start: f32, end: f32, text: &str) -> LyricLine {
         let words = vec![LyricWord {
@@ -1999,6 +2205,386 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_slow_line_is_cut_between_its_phrases_and_stays_until_it_is_sung() {
+        let mut song: Vec<_> = (0..8)
+            .map(|n| line(n as f32 * 6.0, 0.0, &"光の溢れる昼夜の町"[..27 - n % 2 * 3]))
+            .collect();
+        song.push(line(48.0, 0.0, "君が歌を口ずさんだ 夜に雨が降り出す"));
+        song.push(line(59.0, 0.0, "光の町"));
+        for n in 0..song.len() - 1 {
+            song[n].end = song[n + 1].start;
+        }
+        song[9].end = 62.0;
+        let lines = set(song);
+        let slow = |l: &&Line| (48.0..58.9).contains(&l.start);
+        let parts: Vec<&Line> = lines.iter().filter(slow).collect();
+        let text = |l: &Line| -> String {
+            let letters = l.rows.iter().flat_map(|r| &r.text);
+            letters.map(|t| t.0).filter(|&c| c != ' ').collect()
+        };
+        let texts: Vec<String> = parts.iter().map(|l| text(l)).collect();
+        assert_eq!(texts, ["君が歌を口ずさんだ", "夜に雨が降り出す"]);
+        assert_eq!(parts[0].end, parts[1].start);
+        assert!(parts[1].end > 48.0 + LONGEST + 2.0, "{}", parts[1].end);
+    }
+
+    #[test]
+    fn a_long_note_in_a_word_does_not_cut_it() {
+        let song = "君が手を差し伸べた 光で影が生まれる";
+        let times = [
+            0.0, 0.4, 0.7, 1.1, 1.4, 2.1, 2.8, 3.2, 4.6, 4.6, 5.6, 6.4, 6.7, 7.8, 8.5, 8.8, 9.9,
+            10.3,
+        ];
+        let words: Vec<(f32, f32, String)> = (song.chars().zip(times))
+            .filter(|(c, _)| *c != ' ')
+            .map(|(c, t)| (1.0 + t, 1.0 + t, c.to_string()))
+            .collect();
+        let mut words: Vec<_> = words.iter().map(|w| (w.0, w.1, w.2.as_str())).collect();
+        words[8].2 = "た ";
+        let lines = set(vec![worded(1.0, 12.0, &words)]);
+        let starts: String = (lines.iter())
+            .map(|l| l.rows[0].text.iter().find(|t| t.0 != ' ').unwrap().0)
+            .collect();
+        assert!(starts.contains('光') && !starts.contains('た'), "{starts}");
+    }
+
+    #[test]
+    fn a_slow_line_without_times_or_phrases_is_cut_in_the_middle() {
+        let text = timed(&line(0.0, 11.0, "とはできないのでしょう"), 11.0, f32::MAX);
+        let text = text.unwrap();
+        let cut: Vec<usize> = breaths(&text, 11.0).iter().map(|t| t.0.len()).collect();
+        assert!(cut.len() > 1 && cut.iter().all(|&n| n >= 4), "{cut:?}");
+    }
+
+    #[test]
+    fn scraps_of_words_are_told_from_whole_ones() {
+        let fit = |row| Fit {
+            row: row * EM + 1,
+            rows: 1,
+            towed: 0,
+        };
+        let torn = |text: &str, row| {
+            let text = timed(&line(0.0, 6.0, text), 6.0, f32::MAX).unwrap();
+            is_torn(&lit(&text, 0.0, 6.0, fit(row)))
+        };
+        assert!(torn("wonderful", 2));
+        assert!(!torn("wonderful day", 6));
+        assert!(torn("溢れる", 1));
+        assert!(!torn("光の町へ", 3));
+
+        let held = [(0.0, 2.0, "光の町へ"), (2.0, 7.0, "星")];
+        let text = timed(&worded(0.0, 7.0, &held), 7.0, f32::MAX).unwrap();
+        assert!(!is_torn(&lit(&text, 0.0, 7.0, fit(4))));
+    }
+
+    /// What is shown one after the other, with `/` between rows and no blanks around them.
+    fn screens(lines: &[Line]) -> Vec<String> {
+        let row = |r: &Row| r.text.iter().map(|t| t.0).collect::<String>();
+        let rows = |l: &Line| l.rows.iter().map(|r| row(r).trim().to_string()).collect();
+        let rows: Vec<Vec<String>> = lines.iter().map(rows).collect();
+        rows.iter().map(|r| r.join("/")).collect()
+    }
+
+    #[test]
+    fn a_line_is_cut_where_the_singer_pauses_and_no_word_moves() {
+        type Words<'a> = &'a [(f32, f32, &'a str)];
+        let cases: [(Words, &[&str]); 17] = [
+            (
+                &[
+                    (1.0, 1.12, "光 "),
+                    (1.12, 3.4, "春风明月"),
+                    (6.0, 10.0, "星夜海山"),
+                ],
+                &["光 春风明月", "星夜海山"],
+            ),
+            (
+                &[
+                    (1.0, 1.4, "ああ、"),
+                    (1.4, 4.0, "君と歩いていた"),
+                    (8.5, 10.5, "夜空の下で"),
+                ],
+                &["ああ、君と/歩いていた", "夜空の下で"],
+            ),
+            (
+                &[
+                    (0.0, 0.3, "I "),
+                    (0.3, 0.7, "wait "),
+                    (0.7, 1.0, "for "),
+                    (1.0, 1.4, "you "),
+                    (1.4, 1.8, "and "),
+                    (5.8, 6.2, "then "),
+                    (6.2, 6.6, "you "),
+                    (6.6, 7.1, "walk "),
+                    (7.1, 8.5, "away"),
+                ],
+                &["I wait/for you and", "then/you walk away"],
+            ),
+            // The words of the song stay whole, also where nothing but their times tells of them.
+            (
+                &[(1.0, 3.0, "我们"), (3.0, 9.0, "中华人民共和国")],
+                &["我们", "中华人民共和国"],
+            ),
+            (
+                &[(1.0, 3.0, "此刻"), (3.0, 9.0, "不可思议")],
+                &["此刻", "不可思议"],
+            ),
+            // A last letter of its own is shown with what is sung before it.
+            (
+                &[
+                    (1.0, 1.6, "月 "),
+                    (1.6, 2.0, "天"),
+                    (2.0, 2.3, "空"),
+                    (2.3, 2.6, "光"),
+                    (2.6, 8.0, "影"),
+                    (8.0, 9.0, "夜"),
+                ],
+                &["月 天空光", "影夜"],
+            ),
+            (
+                &[(1.0, 2.5, "hello "), (2.5, 9.5, "wonderful")],
+                &["hello", "wonderful"],
+            ),
+            // Words without a length, and words that last until the next one, hide the pause.
+            (
+                &[
+                    (1.0, 1.0, "君"),
+                    (1.5, 1.5, "が"),
+                    (2.0, 2.0, "見た"),
+                    (2.5, 2.5, "夜空"),
+                    (7.0, 7.0, "星の"),
+                    (7.5, 7.5, "光が"),
+                    (8.0, 9.5, "降る"),
+                ],
+                &["君が見た夜空", "星の光が降る"],
+            ),
+            (
+                &[
+                    (1.0, 1.5, "君"),
+                    (1.5, 2.0, "が"),
+                    (2.0, 2.5, "見た"),
+                    (2.5, 3.0, "夜"),
+                    (3.0, 7.0, "空"),
+                    (7.0, 7.5, "星の"),
+                    (7.5, 8.0, "光が"),
+                    (8.0, 9.5, "降る"),
+                ],
+                &["君が見た夜空", "星の光が降る"],
+            ),
+            // A last letter that is held has time of its own.
+            (
+                &[
+                    (1.0, 2.0, "春風"),
+                    (2.0, 3.0, "明月"),
+                    (3.0, 4.0, "星海"),
+                    (4.0, 6.0, "光影"),
+                    (8.0, 12.0, "夜"),
+                ],
+                &["春風明月星海光影", "夜"],
+            ),
+            // A word stays whole however long it is sung.
+            (
+                &[
+                    (1.0, 2.0, "Oh "),
+                    (2.0, 12.0, "Hallelujah "),
+                    (12.0, 13.0, "now"),
+                ],
+                &["Oh Hallelujah/now"],
+            ),
+            (
+                &[(1.0, 8.4, "wonderful "), (8.4, 9.8, "day")],
+                &["wonderful", "day"],
+            ),
+            (
+                &[
+                    (1.0, 3.0, "我们"),
+                    (3.0, 11.0, "中华人民共和国"),
+                    (11.0, 12.5, "万岁"),
+                ],
+                &["我们", "中华人民共和国", "万岁"],
+            ),
+            (
+                &[(1.0, 9.0, "不可思议"), (9.0, 9.8, "世界")],
+                &["不可思议世界"],
+            ),
+            // A short word is not on its own, as the long one beside it would be lit late.
+            (
+                &[
+                    (1.0, 1.12, "光 "),
+                    (1.12, 9.0, "春风明月"),
+                    (9.0, 9.15, "星"),
+                ],
+                &["光 春风明月星"],
+            ),
+            // A word of two scripts is one all the same.
+            (
+                &[(1.0, 3.0, "昨日"), (3.0, 10.0, "東京タワー")],
+                &["昨日", "東京タワー"],
+            ),
+            // A blank at the front of a word is not sung.
+            (
+                &[
+                    (1.0, 2.0, "I wait"),
+                    (2.0, 3.0, " for you"),
+                    (7.5, 9.5, " then go"),
+                ],
+                &["I wait for you", "then go"],
+            ),
+        ];
+        for (words, expected) in cases {
+            let (start, end) = (words[0].0, words[words.len() - 1].1);
+            let song = worded(start, end, words);
+            let given = timed(&song, end, f32::MAX).unwrap();
+            let lines = set(vec![song]);
+            assert_eq!(screens(&lines), expected);
+            let letters = lines.iter().flat_map(|l| &l.rows).flat_map(|r| &r.letters);
+            let shown: Vec<f32> = letters
+                .filter(|l| l.glyph.width > 0)
+                .map(|l| l.sung)
+                .collect();
+            let given: Vec<f32> = (given.iter().filter(|t| t.0 != ' ')).map(|t| t.2).collect();
+            assert_eq!(shown, given, "{expected:?}");
+            for l in &lines {
+                let letters = l.rows.iter().flat_map(|r| &r.letters);
+                let mut sung = letters.map(|l| l.sung);
+                assert!(sung.all(|t| (l.start..=l.end).contains(&t)), "{expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_line_of_few_letters_is_shown_until_it_is_sung() {
+        for letters in 1..5 {
+            let six = |n: usize| line(n as f32 * 6.0, (n + 1) as f32 * 6.0, "春天");
+            let mut song: Vec<_> = (0..6).map(six).collect();
+            song.push(line(36.0, 48.0, &"花".repeat(letters)));
+            let lines = set(song);
+            let slow: Vec<&Line> = lines.iter().filter(|l| l.start >= 36.0).collect();
+            for pair in slow.windows(2) {
+                assert_eq!(pair[0].end, pair[1].start);
+            }
+            let last = slow[slow.len() - 1];
+            assert!(last.rest.is_none_or(|t| t <= last.end), "{:?}", last.rest);
+            // Each letter takes almost four seconds.
+            assert!(
+                last.end >= 48.0_f32.min(36.0 + 3.9 * letters as f32),
+                "{}",
+                last.end
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_is_cut_between_phrases_of_many_kinds_but_not_into_scraps() {
+        let shown = |text: &str, cells: i32| {
+            let fit = Fit {
+                row: cells * EM + 1,
+                rows: 1,
+                towed: 0,
+            };
+            let text = timed(&line(1.0, 5.0, text), 5.0, f32::MAX).unwrap();
+            screens(&lit(&text, 1.0, 5.0, fit))
+        };
+        assert_eq!(shown("日々 過ぎていく夜空", 7), ["日々", "過ぎていく夜空"]);
+        assert_eq!(
+            shown("君が好き！ 夜空を見上げ", 7),
+            ["君が好き！", "夜空を見上げ"]
+        );
+        assert_eq!(shown("君の声が My love", 6), ["君の声が", "My love"]);
+        assert_eq!(
+            shown("I see the 夜空 and my stars", 6),
+            ["I see", "the 夜空", "and my stars"]
+        );
+        // `风` would be gone before it is read.
+        assert_eq!(shown("风 蓝天大海", 3).len(), 2);
+        assert_eq!(shown("오늘도 나는 너를", 6), ["오늘도", "나는 너를"]);
+    }
+
+    #[test]
+    fn phrases_are_never_empty_and_the_wait_before_one_is_not_its_time() {
+        let fit = |cells: i32| Fit {
+            row: cells * EM + 1,
+            rows: 1,
+            towed: 0,
+        };
+        let cut = |words: &[(f32, f32, &str)], cells| -> Vec<String> {
+            let end = words[words.len() - 1].1;
+            let text = timed(&worded(0.0, end, words), end, f32::MAX).unwrap();
+            let pieces = phrases(&text, fit(cells), end).into_iter();
+            pieces.map(|p| p.iter().map(|t| t.0).collect()).collect()
+        };
+        let short = [
+            (0.0, 2.0, "春風明月花 "),
+            (2.0, 2.4, "星夜海山空 "),
+            (2.4, 5.0, "光影雨雪雲"),
+        ];
+        assert_eq!(cut(&short, 5), ["春風明月花", " 星夜海山空 光影雨雪雲"]);
+        let after_a_wait = [
+            (0.0, 2.0, "春風明月花 "),
+            (5.0, 5.2, "星夜 "),
+            (5.2, 7.0, "光影雨雪雲"),
+        ];
+        assert_eq!(cut(&after_a_wait, 6), ["春風明月花", " 星夜 光影雨雪雲"]);
+    }
+
+    #[test]
+    fn a_last_word_that_says_how_long_it_is_held_stays_as_long() {
+        let words = [(1.0, 3.0, "I "), (3.0, 14.0, "wonderful")];
+        let end = |lines: Vec<LyricLine>| set(lines).last().unwrap().end;
+        assert_eq!(end(vec![worded(1.0, 14.0, &words)]), 14.0);
+        let few = [(1.0, 3.0, "风"), (3.0, 14.0, "月")];
+        assert_eq!(end(vec![worded(1.0, 14.0, &few)]), 14.0);
+        // Here it only goes on until the next line, or for ever.
+        let next = line(14.0, 15.0, "い");
+        let lines = set(vec![worded(1.0, 14.0, &words), next]);
+        assert!(lines[lines.len() - 2].end < 13.0);
+        let words = [(1.0, 3.0, "I "), (3.0, 6000.0, "wonderful")];
+        assert!(end(vec![worded(1.0, 6000.0, &words)]) < 13.0);
+    }
+
+    #[test]
+    fn phrases_do_not_take_the_time_of_a_letter() {
+        let words: Vec<(f32, f32, &str)> = [
+            (0.0, "君"),
+            (0.2, "の"),
+            (0.4, "声"),
+            (1.0, "が "),
+            (1.15, "夜"),
+            (1.9, "空"),
+            (2.7, "に"),
+            (3.4, "響"),
+        ]
+        .map(|(t, c)| (1.0 + t, 1.0 + t, c))
+        .to_vec();
+        for cells in 2..8 {
+            let fit = Fit {
+                row: cells * EM + 1,
+                rows: 1,
+                towed: 0,
+            };
+            let text = timed(&worded(1.0, 6.0, &words), 6.0, f32::MAX).unwrap();
+            let by_phrase = hurried(&parts(&text, fit, 6.0), 6.0);
+            let as_written = hurried(&share_out([&*text].into_iter(), fit), 6.0);
+            assert!(by_phrase <= as_written, "{cells}");
+        }
+    }
+
+    #[test]
+    fn a_cut_word_is_known_in_every_script() {
+        let cut = |before: char, after: char| {
+            let t = |c| (c, glyph(c).unwrap(), 0.0, None);
+            cuts_word(&[t(before), t(after)], 1)
+        };
+        for pair in ["nd", "éi", "ив", "랑해", "ンピ", "ュー", "溢れ", "日々"] {
+            let mut pair = pair.chars();
+            assert!(cut(pair.next().unwrap(), pair.next().unwrap()), "{pair:?}");
+        }
+        for pair in ["京の", "君が", "光夜", "の空", "d ", " い", "、君"] {
+            let mut pair = pair.chars();
+            assert!(!cut(pair.next().unwrap(), pair.next().unwrap()), "{pair:?}");
+        }
+    }
+
     /// A line of `(start, end, text)` words.
     fn worded(start: f32, end: f32, words: &[(f32, f32, &str)]) -> LyricLine {
         let word = |&(start, end, text): &(f32, f32, &str)| LyricWord {
@@ -2034,7 +2620,17 @@ mod tests {
     #[test]
     fn a_part_without_time_leaves_the_others_theirs() {
         let words = [(1.0, 5.0, "光"), (10.0, 14.0, "夜"), (16.95, 17.0, "僕")];
-        let lines = set(vec![worded(1.0, 17.0, &words)]);
+        let song = worded(1.0, 17.0, &words);
+        // With room for it, a word without time has the place of the one before it.
+        let lines = set(vec![song.clone()]);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].rows[0].letters[1].sung, 16.95);
+        let fit = Fit {
+            row: EM + 1,
+            rows: 1,
+            towed: 0,
+        };
+        let lines = lit(&timed(&song, 17.0, f32::MAX).unwrap(), 1.0, 17.0, fit);
         assert_eq!(lines.len(), 3);
         for (l, sung) in lines.iter().zip([1.0, 10.0, 16.5]) {
             assert!(l.start <= sung && sung < l.end);
@@ -2177,10 +2773,17 @@ mod tests {
                 let lit = l.end - l.start;
                 assert!(l.start >= last - 0.001 && l.end <= end + 0.001, "{case}");
                 let least = ((end - 1.0) / lines.len() as f32).min(0.3);
-                assert!(
-                    lit > least - 0.001 && lit <= LONGEST + 0.001,
-                    "{case}: {lit}"
-                );
+                // The last letter is there for long enough to be read.
+                let sung = l.rows.iter().flat_map(|r| &r.letters).map(|l| l.sung);
+                let most = LONGEST.max(sung.fold(0.0, f32::max) - l.start + PART);
+                // The last word can say that it is held for longer.
+                let held = if l.end == lines[lines.len() - 1].end {
+                    words[words.len() - 1].1 - l.start
+                } else {
+                    0.0
+                };
+                let most = most.max(held);
+                assert!(lit > least - 0.001 && lit <= most + 0.001, "{case}: {lit}");
                 last = l.end;
             }
         }
@@ -2206,7 +2809,10 @@ mod tests {
     #[test]
     fn a_row_does_not_break_inside_a_word_that_fits() {
         let words = "wonderful everything together";
-        let all: Vec<Timed> = words.chars().map(|c| (c, glyph(c).unwrap(), 0.0)).collect();
+        let all: Vec<Timed> = words
+            .chars()
+            .map(|c| (c, glyph(c).unwrap(), 0.0, None))
+            .collect();
         let rows = break_rows(&all, Fit::of((481, 271)).row);
         let lengths: Vec<usize> = rows.iter().map(|(r, _)| r.letters.len()).collect();
         let whole = |n: usize| words.split(' ').any(|w| w.len() == n) || n > 10;
@@ -2525,7 +3131,7 @@ mod tests {
         // No time of its own for the second half: its parts get theirs when they are set.
         let timed = glyphs.enumerate().map(|(n, (c, g))| {
             let sung = if n < 9 { 2.0 + n as f32 * 0.1 } else { 2.9 };
-            (c, g, sung)
+            (c, g, sung, None)
         });
         let wide = Fit {
             row: 4 * EM + 1,
@@ -2549,7 +3155,7 @@ mod tests {
         for text in [once, twice] {
             assert!(text.iter().any(|t| t.0 == ' '));
             for pair in text.windows(2) {
-                let [(a, _, from), (b, _, to)] = pair else {
+                let [(a, _, from, _), (b, _, to, _)] = pair else {
                     unreachable!()
                 };
                 assert!(from <= to, "{a} {from} then {b} {to}");
