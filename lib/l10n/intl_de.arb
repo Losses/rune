@@ -779,5 +779,12 @@
   "settingsLayoutGroup": "Layout",
   "visualizerPreparing": "Visualisierung wird vorbereitet...",
   "visualizerPreparingProgress": "Visualisierung wird vorbereitet ({completed}/{total})...",
-  "playbackBuffering": "Wird gepuffert"
+  "playbackBuffering": "Wird gepuffert",
+  "onlineLyricsCache": "Online-Songtext-Cache",
+  "clearOnlineLyricsCache": "Cache leeren",
+  "clearOnlineLyricsCacheSubtitle": "Dadurch werden alle zwischengespeicherten Online-Songtexte von diesem Gerät entfernt. Rune ruft sie bei Bedarf erneut von LRCLIB ab.",
+  "onlineLyricsCacheEmpty": "Keine zwischengespeicherten Songtexte",
+  "onlineLyricsCacheSummary": "{count, plural, =1{1 Titel zwischengespeichert ({size})} other{{count} Titel zwischengespeichert ({size})}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, =1{1 zwischengespeicherter Eintrag ({size})} other{{count} zwischengespeicherte Einträge ({size})}}",
+  "retry": "Erneut versuchen"
 }

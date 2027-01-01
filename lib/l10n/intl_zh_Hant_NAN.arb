@@ -1920,5 +1920,12 @@
   },
   "visualizerPreparing": "當咧準備視覺化...",
   "visualizerPreparingProgress": "當咧準備視覺化 ({completed}/{total})...",
-  "playbackBuffering": "緩衝中"
+  "playbackBuffering": "緩衝中",
+  "onlineLyricsCache": "線上歌詞的快取",
+  "clearOnlineLyricsCache": "清除快取",
+  "clearOnlineLyricsCacheSubtitle": "這會共這台裝置頂所有快取的線上歌詞攏清掉。若有需要，Rune 會閣對 LRCLIB 重新揣。",
+  "onlineLyricsCacheEmpty": "無快取的歌詞",
+  "onlineLyricsCacheSummary": "{count, plural, other{已經快取 {count} 首曲目（{size}）}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, other{已經快取 {count} 個項目（{size}）}}",
+  "retry": "閣試"
 }

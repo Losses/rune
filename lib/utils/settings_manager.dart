@@ -18,6 +18,19 @@ Future<String> getSettingsPath() async {
   return (await getApplicationDocumentsDirectory()).path;
 }
 
+/// Returns the platform-appropriate volatile cache directory for Rune, or
+/// `null` on web or when the directory cannot be resolved (for example in
+/// widget tests without a mocked `path_provider`).
+Future<String?> getCachePath() async {
+  if (kIsWeb) return null;
+  try {
+    return (await getApplicationCacheDirectory()).path;
+  } catch (error) {
+    warn$('Could not resolve application cache directory: $error');
+    return null;
+  }
+}
+
 /// Returns [value] if it is a [T], or null as if the setting was never saved,
 /// so that one stored value of the wrong type cannot stop Rune from starting.
 T? castSetting<T>(String key, Object? value) {

@@ -224,6 +224,7 @@ pub struct RequestCapabilities {
     pub cosmos_nearby_request: RequestCapability,
     pub set_visualizer_lyrics_request: RequestCapability,
     pub verify_open_dal_connection_request: RequestCapability,
+    pub clear_online_lyrics_cache_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -235,9 +236,9 @@ impl RequestCapabilities {
     /// setting, the collection export request, the local database maintenance request, the two
     /// desktop assistant requests, the requests that sync an Apple Music library and choose
     /// whether its sync takes Rune's mixes, the sixteen playback history and Cosmos requests,
-    /// the request that gives the visualizer the lyrics, and the OpenDAL connection verification
-    /// request.
-    const APPENDED_SINCE_2_0: usize = 37;
+    /// the request that gives the visualizer the lyrics, the OpenDAL connection verification
+    /// request, and the request that clears the online lyrics cache.
+    const APPENDED_SINCE_2_0: usize = 38;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -375,6 +376,7 @@ mod tests {
             current.cosmos_nearby_request,
             current.set_visualizer_lyrics_request,
             current.verify_open_dal_connection_request,
+            current.clear_online_lyrics_cache_request,
         ])?);
         let old = &full[..full.len() - appended.len()];
 
@@ -418,6 +420,7 @@ mod tests {
                 cosmos_nearby_request: TOO_OLD,
                 set_visualizer_lyrics_request: TOO_OLD,
                 verify_open_dal_connection_request: TOO_OLD,
+                clear_online_lyrics_cache_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -472,6 +475,7 @@ mod tests {
             current.cosmos_nearby_request,
             current.set_visualizer_lyrics_request,
             current.verify_open_dal_connection_request,
+            current.clear_online_lyrics_cache_request,
         ])?);
         let old = &full[..full.len() - appended.len()];
 
@@ -512,6 +516,7 @@ mod tests {
                 cosmos_nearby_request: TOO_OLD,
                 set_visualizer_lyrics_request: TOO_OLD,
                 verify_open_dal_connection_request: TOO_OLD,
+                clear_online_lyrics_cache_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -525,6 +530,7 @@ mod tests {
             current.cosmos_nearby_request,
             current.set_visualizer_lyrics_request,
             current.verify_open_dal_connection_request,
+            current.clear_online_lyrics_cache_request,
         ])?;
         let previous = &full[..full.len() - since.len()];
         assert_eq!(
@@ -533,6 +539,7 @@ mod tests {
                 cosmos_nearby_request: TOO_OLD,
                 set_visualizer_lyrics_request: TOO_OLD,
                 verify_open_dal_connection_request: TOO_OLD,
+                clear_online_lyrics_cache_request: TOO_OLD,
                 ..current
             }
         );
@@ -545,6 +552,7 @@ mod tests {
         let field = rinf::serialize(&[
             current.set_visualizer_lyrics_request,
             current.verify_open_dal_connection_request,
+            current.clear_online_lyrics_cache_request,
         ])?;
         let previous = &full[..full.len() - field.len()];
         assert_eq!(
@@ -552,6 +560,22 @@ mod tests {
             RequestCapabilities {
                 set_visualizer_lyrics_request: TOO_OLD,
                 verify_open_dal_connection_request: TOO_OLD,
+                clear_online_lyrics_cache_request: TOO_OLD,
+                ..current
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_peer_without_clear_online_lyrics_cache_keeps_its_other_capabilities() -> Result<()> {
+        let (current, full) = current()?;
+        let field = rinf::serialize(&[current.clear_online_lyrics_cache_request])?;
+        let previous = &full[..full.len() - field.len()];
+        assert_eq!(
+            RequestCapabilities::from_peer(previous)?,
+            RequestCapabilities {
+                clear_online_lyrics_cache_request: TOO_OLD,
                 ..current
             }
         );
@@ -713,6 +737,10 @@ mod tests {
             },
             RequestCapabilities {
                 verify_open_dal_connection_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                clear_online_lyrics_cache_request: refused,
                 ..current.clone()
             },
         ];

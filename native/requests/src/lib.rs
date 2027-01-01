@@ -1999,6 +1999,16 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
+            request: "ClearOnlineLyricsCacheRequest".to_string(),
+            response: Some("ClearOnlineLyricsCacheResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
             request: "BuildCollectionM3u8Request".to_string(),
             response: Some("BuildCollectionM3u8Response".to_string()),
             scope: RequestScope::Library,

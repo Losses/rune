@@ -1918,5 +1918,12 @@
   },
   "visualizerPreparing": "準備緊視覺化效果...",
   "visualizerPreparingProgress": "準備緊視覺化效果 ({completed}/{total})...",
-  "playbackBuffering": "緩衝緊"
+  "playbackBuffering": "緩衝緊",
+  "onlineLyricsCache": "網上歌詞快取",
+  "clearOnlineLyricsCache": "清除快取",
+  "clearOnlineLyricsCacheSubtitle": "呢個操作會移除呢部裝置上所有已快取嘅網上歌詞。需要嗰陣，Rune 會再由 LRCLIB 搵返。",
+  "onlineLyricsCacheEmpty": "未有已快取嘅歌詞",
+  "onlineLyricsCacheSummary": "{count, plural, other{已快取 {count} 首曲目（{size}）}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, other{已快取 {count} 個項目（{size}）}}",
+  "retry": "再試"
 }

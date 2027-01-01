@@ -4800,5 +4800,49 @@
   "playbackBuffering": "Buffering",
   "@playbackBuffering": {
     "description": "Status label announced by screen readers when audio playback stalls waiting for buffered data."
+  },
+  "onlineLyricsCache": "Online lyrics cache",
+  "@onlineLyricsCache": {
+    "description": "Heading for the online lyrics cache section showing cached usage and the clear cache action."
+  },
+  "clearOnlineLyricsCache": "Clear cache",
+  "@clearOnlineLyricsCache": {
+    "description": "Button label to delete cached online lyrics from this device without turning off online lookups."
+  },
+  "clearOnlineLyricsCacheSubtitle": "This removes all cached online lyrics from this device. Rune will look them up again from LRCLIB when needed.",
+  "@clearOnlineLyricsCacheSubtitle": {
+    "description": "Confirmation dialog body explaining what clearing cached online lyrics does. DNT: Rune, LRCLIB."
+  },
+  "onlineLyricsCacheEmpty": "No cached lyrics",
+  "@onlineLyricsCacheEmpty": {
+    "description": "Status text shown when no online lyrics are currently cached on disk."
+  },
+  "onlineLyricsCacheSummary": "{count, plural, =1{1 track cached ({size})} other{{count} tracks cached ({size})}}",
+  "@onlineLyricsCacheSummary": {
+    "description": "Status text showing how many tracks have cached online lyrics and total disk size.",
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "example": "12"
+      },
+      "size": {
+        "type": "String",
+        "example": "48 KB"
+      }
+    }
+  },
+  "onlineLyricsCacheEntriesSummary": "{count, plural, =1{1 cached entry ({size})} other{{count} cached entries ({size})}}",
+  "@onlineLyricsCacheEntriesSummary": {
+    "description": "Status text shown when only non-track cache entries (such as instrumental or negative lookups) exist on disk.",
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "example": "3"
+      },
+      "size": {
+        "type": "String",
+        "example": "1.2 KB"
+      }
+    }
   }
 }

@@ -2882,6 +2882,7 @@ mod access_policy_tests {
             "SetAppleMusicSyncMixesRequest" => RequestAccess::NodeLocal,
             "GetOnlineLyricsRequest" => RequestAccess::NodeLocal,
             "SetOnlineLyricsRequest" => RequestAccess::NodeLocal,
+            "ClearOnlineLyricsCacheRequest" => RequestAccess::NodeLocal,
             "BuildCollectionM3u8Request" => RequestAccess::NodeLocal,
             "GetOpenLibraryRequest" => RequestAccess::Control,
             _ => return None,

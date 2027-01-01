@@ -3539,8 +3539,8 @@ impl ServiceBinding for AppleMusicBinding {
                     .filter(|album| !album.is_empty())
                     .map(str::to_owned),
                 duration: Some(song.duration())
-                    .filter(|seconds| *seconds > 0.0)
-                    .map(Duration::from_secs_f64),
+                    .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()),
             }))
         })
     }

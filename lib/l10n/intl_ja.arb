@@ -3618,5 +3618,11 @@
   "@historySubsecond": {
     "description": "Spoken equivalent of a listening duration below one second."
   },
-  "playbackBuffering": "バッファリング中"
+  "playbackBuffering": "バッファリング中",
+  "onlineLyricsCache": "通信回線経由の歌詞の一時記憶",
+  "clearOnlineLyricsCache": "一時記憶を削除",
+  "clearOnlineLyricsCacheSubtitle": "この端末に保存されている通信回線経由の歌詞の一時記憶をすべて削除します。必要になったときに LRCLIB から再検索します。",
+  "onlineLyricsCacheEmpty": "一時記憶された歌詞はありません",
+  "onlineLyricsCacheSummary": "{count, plural, other{{count} 曲の歌詞を一時記憶中（{size}）}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, other{{count} 件を一時記憶中（{size}）}}"
 }

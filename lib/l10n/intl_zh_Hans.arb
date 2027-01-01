@@ -3081,5 +3081,11 @@
   "@historySubsecond": {
     "description": "Spoken equivalent of a listening duration below one second."
   },
-  "playbackBuffering": "缓冲中"
+  "playbackBuffering": "缓冲中",
+  "onlineLyricsCache": "在线歌词缓存",
+  "clearOnlineLyricsCache": "清除缓存",
+  "clearOnlineLyricsCacheSubtitle": "这会移除此设备上所有已缓存的在线歌词。需要时，Rune 会重新从 LRCLIB 查找。",
+  "onlineLyricsCacheEmpty": "暂无缓存歌词",
+  "onlineLyricsCacheSummary": "{count, plural, other{已缓存 {count} 首曲目（{size}）}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, other{已缓存 {count} 个条目（{size}）}}"
 }

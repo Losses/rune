@@ -40,10 +40,16 @@ pub struct GetOnlineLyricsRequest {
     pub call_id: Option<u64>,
 }
 
-/// Whether this device may look up lyrics online.
+/// Whether this device may look up lyrics online and the current disk cache usage.
 #[derive(Clone, Deserialize, Serialize, RustSignal)]
 pub struct GetOnlineLyricsResponse {
     pub enabled: bool,
+    #[serde(default)]
+    pub cached_tracks: u64,
+    #[serde(default)]
+    pub cache_entries: u64,
+    #[serde(default)]
+    pub cache_size_bytes: u64,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -67,10 +73,41 @@ pub struct SetOnlineLyricsResponse {
     pub call_id: Option<u64>,
 }
 
-/// Broadcast whenever this device's online lyrics setting changes (toggle or factory reset).
+/// Clears cached online lyrics on this device while keeping the user's opt-in preference.
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct ClearOnlineLyricsCacheRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Cache usage remaining after clearing cached online lyrics (all zeros on success).
+#[derive(Clone, Deserialize, Serialize, RustSignal)]
+pub struct ClearOnlineLyricsCacheResponse {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cached_tracks: u64,
+    #[serde(default)]
+    pub cache_entries: u64,
+    #[serde(default)]
+    pub cache_size_bytes: u64,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Broadcast whenever this device's online lyrics setting or cache changes (toggle, clear cache,
+/// or factory reset).
 #[derive(Clone, Deserialize, Serialize, RustSignal)]
 pub struct OnlineLyricsSettingsUpdated {
     pub enabled: bool,
+    #[serde(default)]
+    pub cached_tracks: u64,
+    #[serde(default)]
+    pub cache_entries: u64,
+    #[serde(default)]
+    pub cache_size_bytes: u64,
+    #[serde(default)]
+    pub cache_generation: u64,
 }
 
 crate::implement_rinf_rust_signal_trait!(OnlineLyricsSettingsUpdated);

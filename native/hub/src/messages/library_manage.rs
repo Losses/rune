@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct InitializeNodeRequest {
     pub config_path: String,
     #[serde(default)]
+    pub cache_path: Option<String>,
+    #[serde(default)]
     pub call_id: Option<u64>,
 }
 

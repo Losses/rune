@@ -1918,5 +1918,12 @@
   },
   "visualizerPreparing": "方備視音...",
   "visualizerPreparingProgress": "方備視音 ({completed}/{total})...",
-  "playbackBuffering": "緩儲中"
+  "playbackBuffering": "緩儲中",
+  "onlineLyricsCache": "網上歌詞快取",
+  "clearOnlineLyricsCache": "清快取",
+  "clearOnlineLyricsCacheSubtitle": "此舉將盡除本機所存之網上歌詞快取。後若需之，Rune 當復自 LRCLIB 尋之。",
+  "onlineLyricsCacheEmpty": "無所快取之歌詞",
+  "onlineLyricsCacheSummary": "{count, plural, other{已快取曲目 {count} 首（{size}）}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, other{已快取項目 {count} 筆（{size}）}}",
+  "retry": "復試"
 }

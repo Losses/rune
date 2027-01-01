@@ -467,6 +467,17 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    fn handle_clear_online_lyrics_cache_request(
+        &self,
+        node: &NodeSlot,
+        request: &ClearOnlineLyricsCacheRequest,
+    ) -> impl Future<Output = Result<Option<ClearOnlineLyricsCacheResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
+        }
+    }
+
     fn handle_list_peer_libraries_request(
         &self,
         node: &NodeSlot,

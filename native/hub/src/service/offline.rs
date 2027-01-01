@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::messages::{LibraryContentChanged, LyricContentLine};
 use crate::service::covers::MAX_COVER_BYTES;
 use crate::service::folder::service_library_folder;
-use crate::service::store::{create_private_dir, create_private_file};
+use crate::service::store::{create_private_dir, create_private_file, rename_replacing};
 use crate::utils::Broadcaster;
 
 /// On-disk state format version.
@@ -2623,28 +2623,6 @@ fn load_state(path: &Path) -> Option<OfflineStateFile> {
             log::warn!("Ignoring unreadable offline cache state: {error}");
             None
         }
-    }
-}
-
-fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
-            ) && to.is_file() =>
-        {
-            for delay_ms in [10u64, 25, 50] {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-                if fs::rename(from, to).is_ok() {
-                    return Ok(());
-                }
-            }
-            Err(error)
-        }
-        Err(error) => Err(error),
     }
 }
 

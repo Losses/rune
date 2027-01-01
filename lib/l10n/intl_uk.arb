@@ -779,5 +779,12 @@
   "settingsLayoutGroup": "Макет",
   "visualizerPreparing": "Підготовка візуалізатора…",
   "visualizerPreparingProgress": "Підготовка візуалізатора ({completed}/{total})…",
-  "playbackBuffering": "Буферизація"
+  "playbackBuffering": "Буферизація",
+  "onlineLyricsCache": "Кеш текстів пісень онлайн",
+  "clearOnlineLyricsCache": "Очистити кеш",
+  "clearOnlineLyricsCacheSubtitle": "Це видалить усі кешовані тексти пісень онлайн із цього пристрою. Rune за потреби знайде їх у LRCLIB знову.",
+  "onlineLyricsCacheEmpty": "Немає кешованих текстів",
+  "onlineLyricsCacheSummary": "{count, plural, one{{count} трек у кеші ({size})} few{{count} треки в кеші ({size})} many{{count} треків у кеші ({size})} other{{count} треку в кеші ({size})}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, one{{count} запис у кеші ({size})} few{{count} записи в кеші ({size})} many{{count} записів у кеші ({size})} other{{count} запису в кеші ({size})}}",
+  "retry": "Повторити"
 }
