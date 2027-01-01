@@ -9,9 +9,9 @@ pub const SONG_LINES: usize = 2000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LyricStyle {
     /// As light on the ground.
-    #[default]
     Projected,
     /// As letters that stand there.
+    #[default]
     Standing,
 }
 

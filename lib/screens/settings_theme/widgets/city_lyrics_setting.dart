@@ -28,12 +28,12 @@ class CityLyricsSetting extends StatelessWidget {
       value: cityLyrics,
       items: [
         SettingsBoxComboBoxItem(
-          value: CityLyrics.projected,
-          title: s.cityLyricsProjected,
-        ),
-        SettingsBoxComboBoxItem(
           value: CityLyrics.standing,
           title: s.cityLyricsStanding,
+        ),
+        SettingsBoxComboBoxItem(
+          value: CityLyrics.projected,
+          title: s.cityLyricsProjected,
         ),
       ],
       onChanged: (value) {
