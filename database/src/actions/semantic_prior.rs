@@ -3,6 +3,7 @@
 //! retained chart made without it (or with another one) can be told stale.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chart_analyzer::SemanticPrior;
@@ -275,8 +276,10 @@ pub async fn resolve_semantic_prior_with_tiers(
         return Ok(with_tone(dsp()));
     };
     let (fsio, path) = (fsio.clone(), audio_path.to_path_buf());
+    let model_for_predict = Arc::clone(&model);
     let predicted = tokio::task::spawn_blocking(move || {
-        let (pred, ..) = decode_and_predict_285(&fsio, &path, &rune_61, model)?;
+        let (pred, ..) =
+            decode_and_predict_285(&fsio, &path, &rune_61, model_for_predict.as_ref())?;
         Ok::<_, anyhow::Error>(semantic_prior_from_prediction(&pred, default_vocab()))
     })
     .await

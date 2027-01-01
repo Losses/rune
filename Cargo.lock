@@ -457,6 +457,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "asset-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "flate2",
+ "futures-util",
+ "hex",
+ "reqwest 0.12.18",
+ "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3371,6 +3392,7 @@ dependencies = [
  "analysis",
  "anyhow",
  "apple-music",
+ "asset-store",
  "async-trait",
  "axum",
  "axum-server",
@@ -3407,6 +3429,7 @@ dependencies = [
  "metadata",
  "migration",
  "mimetype-detector",
+ "name-reading",
  "num_cpus",
  "pem",
  "playback",
@@ -4681,11 +4704,9 @@ dependencies = [
 name = "name-reading"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "deunicode",
  "encoding_rs",
  "lindera",
- "lindera-ipadic",
  "log",
  "unicode-normalization",
 ]

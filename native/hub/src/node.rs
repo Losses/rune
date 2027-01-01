@@ -46,6 +46,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::access_policy::{Action, Denial, RuneAccessPolicy};
 use crate::apple_music_binding::APPLE_MUSIC_HOST;
+use crate::asset_runtime;
 use crate::backends::remote::{RemoteConnectError, RendererLink, RendererLinkUse};
 use crate::macros::{
     RequestAccess, RequestScope, RequestSlots, StandaloneRequestReceiver, answer_node_request,
@@ -94,6 +95,7 @@ use crate::{
     },
 };
 use ::visualizer::{Visualizer, VisualizerInputs};
+use asset_store::{ASSET_ID_IPADIC, AssetStore, InstalledAsset};
 use database::library_registry::{LibraryRecordId, LibraryRegistry};
 use discovery::access_policy::{AccessPolicy, PeerIdentity};
 use discovery::protocol_version::{PROTOCOL_VERSION, ProtocolVersion};
@@ -303,6 +305,15 @@ pub struct NodeContext {
     pub(crate) online_lyrics: Arc<OnlineLyrics>,
     /// Serialises consent writes and resets for `online_lyrics`.
     pub(crate) online_lyrics_update: Mutex<()>,
+    /// Lazy-loaded external models and dictionary store rooted at `<config_dir>/models`.
+    pub asset_store: Arc<AssetStore>,
+    /// Active remote catalog source mode (`Default`, `Custom`, or `Disabled`).
+    pub asset_source_mode: StdMutex<crate::messages::AssetManifestSourceMode>,
+    /// Per-node download progress and error tracker for the asset management UI.
+    pub asset_progress: Arc<asset_runtime::AssetProgressTracker>,
+    /// Lifecycle gate draining all asset disk writes, refreshes, and global activations before
+    /// node shutdown returns.
+    pub asset_lifecycle: RwLock<bool>,
     /// Device-local anchored roaming engine and artist-spacing preferences.
     pub(crate) roaming_options: StdMutex<RoamingOptions>,
     /// Device-local built-in mix visibility preferences.
@@ -845,6 +856,10 @@ impl NodeContext {
             services.lyrics.clone(),
             Arc::clone(&services.clock),
         ));
+        let (asset_store, asset_source_mode) =
+            asset_runtime::build_asset_store_with_mode(Path::new(config_path))?;
+        asset_runtime::sync_installed_assets(&asset_store);
+        let asset_progress = Arc::new(asset_runtime::AssetProgressTracker::default());
         let (handoff_playback_events, _) = broadcast::channel(128);
         let node = Arc::new(Self {
             protocol_version: StdMutex::new(PROTOCOL_VERSION),
@@ -874,6 +889,10 @@ impl NodeContext {
             sync_settings_update: Mutex::new(()),
             online_lyrics,
             online_lyrics_update: Mutex::new(()),
+            asset_store,
+            asset_source_mode: StdMutex::new(asset_source_mode),
+            asset_progress,
+            asset_lifecycle: RwLock::new(true),
             roaming_options: StdMutex::new(RoamingOptions::default()),
             mix_visibility: StdMutex::new(MixVisibilityOptions::default()),
             station_covers: Arc::new(StationCoverCache::new(COVER_TEMP_DIR.clone())),
@@ -1717,6 +1736,73 @@ impl NodeContext {
             }) => OpenLibrary::Service(Arc::clone(binding)),
             UiLibrary::Closed => OpenLibrary::Closed,
         })
+    }
+
+    /// Download, verify, install, and transactionally hot-load the asset identified by `asset_id`.
+    ///
+    /// Activation runs inside `AssetStore`'s commit transaction before `index.json` is persisted,
+    /// old directories are recycled, or `DownloadPhase::Completed` is emitted. When `asset_id` is
+    /// the Japanese IPADIC dictionary, refreshes readings on the currently open local library.
+    pub async fn ensure_and_activate_asset(&self, asset_id: &str) -> Result<InstalledAsset> {
+        let life = self.asset_lifecycle.read().await;
+        if !*life || self.token.is_cancelled() {
+            return Err(asset_store::AssetStoreError::Cancelled {
+                id: asset_id.to_owned(),
+            }
+            .into());
+        }
+        let hooks = asset_runtime::asset_install_hooks(asset_id, Arc::clone(&self.token));
+        let installed = self
+            .asset_store
+            .ensure_asset_with_hooks(asset_id, hooks)
+            .await?;
+        if asset_id == ASSET_ID_IPADIC && !self.token.is_cancelled() {
+            self.refresh_open_local_library_readings().await;
+        }
+        Ok(installed)
+    }
+
+    /// Remove an installed asset from disk and detach any active external runtime override.
+    pub async fn remove_and_deactivate_asset(&self, asset_id: &str) -> Result<bool> {
+        let life = self.asset_lifecycle.read().await;
+        if !*life || self.token.is_cancelled() {
+            return Err(asset_store::AssetStoreError::Cancelled {
+                id: asset_id.to_owned(),
+            }
+            .into());
+        }
+        let removed = self.asset_store.remove_asset_async(asset_id).await?;
+        if !self.token.is_cancelled() {
+            let id_owned = asset_id.to_owned();
+            tokio::task::spawn_blocking(move || asset_runtime::deactivate_asset(&id_owned))
+                .await
+                .context("Asset deactivation task panicked")?;
+        }
+        if removed && asset_id == ASSET_ID_IPADIC && !self.token.is_cancelled() {
+            self.refresh_open_local_library_readings().await;
+        }
+        Ok(removed)
+    }
+
+    async fn refresh_open_local_library_readings(&self) {
+        let local_library_id = self.ui_library.lock().ok().and_then(|ui| match &*ui {
+            UiLibrary::Open(OpenLibraryState {
+                catalog: LibraryBinding::Local,
+                library_id: Some(id),
+                ..
+            }) => Some(*id),
+            _ => None,
+        });
+        let Some(library_id) = local_library_id else {
+            return;
+        };
+        if let Some(library) = self.library_pool.acquire_open_background(library_id).await {
+            request_reading_refresh(
+                library,
+                self.broadcaster.clone(),
+                RefreshReason::ContentChanged,
+            );
+        }
     }
 
     pub(crate) fn current_player(&self) -> Result<CurrentPlayer> {
@@ -2830,6 +2916,12 @@ impl NodeContext {
             Ok(())
         };
         self.token.cancel();
+        self.asset_store.begin_shutdown();
+        {
+            let mut gate = self.asset_lifecycle.write().await;
+            *gate = false;
+        }
+        self.asset_store.shutdown_and_drain().await;
         if let Some(params) = self
             .current_ui
             .lock()
@@ -3328,6 +3420,7 @@ mod nofile_tests {
 
 impl Drop for NodeContext {
     fn drop(&mut self) {
+        self.asset_store.begin_shutdown();
         self.token.cancel();
     }
 }

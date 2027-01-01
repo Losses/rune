@@ -50,6 +50,7 @@ let
       ../../assets/visualizer
       ../../analysis
       ../../apple-music
+      ../../asset-store
       ../../chart-analyzer
       ../../cli
       ../../database
@@ -98,6 +99,8 @@ rustPlatform.buildRustPackage {
     "rune-server"
     "--bin"
     "rune-client"
+    "--features"
+    "embed-ipadic"
   ];
 
   env = {

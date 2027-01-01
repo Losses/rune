@@ -8,6 +8,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::from_utf8;
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 use crate::model::{EMBEDDING_NORM_EPS, LAYER_NORM_EPS, f16_to_f32};
 use crate::sha256::sha256_hex;
@@ -29,6 +30,109 @@ pub const DEFAULT_SAE_SHA256: &str =
 pub const MAX_SAE_CONCEPTS_JSON_BYTES: usize = 200 * 1024;
 
 const BUNDLED_SAE_CONCEPTS_JSON: &str = include_str!("../weights/semantic_tone_sae_concepts.json");
+const SAE_FILENAME: &str = "semantic_tone_sae_htsat_fp16.safetensors";
+const CLAP_PROJECTOR_FILENAME: &str = "semantic_tone_clap_projector.bin";
+
+static EXTERNAL_SAE_DIR: LazyLock<RwLock<Option<PathBuf>>> = LazyLock::new(Default::default);
+static EXTERNAL_CLAP_DIR: LazyLock<RwLock<Option<PathBuf>>> = LazyLock::new(Default::default);
+
+/// Configure the external directory containing the SAE artifact.
+pub fn set_external_sae_dir(dir: Option<PathBuf>) {
+    *EXTERNAL_SAE_DIR
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = dir;
+}
+
+/// Return the currently configured external SAE directory, if any.
+pub fn external_sae_dir() -> Option<PathBuf> {
+    EXTERNAL_SAE_DIR
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Configure the external directory containing the CLAP projector artifact.
+pub fn set_external_clap_dir(dir: Option<PathBuf>) {
+    *EXTERNAL_CLAP_DIR
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = dir;
+}
+
+/// Return the currently configured external CLAP projector directory, if any.
+pub fn external_clap_dir() -> Option<PathBuf> {
+    EXTERNAL_CLAP_DIR
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Validate that `dir` contains a parseable `BatchTopKSae` safetensors file (and matching sidecar
+/// SHA-256 when `.meta.json` is present) without mutating global state.
+pub fn validate_sae_dir(dir: &Path) -> Result<(), String> {
+    let path = dir.join(SAE_FILENAME);
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    let meta_path = meta_path_for(&path);
+    if meta_path.is_file() {
+        let meta_text = fs::read_to_string(&meta_path).map_err(|e| e.to_string())?;
+        let expected_sha =
+            parse_meta_sha256_field(&meta_text, "sha256").map_err(|e| e.to_string())?;
+        let actual_sha = sha256_hex(&bytes);
+        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+            return Err(format!(
+                "SAE SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+            ));
+        }
+    }
+    BatchTopKSae::from_safetensors_bytes(&bytes)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Validate that `dir` contains a parseable `SemanticToneClapProjector` file (verifying its
+/// sidecar `.meta.json` SHA-256 only when present) without mutating global state.
+pub fn validate_clap_dir(dir: &Path) -> Result<(), String> {
+    let path = dir.join(CLAP_PROJECTOR_FILENAME);
+    let verify_sidecar = meta_path_for(&path).is_file();
+    SemanticToneClapProjector::load_from_file(&path, verify_sidecar)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Load and verify the active `BatchTopKSae` from the configured external SAE directory.
+///
+/// Verifies a sibling `.meta.json` SHA-256 when present; standalone files verified by `AssetStore`
+/// load without requiring a sidecar.
+pub fn load_active_sae() -> Result<BatchTopKSae, SaeError> {
+    let dir = external_sae_dir()
+        .ok_or_else(|| SaeError::Io("External SAE directory is not configured".to_owned()))?;
+    let path = dir.join(SAE_FILENAME);
+    let bytes = fs::read(&path).map_err(|e| SaeError::Io(e.to_string()))?;
+    let meta_path = meta_path_for(&path);
+    if meta_path.is_file() {
+        let meta_text = fs::read_to_string(&meta_path).map_err(|e| SaeError::Io(e.to_string()))?;
+        let expected_sha = parse_meta_sha256_field(&meta_text, "sha256")?;
+        let actual_sha = sha256_hex(&bytes);
+        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+            return Err(SaeError::ChecksumMismatch {
+                expected: expected_sha,
+                actual: actual_sha,
+            });
+        }
+    }
+    BatchTopKSae::from_safetensors_bytes(&bytes)
+}
+
+/// Load the active `SemanticToneClapProjector` from the configured external CLAP directory.
+///
+/// Verifies a sibling `.meta.json` SHA-256 when present; standalone files verified by `AssetStore`
+/// load without requiring a sidecar.
+pub fn load_active_clap_projector() -> Result<SemanticToneClapProjector, SaeError> {
+    let dir = external_clap_dir()
+        .ok_or_else(|| SaeError::Io("External CLAP directory is not configured".to_owned()))?;
+    let path = dir.join(CLAP_PROJECTOR_FILENAME);
+    let verify_sidecar = meta_path_for(&path).is_file();
+    SemanticToneClapProjector::load_from_file(&path, verify_sidecar)
+}
 
 #[derive(Debug, Clone)]
 pub enum SaeError {

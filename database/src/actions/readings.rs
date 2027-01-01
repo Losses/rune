@@ -12,7 +12,8 @@ use std::{
 use anyhow::{Context, Result};
 use metadata::artist::split_artists;
 use name_reading::{
-    Evidence, Language, RULES_VERSION, Reading, contains_kana, contains_kanji, read_name,
+    Evidence, Language, Reading, contains_kana, contains_kanji, current_rules_version,
+    current_rules_version_and_generation, dictionary_generation, read_name,
 };
 use rayon::prelude::*;
 use sea_orm::{
@@ -44,6 +45,22 @@ const WRITE_BATCH: usize = 256;
 /// Letters `name_letter` remembers before it starts again.
 const REMEMBERED_LETTERS: usize = 20_000;
 
+#[derive(Default)]
+struct ReadingKeyCache {
+    generation: u64,
+    entries: HashMap<String, (String, String)>,
+}
+
+static READING_KEYS: LazyLock<Mutex<ReadingKeyCache>> = LazyLock::new(Default::default);
+
+/// Drop cached single-name readings and advance the cache generation so stale concurrent
+/// computations cannot be written back after a dictionary reload.
+pub fn clear_reading_cache() {
+    let mut cache = READING_KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.generation = cache.generation.wrapping_add(1);
+    cache.entries.clear();
+}
+
 /// The tags that say how a name is read, as `metadata::reader::legacy_tags` names them.
 const TITLE: &str = "track_title";
 const ARTIST: &str = "artist";
@@ -56,17 +73,38 @@ const SCRIPT: &str = "script";
 /// removed.
 pub async fn refresh_readings(db: &DatabaseConnection) -> Result<u64> {
     ensure_tracks_current(db).await?;
-    // An album follows its artists, so they go first.
-    let mut artist_languages = HashMap::new();
-    let mut pending = Vec::with_capacity(2);
-    for kind in [Kind::Artist, Kind::Album] {
-        let readings = read_names(db, kind, &mut artist_languages).await?;
-        pending.push((kind, readings));
-    }
+    // Capture the dictionary generation before reading names and verify it stayed unchanged
+    // when capturing `(rules_version, gen_after)` afterwards so:
+    // 1. A mid-refresh dictionary switch never stamps pre-switch readings with a post-switch
+    //    rules version;
+    // 2. Any lazy load (or fallback) triggered by `read_names` is reflected in `rules_version`
+    //    without forcing ASCII-only libraries to load IPADIC;
+    // 3. `save()` always stamps the pre-commit `rules_version` rather than a later switch.
+    let mut attempts = 0u8;
+    let (rules_version, pending) = loop {
+        let gen_before = dictionary_generation();
+        // An album follows its artists, so they go first.
+        let mut artist_languages = HashMap::new();
+        let mut pending = Vec::with_capacity(2);
+        for kind in [Kind::Artist, Kind::Album] {
+            let readings = read_names(db, kind, &mut artist_languages).await?;
+            pending.push((kind, readings));
+        }
+        let (rules_version, gen_after) = current_rules_version_and_generation();
+        if gen_after == gen_before {
+            break (rules_version, pending);
+        }
+        attempts += 1;
+        if attempts >= 2 {
+            // Dictionary is actively switching; discard this torn batch so previously stored rows
+            // remain outdated and trigger a clean recompute once the switch settles.
+            return Ok(0);
+        }
+    };
     let txn = db.begin().await?;
     let mut changed = 0;
     for (kind, readings) in pending {
-        changed += save(&txn, kind, readings).await?;
+        changed += save(&txn, kind, readings, rules_version).await?;
     }
     txn.commit().await?;
     Ok(changed)
@@ -76,13 +114,14 @@ pub async fn refresh_readings(db: &DatabaseConnection) -> Result<u64> {
 pub async fn readings_outdated(db: &DatabaseConnection) -> Result<bool> {
     use collection_readings::Column as R;
     ensure_tracks_current(db).await?;
+    let rules_version = current_rules_version();
     for kind in [Kind::Artist, Kind::Album] {
         let current = Query::select()
             .expr(Expr::val(1))
             .from(collection_readings::Entity)
             .and_where(R::Kind.eq(kind.label()))
             .and_where(column(R::SourceUuid).eq(field("names", "id")))
-            .and_where(R::RulesVersion.eq(RULES_VERSION))
+            .and_where(R::RulesVersion.eq(rules_version))
             .to_owned();
         let missing = db
             .query_one(
@@ -104,27 +143,32 @@ pub async fn readings_outdated(db: &DatabaseConnection) -> Result<bool> {
 /// The letter and sort key of a name when there is nothing but the name to go by, as in the
 /// lists of a streaming service.
 pub fn name_reading_key(name: &str) -> (String, String) {
-    static KEYS: LazyLock<Mutex<HashMap<String, (String, String)>>> =
-        LazyLock::new(Default::default);
     if name.is_ascii() {
         return (generate_group_name(name), name.to_ascii_lowercase());
     }
-    let known = KEYS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(name)
-        .cloned();
-    if let Some(key) = known {
-        return key;
+    for attempt in 0..2 {
+        let (gen_before, known) = {
+            let cache = READING_KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+            (cache.generation, cache.entries.get(name).cloned())
+        };
+        if let Some(key) = known {
+            return key;
+        }
+        let reading = read_name(name, &Evidence::default());
+        let key = (reading.group, reading.sort_key);
+        let mut cache = READING_KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation == gen_before {
+            if cache.entries.len() >= REMEMBERED_LETTERS {
+                cache.entries.clear();
+            }
+            cache.entries.insert(name.to_owned(), key.clone());
+            return key;
+        }
+        if attempt == 1 {
+            return key;
+        }
     }
-    let reading = read_name(name, &Evidence::default());
-    let key = (reading.group, reading.sort_key);
-    let mut keys = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
-    if keys.len() >= REMEMBERED_LETTERS {
-        keys.clear();
-    }
-    keys.insert(name.to_owned(), key.clone());
-    key
+    unreachable!()
 }
 
 /// The letter a name is listed under when there is nothing but the name to go by, as in the
@@ -402,6 +446,7 @@ async fn save(
     db: &impl ConnectionTrait,
     kind: Kind,
     readings: HashMap<String, Reading>,
+    rules_version: i32,
 ) -> Result<u64> {
     use collection_readings::Column as R;
     let mut saved: HashMap<String, collection_readings::Model> =
@@ -417,7 +462,7 @@ async fn save(
         let same = saved.remove(&id).is_some_and(|row| {
             row.group == reading.group
                 && row.sort_key == reading.sort_key
-                && row.rules_version == RULES_VERSION
+                && row.rules_version == rules_version
         });
         if !same {
             changed.push(collection_readings::ActiveModel {
@@ -425,7 +470,7 @@ async fn save(
                 source_uuid: Set(id),
                 group: Set(reading.group),
                 sort_key: Set(reading.sort_key),
-                rules_version: Set(RULES_VERSION),
+                rules_version: Set(rules_version),
             });
         }
     }
@@ -470,6 +515,26 @@ mod tests {
             // The second time it is remembered.
             assert_eq!(name_letter(name), letter, "{name}");
         }
+    }
+
+    #[test]
+    fn clear_reading_cache_removes_cached_entries() {
+        let _ = name_reading_key("宇多田ヒカル");
+        assert!(
+            !READING_KEYS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .is_empty()
+        );
+        let before = READING_KEYS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation;
+        clear_reading_cache();
+        let cache = READING_KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.generation, before.wrapping_add(1));
     }
 
     #[test]

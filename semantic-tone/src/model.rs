@@ -1,10 +1,11 @@
 //! Pure-Rust `f32` loader and inference engine for `RNST0001` Semantic Tone student artifacts.
 
 use std::collections::HashMap;
+use std::env;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 
 use crate::sha256::sha256_hex;
 use crate::simd_kernels::{SimdKernels, global_kernels};
@@ -14,11 +15,281 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_TENSORS: usize = 256;
 pub const LAYER_NORM_EPS: f32 = 1e-5;
 pub const EMBEDDING_NORM_EPS: f32 = 1e-8;
+pub const DEFAULT_MODEL_FILENAME: &str = "semantic_tone_285d_fp16.bin";
 
 const DEFAULT_MODEL_BYTES: &[u8] = include_bytes!("../weights/semantic_tone_285d_fp16.bin");
-const DEFAULT_MODEL_SHA256: &str =
+pub const DEFAULT_MODEL_SHA256: &str =
     "fc1346aee9cd736ca2c15635873b49617c2cec250cf28e21a1cfdf6c04db10b2";
 static DEFAULT_MODEL: OnceLock<Result<SemanticToneStudentModel, ModelError>> = OnceLock::new();
+
+/// Where the active Semantic Tone student model was loaded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelSource {
+    /// Loaded from an external directory supplied by the asset store.
+    External(PathBuf),
+    /// Loaded from the application bundle's resources directory.
+    Bundled(PathBuf),
+    /// Loaded from the compile-time embedded weights file.
+    Embedded,
+}
+
+struct ModelState {
+    model: Option<Result<Arc<SemanticToneStudentModel>, ModelError>>,
+    source: Option<ModelSource>,
+    external_dir: Option<PathBuf>,
+    bundled_dir_override: Option<PathBuf>,
+    embedded_enabled: bool,
+    generation: u64,
+    loaded_generation: Option<u64>,
+}
+
+impl Default for ModelState {
+    fn default() -> Self {
+        Self {
+            model: None,
+            source: None,
+            external_dir: None,
+            bundled_dir_override: None,
+            embedded_enabled: true,
+            generation: 0,
+            loaded_generation: None,
+        }
+    }
+}
+
+static ACTIVE_MODEL: LazyLock<RwLock<ModelState>> = LazyLock::new(Default::default);
+
+/// Configure the Tier 1 external directory containing `semantic_tone_285d_fp16.bin`.
+///
+/// Clears the cached generation so the next call to [`active_default_model`] or
+/// [`reload_default_model`] loads the updated directory without restarting the process.
+pub fn set_external_model_dir(dir: Option<PathBuf>) {
+    let mut state = ACTIVE_MODEL.write().unwrap_or_else(PoisonError::into_inner);
+    state.external_dir = dir;
+    state.generation = state.generation.wrapping_add(1);
+    state.loaded_generation = None;
+    state.model = None;
+    state.source = None;
+}
+
+/// Reload the active Semantic Tone student model across External -> Bundled -> Embedded.
+///
+/// Performs file I/O outside the global lock and guards against stale writes via a generation
+/// counter.
+pub fn reload_default_model() -> Result<Arc<SemanticToneStudentModel>, ModelError> {
+    let (gen_id, external_dir, bundled_override, embedded_enabled) = {
+        let mut state = ACTIVE_MODEL.write().unwrap_or_else(PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        (
+            state.generation,
+            state.external_dir.clone(),
+            state.bundled_dir_override.clone(),
+            state.embedded_enabled,
+        )
+    };
+    let loaded = load_best_model(
+        external_dir.as_deref(),
+        bundled_override.as_deref(),
+        embedded_enabled,
+    );
+    let mut state = ACTIVE_MODEL.write().unwrap_or_else(PoisonError::into_inner);
+    if state.generation == gen_id {
+        match loaded {
+            Ok((model, source)) => {
+                state.model = Some(Ok(Arc::clone(&model)));
+                state.source = Some(source);
+                state.loaded_generation = Some(gen_id);
+                Ok(model)
+            }
+            Err(err) => {
+                // Never latch failures so newly materialized weights recover on the next lookup.
+                state.model = None;
+                state.source = None;
+                state.loaded_generation = None;
+                Err(err)
+            }
+        }
+    } else if let Some(cached) = &state.model {
+        cached.clone()
+    } else {
+        loaded.map(|(model, _)| model)
+    }
+}
+
+/// Validate that `dir` contains a loadable `semantic_tone_285d_fp16.bin` model without mutating
+/// global state.
+pub fn validate_model_dir(dir: &Path) -> Result<(), String> {
+    let model_path = dir.join(DEFAULT_MODEL_FILENAME);
+    SemanticToneStudentModel::load_from_file(&model_path, true)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+/// Return the currently cached [`ModelSource`] without triggering any filesystem I/O.
+pub fn loaded_model_source() -> Option<ModelSource> {
+    ACTIVE_MODEL
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .source
+        .clone()
+}
+
+/// Lightweight probe returning the model source that would be used without parsing weights or
+/// computing a SHA-256 digest.
+pub fn probe_model_source() -> Option<ModelSource> {
+    let (loaded, external_dir, bundled_override, embedded_enabled) = {
+        let state = ACTIVE_MODEL.read().unwrap_or_else(PoisonError::into_inner);
+        (
+            state.source.clone(),
+            state.external_dir.clone(),
+            state.bundled_dir_override.clone(),
+            state.embedded_enabled,
+        )
+    };
+    if loaded.is_some() {
+        return loaded;
+    }
+    if let Some(dir) = external_dir
+        && dir.join(DEFAULT_MODEL_FILENAME).is_file()
+    {
+        return Some(ModelSource::External(dir));
+    }
+    if let Some(dir) = bundled_override.or_else(default_bundled_model_dir)
+        && dir.join(DEFAULT_MODEL_FILENAME).is_file()
+    {
+        return Some(ModelSource::Bundled(dir));
+    }
+    if embedded_enabled
+        && DEFAULT_MODEL_BYTES.len() >= 20
+        && !is_git_lfs_pointer(DEFAULT_MODEL_BYTES)
+        && &DEFAULT_MODEL_BYTES[..8] == ARTIFACT_MAGIC
+    {
+        return Some(ModelSource::Embedded);
+    }
+    None
+}
+
+/// Return the active default `SemanticToneStudentModel`, lazily loading across
+/// External -> Bundled -> Embedded without permanently latching failures across reloads.
+pub fn active_default_model() -> Result<Arc<SemanticToneStudentModel>, ModelError> {
+    let (gen_id, external_dir, bundled_override, embedded_enabled) = {
+        let state = ACTIVE_MODEL.read().unwrap_or_else(PoisonError::into_inner);
+        if state.loaded_generation == Some(state.generation)
+            && let Some(cached) = &state.model
+        {
+            return cached.clone();
+        }
+        (
+            state.generation,
+            state.external_dir.clone(),
+            state.bundled_dir_override.clone(),
+            state.embedded_enabled,
+        )
+    };
+
+    let loaded = load_best_model(
+        external_dir.as_deref(),
+        bundled_override.as_deref(),
+        embedded_enabled,
+    );
+
+    let mut state = ACTIVE_MODEL.write().unwrap_or_else(PoisonError::into_inner);
+    if state.generation == gen_id {
+        match loaded {
+            Ok((model, source)) => {
+                state.model = Some(Ok(Arc::clone(&model)));
+                state.source = Some(source);
+                state.loaded_generation = Some(gen_id);
+                Ok(model)
+            }
+            Err(err) => {
+                // Never latch failures so newly materialized weights recover on the next lookup.
+                state.model = None;
+                state.source = None;
+                state.loaded_generation = None;
+                Err(err)
+            }
+        }
+    } else if let Some(cached) = &state.model {
+        cached.clone()
+    } else {
+        loaded.map(|(model, _)| model)
+    }
+}
+
+/// Return the [`ModelSource`] of the currently active default model, triggering lazy load if needed.
+pub fn active_model_source() -> Option<ModelSource> {
+    let _ = active_default_model();
+    ACTIVE_MODEL
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .source
+        .clone()
+}
+
+fn load_best_model(
+    external_dir: Option<&Path>,
+    bundled_override: Option<&Path>,
+    embedded_enabled: bool,
+) -> Result<(Arc<SemanticToneStudentModel>, ModelSource), ModelError> {
+    let mut last_err: Option<ModelError> = None;
+
+    // Tier 1: external directory managed by AssetStore.
+    if let Some(dir) = external_dir {
+        let model_path = dir.join(DEFAULT_MODEL_FILENAME);
+        if model_path.is_file() {
+            match SemanticToneStudentModel::load_from_file(&model_path, true) {
+                Ok(model) => {
+                    return Ok((Arc::new(model), ModelSource::External(dir.to_path_buf())));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        } else {
+            last_err = Some(ModelError::Io(format!(
+                "External model file not found: {}",
+                model_path.display()
+            )));
+        }
+    }
+
+    // Tier 2: app bundle resources directory (override or macOS bundle path).
+    if let Some(dir) = bundled_override
+        .map(Path::to_path_buf)
+        .or_else(default_bundled_model_dir)
+    {
+        let model_path = dir.join(DEFAULT_MODEL_FILENAME);
+        if model_path.is_file() {
+            match SemanticToneStudentModel::load_from_file(&model_path, true) {
+                Ok(model) => {
+                    return Ok((Arc::new(model), ModelSource::Bundled(dir)));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+
+    // Tier 3: compile-time embedded weights (gracefully handles unmaterialized LFS pointers).
+    if embedded_enabled {
+        match load_embedded_model(DEFAULT_MODEL_BYTES, DEFAULT_MODEL_SHA256) {
+            Ok(model) => return Ok((Arc::new(model), ModelSource::Embedded)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        ModelError::Io("No Semantic Tone default model source is available".to_owned())
+    }))
+}
+
+fn default_bundled_model_dir() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let contents = exe.parent()?.parent()?;
+    Some(contents.join("Resources").join("models"))
+}
 
 fn load_embedded_model(
     bytes: &[u8],
@@ -745,8 +1016,185 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+fn set_bundled_model_dir_override(dir: Option<PathBuf>) {
+    let mut state = ACTIVE_MODEL.write().unwrap_or_else(PoisonError::into_inner);
+    state.bundled_dir_override = dir;
+    state.generation = state.generation.wrapping_add(1);
+    state.loaded_generation = None;
+    state.model = None;
+    state.source = None;
+}
+
+#[cfg(test)]
+fn set_embedded_model_enabled(enabled: bool) {
+    let mut state = ACTIVE_MODEL.write().unwrap_or_else(PoisonError::into_inner);
+    state.embedded_enabled = enabled;
+    state.generation = state.generation.wrapping_add(1);
+    state.loaded_generation = None;
+    state.model = None;
+    state.source = None;
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static MODEL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ModelStateGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl ModelStateGuard {
+        fn acquire() -> Self {
+            let lock = MODEL_TEST_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            set_external_model_dir(None);
+            set_bundled_model_dir_override(None);
+            set_embedded_model_enabled(true);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for ModelStateGuard {
+        fn drop(&mut self) {
+            set_external_model_dir(None);
+            set_bundled_model_dir_override(None);
+            set_embedded_model_enabled(true);
+        }
+    }
+
+    fn build_synthetic_rnst0001(input_dim: usize) -> Vec<u8> {
+        let h1 = 4usize;
+        let h2 = 4usize;
+        let emb = 4usize;
+        let zeros = |n: usize| vec![0.0_f32; n];
+        let ones = |n: usize| vec![1.0_f32; n];
+        let specs: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+            ("input_mean", vec![input_dim], zeros(input_dim)),
+            ("input_std", vec![input_dim], ones(input_dim)),
+            ("fc1.weight", vec![h1, input_dim], zeros(h1 * input_dim)),
+            ("fc1.bias", vec![h1], zeros(h1)),
+            ("ln1.weight", vec![h1], ones(h1)),
+            ("ln1.bias", vec![h1], zeros(h1)),
+            ("fc2.weight", vec![h2, h1], zeros(h2 * h1)),
+            ("fc2.bias", vec![h2], zeros(h2)),
+            ("ln2.weight", vec![h2], ones(h2)),
+            ("ln2.bias", vec![h2], zeros(h2)),
+            ("tone_head.weight", vec![6, h2], zeros(6 * h2)),
+            ("tone_head.bias", vec![6], zeros(6)),
+            ("channel_head.weight", vec![13, h2], zeros(13 * h2)),
+            ("channel_head.bias", vec![13], zeros(13)),
+            ("channel_temperatures", vec![13], ones(13)),
+            ("mtg_tag_head.weight", vec![59, h2], zeros(59 * h2)),
+            ("mtg_tag_head.bias", vec![59], zeros(59)),
+            ("genre_head.weight", vec![64, h2], zeros(64 * h2)),
+            ("genre_head.bias", vec![64], zeros(64)),
+            ("instrument_head.weight", vec![32, h2], zeros(32 * h2)),
+            ("instrument_head.bias", vec![32], zeros(32)),
+            ("embedding_head.weight", vec![emb, h2], zeros(emb * h2)),
+            ("embedding_head.bias", vec![emb], ones(emb)),
+        ];
+
+        let mut header = Vec::new();
+        header.extend_from_slice(ARTIFACT_MAGIC);
+        header.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
+        header.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes()); // f32
+
+        let mut payload_start = header.len();
+        for (name, shape, _) in &specs {
+            payload_start += 2 + name.len() + 1 + shape.len() * 4 + 16;
+        }
+        let mut payloads = Vec::new();
+        for (name, shape, values) in &specs {
+            header.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            header.extend_from_slice(name.as_bytes());
+            header.push(shape.len() as u8);
+            for &dim in shape {
+                header.extend_from_slice(&(dim as u32).to_le_bytes());
+            }
+            let offset = (payload_start + payloads.len()) as u64;
+            let byte_len = (values.len() * 4) as u64;
+            header.extend_from_slice(&offset.to_le_bytes());
+            header.extend_from_slice(&byte_len.to_le_bytes());
+            for &v in values {
+                payloads.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        header.extend_from_slice(&payloads);
+        header
+    }
+
+    #[test]
+    fn external_model_hot_reloads_without_latching_error() {
+        let _guard = ModelStateGuard::acquire();
+        set_embedded_model_enabled(false);
+        assert!(active_default_model().is_err());
+        assert_eq!(active_model_source(), None);
+
+        let dir = env::temp_dir().join(format!(
+            "rune-semantic-tone-hotreload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let bytes = build_synthetic_rnst0001(285);
+        let sha = sha256_hex(&bytes);
+        let model_path = dir.join(DEFAULT_MODEL_FILENAME);
+        fs::write(&model_path, &bytes).expect("write model");
+        fs::write(
+            dir.join("semantic_tone_285d_fp16.meta.json"),
+            format!("{{\"sha256\":\"{sha}\"}}"),
+        )
+        .expect("write meta");
+
+        set_external_model_dir(Some(dir.clone()));
+        let model = reload_default_model().expect("hot reload external model");
+        assert_eq!(
+            active_model_source(),
+            Some(ModelSource::External(dir.clone()))
+        );
+        assert_eq!(model.sha256, sha);
+        let pred = model
+            .predict(&vec![0.0_f32; 285])
+            .expect("synthetic inference");
+        assert_eq!(pred.tones.len(), 6);
+        assert_eq!(pred.channel_probs.len(), 13);
+        assert_eq!(pred.embedding.len(), 4);
+
+        // Verify validate_model_dir checks without mutating global state.
+        assert!(validate_model_dir(&dir).is_ok());
+        assert!(validate_model_dir(&dir.join("missing")).is_err());
+
+        // Verify failed lookup does not latch across subsequent ordinary active_default_model() calls.
+        let late_dir = env::temp_dir().join(format!(
+            "rune-semantic-tone-late-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&late_dir).expect("mkdir late");
+        set_external_model_dir(Some(late_dir.clone()));
+        assert!(active_default_model().is_err());
+        fs::write(late_dir.join(DEFAULT_MODEL_FILENAME), &bytes).expect("write late model");
+        let recovered = active_default_model().expect("recovers naturally without explicit reload");
+        assert_eq!(recovered.sha256, sha);
+        assert_eq!(
+            active_model_source(),
+            Some(ModelSource::External(late_dir.clone()))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&late_dir);
+    }
 
     #[test]
     fn detects_git_lfs_pointer_cleanly() {

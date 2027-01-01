@@ -1,0 +1,61 @@
+name: Publish Rune Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v2027.01)"
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            value="$INPUT_TAG"
+          else
+            value="$REF_NAME"
+          fi
+          if [[ ! "$value" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Error: invalid release tag '$value'" >&2
+            exit 1
+          fi
+          printf 'value=%s\n' "$value" >> "$GITHUB_OUTPUT"
+
+      - name: Build deterministic asset pack
+        run: |
+          chmod +x scripts/assets/build_asset_pack.sh
+          scripts/assets/build_asset_pack.sh --out dist/assets
+
+      - name: Verify generated files
+        run: |
+          ls -lh dist/assets
+          cat dist/assets/manifest.json
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Error: release '$TAG' already exists; publish a new tag instead of overwriting assets in place." >&2
+            exit 1
+          fi
+          gh release create "$TAG" dist/assets/* --title "$TAG" --generate-notes --latest

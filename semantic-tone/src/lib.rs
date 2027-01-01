@@ -28,8 +28,10 @@ pub use features::{
 };
 pub use knn::{CalibratedKnn, l2_normalize};
 pub use model::{
-    ModelError, SemanticToneStudentModel, StudentPrediction, default_model,
-    is_default_model_available, is_git_lfs_pointer,
+    DEFAULT_MODEL_SHA256, ModelError, ModelSource, SemanticToneStudentModel, StudentPrediction,
+    active_default_model, active_model_source, default_model, is_default_model_available,
+    is_git_lfs_pointer, loaded_model_source, probe_model_source, reload_default_model,
+    set_external_model_dir, validate_model_dir,
 };
 pub use rune_bridge::{
     CREATE_MEDIA_ANALYSIS_SEMANTIC_TONE_INDEX_SQL, CREATE_MEDIA_ANALYSIS_SEMANTIC_TONE_SQL,
@@ -41,7 +43,9 @@ pub use sae::{
     BatchTopKSae, DEFAULT_SAE_CONCEPTS_ENCODER, DEFAULT_SAE_SHA256, MAX_JSON_DEPTH,
     MAX_SAE_CONCEPTS_JSON_BYTES, PROJECTOR_MAGIC, PROJECTOR_SCHEMA_VERSION, ParsedTensor,
     SaeConceptAtom, SaeConceptCatalog, SaeConceptEntry, SaeError, SaeOutput, SaeSteerOutput,
-    SafetensorsArchive, SemanticToneClapProjector, parse_safetensors,
+    SafetensorsArchive, SemanticToneClapProjector, external_clap_dir, external_sae_dir,
+    load_active_clap_projector, load_active_sae, parse_safetensors, set_external_clap_dir,
+    set_external_sae_dir, validate_clap_dir, validate_sae_dir,
 };
 pub use sha256::{sha256, sha256_hex};
 pub use simd_kernels::{

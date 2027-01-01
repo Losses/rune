@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use analysis::analysis::{
     NormalizedAnalysisResult, StreamingAnalyzer, analyze_audio, normalize_analysis_result,
@@ -25,9 +25,9 @@ use semantic_tone::{
     BorrowedTrackContext, CURRENT_ANALYSIS_VERSION, CalibratedKnn, ChartFeatureInputs,
     ChartFeatureInputsV2Streaming, SEMANTIC_TONE_CHANNELS, SEMANTIC_TONE_FEATURE_DIM,
     SemanticToneStudentModel, SemanticToneVocab, StreamingV2Accumulator, StudentPrediction,
-    TrackContext, assemble_semantic_tone_187, assemble_semantic_tone_285_streaming, default_model,
-    default_vocab, estimate_key_from_chroma, evaluate_dsl, is_finite_187, is_finite_285,
-    pack_f32_blob, parse_dsl, unpack_f32_blob,
+    TrackContext, active_default_model, assemble_semantic_tone_187,
+    assemble_semantic_tone_285_streaming, default_vocab, estimate_key_from_chroma, evaluate_dsl,
+    is_finite_187, is_finite_285, pack_f32_blob, parse_dsl, unpack_f32_blob,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -76,17 +76,20 @@ fn preview_source_uuid(source_uuid: &str) -> String {
     )
 }
 
-static DEFAULT_MODEL_UNAVAILABLE_WARNED: Once = Once::new();
+static DEFAULT_MODEL_UNAVAILABLE_WARNED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn resolve_default_model() -> Option<&'static SemanticToneStudentModel> {
-    match default_model() {
-        Ok(model) => Some(model),
+pub(crate) fn resolve_default_model() -> Option<Arc<SemanticToneStudentModel>> {
+    match active_default_model() {
+        Ok(model) => {
+            DEFAULT_MODEL_UNAVAILABLE_WARNED.store(false, Ordering::Release);
+            Some(model)
+        }
         Err(err) => {
-            DEFAULT_MODEL_UNAVAILABLE_WARNED.call_once(|| {
+            if !DEFAULT_MODEL_UNAVAILABLE_WARNED.swap(true, Ordering::AcqRel) {
                 log::warn!(
-                    "Skipping Semantic Tone inference because the embedded default model is unavailable: {err}"
+                    "Skipping Semantic Tone inference because the default model is unavailable: {err}"
                 );
-            });
+            }
             None
         }
     }
@@ -859,13 +862,14 @@ pub(crate) fn analyze_audio_and_default_semantic_tone_single_pass_with_bytes(
     overlap_size: usize,
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<SinglePassAnalysisOutput>> {
+    let model = resolve_default_model();
     analyze_audio_and_semantic_tone_single_pass_with_bytes(
         fsio,
         audio_path,
         bytes,
         window_size,
         overlap_size,
-        resolve_default_model(),
+        model.as_deref(),
         default_vocab(),
         cancel_token,
     )
@@ -1582,7 +1586,7 @@ pub async fn persist_semantic_tone_from_normalized(
     };
     let vocab = default_vocab();
     let rune_61 = to_rune_61(result);
-    let prediction = predict_semantic_tone_from_rune_61(&rune_61, model, vocab)?;
+    let prediction = predict_semantic_tone_from_rune_61(&rune_61, model.as_ref(), vocab)?;
     upsert_semantic_tone_preview(
         db,
         file.id,
@@ -1714,6 +1718,7 @@ where
             continue;
         }
 
+        let model_for_batch = Arc::clone(&model);
         let predictions = tokio::task::spawn_blocking(move || {
             use crate::actions::utils::background_compute_pool;
             background_compute_pool().install(|| {
@@ -1721,7 +1726,11 @@ where
                     .into_par_iter()
                     .map(
                         |(file_id, content_hash, content_size, source_uuid, rune_61)| {
-                            let pred = predict_semantic_tone_from_rune_61(&rune_61, model, vocab)?;
+                            let pred = predict_semantic_tone_from_rune_61(
+                                &rune_61,
+                                model_for_batch.as_ref(),
+                                vocab,
+                            )?;
                             Ok((file_id, content_hash, content_size, source_uuid, pred))
                         },
                     )
@@ -1835,7 +1844,9 @@ fn semantic_tone_subquery_for_model(
 /// produced by the embedded default model and default vocabulary.
 pub(crate) fn current_default_semantic_tone_subquery() -> Option<sea_orm::sea_query::SelectStatement>
 {
-    resolve_default_model().map(semantic_tone_subquery_for_model)
+    resolve_default_model()
+        .as_deref()
+        .map(semantic_tone_subquery_for_model)
 }
 
 /// Analyze pending local library tracks into full `285-D` Semantic Tone rows using the
@@ -1860,7 +1871,7 @@ where
         return Ok(0);
     };
     let progress_callback = Arc::new(progress_callback);
-    let current_for_model = semantic_tone_subquery_for_model(model);
+    let current_for_model = semantic_tone_subquery_for_model(&model);
 
     let current_analysis = media_analysis::Entity::find()
         .join(
@@ -1881,7 +1892,7 @@ where
         .filter(media_files::Column::Id.not_in_subquery(current_for_model));
 
     let lib_path = Arc::new(lib_path.to_path_buf());
-    let model_sha: &'static str = model.sha256.as_str();
+    let model_sha: Arc<str> = Arc::from(model.sha256.as_str());
     parallel_media_files_processing!(
         main_db,
         batch_size,
@@ -1914,7 +1925,7 @@ where
                         bytes,
                         1024,
                         512,
-                        Some(model),
+                        Some(model.as_ref()),
                         default_vocab(),
                         cancel_token,
                     )
@@ -1940,7 +1951,7 @@ where
                         content_hash,
                         content_size,
                         &file.source_uuid,
-                        model_sha,
+                        &model_sha,
                         &prediction,
                     )
                     .await
@@ -1952,7 +1963,8 @@ where
                 Ok(None) => BatchResult::Processed,
                 Err(error) => BatchResult::FileFailed(error),
             }
-        }
+        },
+        clone = [model, model_sha]
     )
 }
 
