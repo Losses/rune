@@ -18,9 +18,7 @@ import '../../utils/dialogs/playlist/import_m3u8_playlist.dart';
 import '../../utils/dialogs/playlist/create_edit_playlist.dart';
 import '../../config/animation.dart';
 import '../../widgets/no_items.dart';
-import '../../widgets/collection_item.dart';
 import '../../widgets/context_menu_wrapper.dart';
-import '../../widgets/tile/utils/image_memory_manager.dart';
 import '../../screens/collection/utils/is_user_generated.dart';
 import '../../screens/collection/utils/collection_item_builder.dart';
 import '../../screens/collection/utils/group_title.dart';
@@ -74,7 +72,6 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
 
   @override
   void dispose() {
-    ImageMemoryManager().cancelPrewarm(this);
     _scrollController.dispose();
     _layoutManager.dispose();
     _contextController.dispose();
@@ -142,12 +139,6 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
     if (data.pageError != null && !retry) return;
     await data.fetchData();
     if (!mounted || data.pageError != null) return;
-
-    prewarmCollectionCovers(
-      data.items.expand((group) => group.items),
-      token: this,
-      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
-    );
 
     Timer(
       Duration(milliseconds: gridAnimationDelay),

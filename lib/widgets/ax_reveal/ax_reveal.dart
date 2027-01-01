@@ -126,7 +126,7 @@ class _AxRevealState extends State<AxReveal> {
             child: child,
           );
         },
-        child: RepaintBoundary(child: widget.child),
+        child: widget.child,
       ),
     );
   }

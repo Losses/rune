@@ -1,10 +1,8 @@
 import 'dart:async';
-import 'dart:collection' show Queue;
 import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
-import 'package:flutter/scheduler.dart' show Priority, SchedulerBinding;
 
 import '../../../utils/empty_blank_image.dart';
 import '../../../utils/load_and_resize_image.dart';
@@ -42,29 +40,12 @@ class _DecodeTask {
   final Completer<ui.Image> completer;
   ImageDecodePriority priority;
   final int sequence;
-  final bool isPrewarm;
 
   _DecodeTask({
     required this.key,
     required this.completer,
     required this.priority,
     required this.sequence,
-    this.isPrewarm = false,
-  });
-}
-
-class _PrewarmBatch {
-  final Object token;
-  final Queue<ImageKey> pending;
-  final int maxPerFrame;
-  final int maxActiveForPrewarm;
-  bool cancelled = false;
-
-  _PrewarmBatch({
-    required this.token,
-    required this.pending,
-    required this.maxPerFrame,
-    required this.maxActiveForPrewarm,
   });
 }
 
@@ -116,12 +97,9 @@ class ImageMemoryManager {
   final Map<ImageKey, Set<ImageProxy>> _proxyReference = {};
   final List<_DecodeTask> _decodeQueue = [];
   final Map<ImageKey, _DecodeTask> _queuedTasks = {};
-  final Map<Object, _PrewarmBatch> _prewarmBatches = {};
   int _cachedBytes = 0;
   int _activeDecodes = 0;
   int _nextSequence = 0;
-  bool _prewarmScheduled = false;
-  int _prewarmIdleScheduleCount = 0;
 
   static int _imageBytes(ui.Image image) => image.width * image.height * 4;
 
@@ -145,168 +123,6 @@ class ImageMemoryManager {
 
   @visibleForTesting
   int get activeDecodeCount => _activeDecodes;
-
-  @visibleForTesting
-  int get pendingPrewarmCount =>
-      _prewarmBatches.values.fold(0, (sum, batch) => sum + batch.pending.length);
-
-  @visibleForTesting
-  bool get isPrewarmScheduled => _prewarmScheduled;
-
-  @visibleForTesting
-  int get prewarmIdleScheduleCount => _prewarmIdleScheduleCount;
-
-  /// Cancels any pending idle prewarm batch associated with [token].
-  /// In-flight decodes already started continue cleanly and land in cache.
-  void cancelPrewarm(Object token) {
-    final batch = _prewarmBatches.remove(token);
-    if (batch != null) {
-      batch.cancelled = true;
-      batch.pending.clear();
-    }
-  }
-
-  /// Schedules cover decodes to run strictly during post-frame idle slices,
-  /// leaving decode slots free for live mounted tiles.
-  ///
-  /// Does not start any decode synchronously.
-  void schedulePrewarm(
-    Iterable<({String path, int size})> requests, {
-    required Object token,
-    int maxPerFrame = 2,
-    int maxActiveForPrewarm = 2,
-  }) {
-    cancelPrewarm(token);
-    if (maxPerFrame <= 0 || maxActiveForPrewarm <= 0) return;
-
-    final pending = Queue<ImageKey>();
-    final seen = <ImageKey>{};
-    for (final request in requests) {
-      if (request.path.trim().isEmpty || request.size <= 0) continue;
-      final key = ImageKey(request.path, request.size);
-      if (!seen.add(key)) continue;
-      if (_syncImageCache.containsKey(key) || _imageCache.containsKey(key)) {
-        continue;
-      }
-      pending.add(key);
-    }
-    if (pending.isEmpty) return;
-
-    final batch = _PrewarmBatch(
-      token: token,
-      pending: pending,
-      maxPerFrame: maxPerFrame,
-      maxActiveForPrewarm: maxActiveForPrewarm,
-    );
-    _prewarmBatches[token] = batch;
-    _schedulePrewarmAfterFrame();
-  }
-
-  bool _hasEligiblePrewarmBatch() {
-    for (final batch in _prewarmBatches.values) {
-      if (!batch.cancelled &&
-          batch.pending.isNotEmpty &&
-          _activeDecodes < batch.maxActiveForPrewarm) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  void _schedulePrewarmAfterFrame() {
-    if (_prewarmScheduled || !_hasEligiblePrewarmBatch()) return;
-    _prewarmScheduled = true;
-    try {
-      final binding = SchedulerBinding.instance;
-      binding.addPostFrameCallback((_) {
-        if (!_hasEligiblePrewarmBatch()) {
-          _prewarmScheduled = false;
-          _pruneInactivePrewarmBatches();
-          return;
-        }
-        _prewarmIdleScheduleCount++;
-        binding.scheduleTask<void>(
-          _runPrewarmSlice,
-          Priority.idle,
-          debugLabel: 'ImageMemoryManager.prewarm',
-        );
-      });
-      binding.scheduleFrame();
-    } catch (_) {
-      scheduleMicrotask(_runPrewarmSlice);
-    }
-  }
-
-  void _pruneInactivePrewarmBatches() {
-    _prewarmBatches.removeWhere((_, batch) => batch.cancelled || batch.pending.isEmpty);
-  }
-
-  void _runPrewarmSlice() {
-    _prewarmScheduled = false;
-    if (_prewarmBatches.isEmpty) return;
-
-    final stopwatch = Stopwatch()..start();
-    final batches = _prewarmBatches.values.toList(growable: false);
-
-    for (final batch in batches) {
-      if (batch.cancelled || !identical(_prewarmBatches[batch.token], batch)) {
-        _prewarmBatches.remove(batch.token);
-        continue;
-      }
-      if (batch.pending.isEmpty) {
-        _prewarmBatches.remove(batch.token);
-        continue;
-      }
-      if (stopwatch.elapsedMicroseconds >= 2000) break;
-
-      var enqueuedThisSlice = 0;
-      while (batch.pending.isNotEmpty &&
-          enqueuedThisSlice < batch.maxPerFrame &&
-          _activeDecodes < batch.maxActiveForPrewarm &&
-          stopwatch.elapsedMicroseconds < 2000) {
-        final key = batch.pending.removeFirst();
-        if (_syncImageCache.containsKey(key) || _imageCache.containsKey(key)) {
-          continue;
-        }
-        _enqueuePrewarmKey(key);
-        enqueuedThisSlice++;
-      }
-
-      if (batch.pending.isEmpty) {
-        _prewarmBatches.remove(batch.token);
-      }
-    }
-
-    if (_hasEligiblePrewarmBatch()) {
-      _schedulePrewarmAfterFrame();
-    }
-  }
-
-  void _enqueuePrewarmKey(ImageKey key) {
-    final completer = Completer<ui.Image>();
-    _imageCache[key] = completer;
-    // Ignore errors on prewarm-only futures; live callers sharing this
-    // completer observe any failure directly.
-    unawaited(
-      completer.future.then((_) {}, onError: (Object _, StackTrace _) {}),
-    );
-    final task = _DecodeTask(
-      key: key,
-      completer: completer,
-      priority: ImageDecodePriority.low,
-      sequence: _nextSequence++,
-      isPrewarm: true,
-    );
-    _decodeQueue.add(task);
-    _queuedTasks[key] = task;
-    _drainDecodeQueue();
-  }
-
-  void _resumeDeferredPrewarms() {
-    if (_prewarmBatches.isEmpty) return;
-    _pruneInactivePrewarmBatches();
-    _schedulePrewarmAfterFrame();
-  }
 
   ImageProxy requireProxy() {
     return ImageProxy(manager: this);
@@ -427,7 +243,7 @@ class ImageMemoryManager {
       _queuedTasks.remove(bestTask.key);
 
       final holders = _proxyReference[bestTask.key];
-      if (!bestTask.isPrewarm && (holders == null || holders.isEmpty)) {
+      if (holders == null || holders.isEmpty) {
         _cancelTask(bestTask);
         continue;
       }
@@ -470,7 +286,6 @@ class ImageMemoryManager {
     } finally {
       _activeDecodes--;
       _drainDecodeQueue();
-      _resumeDeferredPrewarms();
     }
   }
 

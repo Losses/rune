@@ -50,6 +50,7 @@ class TrackNumberPainter extends CustomPainter {
           size.height * 0.1,
         ),
       );
+      textPainter1.dispose();
 
       canvas.restore();
 
@@ -86,6 +87,7 @@ class TrackNumberPainter extends CustomPainter {
           size.height - textPainter2.height - size.height * 0.1,
         ),
       );
+      textPainter2.dispose();
 
       canvas.restore();
 
@@ -117,6 +119,7 @@ class TrackNumberPainter extends CustomPainter {
           style: TextStyle(
             fontSize: size.width * fontSizeFactor,
             fontWeight: FontWeight.bold,
+            color: color,
           ),
         ),
         textDirection: TextDirection.ltr,
@@ -133,11 +136,14 @@ class TrackNumberPainter extends CustomPainter {
           (size.height - textPainter2.height) / 2,
         ),
       );
+      textPainter2.dispose();
     }
   }
 
   @override
   bool shouldRepaint(TrackNumberPainter oldDelegate) {
-    return oldDelegate.number1 != number1 || oldDelegate.number2 != number2;
+    return oldDelegate.number1 != number1 ||
+        oldDelegate.number2 != number2 ||
+        oldDelegate.color != color;
   }
 }

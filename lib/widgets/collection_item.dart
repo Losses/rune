@@ -15,92 +15,11 @@ import '../bindings/bindings.dart';
 
 import 'ax_pressure.dart';
 import 'context_menu_wrapper.dart';
-import 'tile/fast_flip_cover_grid.dart';
 import 'tile/flip_tile.dart';
-import 'tile/utils/image_memory_manager.dart';
 import 'tile/utils/sorted_cover_paths.dart';
 import 'ax_reveal/ax_reveal.dart';
 import 'ax_reveal/utils/reveal_config.dart';
 import 'start_screen/utils/internal_collection.dart';
-
-/// Filters duplicate cover paths while preserving up to five blank slots,
-/// matching the exact list passed from [CollectionItem] to [FlipTile].
-List<String> filterDuplicateCoverPaths(List<String> input) {
-  final Set<String> seen = {};
-  int blankCount = 0;
-  final List<String> result = [];
-
-  for (final item in input) {
-    if (item.trim().isEmpty) {
-      if (blankCount < 5) {
-        result.add(item);
-        blankCount++;
-      }
-    } else if (seen.add(item)) {
-      result.add(item);
-    }
-  }
-
-  return result;
-}
-
-/// Schedules idle, frame-budget-paced prewarming for visible collection covers
-/// using the exact pixel size key computed by [FastFlipCoverGrid] inside
-/// [FlipTile].
-void prewarmCollectionCovers(
-  Iterable<InternalCollection> collections, {
-  required Object token,
-  required double devicePixelRatio,
-  int maxCovers = 24,
-  int maxPerFrame = 2,
-  int maxActiveForPrewarm = 2,
-}) {
-  if (maxCovers <= 0) {
-    ImageMemoryManager().cancelPrewarm(token);
-    return;
-  }
-
-  final seen = <({String path, int size})>{};
-  final requests = <({String path, int size})>[];
-
-  for (final collection in collections) {
-    if (requests.length >= maxCovers) break;
-    final filteredPaths = filterDuplicateCoverPaths(
-      sortedCoverArtPaths(collection.coverArtMap),
-    );
-    if (filteredPaths.isEmpty) continue;
-
-    final gridCount = FastFlipCoverGrid.gridCountForPathCount(
-      filteredPaths.length,
-    );
-    final targetSize = FastFlipCoverGrid.targetPixelSize(
-      size: FlipTile.coverSize,
-      gridCount: gridCount,
-      devicePixelRatio: devicePixelRatio,
-    );
-
-    final cellsToWarm = gridCount * gridCount;
-    var warmedForCollection = 0;
-    for (final path in filteredPaths) {
-      if (requests.length >= maxCovers || warmedForCollection >= cellsToWarm) {
-        break;
-      }
-      if (path.trim().isEmpty) continue;
-      final request = (path: path, size: targetSize);
-      if (seen.add(request)) {
-        requests.add(request);
-        warmedForCollection++;
-      }
-    }
-  }
-
-  ImageMemoryManager().schedulePrewarm(
-    requests,
-    token: token,
-    maxPerFrame: maxPerFrame,
-    maxActiveForPrewarm: maxActiveForPrewarm,
-  );
-}
 
 class CollectionItem extends StatefulWidget {
   final InternalCollection collection;
@@ -128,8 +47,25 @@ class _CollectionItemState extends State<CollectionItem> {
     _contextController.dispose();
   }
 
-  List<String> filterDuplicates(List<String> input) =>
-      filterDuplicateCoverPaths(input);
+  List<String> filterDuplicates(List<String> input) {
+    Set<String> seen = {};
+    int blankCount = 0;
+    List<String> result = [];
+
+    for (var item in input) {
+      if (item.trim().isEmpty) {
+        if (blankCount < 5) {
+          result.add(item);
+          blankCount++;
+        }
+      } else if (!seen.contains(item)) {
+        seen.add(item);
+        result.add(item);
+      }
+    }
+
+    return result;
+  }
 
   @override
   Widget build(BuildContext context) {

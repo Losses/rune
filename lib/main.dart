@@ -40,6 +40,7 @@ import 'utils/peer_sync_notification.dart';
 import 'utils/router/navigation.dart';
 import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
+import 'utils/linux_font.dart';
 import 'utils/rune_log.dart';
 import 'utils/platform.dart';
 import 'utils/query_list.dart';
@@ -692,6 +693,24 @@ String? getWindowsFont(AppTheme theme) {
   return null;
 }
 
+bool _linuxDefaultFontResolved = false;
+String? _cachedLinuxDefaultFont;
+
+String? getLinuxDefaultFont() {
+  if (!Platform.isLinux) return null;
+  if (_linuxDefaultFontResolved) return _cachedLinuxDefaultFont;
+  _linuxDefaultFontResolved = true;
+
+  _cachedLinuxDefaultFont = resolveLinuxDefaultFont();
+  return _cachedLinuxDefaultFont;
+}
+
+String? resolvePlatformFont(AppTheme theme) {
+  if (Platform.isWindows) return getWindowsFont(theme);
+  if (Platform.isLinux) return getLinuxDefaultFont();
+  return null;
+}
+
 class Rune extends StatefulWidget {
   const Rune({super.key});
 
@@ -773,11 +792,11 @@ class _RuneState extends State<Rune> {
           themeMode: appTheme.mode,
           theme: appTheme.themeData(
             Brightness.light,
-            fontFamily: getWindowsFont(appTheme),
+            fontFamily: resolvePlatformFont(appTheme),
           ),
           darkTheme: appTheme.themeData(
             Brightness.dark,
-            fontFamily: getWindowsFont(appTheme),
+            fontFamily: resolvePlatformFont(appTheme),
           ),
           locale:
               resolveAppLocaleOverride(
