@@ -1,5 +1,6 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../config/route_paths.dart';
 import 'router_modal_barrier_fix.dart';
 
 class NoEffectPageRoute<T> extends PageRoute<T> with NoEffectRouteTransitionMixin<T> {
@@ -71,9 +72,8 @@ mixin NoEffectRouteTransitionMixin<T> on PageRoute<T> {
 
   @override
   bool canTransitionTo(TransitionRoute<dynamic> nextRoute) {
-    return false;
-    // return (nextRoute is RuneRouteTransitionMixin &&
-    //     !nextRoute.fullscreenDialog);
+    return settings.name == historyRoute &&
+        nextRoute.settings.name == historyCosmosRoute;
   }
 
   @override

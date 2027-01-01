@@ -29,6 +29,8 @@ class RouterAnimation extends StatefulWidget {
   const RouterAnimation(
     this.child, {
     this.route,
+    this.opaqueBackdropColor,
+    this.curve = Curves.easeOutQuint,
     super.key,
   });
 
@@ -38,6 +40,13 @@ class RouterAnimation extends StatefulWidget {
   /// popped. Looked up from the context it was not given, which would also
   /// rebuild the page whenever a dialog opens over it.
   final ModalRoute<void>? route;
+
+  /// Optional opaque background used immediately during horizontal sibling
+  /// slides (e.g. `kCosmosBackdropColor` when sliding to/from Cosmos).
+  final Color? opaqueBackdropColor;
+
+  /// Easing curve used for the route transition.
+  final Curve curve;
 
   @override
   State<RouterAnimation> createState() => _RouterAnimationState();
@@ -174,7 +183,7 @@ class _RouterAnimationState extends State<RouterAnimation>
 
   Widget _applyAnimation(Widget child, RouteRelation relation) {
     const distance = 0.1;
-    const curve = Curves.easeOutQuint;
+    final curve = widget.curve;
 
     Animation<T> animate<T>(Tween<T> tween) {
       return _animationController.drive(tween.chain(CurveTween(curve: curve)));
@@ -202,6 +211,13 @@ class _RouterAnimationState extends State<RouterAnimation>
         fadeFrom = 0;
     }
 
+    // Keep the exact same widget hierarchy for every relation and frame so
+    // non-Cosmos routes keep translucent Mica and never reparent at completion.
+    final framedChild = ColoredBox(
+      color: widget.opaqueBackdropColor ?? Colors.transparent,
+      child: child,
+    );
+
     // The same widgets for every relation, so that a page revealed with
     // another relation than it was opened with keeps its state.
     return SlideTransition(
@@ -210,7 +226,7 @@ class _RouterAnimationState extends State<RouterAnimation>
         opacity: animate(Tween<double>(begin: fadeFrom, end: 1)),
         child: ScaleTransition(
           scale: animate(Tween<double>(begin: scaleFrom, end: 1)),
-          child: child,
+          child: framedChild,
         ),
       ),
     );

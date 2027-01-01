@@ -196,6 +196,7 @@ void drawCosmosGuideRings(
 class _SkyPainter extends CustomPainter {
   _SkyPainter(this.state, this.m, this.direction, this.scaler, this.months)
     : lineReveal = state.widget.lineReveal.clamp(0.0, 1.0),
+      overlayOpacity = state.widget.overlayOpacity.clamp(0.0, 1.0),
       highlightBlend = state.widget.highlightBlend.clamp(0.0, 1.0),
       flightPose = state.widget.flightPose,
       railWidthOverride = state.widget.railWidthOverride,
@@ -207,6 +208,7 @@ class _SkyPainter extends CustomPainter {
   final TextScaler scaler;
   final List<({String short, String full})> months;
   final double lineReveal;
+  final double overlayOpacity;
   final double highlightBlend;
   final CosmosCameraPose? flightPose;
   final double? railWidthOverride;
@@ -280,7 +282,7 @@ class _SkyPainter extends CustomPainter {
       }
     }
     _stars(canvas, route);
-    if (highlightBlend >= 1.0) {
+    if (overlayOpacity > 0.0) {
       _reserveHud(size);
       if (seed != null && (route == null || sky.inspecting)) {
         _beacon(canvas, seed, active: true, route: false);
@@ -291,7 +293,7 @@ class _SkyPainter extends CustomPainter {
           'title',
           sky.title?.toUpperCase(),
           seed,
-          leader: m.ink.withValues(alpha: .34),
+          leader: m.ink.withValues(alpha: .34 * overlayOpacity),
         );
       }
       if (_hoverPoint case final at?) {
@@ -303,7 +305,7 @@ class _SkyPainter extends CustomPainter {
         if (at == null || !(Offset.zero & size).deflate(18).contains(at)) {
           continue;
         }
-        final color = m.faint;
+        final color = m.faint.withValues(alpha: m.faint.a * overlayOpacity);
         _line(canvas, at - const Offset(4, 0), at + const Offset(4, 0), color);
         _line(canvas, at - const Offset(0, 4), at + const Offset(0, 4), color);
         _label(canvas, anchor.key, anchor.key.toUpperCase(), at, gap: 8);
@@ -533,6 +535,7 @@ class _SkyPainter extends CustomPainter {
     bool moving = false,
   }) {
     final accent = route ? _routeAccent : m.accent;
+    final oa = overlayOpacity;
     if (active) {
       // Focus travels with the selected recording or route stop. Keep the
       // viewport edges clear, including when opening the map by keyboard.
@@ -541,9 +544,9 @@ class _SkyPainter extends CustomPainter {
         route ? 16 : 20,
         _stroke
           ..strokeWidth = state._showFocus ? 2 : 1
-          ..color = state._showFocus
-              ? m.ink
-              : m.ink.withValues(alpha: route ? .28 : .18),
+          ..color = m.ink.withValues(
+            alpha: (state._showFocus ? m.ink.a : (route ? .28 : .18)) * oa,
+          ),
       );
     }
     if (active && !moving) {
@@ -557,18 +560,28 @@ class _SkyPainter extends CustomPainter {
           canvas,
           at + axis * (route ? 13 : 16),
           at + axis * (route ? 20 : 25),
-          route ? m.ink : m.ink.withValues(alpha: .45),
+          (route ? m.ink : m.ink.withValues(alpha: .45)).withValues(
+            alpha: (route ? m.ink.a : .45) * oa,
+          ),
         );
       }
     }
     final r = active ? 8.0 : 6.5;
-    if (route) canvas.drawCircle(at, r, _fill..color = m.plate);
+    if (route) {
+      canvas.drawCircle(
+        at,
+        r,
+        _fill..color = m.plate.withValues(alpha: m.plate.a * oa),
+      );
+    }
     canvas.drawCircle(
       at,
       r,
       _stroke
         ..strokeWidth = active ? (route ? 1.6 : 1.3) : 1
-        ..color = active ? accent : accent.withValues(alpha: .72),
+        ..color = active
+            ? accent.withValues(alpha: accent.a * oa)
+            : accent.withValues(alpha: .72 * oa),
     );
     final d = route ? (active ? 3.5 : 2.4) : 4.0;
     canvas.drawPath(
@@ -578,7 +591,10 @@ class _SkyPainter extends CustomPainter {
         ..lineTo(at.dx, at.dy + d)
         ..lineTo(at.dx - d, at.dy)
         ..close(),
-      _fill..color = active ? m.ink : accent,
+      _fill
+        ..color = active
+            ? m.ink.withValues(alpha: m.ink.a * oa)
+            : accent.withValues(alpha: accent.a * oa),
     );
     _boxes.add(
       Rect.fromCircle(center: at, radius: active ? (route ? 22 : 26) : 9),
@@ -698,11 +714,14 @@ class _SkyPainter extends CustomPainter {
     final hover = slot == 'hover';
     final heading = leader != null;
     final compact = slot is int;
-    final color = heading || hover
+    final baseColor = heading || hover
         ? m.ink
         : compact
         ? m.secondary
         : m.muted;
+    final oa = overlayOpacity;
+    final color = baseColor.withValues(alpha: baseColor.a * oa);
+    final shadowColor = m.plate.withValues(alpha: m.plate.a * oa);
     final style = m
         .type(
           heading
@@ -716,8 +735,8 @@ class _SkyPainter extends CustomPainter {
         )
         .copyWith(
           shadows: [
-            Shadow(blurRadius: 3.2, color: m.plate),
-            Shadow(blurRadius: 2, color: m.plate),
+            Shadow(blurRadius: 3.2, color: shadowColor),
+            Shadow(blurRadius: 2, color: shadowColor),
           ],
         );
     final painter = state._labels.layout(
@@ -783,6 +802,7 @@ class _SkyPainter extends CustomPainter {
         oldDelegate.scaler != scaler ||
         oldDelegate.months != months ||
         oldDelegate.lineReveal != lineReveal ||
+        oldDelegate.overlayOpacity != overlayOpacity ||
         oldDelegate.highlightBlend != highlightBlend ||
         oldDelegate.flightPose != flightPose ||
         oldDelegate.railWidthOverride != railWidthOverride;

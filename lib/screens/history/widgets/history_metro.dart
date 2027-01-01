@@ -29,8 +29,23 @@ class HistoryMetro {
   String? get _family => _theme.typography.body?.fontFamily;
   final bool _cjk;
 
-  /// Shared acceleration curve of the panorama, map and flyout.
+  /// Shared decelerate curve of the panorama, map and flyout (Fast Out, Slow In).
   static const ease = Cubic(.1, .9, .2, 1);
+
+  /// Shared accelerate curve for exiting chrome and retracting elements (Slow Out, Fast In).
+  static const exit = Cubic(.9, .1, 1, .2);
+
+  /// Win8/Metro route push duration for entering Cosmos.
+  static const cosmosPushDuration = Duration(milliseconds: 367);
+
+  /// Win8/Metro route pop duration for leaving Cosmos.
+  static const cosmosPopDuration = Duration(milliseconds: 300);
+
+  /// Post-Hero staggered UI entrance timeline (sidebar 0-300ms, identity 33-300ms, controls 66-333ms).
+  static const cosmosEntranceTotalDuration = Duration(milliseconds: 333);
+
+  /// Duration for drawing in connecting lines and canvas overlays after Hero lands.
+  static const cosmosLineRevealDuration = Duration(milliseconds: 300);
 
   // The page itself has no fill. The app shell owns solid backgrounds and
   // native window effects. Only small marks on top of artwork or plotted

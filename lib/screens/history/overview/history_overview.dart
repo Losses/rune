@@ -113,14 +113,19 @@ class HistoryOverview extends StatelessWidget {
           String title,
           VoidCallback open,
           double width,
-          Widget child,
-        ) => HistoryStageSection(
-          title: title,
-          onTitleTap: open,
-          width: width,
-          desktopOrientation: SectionTitleOrientation.horizontal,
-          child: child,
-        );
+          Widget child, {
+          bool isCosmosHero = false,
+        }) {
+          final sectionWidget = HistoryStageSection(
+            title: title,
+            onTitleTap: open,
+            width: width,
+            desktopOrientation: SectionTitleOrientation.horizontal,
+            child: child,
+          );
+          if (isCosmosHero) return sectionWidget;
+          return _OverviewCosmosDepartureFade(child: sectionWidget);
+        }
 
         return [
           section(
@@ -164,6 +169,7 @@ class HistoryOverview extends StatelessWidget {
                 ),
               ),
             ),
+            isCosmosHero: true,
           ),
           section(
             s.historyTopTracks,
@@ -985,6 +991,33 @@ class _Legend extends StatelessWidget {
 
 String _change(double delta) =>
     delta.abs() < 1 ? '±0%' : "${delta < 0 ? '−' : '+'}${delta.abs().round()}%";
+
+/// Fades non-hero Overview sections out first on Cosmos push (Metro accelerate)
+/// and returns them smoothly on pop without popping in abruptly.
+class _OverviewCosmosDepartureFade extends StatelessWidget {
+  const _OverviewCosmosDepartureFade({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final secondary = ModalRoute.of(context)?.secondaryAnimation;
+    if (secondary == null) return child;
+    return AnimatedBuilder(
+      animation: secondary,
+      child: child,
+      builder: (context, child) {
+        final t = secondary.value;
+        final opacity = t <= 0.0
+            ? 1.0
+            : (1.0 -
+                    HistoryMetro.exit.transform((t / 0.42).clamp(0.0, 1.0)))
+                .clamp(0.0, 1.0);
+        return Opacity(opacity: opacity, child: child);
+      },
+    );
+  }
+}
 
 /// Keep the manual refresh available to keyboard and pointer users without
 /// reserving another row below the listening chart.

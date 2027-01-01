@@ -4,8 +4,13 @@ import 'package:flutter/foundation.dart';
 import '../../config/route_paths.dart';
 import '../../config/routes.dart';
 import '../../providers/router_path.dart';
+import '../../screens/history/history_cosmos.dart' show HistoryCosmosPage;
+import '../../screens/history/widgets/cosmos_preview.dart'
+    show kCosmosBackdropColor;
+import '../../screens/history/widgets/history_metro.dart';
 import '../../utils/navigation/utils/navigation_backward.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
+import '../../utils/router/router_transition_parameter.dart';
 import '../../widgets/router/router_animation.dart';
 import '../../widgets/shortcuts/router_actions_manager.dart';
 
@@ -14,6 +19,23 @@ import '../../providers/visualizer_lab.dart';
 import 'edge_swipe_back.dart';
 import 'no_effect_page_route.dart';
 import 'rune_router_frame_implementation.dart';
+import 'utils/transition_calculatior.dart';
+
+/// Shared check ensuring route generation and [HistoryCosmosPage] always agree
+/// on whether navigation uses the Overview -> Cosmos Hero flight.
+bool isCosmosHeroTransition(
+  RouteSettings settings,
+  RouterTransitionParameter? fallback,
+) {
+  if (settings.name != historyCosmosRoute) return false;
+  final transition = settings.arguments is RouterTransitionParameter
+      ? settings.arguments! as RouterTransitionParameter
+      : fallback;
+  if (transition == null) return true;
+  return $transition.compareRoute(transition.from, historyCosmosRoute) ==
+          RouteRelation.child &&
+      transition.from == historyRoute;
+}
 
 @immutable
 class RuneWithNavigationBarAndPlaybackControllor extends StatefulWidget {
@@ -92,6 +114,10 @@ class RuneWithNavigationBarAndPlaybackControllorState
     final routeName = settings.name;
     final builder = routes[routeName];
     final isCosmos = routeName == historyCosmosRoute;
+    final isCosmosHero = isCosmosHeroTransition(
+      settings,
+      getRouterTransitionParameter(),
+    );
     final disableAnimations =
         mounted &&
         (MediaQuery.maybeDisableAnimationsOf(context) ?? false);
@@ -102,18 +128,26 @@ class RuneWithNavigationBarAndPlaybackControllorState
         if (builder == null) {
           return Container();
         }
-        // Cosmos uses its Hero flight as the sole spatial transition.
-        if (isCosmos) {
-          return builder(context);
+        final page = isCosmos
+            ? HistoryCosmosPage(isHeroTransition: isCosmosHero)
+            : builder(context);
+        // Only the Overview -> Cosmos child navigation uses Hero flight.
+        if (isCosmosHero) {
+          return page;
         }
-        return RouterAnimation(builder(context), route: route);
+        return RouterAnimation(
+          page,
+          route: route,
+          opaqueBackdropColor: isCosmos ? kCosmosBackdropColor : null,
+          curve: isCosmos ? HistoryMetro.ease : Curves.easeOutQuint,
+        );
       },
       settings: settings,
-      transitionDuration: isCosmos && !disableAnimations
-          ? const Duration(milliseconds: 680)
+      transitionDuration: isCosmosHero && !disableAnimations
+          ? HistoryMetro.cosmosPushDuration
           : Duration.zero,
-      reverseTransitionDuration: isCosmos && !disableAnimations
-          ? const Duration(milliseconds: 520)
+      reverseTransitionDuration: isCosmosHero && !disableAnimations
+          ? HistoryMetro.cosmosPopDuration
           : Duration.zero,
     );
     return route;

@@ -25,13 +25,24 @@ class CosmosCameraPose {
   final CosmosPosition focus;
   final double shift;
 
-  /// Linearly interpolates between poses [a] and [b] at fraction [t].
+  /// Wraps an angular delta into the shortest signed range `[-pi, pi]`.
+  static double shortestAngleDelta(double from, double to) {
+    if (!from.isFinite || !to.isFinite) return 0.0;
+    final rawDiff = to - from;
+    if (!rawDiff.isFinite) return 0.0;
+    var delta = rawDiff % (2 * math.pi);
+    if (delta > math.pi) delta -= 2 * math.pi;
+    return delta;
+  }
+
+  /// Linearly interpolates between poses [a] and [b] at fraction [t], taking
+  /// the shortest angular path for [yaw].
   static CosmosCameraPose lerp(
     CosmosCameraPose a,
     CosmosCameraPose b,
     double t,
   ) => CosmosCameraPose(
-    yaw: a.yaw + (b.yaw - a.yaw) * t,
+    yaw: a.yaw + shortestAngleDelta(a.yaw, b.yaw) * t,
     pitch: a.pitch + (b.pitch - a.pitch) * t,
     distance: a.distance + (b.distance - a.distance) * t,
     focus: a.focus.toward(b.focus, t),
@@ -168,6 +179,33 @@ class CosmosProjection {
   }
 }
 
+/// Complete persisted camera snapshot including manual orbit, pan, and zoom
+/// offsets so returning to Cosmos restores the exact interactive view.
+class CosmosSavedCameraState {
+  const CosmosSavedCameraState({
+    required this.pose,
+    this.pan = kCosmosOrigin,
+    this.zoomRatio = 1.0,
+    this.userAdjusted = false,
+  });
+
+  final CosmosCameraPose pose;
+  final CosmosPosition pan;
+  final double zoomRatio;
+  final bool userAdjusted;
+
+  @override
+  bool operator ==(Object other) =>
+      other is CosmosSavedCameraState &&
+      other.pose == pose &&
+      other.pan == pan &&
+      other.zoomRatio == zoomRatio &&
+      other.userAdjusted == userAdjusted;
+
+  @override
+  int get hashCode => Object.hash(pose, pan, zoomRatio, userAdjusted);
+}
+
 /// Target-following orbital camera. Pan and zoom are offsets from the framing
 /// of the current highlights, so they survive a new lens or viewport size.
 class CosmosCamera {
@@ -176,6 +214,7 @@ class CosmosCamera {
   double _targetYaw = .48, _targetPitch = .54, _baseDistance = 2.35;
   CosmosPosition _baseFocus = _origin, _pan = _origin;
   double _zoomRatio = 1;
+  bool userAdjusted = false;
 
   double get _targetDistance => (_baseDistance * _zoomRatio).clamp(.3, 4.8);
 
@@ -188,6 +227,43 @@ class CosmosCamera {
     shift: shift,
   );
 
+  /// Returns a complete persisted snapshot including manual offsets.
+  CosmosSavedCameraState saveState({double shift = 0}) =>
+      CosmosSavedCameraState(
+        pose: pose(shift: shift),
+        pan: _pan,
+        zoomRatio: _zoomRatio,
+        userAdjusted: userAdjusted,
+      );
+
+  /// Restores a previously saved camera state including manual offsets.
+  void restoreState(CosmosSavedCameraState saved) {
+    final p = saved.pose;
+    final pan = saved.pan;
+    if (!p.yaw.isFinite ||
+        !p.pitch.isFinite ||
+        !p.distance.isFinite ||
+        !p.focus.x.isFinite ||
+        !p.focus.y.isFinite ||
+        !p.focus.z.isFinite ||
+        !pan.x.isFinite ||
+        !pan.y.isFinite ||
+        !pan.z.isFinite ||
+        !saved.zoomRatio.isFinite ||
+        saved.zoomRatio <= 0) {
+      return;
+    }
+    yaw = _targetYaw = p.yaw;
+    pitch = _targetPitch = p.pitch.clamp(-1.22, 1.22);
+    _zoomRatio = saved.zoomRatio.clamp(.45, 2.8);
+    distance = p.distance.clamp(.3, 4.8);
+    focus = p.focus;
+    _pan = pan;
+    _baseDistance = distance / _zoomRatio;
+    _baseFocus = focus - _pan;
+    userAdjusted = saved.userAdjusted;
+  }
+
   /// Snaps both current and target camera state directly to [pose].
   void applyPose(CosmosCameraPose pose) {
     yaw = _targetYaw = pose.yaw;
@@ -196,6 +272,7 @@ class CosmosCamera {
     focus = _baseFocus = pose.focus;
     _pan = _origin;
     _zoomRatio = 1;
+    userAdjusted = false;
   }
 
   /// Computes the exact initial fitted [CosmosCameraPose] that [CosmosSky]
@@ -254,6 +331,7 @@ class CosmosCamera {
 
   /// Orbit with the primary pointer or translate in the current yaw plane.
   void drag(Offset delta, {bool pan = false}) {
+    userAdjusted = true;
     if (pan) {
       _pan += (
         x: -delta.dx * .003 * math.cos(yaw),
@@ -268,11 +346,15 @@ class CosmosCamera {
 
   /// Apply an incremental magnification, with the selected group as pivot.
   void zoom(double factor) {
-    if (factor > 0) _zoomRatio = (_zoomRatio / factor).clamp(.45, 2.8);
+    if (factor > 0) {
+      userAdjusted = true;
+      _zoomRatio = (_zoomRatio / factor).clamp(.45, 2.8);
+    }
   }
 
   /// Wheel motion is multiplicative and independent of event frequency.
   void wheel(double deltaY) {
+    userAdjusted = true;
     _zoomRatio = (_zoomRatio * math.exp(deltaY * .0014)).clamp(.45, 2.8);
   }
 
@@ -358,8 +440,9 @@ class CosmosCamera {
   }) {
     if (points.isEmpty) return;
     if (resetOrientation) {
-      _targetYaw = .42;
+      _targetYaw = .48;
       _targetPitch = .54;
+      userAdjusted = false;
     }
     if (!preserveOffsets) {
       _resetOffsets();

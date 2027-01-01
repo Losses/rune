@@ -5,12 +5,41 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 
 import '../bindings/bindings.dart';
+import '../screens/history/cosmos/cosmos_camera.dart';
 import '../screens/history/cosmos/cosmos_map.dart';
 import '../utils/api/history/history_api.dart';
 import '../utils/history/history_formatters.dart';
 
 export '../utils/history/history_formatters.dart'
     show formatLocalDate, formatIsoWeekStart;
+
+/// Persistent Cosmos exploration and camera state surviving route push/pop
+/// and parent/child switches within the same library, scope, and day.
+class CosmosSessionState {
+  CosmosSessionState({
+    this.cameraState,
+    this.selectedFileId,
+    this.selectedTrackKey,
+    this.lens,
+    this.pathId,
+    this.stop = 0,
+    this.sidebarOpen = false,
+    this.sidebarModeName,
+    this.sidebarShowingHome = true,
+    this.sidebarSelectedItemId,
+  });
+
+  CosmosSavedCameraState? cameraState;
+  int? selectedFileId;
+  String? selectedTrackKey;
+  CosmosLens? lens;
+  String? pathId;
+  int stop;
+  bool sidebarOpen;
+  String? sidebarModeName;
+  bool sidebarShowingHome;
+  String? sidebarSelectedItemId;
+}
 
 /// Manages the active playback history period scope, transient deep-page
 /// selections, and cached jump-list metadata.
@@ -66,6 +95,38 @@ class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
   CosmosMap? _cosmosMapCache;
   HistoryPeriodScope? _cosmosMapScope;
   String? _cosmosMapDay;
+  CosmosSessionState? _cosmosSessionState;
+  HistoryPeriodScope? _cosmosSessionScope;
+  String? _cosmosSessionDay;
+
+  /// Returns the persisted Cosmos session state when it matches the active
+  /// library generation, [scope], and [todayLocalDate].
+  CosmosSessionState? savedCosmosSession(
+    HistoryPeriodScope scope,
+    String todayLocalDate, {
+    int? generation,
+  }) {
+    if (_disposed) return null;
+    if (generation != null && generation != _generation) return null;
+    if (_cosmosSessionScope == scope && _cosmosSessionDay == todayLocalDate) {
+      return _cosmosSessionState;
+    }
+    return null;
+  }
+
+  /// Stores or updates the persisted Cosmos session state for [scope] and
+  /// [todayLocalDate] when [generation] matches the active library generation.
+  void saveCosmosSession(
+    HistoryPeriodScope scope,
+    String todayLocalDate,
+    CosmosSessionState state, {
+    required int generation,
+  }) {
+    if (_disposed || generation != _generation) return;
+    _cosmosSessionScope = scope;
+    _cosmosSessionDay = todayLocalDate;
+    _cosmosSessionState = state;
+  }
 
   /// Returns the cached Cosmos preview response when it matches the active
   /// library generation, [scope], and [todayLocalDate].
@@ -334,6 +395,9 @@ class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
     _cosmosMapCache = null;
     _cosmosMapScope = null;
     _cosmosMapDay = null;
+    _cosmosSessionState = null;
+    _cosmosSessionScope = null;
+    _cosmosSessionDay = null;
   }
 
   void resetForLibraryChange() {

@@ -32,12 +32,18 @@ import '../screens/history/history_route_parameters.dart';
 import '../screens/history/widgets/cosmos_preview.dart';
 import '../screens/history/widgets/cosmos_sidebar.dart';
 import '../screens/history/widgets/history_interaction.dart';
+import '../screens/history/widgets/history_metro.dart';
 import '../utils/api/fetch_playlist_occurrences.dart';
 import '../utils/api/history/cosmos_library.dart';
 import '../utils/router/history.dart';
 import '../utils/router/router_aware_flyout_controller.dart';
+import '../utils/router/router_transition_parameter.dart';
 import '../widgets/app_viewport.dart';
 import '../widgets/router/no_effect_page_route.dart';
+import '../widgets/router/router_animation.dart';
+import '../widgets/router/rune_router_frame_implementation.dart';
+import '../widgets/router/rune_with_navigation_bar_and_playback_controllor.dart'
+    show isCosmosHeroTransition;
 import '../widgets/track_list/utils/internal_media_file.dart';
 import '../widgets/playback_controller/static_menu_flyout.dart';
 
@@ -571,7 +577,7 @@ void main() {
       expect(camera.distance, .3);
       camera.fit(view, [p], resetOrientation: true);
       camera.advance(0, immediate: true);
-      expect(camera.yaw, .42);
+      expect(camera.yaw, .48);
       expect(camera.pitch, .54);
       expect(camera.distance, .3);
     },
@@ -3447,10 +3453,8 @@ void main() {
                         library: library,
                         parameter: parameter,
                       ),
-                      transitionDuration: const Duration(milliseconds: 680),
-                      reverseTransitionDuration: const Duration(
-                        milliseconds: 520,
-                      ),
+                      transitionDuration: HistoryMetro.cosmosPushDuration,
+                      reverseTransitionDuration: HistoryMetro.cosmosPopDuration,
                     );
                   }
                   return RuneContentPageRoute<void>(
@@ -3483,7 +3487,7 @@ void main() {
         await tester.pump();
 
         final leftSamples = <({int ms, double left})>[];
-        for (var ms = 0; ms <= 720; ms += 16) {
+        for (var ms = 0; ms <= 800; ms += 16) {
           if (ms > 0) await tester.pump(const Duration(milliseconds: 16));
           final sidebarFinder = find.byType(CosmosSidebar);
           if (sidebarFinder.evaluate().isEmpty) continue;
@@ -4234,23 +4238,27 @@ void main() {
         return tester.widget<ColoredBox>(colored.first).color;
       }
 
-      // Push flight: lineReveal must stay 0.0 and outer backdrop must stay
-      // transparent across all Hero flight frames so the underlying route
-      // remains visible outside the expanding Hero card.
+      // Push flight: lineReveal must stay 0.0 while outer backdrop fades
+      // smoothly from 0 -> 1 with kCosmosBackdropColor RGB (no binary snap).
       final pushFrames = <({int ms, double t, String status, double reveal})>[];
-      var pushTransparentFrames = 0;
+      var pushAlpha = 0.0;
+      var pushIntermediateBackdrop = 0;
       var elapsed = 0;
       while (routeAnimation.status != AnimationStatus.completed) {
         final backdrop = outerBackdropColor();
         if (backdrop != null) {
           expect(
-            backdrop,
-            Colors.transparent,
+            backdrop.a,
+            greaterThanOrEqualTo(pushAlpha - 1e-6),
             reason:
-                'Outer cosmos backdrop must be transparent during Hero push at '
-                '${elapsed}ms (t=${routeAnimation.value.toStringAsFixed(3)})',
+                'Outer cosmos backdrop alpha must increase monotonically '
+                'during Hero push at ${elapsed}ms '
+                '(t=${routeAnimation.value.toStringAsFixed(3)})',
           );
-          pushTransparentFrames++;
+          if (backdrop.a > 0.0 && backdrop.a < 1.0) {
+            pushIntermediateBackdrop++;
+          }
+          pushAlpha = backdrop.a;
         }
         final reveal = currentLineReveal();
         if (reveal != null) {
@@ -4272,9 +4280,9 @@ void main() {
         elapsed += 40;
       }
       expect(
-        pushTransparentFrames,
+        pushIntermediateBackdrop,
         greaterThan(0),
-        reason: 'Expected to observe transparent outer backdrop during push',
+        reason: 'Expected smooth intermediate backdrop fade frames during push',
       );
       expect(
         outerBackdropColor(),
@@ -4304,12 +4312,13 @@ void main() {
       );
 
       // Pop flight: lineReveal must retract monotonically from 1 -> 0 over
-      // rawT 1.0 -> 0.75 and remain 0.0 for the rest of the shrink-back flight,
-      // while the outer backdrop stays transparent.
+      // rawT 1.0 -> 0.62 and remain 0.0 for the rest of the shrink-back flight,
+      // while the outer backdrop fades smoothly from 1 -> 0.
       navKey.currentState!.pop();
       await tester.pump();
       final popFrames = <({int ms, double t, double reveal})>[];
-      var popTransparentFrames = 0;
+      var popIntermediateBackdrop = 0;
+      var lastPopAlpha = 1.0;
       var lastPopReveal = 1.0;
       var popMs = 0;
       while (routeAnimation.status != AnimationStatus.dismissed &&
@@ -4317,13 +4326,17 @@ void main() {
         final backdrop = outerBackdropColor();
         if (backdrop != null) {
           expect(
-            backdrop,
-            Colors.transparent,
+            backdrop.a,
+            lessThanOrEqualTo(lastPopAlpha + 1e-6),
             reason:
-                'Outer cosmos backdrop must be transparent during Hero pop at '
-                '${popMs}ms (t=${routeAnimation.value.toStringAsFixed(3)})',
+                'Outer cosmos backdrop alpha must decrease monotonically '
+                'during Hero pop at ${popMs}ms '
+                '(t=${routeAnimation.value.toStringAsFixed(3)})',
           );
-          popTransparentFrames++;
+          if (backdrop.a > 0.0 && backdrop.a < 1.0) {
+            popIntermediateBackdrop++;
+          }
+          lastPopAlpha = backdrop.a;
         }
         final reveal = currentLineReveal();
         if (reveal != null) {
@@ -4332,7 +4345,7 @@ void main() {
             lessThanOrEqualTo(lastPopReveal + 1e-9),
             reason: 'lineReveal must retract monotonically during pop',
           );
-          if (routeAnimation.value <= 0.75) {
+          if (routeAnimation.value <= 0.62) {
             expect(
               reveal,
               0.0,
@@ -4352,9 +4365,9 @@ void main() {
         popMs += 32;
       }
       expect(
-        popTransparentFrames,
+        popIntermediateBackdrop,
         greaterThan(0),
-        reason: 'Expected to observe transparent outer backdrop during pop',
+        reason: 'Expected smooth intermediate backdrop fade frames during pop',
       );
       expect(
         popFrames.any((f) => f.reveal > 0.0 && f.reveal < 1.0),
@@ -4536,6 +4549,1279 @@ void main() {
       tester.view.resetDevicePixelRatio();
     },
   );
+
+  test('Metro/Win8 motion constants and curves match specification', () {
+    expect(HistoryMetro.ease, const Cubic(.1, .9, .2, 1));
+    expect(HistoryMetro.exit, const Cubic(.9, .1, 1, .2));
+    expect(HistoryMetro.cosmosPushDuration, const Duration(milliseconds: 367));
+    expect(HistoryMetro.cosmosPopDuration, const Duration(milliseconds: 300));
+    expect(
+      HistoryMetro.cosmosEntranceTotalDuration,
+      const Duration(milliseconds: 333),
+    );
+    expect(
+      HistoryMetro.cosmosLineRevealDuration,
+      const Duration(milliseconds: 300),
+    );
+    // Decelerate is fast out, slow in (above linear at midpoint).
+    expect(HistoryMetro.ease.transform(0.25), greaterThan(0.5));
+    // Accelerate is slow out, fast in (below linear at midpoint).
+    expect(HistoryMetro.exit.transform(0.25), lessThan(0.15));
+  });
+
+  test('CosmosCameraPose.lerp interpolates yaw via shortest angular delta', () {
+    final wrapForward = CosmosCameraPose.lerp(
+      const CosmosCameraPose(yaw: 0.1, pitch: 0.5, distance: 2.0, focus: (x: 0, y: 0, z: 0)),
+      const CosmosCameraPose(yaw: 2 * math.pi - 0.1, pitch: 0.5, distance: 2.0, focus: (x: 0, y: 0, z: 0)),
+      0.5,
+    );
+    expect(CosmosCameraPose.shortestAngleDelta(0.1, 2 * math.pi - 0.1), closeTo(-0.2, 1e-9));
+    expect(CosmosCameraPose.shortestAngleDelta(0.0, wrapForward.yaw).abs(), lessThan(1e-9));
+
+    final multiTurn = CosmosCameraPose.lerp(
+      const CosmosCameraPose(yaw: 0.0, pitch: 0.4, distance: 2.0, focus: (x: 0, y: 0, z: 0)),
+      const CosmosCameraPose(yaw: 4 * math.pi + 0.3, pitch: 0.4, distance: 2.0, focus: (x: 0, y: 0, z: 0)),
+      0.5,
+    );
+    expect(multiTurn.yaw, closeTo(0.15, 1e-9));
+  });
+
+  testWidgets(
+    'Post-Hero overlayOpacity reveals continuously without a binary cliff',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      final navKey = GlobalKey<NavigatorState>();
+      Route<void>? pushedRoute;
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      final heroController = HeroController();
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              key: navKey,
+              observers: [heroController, FlyoutRouteObserver()],
+              onGenerateRoute: (settings) {
+                if (settings.name == historyCosmosRoute) {
+                  final route = RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => HistoryCosmosPage(library: library),
+                    transitionDuration: HistoryMetro.cosmosPushDuration,
+                    reverseTransitionDuration: HistoryMetro.cosmosPopDuration,
+                  );
+                  pushedRoute = route;
+                  return route;
+                }
+                return RuneContentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => SizedBox(
+                    width: 380,
+                    height: 270,
+                    child: HistoryCosmosPreview(
+                      scope: _scope,
+                      todayLocalDate: today,
+                      tracks: const [],
+                      library: library,
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pump();
+      final routeAnimation = (pushedRoute as ModalRoute<void>).animation!;
+
+      double? currentOverlayOpacity() {
+        final sky = find.byType(CosmosSky);
+        if (sky.evaluate().isEmpty) return null;
+        return tester.state<CosmosSkyState>(sky).debugOverlayOpacity;
+      }
+
+      // During Hero flight, overlayOpacity must stay 0.0.
+      while (routeAnimation.status != AnimationStatus.completed) {
+        final opacity = currentOverlayOpacity();
+        if (opacity != null) {
+          expect(opacity, 0.0);
+        }
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+
+      // After Hero completes, overlayOpacity must ramp smoothly from 0 -> 1.
+      final samples = <double>[];
+      var last = 0.0;
+      for (var ms = 0; ms <= 400; ms += 32) {
+        final opacity = currentOverlayOpacity()!;
+        expect(opacity, greaterThanOrEqualTo(last - 1e-9));
+        samples.add(opacity);
+        last = opacity;
+        await tester.pump(const Duration(milliseconds: 32));
+      }
+      expect(samples.last, 1.0);
+      expect(samples.any((v) => v > 0.0 && v < 1.0), isTrue);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      heroController.dispose();
+      history.dispose();
+      responsive.dispose();
+      screen.dispose();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+
+  testWidgets(
+    'Sibling horizontal slide paints opaque kCosmosBackdropColor from frame 0',
+    (tester) async {
+      final parameter = RouterTransitionParameter(
+        '/history/artists',
+        historyCosmosRoute,
+      );
+      late final PageRouteBuilder<void> route;
+      route = PageRouteBuilder<void>(
+        settings: RouteSettings(name: historyCosmosRoute, arguments: parameter),
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (context, _, _) => RouterAnimation(
+          const SizedBox(key: Key('sibling-cosmos')),
+          route: route,
+          opaqueBackdropColor: kCosmosBackdropColor,
+        ),
+      );
+
+      await tester.pumpWidget(
+        FluentApp(
+          home: Navigator(
+            onGenerateRoute: (_) => route,
+          ),
+        ),
+      );
+      // Frame 0 of the sibling slide.
+      final boxes = find.descendant(
+        of: find.byType(RouterAnimation),
+        matching: find.byType(ColoredBox),
+      );
+      expect(boxes, findsWidgets);
+      expect(
+        tester.widget<ColoredBox>(boxes.first).color,
+        kCosmosBackdropColor,
+      );
+
+      // Mid-slide frame remains fully opaque.
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        tester.widget<ColoredBox>(boxes.first).color,
+        kCosmosBackdropColor,
+      );
+
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ColoredBox>(boxes.first).color,
+        kCosmosBackdropColor,
+      );
+    },
+  );
+
+  testWidgets(
+    'Persisted camera state survives route pop and re-enter after orbiting',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      final navKey = GlobalKey<NavigatorState>();
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      final heroController = HeroController();
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              key: navKey,
+              observers: [heroController, FlyoutRouteObserver()],
+              onGenerateRoute: (settings) {
+                if (settings.name == historyCosmosRoute) {
+                  return RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => HistoryCosmosPage(library: library),
+                    transitionDuration: HistoryMetro.cosmosPushDuration,
+                    reverseTransitionDuration: HistoryMetro.cosmosPopDuration,
+                  );
+                }
+                return RuneContentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => SizedBox(
+                    width: 380,
+                    height: 270,
+                    child: HistoryCosmosPreview(
+                      scope: _scope,
+                      todayLocalDate: today,
+                      tracks: const [],
+                      library: library,
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Enter Cosmos.
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pumpAndSettle();
+
+      // Orbit the camera significantly by dragging the stage.
+      final skyFinder = find.byType(CosmosSky);
+      final initialState = tester.state<CosmosSkyState>(skyFinder).currentCameraState;
+      await tester.drag(skyFinder, const Offset(140, -40));
+      await tester.pumpAndSettle();
+
+      final orbitedState = tester.state<CosmosSkyState>(skyFinder).currentCameraState;
+      expect(orbitedState.userAdjusted, isTrue);
+      expect(
+        (orbitedState.pose.yaw - initialState.pose.yaw).abs(),
+        greaterThan(0.2),
+      );
+
+      // Verify persisted session holds the rotated pose.
+      final saved = history.savedCosmosSession(_scope, today);
+      expect(saved, isNotNull);
+      expect(saved!.cameraState, isNotNull);
+      expect(saved.cameraState!.userAdjusted, isTrue);
+      expect(saved.cameraState!.pose.yaw, closeTo(orbitedState.pose.yaw, 1e-3));
+
+      // Pop back to Overview and re-enter Cosmos.
+      navKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pumpAndSettle();
+
+      final restoredState = tester.state<CosmosSkyState>(find.byType(CosmosSky)).currentCameraState;
+      expect(restoredState.userAdjusted, isTrue);
+      expect(restoredState.pose.yaw, closeTo(orbitedState.pose.yaw, 1e-3));
+      expect(restoredState.pose.pitch, closeTo(orbitedState.pose.pitch, 1e-3));
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      heroController.dispose();
+      history.dispose();
+      responsive.dispose();
+      screen.dispose();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+
+  test(
+    'HistoryScopeProvider rejects stale generation Cosmos session writes and reads',
+    () {
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final gen0 = history.libraryGeneration;
+      final state = CosmosSessionState(
+        selectedFileId: 42,
+        lens: CosmosLens.mood,
+      );
+      history.saveCosmosSession(_scope, today, state, generation: gen0);
+      expect(
+        history.savedCosmosSession(_scope, today, generation: gen0),
+        same(state),
+      );
+
+      history.resetForLibraryChange();
+      final gen1 = history.libraryGeneration;
+      expect(gen1, greaterThan(gen0));
+      expect(history.savedCosmosSession(_scope, today), isNull);
+
+      // Stale generation write after reset must be ignored.
+      history.saveCosmosSession(_scope, today, state, generation: gen0);
+      expect(history.savedCosmosSession(_scope, today), isNull);
+      expect(
+        history.savedCosmosSession(_scope, today, generation: gen0),
+        isNull,
+      );
+
+      // Current generation write succeeds.
+      final freshState = CosmosSessionState(selectedFileId: 99);
+      history.saveCosmosSession(_scope, today, freshState, generation: gen1);
+      expect(
+        history.savedCosmosSession(_scope, today, generation: gen1),
+        same(freshState),
+      );
+      history.dispose();
+    },
+  );
+
+  testWidgets(
+    'Hero flight shuttle does not clobber persisted camera state during pop',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      final navKey = GlobalKey<NavigatorState>();
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      final heroController = HeroController();
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              key: navKey,
+              observers: [heroController, FlyoutRouteObserver()],
+              onGenerateRoute: (settings) {
+                if (settings.name == historyCosmosRoute) {
+                  return RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => HistoryCosmosPage(library: library),
+                    transitionDuration: HistoryMetro.cosmosPushDuration,
+                    reverseTransitionDuration: HistoryMetro.cosmosPopDuration,
+                  );
+                }
+                return RuneContentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => SizedBox(
+                    width: 380,
+                    height: 270,
+                    child: HistoryCosmosPreview(
+                      scope: _scope,
+                      todayLocalDate: today,
+                      tracks: const [],
+                      library: library,
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pumpAndSettle();
+
+      final skyFinder = find.byType(CosmosSky);
+      await tester.drag(skyFinder, const Offset(160, -35));
+      await tester.pumpAndSettle();
+
+      final savedBeforePop =
+          history.savedCosmosSession(_scope, today)!.cameraState!;
+      expect(savedBeforePop.userAdjusted, isTrue);
+
+      // Start pop and verify mid-flight shuttle never overwrites saved pose.
+      navKey.currentState!.pop();
+      await tester.pump(const Duration(milliseconds: 100));
+      final savedMidPop =
+          history.savedCosmosSession(_scope, today)!.cameraState!;
+      expect(savedMidPop.pose.yaw, closeTo(savedBeforePop.pose.yaw, 1e-4));
+      expect(savedMidPop.pose.pitch, closeTo(savedBeforePop.pose.pitch, 1e-4));
+
+      await tester.pumpAndSettle();
+      final savedAfterPop =
+          history.savedCosmosSession(_scope, today)!.cameraState!;
+      expect(savedAfterPop.pose.yaw, closeTo(savedBeforePop.pose.yaw, 1e-4));
+      expect(savedAfterPop.pose.pitch, closeTo(savedBeforePop.pose.pitch, 1e-4));
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      heroController.dispose();
+      history.dispose();
+      responsive.dispose();
+      screen.dispose();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+
+  test(
+    'Ref-counted beginCosmosHeroPop/endCosmosHeroPop handles overlapping tokens',
+    () {
+      final tokenA = Object();
+      final tokenB = Object();
+      addTearDown(() {
+        RuneRouterFrameImplementation.endCosmosHeroPop(tokenA);
+        RuneRouterFrameImplementation.endCosmosHeroPop(tokenB);
+      });
+      expect(
+        RuneRouterFrameImplementation.cosmosHeroPopInProgress.value,
+        isFalse,
+      );
+      RuneRouterFrameImplementation.beginCosmosHeroPop(tokenA);
+      expect(
+        RuneRouterFrameImplementation.cosmosHeroPopInProgress.value,
+        isTrue,
+      );
+      RuneRouterFrameImplementation.beginCosmosHeroPop(tokenB);
+      expect(
+        RuneRouterFrameImplementation.cosmosHeroPopInProgress.value,
+        isTrue,
+      );
+      // Ending tokenA must not clear chrome while tokenB is still active.
+      RuneRouterFrameImplementation.endCosmosHeroPop(tokenA);
+      expect(
+        RuneRouterFrameImplementation.cosmosHeroPopInProgress.value,
+        isTrue,
+      );
+      // Releasing an already-released token is a safe no-op.
+      RuneRouterFrameImplementation.endCosmosHeroPop(tokenA);
+      expect(
+        RuneRouterFrameImplementation.cosmosHeroPopInProgress.value,
+        isTrue,
+      );
+      RuneRouterFrameImplementation.endCosmosHeroPop(tokenB);
+      expect(
+        RuneRouterFrameImplementation.cosmosHeroPopInProgress.value,
+        isFalse,
+      );
+    },
+  );
+
+  testWidgets(
+    'CosmosSessionState restores lens across route re-entry',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+      history.saveCosmosSession(
+        _scope,
+        today,
+        CosmosSessionState(lens: CosmosLens.mood),
+        generation: history.libraryGeneration,
+      );
+
+      final navKey = GlobalKey<NavigatorState>();
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      final heroController = HeroController();
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              key: navKey,
+              observers: [heroController, FlyoutRouteObserver()],
+              onGenerateRoute: (settings) {
+                if (settings.name == historyCosmosRoute) {
+                  return RuneContentPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => HistoryCosmosPage(library: library),
+                    transitionDuration: Duration.zero,
+                    reverseTransitionDuration: Duration.zero,
+                  );
+                }
+                return RuneContentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => const SizedBox.shrink(),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      unawaited(navKey.currentState!.pushNamed(historyCosmosRoute));
+      await tester.pumpAndSettle();
+
+      expect(
+        tester.widget<CosmosSky>(find.byType(CosmosSky)).lens,
+        CosmosLens.mood,
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      heroController.dispose();
+      history.dispose();
+      responsive.dispose();
+      screen.dispose();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+
+  test(
+    'CosmosCameraPose.shortestAngleDelta and CosmosCamera.restoreState guard NaN/infinity',
+    () {
+      expect(CosmosCameraPose.shortestAngleDelta(double.nan, 1.0), 0.0);
+      expect(CosmosCameraPose.shortestAngleDelta(1.0, double.infinity), 0.0);
+      expect(
+        CosmosCameraPose.shortestAngleDelta(
+          double.negativeInfinity,
+          double.nan,
+        ),
+        0.0,
+      );
+
+      final camera = CosmosCamera();
+      final baseline = camera.saveState();
+      camera.restoreState(
+        const CosmosSavedCameraState(
+          pose: CosmosCameraPose(
+            yaw: double.nan,
+            pitch: 0.4,
+            distance: 2.0,
+          ),
+        ),
+      );
+      expect(camera.saveState(), baseline);
+
+      camera.restoreState(
+        const CosmosSavedCameraState(
+          pose: CosmosCameraPose(
+            yaw: 0.5,
+            pitch: double.infinity,
+            distance: 2.0,
+          ),
+        ),
+      );
+      expect(camera.saveState(), baseline);
+
+      camera.restoreState(
+        const CosmosSavedCameraState(
+          pose: CosmosCameraPose(yaw: 0.5, pitch: 0.4, distance: 2.0),
+          zoomRatio: double.nan,
+        ),
+      );
+      expect(camera.saveState(), baseline);
+      expect(camera.yaw.isFinite, isTrue);
+      expect(camera.pitch.isFinite, isTrue);
+      expect(camera.distance.isFinite, isTrue);
+    },
+  );
+
+  testWidgets(
+    'Interrupted push-to-pop and pop-to-push keep backdrop and overlay opacity continuous',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      final controller = AnimationController(
+        vsync: tester,
+        duration: HistoryMetro.cosmosPushDuration,
+      );
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      addTearDown(() {
+        history.dispose();
+        responsive.dispose();
+        screen.dispose();
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final route = _ControlledRoute<void>(
+        settings: const RouteSettings(name: historyCosmosRoute),
+        controlledAnimation: controller,
+        builder: (_) => HistoryCosmosPage(
+          library: library,
+          isHeroTransition: true,
+        ),
+      );
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              onGenerateRoute: (_) => route,
+            ),
+          ),
+        ),
+      );
+
+      double readBackdropAlpha() {
+        final boxes = tester.widgetList<ColoredBox>(
+          find.descendant(
+            of: find.byType(HistoryCosmosPage),
+            matching: find.byType(ColoredBox),
+          ),
+        );
+        return boxes
+            .firstWhere((b) => b.color.toARGB32() & 0x00FFFFFF ==
+                kCosmosBackdropColor.toARGB32() & 0x00FFFFFF)
+            .color
+            .a;
+      }
+
+      double readOverlayOpacity() =>
+          tester.widget<CosmosSky>(find.byType(CosmosSky)).overlayOpacity;
+
+      // Push -> pop mid-flight: backdrop alpha must not jump at reversal.
+      unawaited(controller.forward(from: 0.0));
+      await tester.pump();
+      controller.value = 0.52;
+      await tester.pump();
+      final alphaForward = readBackdropAlpha();
+
+      unawaited(controller.reverse(from: 0.52));
+      await tester.pump();
+      final alphaReversed = readBackdropAlpha();
+      expect((alphaReversed - alphaForward).abs(), lessThan(1e-6));
+
+      // Settle at completed so _hasEntered == true, then pop -> push mid-flight.
+      controller.value = 1.0;
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(readBackdropAlpha(), closeTo(1.0, 1e-6));
+      expect(readOverlayOpacity(), closeTo(1.0, 1e-6));
+
+      // Reverse partway through the popExit window (t: 1.0 -> 0.72).
+      unawaited(controller.reverse(from: 1.0));
+      await tester.pump();
+      controller.value = 0.72;
+      await tester.pump();
+      final popOverlayBefore = readOverlayOpacity();
+      final popAlphaBefore = readBackdropAlpha();
+      expect(popOverlayBefore, lessThan(0.95));
+
+      // Flip back to forward at the exact same t = 0.72: zero single-frame snap.
+      unawaited(controller.forward(from: 0.72));
+      await tester.pump();
+      final popOverlayAfter = readOverlayOpacity();
+      final popAlphaAfter = readBackdropAlpha();
+      expect((popOverlayAfter - popOverlayBefore).abs(), lessThan(1e-6));
+      expect((popAlphaAfter - popAlphaBefore).abs(), lessThan(1e-6));
+
+      // Cleanly unmount so timers/tickers settle.
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Async _restoreAndStart preserves saved lens, pathId, and stop while in flight',
+    (tester) async {
+      final library = _Library();
+      final moodCompleter = Completer<CosmosInitResponse>();
+      final routeCompleter = Completer<PlaylistOccurrencePage>();
+      library.pending[CosmosLens.mood.index] = moodCompleter;
+      library.pendingRoute = routeCompleter;
+
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+      history.saveCosmosSession(
+        _scope,
+        today,
+        CosmosSessionState(
+          lens: CosmosLens.mood,
+          pathId: '25',
+          stop: 1,
+          sidebarOpen: true,
+          sidebarModeName: 'routes',
+          sidebarShowingHome: false,
+        ),
+        generation: history.libraryGeneration,
+      );
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      addTearDown(() {
+        history.dispose();
+        responsive.dispose();
+        screen.dispose();
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: HistoryCosmosPage(
+              library: library,
+              isHeroTransition: false,
+            ),
+          ),
+        ),
+      );
+
+      // While async restore is blocked on mood map load, saved state must stay intact.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      final duringLensLoad = history.savedCosmosSession(_scope, today)!;
+      expect(duringLensLoad.lens, CosmosLens.mood);
+      expect(duringLensLoad.pathId, '25');
+      expect(duringLensLoad.stop, 1);
+
+      moodCompleter.complete(_signal(count: 220, lens: CosmosLens.mood.index));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Still blocked on route load: saved pathId and stop must not be clobbered.
+      final duringRouteLoad = history.savedCosmosSession(_scope, today)!;
+      expect(duringRouteLoad.lens, CosmosLens.mood);
+      expect(duringRouteLoad.pathId, '25');
+      expect(duringRouteLoad.stop, 1);
+
+      routeCompleter.complete(
+        PlaylistOccurrencePage([_track(4), _track(3), _track(4)], null),
+      );
+      await tester.pumpAndSettle();
+
+      final sky = tester.widget<CosmosSky>(find.byType(CosmosSky));
+      expect(sky.lens, CosmosLens.mood);
+      expect(sky.pathId, '25');
+      expect(sky.stop, 1);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Non-Cosmos RouterAnimation sibling slide keeps transparent backdrop and stable tree',
+    (tester) async {
+      final parameter = RouterTransitionParameter(
+        '/history/artists',
+        '/history/tracks',
+      );
+      late final PageRouteBuilder<void> route;
+      route = PageRouteBuilder<void>(
+        settings: RouteSettings(name: '/history/tracks', arguments: parameter),
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (context, _, _) => RouterAnimation(
+          const SizedBox(key: Key('non-cosmos-sibling')),
+          route: route,
+        ),
+      );
+
+      await tester.pumpWidget(
+        FluentApp(
+          home: Navigator(
+            onGenerateRoute: (_) => route,
+          ),
+        ),
+      );
+
+      final boxFinder = find.descendant(
+        of: find.byType(RouterAnimation),
+        matching: find.byType(ColoredBox),
+      );
+      expect(boxFinder, findsOneWidget);
+      final elementAtStart = tester.element(boxFinder);
+      expect(tester.widget<ColoredBox>(boxFinder).color, Colors.transparent);
+
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.element(boxFinder), same(elementAtStart));
+      expect(tester.widget<ColoredBox>(boxFinder).color, Colors.transparent);
+
+      await tester.pumpAndSettle();
+      expect(tester.element(boxFinder), same(elementAtStart));
+      expect(tester.widget<ColoredBox>(boxFinder).color, Colors.transparent);
+    },
+  );
+
+  test(
+    'CosmosCamera.restoreState preserves exact distance across advance for boundary zoom ratios',
+    () {
+      for (final (distance, zoomRatio) in [
+        (4.8, 0.45),
+        (0.3, 2.8),
+      ]) {
+        final camera = CosmosCamera();
+        camera.restoreState(
+          CosmosSavedCameraState(
+            pose: CosmosCameraPose(yaw: 0.7, pitch: 0.2, distance: distance),
+            zoomRatio: zoomRatio,
+            userAdjusted: true,
+          ),
+        );
+        expect(camera.distance, closeTo(distance, 1e-12));
+        expect(camera.advance(0.5), isFalse);
+        expect(camera.distance, closeTo(distance, 1e-12));
+      }
+    },
+  );
+
+  testWidgets(
+    'Persisted pathId and stop restore even when sidebarOpen is false',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+      history.saveCosmosSession(
+        _scope,
+        today,
+        CosmosSessionState(
+          pathId: '25',
+          stop: 1,
+          sidebarOpen: false,
+          sidebarModeName: 'routes',
+          sidebarShowingHome: false,
+        ),
+        generation: history.libraryGeneration,
+      );
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      addTearDown(() {
+        history.dispose();
+        responsive.dispose();
+        screen.dispose();
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: HistoryCosmosPage(
+              library: library,
+              isHeroTransition: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final sky = tester.widget<CosmosSky>(find.byType(CosmosSky));
+      expect(sky.pathId, '25');
+      expect(sky.stop, 1);
+      expect(sky.drawerOpen, isFalse);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  test('shortestAngleDelta returns finite 0.0 for extreme finite doubles', () {
+    final delta = CosmosCameraPose.shortestAngleDelta(-1e308, 1e308);
+    expect(delta.isFinite, isTrue);
+    expect(delta, 0.0);
+    final reverseDelta = CosmosCameraPose.shortestAngleDelta(1e308, -1e308);
+    expect(reverseDelta.isFinite, isTrue);
+    expect(reverseDelta, 0.0);
+  });
+
+  testWidgets(
+    'HistoryCosmosPreview preserves overlay element identity across secondaryAnimation 0.0 -> 0.25 -> 0.45 -> 0.0',
+    (tester) async {
+      final scope = HistoryScopeProvider(initialScope: _scope);
+      final library = _Library();
+      final navKey = GlobalKey<NavigatorState>();
+      final pushCtrl = AnimationController(
+        vsync: const TestVSync(),
+        duration: const Duration(milliseconds: 300),
+      );
+      addTearDown(scope.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<HistoryScopeProvider>.value(
+          value: scope,
+          child: FluentApp(
+            navigatorKey: navKey,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: SizedBox(
+              width: 400,
+              height: 300,
+              child: HistoryCosmosPreview(
+                scope: _scope,
+                tracks: const [],
+                litTracks: 42,
+                library: library,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final overlayOpacityFinder = find.byWidgetPredicate(
+        (widget) =>
+            widget is Opacity &&
+            widget.child is ConstrainedBox &&
+            find
+                .descendant(
+                  of: find.byWidget(widget),
+                  matching: find.textContaining('8,200', findRichText: true),
+                )
+                .evaluate()
+                .isNotEmpty,
+      );
+      expect(overlayOpacityFinder, findsOneWidget);
+      final overlayTextFinder = find.descendant(
+        of: overlayOpacityFinder,
+        matching: find.byType(ConstrainedBox),
+      );
+      final elementAtZero = tester.element(overlayTextFinder.first);
+      expect(tester.widget<Opacity>(overlayOpacityFinder.first).opacity, 1.0);
+
+      navKey.currentState!.push(
+        _ControlledRoute<void>(
+          controlledAnimation: pushCtrl,
+          builder: (_) => const SizedBox.expand(),
+        ),
+      );
+      await tester.pump();
+
+      pushCtrl.value = 0.25;
+      await tester.pump();
+      expect(
+        identical(tester.element(overlayTextFinder.first), elementAtZero),
+        isTrue,
+      );
+      expect(tester.widget<Opacity>(overlayOpacityFinder.first).opacity, 1.0);
+
+      pushCtrl.value = 0.45;
+      await tester.pump();
+      expect(
+        identical(tester.element(overlayTextFinder.first), elementAtZero),
+        isTrue,
+      );
+      expect(
+        tester.widget<Opacity>(overlayOpacityFinder.first).opacity,
+        lessThan(1.0),
+      );
+
+      pushCtrl.value = 0.0;
+      await tester.pump();
+      expect(
+        identical(tester.element(overlayTextFinder.first), elementAtZero),
+        isTrue,
+      );
+      expect(tester.widget<Opacity>(overlayOpacityFinder.first).opacity, 1.0);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'early sidebar toggle while _c.start() is pending aborts restore overwrite and persists on dispose',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      final startPending = Completer<List<int>>();
+      library.pendingNeighbors[fullMap.id(fullMap.brightest)] = startPending;
+
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+      history.saveCosmosSession(
+        _scope,
+        today,
+        CosmosSessionState(
+          lens: CosmosLens.mood,
+          pathId: '25',
+          stop: 1,
+          sidebarOpen: true,
+          sidebarModeName: 'routes',
+          sidebarShowingHome: false,
+        ),
+        generation: history.libraryGeneration,
+      );
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      addTearDown(() {
+        history.dispose();
+        responsive.dispose();
+        screen.dispose();
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: HistoryCosmosPage(
+              library: library,
+              isHeroTransition: false,
+            ),
+          ),
+        ),
+      );
+
+      await tester.pump();
+      // User toggles the sidebar closed while _c.start() is still awaiting nearby().
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
+      await tester.pump();
+
+      final afterToggle = history.savedCosmosSession(_scope, today)!;
+      expect(afterToggle.sidebarOpen, isFalse);
+
+      // Completing start() must not overwrite the user's lens or stop.
+      startPending.complete(const [1, 2, 3]);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final afterStart = history.savedCosmosSession(_scope, today)!;
+      expect(afterStart.sidebarOpen, isFalse);
+      expect(afterStart.lens, CosmosLens.semantic);
+      expect(afterStart.stop, 0);
+
+      // Disposing persists the user's state.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+
+      final afterDispose = history.savedCosmosSession(_scope, today)!;
+      expect(afterDispose.sidebarOpen, isFalse);
+      expect(afterDispose.lens, CosmosLens.semantic);
+      expect(afterDispose.stop, 0);
+    },
+  );
+
+  test(
+    'isCosmosHeroTransition and NoEffectRouteTransitionMixin.canTransitionTo match only Overview -> Cosmos',
+    () {
+      expect(
+        isCosmosHeroTransition(
+          RouteSettings(
+            name: historyCosmosRoute,
+            arguments: RouterTransitionParameter(
+              historyRoute,
+              historyCosmosRoute,
+            ),
+          ),
+          null,
+        ),
+        isTrue,
+      );
+      expect(
+        isCosmosHeroTransition(
+          RouteSettings(
+            name: historyCosmosRoute,
+            arguments: RouterTransitionParameter(
+              '/albums',
+              historyCosmosRoute,
+            ),
+          ),
+          null,
+        ),
+        isFalse,
+      );
+      expect(
+        isCosmosHeroTransition(
+          RouteSettings(
+            name: historyRoute,
+            arguments: RouterTransitionParameter(
+              historyRoute,
+              historyCosmosRoute,
+            ),
+          ),
+          null,
+        ),
+        isFalse,
+      );
+      expect(
+        isCosmosHeroTransition(
+          const RouteSettings(name: historyCosmosRoute),
+          null,
+        ),
+        isTrue,
+      );
+
+      final overviewRoute = RuneContentPageRoute<void>(
+        settings: const RouteSettings(name: historyRoute),
+        builder: (_) => const SizedBox.shrink(),
+      );
+      final cosmosRoute = RuneContentPageRoute<void>(
+        settings: const RouteSettings(name: historyCosmosRoute),
+        builder: (_) => const SizedBox.shrink(),
+      );
+      final otherRoute = RuneContentPageRoute<void>(
+        settings: const RouteSettings(name: '/albums'),
+        builder: (_) => const SizedBox.shrink(),
+      );
+
+      expect(overviewRoute.canTransitionTo(cosmosRoute), isTrue);
+      expect(overviewRoute.canTransitionTo(otherRoute), isFalse);
+      expect(otherRoute.canTransitionTo(cosmosRoute), isFalse);
+      expect(cosmosRoute.canTransitionTo(overviewRoute), isFalse);
+    },
+  );
+
+  testWidgets(
+    'RouterAnimation defaults to Curves.easeOutQuint and 300ms while supporting opaqueBackdropColor',
+    (tester) async {
+      const defaultWidget = RouterAnimation(SizedBox.shrink());
+      expect(defaultWidget.curve, Curves.easeOutQuint);
+      expect(defaultWidget.opaqueBackdropColor, isNull);
+
+      const cosmosWidget = RouterAnimation(
+        SizedBox.shrink(),
+        opaqueBackdropColor: kCosmosBackdropColor,
+        curve: HistoryMetro.ease,
+      );
+      expect(cosmosWidget.curve, HistoryMetro.ease);
+      expect(cosmosWidget.opaqueBackdropColor, kCosmosBackdropColor);
+
+      await tester.pumpWidget(
+        FluentApp(
+          onGenerateRoute: (_) => RuneContentPageRoute<void>(
+            settings: RouteSettings(
+              name: '/albums',
+              arguments: RouterTransitionParameter(
+                '/artists',
+                '/albums',
+              ),
+            ),
+            builder: (context) => const RouterAnimation(
+              Text('default'),
+            ),
+          ),
+        ),
+      );
+
+      final slideFinder = find.byType(SlideTransition);
+      expect(slideFinder, findsOneWidget);
+      final initialSlide = tester.widget<SlideTransition>(slideFinder);
+      final initialDx = initialSlide.position.value.dx;
+      expect(initialDx.abs(), closeTo(0.1, 1e-6));
+
+      await tester.pump(const Duration(milliseconds: 150));
+      final midDx = tester.widget<SlideTransition>(slideFinder).position.value.dx;
+      expect(
+        midDx.abs(),
+        closeTo(0.1 * (1 - Curves.easeOutQuint.transform(0.5)), 1e-4),
+      );
+
+      await tester.pump(const Duration(milliseconds: 150));
+      final endDx = tester.widget<SlideTransition>(slideFinder).position.value.dx;
+      expect(endDx, closeTo(0.0, 1e-6));
+    },
+  );
 }
 
 class _DelayedMetadataLibrary extends _Library {
@@ -4611,4 +5897,37 @@ class _ShiftedMonthsLibrary extends _Library {
       ),
     ];
   }
+}
+
+class _ControlledRoute<T> extends PageRoute<T> {
+  _ControlledRoute({
+    required this.controlledAnimation,
+    required this.builder,
+    super.settings,
+  });
+
+  final AnimationController controlledAnimation;
+  final WidgetBuilder builder;
+
+  @override
+  AnimationController createAnimationController() => controlledAnimation;
+
+  @override
+  Color? get barrierColor => null;
+
+  @override
+  String? get barrierLabel => null;
+
+  @override
+  bool get maintainState => true;
+
+  @override
+  Duration get transitionDuration => controlledAnimation.duration ?? Duration.zero;
+
+  @override
+  Widget buildPage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) => builder(context);
 }

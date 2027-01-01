@@ -215,6 +215,7 @@ class CosmosSkyHeroBridge extends StatelessWidget {
     required this.poseResolver,
     required this.railWidth,
     required this.lineRevealResolver,
+    this.overlayOpacityResolver,
     required this.theme,
     required this.textDirection,
   });
@@ -224,12 +225,14 @@ class CosmosSkyHeroBridge extends StatelessWidget {
     required CosmosCameraPose flightPose,
     required double highlightBlend,
     required double lineReveal,
+    required double overlayOpacity,
     required double railWidth,
   })
   buildFlightSky;
   final CosmosCameraPose Function() poseResolver;
   final double railWidth;
   final double Function() lineRevealResolver;
+  final double Function()? overlayOpacityResolver;
   final FluentThemeData theme;
   final TextDirection textDirection;
 
@@ -303,6 +306,12 @@ double? debugCosmosShuttleHighlightBlend(Widget widget) =>
 double? debugCosmosShuttleLineReveal(Widget widget) =>
     _extractShuttleSky(widget)?.lineReveal;
 
+/// Extracts the canvas overlay opacity (`0.0..1.0`) from a single-instance
+/// [CosmosSky] Hero shuttle.
+@visibleForTesting
+double? debugCosmosShuttleOverlayOpacity(Widget widget) =>
+    _extractShuttleSky(widget)?.overlayOpacity;
+
 /// Extracts the shuttle opacity from a widget built by
 /// [cosmosHeroFlightShuttle] for frame-by-frame transition verification.
 @visibleForTesting
@@ -329,11 +338,6 @@ Widget cosmosHeroFlightShuttle(
   BuildContext toHeroContext,
 ) {
   final isPush = flightDirection == HeroFlightDirection.push;
-  final curved = CurvedAnimation(
-    parent: animation,
-    curve: Curves.easeOutCubic,
-    reverseCurve: Curves.easeInCubic,
-  );
   final fromSurface = _extractHeroSurface(fromHeroContext);
   final toSurface = _extractHeroSurface(toHeroContext);
   final tileSurface = isPush ? fromSurface : toSurface;
@@ -354,6 +358,12 @@ Widget cosmosHeroFlightShuttle(
   final initialPopLineReveal = isPush
       ? 0.0
       : (initialStageBridge?.lineRevealResolver() ?? 0.0).clamp(0.0, 1.0);
+  final initialPopOverlayOpacity = isPush
+      ? 0.0
+      : (initialStageBridge?.overlayOpacityResolver?.call() ?? 1.0).clamp(
+          0.0,
+          1.0,
+        );
   final fromHero = fromHeroContext.widget;
   final toHero = toHeroContext.widget;
   final fromChild = fromHero is Hero ? fromHero.child : fromHero;
@@ -362,10 +372,12 @@ Widget cosmosHeroFlightShuttle(
   final stageChild = isPush ? toChild : fromChild;
 
   return AnimatedBuilder(
-    animation: Listenable.merge([animation, curved]),
+    animation: animation,
     builder: (context, _) {
-      final t = curved.value;
-      final rawT = animation.value;
+      final rawT = animation.value.clamp(0.0, 1.0);
+      final double t = isPush
+          ? HistoryMetro.ease.transform(rawT)
+          : (1.0 - HistoryMetro.ease.transform(1.0 - rawT));
       final liveBridge = (isPush && toHeroContext.mounted)
           ? (_extractHeroBridge(toHeroContext) ?? initialStageBridge)
           : initialStageBridge;
@@ -405,15 +417,14 @@ Widget cosmosHeroFlightShuttle(
           liveBridge.railWidth,
           highlightBlend,
         )!;
+        final popExit = 1.0 -
+            HistoryMetro.exit.transform(((1.0 - rawT) / 0.38).clamp(0.0, 1.0));
         final lineReveal = isPush
             ? 0.0
-            : (initialPopLineReveal *
-                      const Interval(
-                        0.75,
-                        1.0,
-                        curve: Curves.easeInCubic,
-                      ).transform(rawT))
-                  .clamp(0.0, 1.0);
+            : (initialPopLineReveal * popExit).clamp(0.0, 1.0);
+        final overlayOpacity = isPush
+            ? 0.0
+            : (initialPopOverlayOpacity * popExit).clamp(0.0, 1.0);
         return ClipRRect(
           borderRadius: radius,
           child: ColoredBox(
@@ -427,6 +438,7 @@ Widget cosmosHeroFlightShuttle(
                     flightPose: pose,
                     highlightBlend: highlightBlend,
                     lineReveal: lineReveal,
+                    overlayOpacity: overlayOpacity,
                     railWidth: railWidth,
                   ),
                 ),
@@ -751,89 +763,91 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
                 PositionedDirectional(
                   start: pad,
                   bottom: pad,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: maxWidth,
-                      maxHeight: math.max(0, bounds.maxHeight - pad * 2),
-                    ),
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: AlignmentDirectional.bottomStart,
-                      child: SizedBox(
-                        width: maxWidth,
-                        child: ColoredBox(
-                          color: m.highContrast
-                              ? kCosmosBackdropColor
-                              : Colors.transparent,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (count != null) ...[
-                                Text(
-                                  s.historyCosmosLit.toUpperCase(),
-                                  style: m.type(
-                                    12,
-                                    color: m.muted,
-                                    weight: FontWeight.w600,
-                                    tracking: .1,
-                                    height: 20 / 12,
+                  child: _PreviewOverlayFade(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: maxWidth,
+                        maxHeight: math.max(0, bounds.maxHeight - pad * 2),
+                      ),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: AlignmentDirectional.bottomStart,
+                        child: SizedBox(
+                          width: maxWidth,
+                          child: ColoredBox(
+                            color: m.highContrast
+                                ? kCosmosBackdropColor
+                                : Colors.transparent,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (count != null) ...[
+                                  Text(
+                                    s.historyCosmosLit.toUpperCase(),
+                                    style: m.type(
+                                      12,
+                                      color: m.muted,
+                                      weight: FontWeight.w600,
+                                      tracking: .1,
+                                      height: 20 / 12,
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(height: 5),
-                                FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  child: Text.rich(
-                                    TextSpan(
-                                      children: [
-                                        TextSpan(
-                                          text: format.format(count),
-                                          style: m.type(
-                                            small
-                                                ? 36
-                                                : compact
-                                                ? 56
-                                                : 72,
-                                            height: 1,
-                                            weight: FontWeight.w200,
-                                            tracking: -.03,
-                                            tabular: true,
-                                          ),
-                                        ),
-                                        if (lit)
+                                  const SizedBox(height: 5),
+                                  FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Text.rich(
+                                      TextSpan(
+                                        children: [
                                           TextSpan(
-                                            text:
-                                                '/${format.format(map.length)}',
+                                            text: format.format(count),
                                             style: m.type(
-                                              small ? 18 : 28,
-                                              color: m.muted,
+                                              small
+                                                  ? 36
+                                                  : compact
+                                                  ? 56
+                                                  : 72,
                                               height: 1,
                                               weight: FontWeight.w200,
+                                              tracking: -.03,
                                               tabular: true,
                                             ),
                                           ),
-                                      ],
+                                          if (lit)
+                                            TextSpan(
+                                              text:
+                                                  '/${format.format(map.length)}',
+                                              style: m.type(
+                                                small ? 18 : 28,
+                                                color: m.muted,
+                                                height: 1,
+                                                weight: FontWeight.w200,
+                                                tabular: true,
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                      maxLines: 1,
                                     ),
-                                    maxLines: 1,
                                   ),
-                                ),
-                                SizedBox(height: compact ? 10 : 20),
+                                  SizedBox(height: compact ? 10 : 20),
+                                ],
+                                if (!small || count == null)
+                                  Text(
+                                    top == null
+                                        ? s.historyTrackMap
+                                        : s.historyStarsNote(top.title),
+                                    maxLines: 4,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: m.type(
+                                      compact ? 17 : 20,
+                                      weight: FontWeight.w300,
+                                      color: m.secondary,
+                                      height: 1.35,
+                                    ),
+                                  ),
                               ],
-                              if (!small || count == null)
-                                Text(
-                                  top == null
-                                      ? s.historyTrackMap
-                                      : s.historyStarsNote(top.title),
-                                  maxLines: 4,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: m.type(
-                                    compact ? 17 : 20,
-                                    weight: FontWeight.w300,
-                                    color: m.secondary,
-                                    height: 1.35,
-                                  ),
-                                ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
@@ -974,4 +988,33 @@ class _PreviewPainter extends CustomPainter {
       old.parallaxShift != parallaxShift ||
       old.staticShift != staticShift ||
       (layer != _Layer.dust && old.hover != hover);
+}
+
+/// Fades the Cosmos preview tile overlay text out LAST when pushing to Cosmos
+/// and settles it back smoothly as the Hero card returns on pop.
+class _PreviewOverlayFade extends StatelessWidget {
+  const _PreviewOverlayFade({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final secondary = ModalRoute.of(context)?.secondaryAnimation;
+    if (secondary == null) return child;
+    return AnimatedBuilder(
+      animation: secondary,
+      child: child,
+      builder: (context, child) {
+        final t = secondary.value;
+        final opacity = t <= 0.0
+            ? 1.0
+            : (1.0 -
+                    HistoryMetro.exit.transform(
+                      ((t - 0.30) / 0.38).clamp(0.0, 1.0),
+                    ))
+                .clamp(0.0, 1.0);
+        return Opacity(opacity: opacity, child: child);
+      },
+    );
+  }
 }

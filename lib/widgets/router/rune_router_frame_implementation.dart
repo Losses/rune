@@ -1,7 +1,6 @@
-import 'dart:async';
-
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/scheduler.dart';
 import 'app_drop_target.dart';
 import 'package:fast_file_picker/fast_file_picker.dart';
 
@@ -61,6 +60,44 @@ bool isMainContentBehindChrome = false;
 class RuneRouterFrameImplementation extends StatefulWidget {
   const RuneRouterFrameImplementation({super.key, required this.child});
 
+  /// True while at least one Cosmos Hero pop transition is actively reversing
+  /// so chrome stays above the shrinking Cosmos card until all pops finish.
+  static final ValueNotifier<bool> cosmosHeroPopInProgress =
+      ValueNotifier<bool>(false);
+
+  static final Set<Object> _activeCosmosHeroPops = <Object>{};
+  static bool _cosmosHeroPopNotifyScheduled = false;
+
+  static void _publishCosmosHeroPopState() {
+    final active = _activeCosmosHeroPops.isNotEmpty;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      if (!_cosmosHeroPopNotifyScheduled) {
+        _cosmosHeroPopNotifyScheduled = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _cosmosHeroPopNotifyScheduled = false;
+          cosmosHeroPopInProgress.value = _activeCosmosHeroPops.isNotEmpty;
+        });
+      }
+      return;
+    }
+    cosmosHeroPopInProgress.value = active;
+  }
+
+  /// Marks [token] as an active Cosmos Hero pop transition.
+  static void beginCosmosHeroPop(Object token) {
+    if (_activeCosmosHeroPops.add(token)) {
+      _publishCosmosHeroPopState();
+    }
+  }
+
+  /// Releases [token] and drops [cosmosHeroPopInProgress] once empty.
+  static void endCosmosHeroPop(Object token) {
+    if (_activeCosmosHeroPops.remove(token)) {
+      _publishCosmosHeroPopState();
+    }
+  }
+
   final Widget child;
 
   @override
@@ -73,9 +110,6 @@ class _RuneRouterFrameImplementationState
   final _playbackControllerKey = GlobalKey();
   final _navigationBarKey = GlobalKey();
   final _mainContentKey = GlobalKey();
-  String? _lastPath;
-  bool _cosmosHeroPopPending = false;
-  Timer? _cosmosHeroPopTimer;
 
   /// Whether the one-shot startup branding animation is still shown.
   ///
@@ -86,6 +120,25 @@ class _RuneRouterFrameImplementationState
   late bool _showBrandingAnimation;
   late bool _mainContentMounted;
   late bool _mainContentRevealed;
+  bool _baseMainContentBehindChrome = false;
+  bool _labMode = false;
+  bool _showDisk = false;
+  bool _pendingBaseBehindChrome = false;
+  bool _pendingLabMode = false;
+  bool _pendingShowDisk = false;
+  bool _chromeSyncScheduled = false;
+
+  void _syncChromeState() {
+    final mainContentBehindChrome =
+        _baseMainContentBehindChrome ||
+        RuneRouterFrameImplementation.cosmosHeroPopInProgress.value;
+    isMainContentBehindChrome = mainContentBehindChrome;
+    NativeSpectrumUnderlayController.instance.updateChromeState(
+      mainContentBehindChrome: mainContentBehindChrome,
+      labMode: _labMode,
+      showDisk: _showDisk,
+    );
+  }
 
   @override
   void initState() {
@@ -93,37 +146,17 @@ class _RuneRouterFrameImplementationState
     _showBrandingAnimation = !disableBrandingAnimation;
     _mainContentMounted = disableBrandingAnimation;
     _mainContentRevealed = disableBrandingAnimation;
+    RuneRouterFrameImplementation.cosmosHeroPopInProgress.addListener(
+      _syncChromeState,
+    );
   }
 
   @override
   void dispose() {
-    _cosmosHeroPopTimer?.cancel();
+    RuneRouterFrameImplementation.cosmosHeroPopInProgress.removeListener(
+      _syncChromeState,
+    );
     super.dispose();
-  }
-
-  void _syncCosmosChromeOrder(String? path) {
-    if (path == _lastPath) return;
-    final leavingCosmos =
-        _lastPath == historyCosmosRoute && path != historyCosmosRoute;
-    _lastPath = path;
-    _cosmosHeroPopTimer?.cancel();
-    if (path == historyCosmosRoute) {
-      _cosmosHeroPopPending = false;
-      return;
-    }
-    if (leavingCosmos) {
-      final disableAnimations =
-          MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-      if (disableAnimations) {
-        _cosmosHeroPopPending = false;
-        return;
-      }
-      _cosmosHeroPopPending = true;
-      _cosmosHeroPopTimer = Timer(const Duration(milliseconds: 540), () {
-        if (!mounted) return;
-        setState(() => _cosmosHeroPopPending = false);
-      });
-    }
   }
 
   void _handleBrandingMainMount() {
@@ -213,20 +246,11 @@ class _RuneRouterFrameImplementationState
       ),
     );
 
-    _syncCosmosChromeOrder(path);
     final isSpecialLayout = isCoverArtWallLayout(path);
     final isCosmos = path == historyCosmosRoute;
-    final mainContentBehindChrome =
-        isSpecialLayout || isCosmos || _cosmosHeroPopPending;
-    isMainContentBehindChrome = mainContentBehindChrome;
     final hideOverlayNavigationBar =
         path == '/lyrics' && shouldUseOverlayBackButton(r);
     final labMode = watchVisualizerLabMode(context);
-    NativeSpectrumUnderlayController.instance.updateChromeState(
-      mainContentBehindChrome: mainContentBehindChrome,
-      labMode: labMode,
-      showDisk: showDisk,
-    );
     final keptClear = context.keptClear;
     final appTheme = FluentTheme.of(context);
     final cosmosDarkChrome = isCosmos && !appTheme.brightness.isDark;
@@ -262,6 +286,25 @@ class _RuneRouterFrameImplementationState
         ),
       ),
     );
+
+    final baseBehindChrome = isSpecialLayout || isCosmos;
+    _pendingBaseBehindChrome = baseBehindChrome;
+    _pendingLabMode = labMode;
+    _pendingShowDisk = showDisk;
+    if (!_chromeSyncScheduled &&
+        (_pendingBaseBehindChrome != _baseMainContentBehindChrome ||
+            _pendingLabMode != _labMode ||
+            _pendingShowDisk != _showDisk)) {
+      _chromeSyncScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _chromeSyncScheduled = false;
+        if (!mounted) return;
+        _baseMainContentBehindChrome = _pendingBaseBehindChrome;
+        _labMode = _pendingLabMode;
+        _showDisk = _pendingShowDisk;
+        _syncChromeState();
+      });
+    }
 
     return AppDropTarget(
       onDragDone: (detail) {
@@ -302,7 +345,13 @@ class _RuneRouterFrameImplementationState
               child: FlipAnimationContext(
               child: FocusTraversalGroup(
                 policy: OrderedTraversalPolicy(),
-                child: RuneStack(
+                child: ValueListenableBuilder<bool>(
+                  valueListenable:
+                      RuneRouterFrameImplementation.cosmosHeroPopInProgress,
+                  builder: (context, cosmosHeroPopPending, _) {
+                    final mainContentBehindChrome =
+                        baseBehindChrome || cosmosHeroPopPending;
+                    return RuneStack(
                   alignment: diskOnRight
                       ? Alignment.centerRight
                       : Alignment.bottomCenter,
@@ -400,6 +449,8 @@ class _RuneRouterFrameImplementationState
                         ),
                       ),
                   ],
+                );
+                  },
                 ),
               ),
             ),

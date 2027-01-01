@@ -57,8 +57,11 @@ class CosmosSky extends StatefulWidget {
     this.bottomInset = 0,
     this.yaw,
     this.initialPose,
+    this.savedCameraState,
     this.poseNotifier,
+    this.onCameraStateChanged,
     this.lineReveal = 1.0,
+    this.overlayOpacity = 1.0,
     this.flightPose,
     this.highlightBlend = 1.0,
     this.railWidthOverride,
@@ -118,13 +121,25 @@ class CosmosSky extends StatefulWidget {
   /// layout when neighbor lookup defers automatic fitting.
   final CosmosCameraPose? initialPose;
 
+  /// Persisted camera state including manual orbit/pan/zoom offsets. When set,
+  /// restores this exact interactive view on first layout instead of auto-fitting.
+  final CosmosSavedCameraState? savedCameraState;
+
   /// Receives the live camera pose whenever it changes so a popping Hero
   /// transition can reverse smoothly from the user's current view.
   final ValueNotifier<CosmosCameraPose?>? poseNotifier;
 
+  /// Called whenever the camera pose or offsets change so the parent can
+  /// persist the interactive state across route transitions.
+  final ValueChanged<CosmosSavedCameraState>? onCameraStateChanged;
+
   /// Draw-on progress (0.0..1.0) for highlight connecting lines, route splines,
   /// and the selected star's leader line. Defaults to 1.0 for immediate display.
   final double lineReveal;
+
+  /// Continuous fade opacity (0.0..1.0) for beacon, title leader label,
+  /// waypoints, and semantic anchors. Defaults to 1.0 for immediate display.
+  final double overlayOpacity;
 
   /// Optional camera pose override used only while this single [CosmosSky]
   /// instance is flying inside the Hero shuttle. When null, the live internal
@@ -181,6 +196,14 @@ class CosmosSkyState extends State<CosmosSky>
   final _pointers = <int, Offset>{};
   bool _secondary = false;
   double _moved = 0, _trackpadScale = 1;
+  CosmosSavedCameraState? _lastEmittedCameraState;
+  bool _posePersistScheduled = false;
+  bool _poseNotifyScheduled = false;
+  bool _restoredSavedCamera = false;
+  bool _hasUserInteracted = false;
+
+  /// Whether the user has manually orbited, panned, zoomed, or reset the view.
+  bool get hasUserInteracted => _hasUserInteracted;
 
   CosmosViewport get _view => CosmosViewport(_size, shift: _shift);
   bool get _railReturning =>
@@ -200,9 +223,26 @@ class CosmosSkyState extends State<CosmosSky>
   /// Synchronous live pose read so Hero pop shuttles never lag behind gestures.
   CosmosCameraPose get currentPose => _camera.pose(shift: _shift);
 
+  /// Synchronous live camera state including manual orbit, pan, and zoom offsets.
+  CosmosSavedCameraState get currentCameraState =>
+      _camera.saveState(shift: _shift);
+
+  /// Restores a previously saved camera state and publishes the updated pose.
+  void restoreCameraState(CosmosSavedCameraState state) {
+    _restoredSavedCamera = true;
+    _camera.restoreState(state);
+    _camera.advance(0, immediate: true);
+    _publishPose();
+    _frame.value++;
+  }
+
   /// Current highlight connecting line draw-on progress (0.0..1.0).
   @visibleForTesting
   double get debugLineReveal => widget.lineReveal;
+
+  /// Current canvas overlay opacity (0.0..1.0).
+  @visibleForTesting
+  double get debugOverlayOpacity => widget.overlayOpacity;
 
   /// Current Hero flight highlight blend factor (0.0..1.0).
   @visibleForTesting
@@ -328,6 +368,15 @@ class CosmosSkyState extends State<CosmosSky>
   @override
   void didUpdateWidget(CosmosSky oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.flightPose != null &&
+        widget.flightPose == null &&
+        !_restoredSavedCamera &&
+        widget.savedCameraState != null) {
+      _restoredSavedCamera = true;
+      _camera.restoreState(widget.savedCameraState!);
+      _camera.advance(0, immediate: true);
+      _publishPose();
+    }
     final lens = oldWidget.map != widget.map;
     final pathChanged =
         widget.pathId != oldWidget.pathId ||
@@ -544,10 +593,18 @@ class CosmosSkyState extends State<CosmosSky>
     }
     if (resized) {
       if (widget.flightPose != null) {
-        if (initial && widget.initialPose != null) {
+        if (initial && widget.savedCameraState != null) {
+          _restoredSavedCamera = true;
+          _camera.restoreState(widget.savedCameraState!);
+          _camera.advance(0, immediate: true);
+        } else if (initial && widget.initialPose != null) {
           _camera.applyPose(widget.initialPose!);
           _camera.advance(0, immediate: true);
         }
+      } else if (initial && widget.savedCameraState != null) {
+        _restoredSavedCamera = true;
+        _camera.restoreState(widget.savedCameraState!);
+        _camera.advance(0, immediate: true);
       } else if (initial &&
           widget.awaitingNeighbors &&
           widget.initialPose != null) {
@@ -588,15 +645,45 @@ class CosmosSkyState extends State<CosmosSky>
 
   void _publishPose() {
     _publishYaw();
+    final saved = widget.onCameraStateChanged;
+    if (saved != null) {
+      final state = _camera.saveState(shift: _shift);
+      if (state != _lastEmittedCameraState) {
+        _lastEmittedCameraState = state;
+        if (SchedulerBinding.instance.schedulerPhase ==
+            SchedulerPhase.persistentCallbacks) {
+          if (!_posePersistScheduled) {
+            _posePersistScheduled = true;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              _posePersistScheduled = false;
+              if (!mounted) return;
+              final latest = _lastEmittedCameraState;
+              if (latest != null) widget.onCameraStateChanged?.call(latest);
+            });
+          }
+        } else {
+          saved(state);
+        }
+      }
+    }
     final notifier = widget.poseNotifier;
     if (notifier == null) return;
     final next = _camera.pose(shift: _shift);
     if (notifier.value == next) return;
     if (SchedulerBinding.instance.schedulerPhase ==
         SchedulerPhase.persistentCallbacks) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) notifier.value = _camera.pose(shift: _shift);
-      });
+      if (!_poseNotifyScheduled) {
+        _poseNotifyScheduled = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _poseNotifyScheduled = false;
+          if (!mounted) return;
+          final latest = _camera.pose(shift: _shift);
+          final target = widget.poseNotifier;
+          if (target != null && target.value != latest) {
+            target.value = latest;
+          }
+        });
+      }
     } else {
       notifier.value = next;
     }
@@ -657,6 +744,7 @@ class CosmosSkyState extends State<CosmosSky>
 
   /// Restore the camera orientation and frame the active constellation.
   void center() {
+    _hasUserInteracted = true;
     _clearHover();
     _fit(reset: true);
     _wake();
@@ -664,12 +752,14 @@ class CosmosSkyState extends State<CosmosSky>
 
   /// Magnify the view around the current focal point.
   void zoom(double factor) {
+    _hasUserInteracted = true;
     _clearHover();
     _camera.zoom(factor);
     _wake();
   }
 
   void _drag(Offset delta, {bool pan = false}) {
+    _hasUserInteracted = true;
     _clearHover();
     _camera.drag(delta, pan: pan);
     _wake();
@@ -747,7 +837,10 @@ class CosmosSkyState extends State<CosmosSky>
           .value;
       final before = (old - other).distance;
       final after = (current - other).distance;
-      if (before > 1 && after > 1) _camera.zoom(after / before);
+      if (before > 1 && after > 1) {
+        _hasUserInteracted = true;
+        _camera.zoom(after / before);
+      }
       _drag(delta * .5, pan: true);
     }
   }
@@ -782,6 +875,7 @@ class CosmosSkyState extends State<CosmosSky>
     if (event is! PointerScrollEvent || event.scrollDelta.dy == 0) return;
     GestureBinding.instance.pointerSignalResolver.register(event, (_) {
       if (!mounted) return;
+      _hasUserInteracted = true;
       _clearHover();
       _camera.wheel(event.scrollDelta.dy);
       _wake();
@@ -795,12 +889,14 @@ class CosmosSkyState extends State<CosmosSky>
         _trackpadScale == 1 &&
         !HardwareKeyboard.instance.isShiftPressed) {
       if (event.panDelta.dy != 0) {
+        _hasUserInteracted = true;
         _clearHover();
         _camera.wheel(-event.panDelta.dy);
         _wake();
       }
       return;
     }
+    _hasUserInteracted = true;
     _camera.zoom(event.scale / _trackpadScale);
     _trackpadScale = event.scale;
     _drag(event.panDelta, pan: true);

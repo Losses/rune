@@ -31,7 +31,8 @@ class CosmosController extends ChangeNotifier {
     required this.sidebar,
     this.date,
   }) : _access = access,
-       selected = map.brightest {
+       selected = map.brightest,
+       _mode = sidebar.mode {
     sidebar.addListener(_panelChanged);
   }
 
@@ -47,6 +48,9 @@ class CosmosController extends ChangeNotifier {
 
   /// Permissions for the current library and active playback device.
   CosmosAccess get access => _access;
+
+  /// Invoked synchronously before a user-initiated action mutates state.
+  VoidCallback? onUserInteraction;
   CosmosMap map;
   CosmosLens lens = CosmosLens.semantic;
   CosmosLens? pendingLens;
@@ -277,6 +281,7 @@ class CosmosController extends ChangeNotifier {
   /// Change lenses without blanking the current map. Ignore old responses
   /// when a second shortcut arrives before the first query completes.
   Future<void> changeLens(CosmosLens next) async {
+    onUserInteraction?.call();
     if (map.analyzed == 0 || pendingLens == next) return;
     await _loadProjection(next);
   }
@@ -361,6 +366,7 @@ class CosmosController extends ChangeNotifier {
   /// Inspect a background star without replacing a drawn itinerary. Route
   /// markers are picked first and use [selectStop] to advance the itinerary.
   void select(int index) {
+    onUserInteraction?.call();
     if (index < 0 || index >= map.length) return;
     _suppressInitialNearbyRefit = false;
     if (pathId != null && stops.isEmpty) {
@@ -376,6 +382,7 @@ class CosmosController extends ChangeNotifier {
 
   /// Walk all stars with keyboard/assistive actions, including sampled-out ones.
   void move(int delta) {
+    onUserInteraction?.call();
     if (stops.isNotEmpty) {
       selectStop(stop + delta);
     } else {
@@ -699,6 +706,7 @@ class CosmosController extends ChangeNotifier {
     bool preserveStep = false,
     bool preview = false,
   }) async {
+    if (!preview && !preserveStep) onUserInteraction?.call();
     if (append &&
         (_mode != CosmosSidebarMode.routes || id != pathId || !hasMore)) {
       return;
@@ -876,7 +884,10 @@ class CosmosController extends ChangeNotifier {
   }
 
   /// Activate an occurrence, including repeated visits to the same track.
-  void selectStop(int index) => _activateStop(index, clearPreserved: true);
+  void selectStop(int index) {
+    onUserInteraction?.call();
+    _activateStop(index, clearPreserved: true);
+  }
 
   void _activateStop(int index, {required bool clearPreserved}) {
     if (index < 0 || index >= stops.length) return;

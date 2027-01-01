@@ -17,9 +17,13 @@ import '../../utils/dialogs/information/error.dart';
 import '../../utils/l10n.dart';
 import '../../utils/playing_item.dart';
 import '../../utils/query_list.dart';
+import '../../utils/router/router_transition_parameter.dart';
 import '../../widgets/navigation_bar/page_chrome.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../widgets/no_shortcuts.dart';
+import '../../widgets/router/rune_router_frame_implementation.dart';
+import '../../widgets/router/rune_with_navigation_bar_and_playback_controllor.dart'
+    show isCosmosHeroTransition;
 import '../../widgets/visualizer/visualizer_dark_theme.dart';
 import 'cosmos/cosmos_camera.dart';
 import 'cosmos/cosmos_controller.dart';
@@ -50,10 +54,12 @@ class HistoryCosmosPage extends StatefulWidget {
     super.key,
     this.library = const CosmosLibrary(),
     this.parameter,
+    this.isHeroTransition,
   });
 
   final CosmosLibrary library;
   final HistoryCosmosParameter? parameter;
+  final bool? isHeroTransition;
 
   @override
   State<HistoryCosmosPage> createState() => _HistoryCosmosPageState();
@@ -63,12 +69,25 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     with
         SingleTickerProviderStateMixin,
         HistoryScopedLoaderMixin<HistoryCosmosPage, CosmosMap> {
-  static const _lineRevealDuration = Duration(milliseconds: 520);
-  static const _lineRevealCurve = Curves.easeOutCubic;
-  static const _lineRetractInterval = Interval(
-    0.75,
+  static const _sidebarInterval = Interval(
+    0.0,
+    300 / 333,
+    curve: HistoryMetro.ease,
+  );
+  static const _identityInterval = Interval(
+    33 / 333,
+    300 / 333,
+    curve: HistoryMetro.ease,
+  );
+  static const _controlsInterval = Interval(
+    66 / 333,
     1.0,
-    curve: Curves.easeInCubic,
+    curve: HistoryMetro.ease,
+  );
+  static const _overlayInterval = Interval(
+    0.0,
+    300 / 333,
+    curve: HistoryMetro.ease,
   );
 
   HistoryCosmosParameter? _parameter;
@@ -82,9 +101,13 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   CosmosMap? _stageMap;
   GlobalKey<_StageState> _stageKey = GlobalKey<_StageState>();
   final _livePose = ValueNotifier<CosmosCameraPose?>(null);
-  late final AnimationController _lineRevealController;
+  late final AnimationController _entranceController;
   Animation<double>? _routeAnimation;
   bool _hasEntered = false;
+  bool _isHeroTransition = true;
+  final Object _popChromeToken = Object();
+  CosmosSessionState? _savedSession;
+  (HistoryPeriodScope, String, int)? _savedSessionKey;
 
   GlobalKey<_StageState> _keyForMap(CosmosMap map) {
     if (_stageMap == null) {
@@ -108,35 +131,53 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   @override
   void initState() {
     super.initState();
-    _lineRevealController = AnimationController(
+    _entranceController = AnimationController(
       vsync: this,
-      duration: _lineRevealDuration,
+      duration: HistoryMetro.cosmosEntranceTotalDuration,
     );
+  }
+
+  void _syncPopChrome(AnimationStatus status) {
+    if (!_isHeroTransition) return;
+    if (status == AnimationStatus.reverse) {
+      RuneRouterFrameImplementation.beginCosmosHeroPop(_popChromeToken);
+    } else if (status == AnimationStatus.forward ||
+        status == AnimationStatus.dismissed ||
+        status == AnimationStatus.completed) {
+      RuneRouterFrameImplementation.endCosmosHeroPop(_popChromeToken);
+    }
   }
 
   void _handleRouteStatus(AnimationStatus status) {
     if (!mounted) return;
+    _syncPopChrome(status);
+    if (!_isHeroTransition) {
+      _hasEntered = true;
+      _entranceController.value = 1.0;
+      return;
+    }
     if (status == AnimationStatus.completed) {
       _hasEntered = true;
       final reduced =
           MediaQuery.disableAnimationsOf(context) ||
           MediaQuery.accessibleNavigationOf(context);
       if (reduced) {
-        _lineRevealController.value = 1.0;
-      } else if (_lineRevealController.value < 1.0) {
-        unawaited(_lineRevealController.forward(from: 0.0));
+        _entranceController.value = 1.0;
+      } else if (_entranceController.value < 1.0) {
+        unawaited(_entranceController.forward(from: 0.0));
       }
     } else if (status == AnimationStatus.forward &&
         ((_routeAnimation?.value ?? 0.0) == 0.0 || !_hasEntered)) {
       _hasEntered = false;
-      _lineRevealController.value = 0.0;
+      _entranceController.value = 0.0;
     }
   }
 
   @override
   void dispose() {
+    RuneRouterFrameImplementation.endCosmosHeroPop(_popChromeToken);
     _routeAnimation?.removeStatusListener(_handleRouteStatus);
-    _lineRevealController.dispose();
+    _entranceController.dispose();
     _livePose.dispose();
     super.dispose();
   }
@@ -155,11 +196,19 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     final scopeProvider = context.read<HistoryScopeProvider>();
     final generation = scopeProvider.libraryGeneration;
     if (_source == null) {
+      final routeSettings = ModalRoute.of(context)?.settings;
+      final rawArgs = routeSettings?.arguments ?? $router.parameter;
       _parameter =
           widget.parameter ??
-          extractHistoryRouteParameter<HistoryCosmosParameter>(
-            ModalRoute.of(context)?.settings.arguments ?? $router.parameter,
-          );
+          extractHistoryRouteParameter<HistoryCosmosParameter>(rawArgs);
+      _isHeroTransition =
+          widget.isHeroTransition ??
+          (routeSettings == null
+              ? true
+              : isCosmosHeroTransition(
+                  routeSettings,
+                  getRouterTransitionParameter(),
+                ));
     } else if (_source != generation) {
       // Numeric file IDs are scoped to one catalog.
       _parameter = null;
@@ -168,24 +217,44 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
       _cachedMap = null;
       _mapPreviewSource = null;
       _mapPreviewData = null;
+      _savedSession = null;
       _livePose.value = null;
     }
     _source = generation;
+    final sessionKey = (
+      scopeProvider.scope,
+      scopeProvider.todayLocalDate,
+      generation,
+    );
+    if (_savedSessionKey != sessionKey) {
+      _savedSessionKey = sessionKey;
+      _savedSession = scopeProvider.savedCosmosSession(
+        scopeProvider.scope,
+        scopeProvider.todayLocalDate,
+        generation: generation,
+      );
+    }
     super.didChangeDependencies();
     final routeAnimation = ModalRoute.of(context)?.animation;
     if (!identical(routeAnimation, _routeAnimation)) {
+      RuneRouterFrameImplementation.endCosmosHeroPop(_popChromeToken);
       _routeAnimation?.removeStatusListener(_handleRouteStatus);
       _routeAnimation = routeAnimation;
       _routeAnimation?.addStatusListener(_handleRouteStatus);
       if (routeAnimation != null) {
-        if (routeAnimation.status == AnimationStatus.completed) {
+        if (!_isHeroTransition) {
           _hasEntered = true;
-          _lineRevealController.value = 1.0;
+          _entranceController.value = 1.0;
+        } else if (routeAnimation.status == AnimationStatus.reverse) {
+          _syncPopChrome(AnimationStatus.reverse);
+        } else if (routeAnimation.status == AnimationStatus.completed) {
+          _hasEntered = true;
+          _entranceController.value = 1.0;
         } else if (!_hasEntered ||
             (routeAnimation.status == AnimationStatus.forward &&
                 routeAnimation.value == 0.0)) {
           _hasEntered = false;
-          _lineRevealController.value = 0.0;
+          _entranceController.value = 0.0;
         }
       }
     }
@@ -393,18 +462,33 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                         final preferredFileId = explicitFocus
                             ? _parameter?.focusFileId
                             : now?.inLibrary;
-                        final targetPose = CosmosCamera.computeInitialPose(
-                          _initialHighlights(
-                            effectiveMap,
-                            preferredFileId: preferredFileId,
-                          ),
-                          skyBoxSize,
-                          hudInset: stageLayout.inset,
-                          topInset: targetTitleSpace > 0 ? 0.0 : targetTopInset,
-                          bottomInset: targetBottomInset,
-                        );
+                        final savedSession = _savedSession;
+                        final canRestoreCamera =
+                            savedSession?.cameraState != null &&
+                            (!explicitFocus ||
+                                (_parameter?.focusFileId != null &&
+                                    _parameter?.focusFileId ==
+                                        savedSession?.selectedFileId) ||
+                                (_parameter?.focusTrackKey != null &&
+                                    _parameter?.focusTrackKey ==
+                                        savedSession?.selectedTrackKey));
+                        final targetPose = canRestoreCamera
+                            ? savedSession!.cameraState!.pose
+                            : CosmosCamera.computeInitialPose(
+                                _initialHighlights(
+                                  effectiveMap,
+                                  preferredFileId: preferredFileId,
+                                ),
+                                skyBoxSize,
+                                hudInset: stageLayout.inset,
+                                topInset: targetTitleSpace > 0
+                                    ? 0.0
+                                    : targetTopInset,
+                                bottomInset: targetBottomInset,
+                              );
                         Widget buildContent({
                           double lineReveal = 1.0,
+                          double overlayOpacity = 1.0,
                           double hudOpacity = 1.0,
                           double sidebarProgress = 1.0,
                           double sidebarOpacity = 1.0,
@@ -449,11 +533,24 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 today: today,
                                 access: access,
                                 initialPose: targetPose,
+                                savedCameraState: canRestoreCamera
+                                    ? savedSession!.cameraState
+                                    : null,
+                                savedSession:
+                                    (!explicitFocus || canRestoreCamera)
+                                    ? savedSession
+                                    : null,
                                 poseNotifier: _livePose,
-                                useHero: !reduced && routeAnimation != null,
+                                useHero:
+                                    _isHeroTransition &&
+                                    !reduced &&
+                                    routeAnimation != null,
                                 lineReveal: lineReveal,
-                                lineRevealResolver: () => _lineRevealCurve
-                                    .transform(_lineRevealController.value),
+                                lineRevealResolver: () => _overlayInterval
+                                    .transform(_entranceController.value),
+                                overlayOpacity: overlayOpacity,
+                                overlayOpacityResolver: () => _overlayInterval
+                                    .transform(_entranceController.value),
                                 hudOpacity: hudOpacity,
                                 sidebarProgress: sidebarProgress,
                                 sidebarOpacity: sidebarOpacity,
@@ -462,7 +559,9 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 controlsProgress: controlsProgress,
                                 controlsOpacity: controlsOpacity,
                               );
-                        if (reduced || routeAnimation == null) {
+                        if (reduced ||
+                            routeAnimation == null ||
+                            !_isHeroTransition) {
                           if (hasMap) return buildContent();
                           return Stack(
                             fit: StackFit.expand,
@@ -470,7 +569,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                               Positioned.fill(
                                 top: heroTopOffset,
                                 child: IgnorePointer(
-                                  child: reduced
+                                  child: reduced || !_isHeroTransition
                                       ? buildBackdrop(
                                           hasPreview,
                                           pose: targetPose,
@@ -503,7 +602,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                         }
                         final stageAnimation = Listenable.merge([
                           routeAnimation,
-                          _lineRevealController,
+                          _entranceController,
                         ]);
                         return AnimatedBuilder(
                           animation: stageAnimation,
@@ -512,73 +611,61 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                             final status = routeAnimation.status;
                             final reversing =
                                 status == AnimationStatus.reverse;
-                            final drawProgress = _lineRevealCurve.transform(
-                              _lineRevealController.value,
-                            );
-                            final lineReveal =
-                                (reversing
-                                        ? math.min(
-                                            drawProgress,
-                                            _lineRetractInterval.transform(t),
-                                          )
-                                        : status == AnimationStatus.completed
-                                        ? drawProgress
-                                        : !_hasEntered
-                                        ? 0.0
-                                        : math.min(
-                                            drawProgress,
-                                            _lineRetractInterval.transform(t),
+                            final entranceT = _entranceController.value;
+                            final popExit = _hasEntered
+                                ? (1.0 -
+                                          HistoryMetro.exit.transform(
+                                            ((1.0 - t) / 0.38).clamp(0.0, 1.0),
                                           ))
-                                    .clamp(0.0, 1.0);
-                            final sidebarProgress = (reversing
-                                    ? const Interval(
-                                        0.82,
-                                        1.0,
-                                        curve: Curves.easeInCubic,
-                                      ).transform(t)
-                                    : const Interval(
-                                        0.85,
-                                        1.0,
-                                        curve: Curves.easeOutCubic,
-                                      ).transform(t))
+                                      .clamp(0.0, 1.0)
+                                : 1.0;
+                            final showEntrance =
+                                _hasEntered ||
+                                status == AnimationStatus.completed ||
+                                reversing;
+                            final rawOverlay = showEntrance
+                                ? _overlayInterval.transform(entranceT)
+                                : 0.0;
+                            final lineReveal = (rawOverlay * popExit).clamp(
+                              0.0,
+                              1.0,
+                            );
+                            final overlayOpacity = (rawOverlay * popExit).clamp(
+                              0.0,
+                              1.0,
+                            );
+                            final sidebarProgress = ((showEntrance
+                                        ? _sidebarInterval.transform(entranceT)
+                                        : 0.0) *
+                                    popExit)
                                 .clamp(0.0, 1.0);
-                            final sidebarOpacity = (reversing
-                                    ? const Interval(
-                                        0.82,
-                                        1.0,
-                                        curve: Curves.easeInCubic,
-                                      ).transform(t)
-                                    : const Interval(
-                                        0.85,
-                                        1.0,
-                                        curve: Curves.easeOut,
-                                      ).transform(t))
+                            final sidebarOpacity = sidebarProgress;
+                            final identityProgress = ((showEntrance
+                                        ? _identityInterval.transform(entranceT)
+                                        : 0.0) *
+                                    popExit)
                                 .clamp(0.0, 1.0);
-                            final hudProgress = (reversing
-                                    ? const Interval(
-                                        0.82,
-                                        1.0,
-                                        curve: Curves.easeInCubic,
-                                      ).transform(t)
-                                    : const Interval(
-                                        0.85,
-                                        1.0,
-                                        curve: Curves.easeOutCubic,
-                                      ).transform(t))
+                            final identityOpacity = identityProgress;
+                            final controlsProgress = ((showEntrance
+                                        ? _controlsInterval.transform(entranceT)
+                                        : 0.0) *
+                                    popExit)
                                 .clamp(0.0, 1.0);
+                            final controlsOpacity = controlsProgress;
                             final clampedHudOpacity = hasMap
-                                ? hudProgress
+                                ? controlsOpacity
                                 : 1.0;
                             if (hasMap) {
                               return buildContent(
                                 lineReveal: lineReveal,
+                                overlayOpacity: overlayOpacity,
                                 hudOpacity: clampedHudOpacity,
                                 sidebarProgress: sidebarProgress,
                                 sidebarOpacity: sidebarOpacity,
-                                identityProgress: hudProgress,
-                                identityOpacity: hudProgress,
-                                controlsProgress: hudProgress,
-                                controlsOpacity: hudProgress,
+                                identityProgress: identityProgress,
+                                identityOpacity: identityOpacity,
+                                controlsProgress: controlsProgress,
+                                controlsOpacity: controlsOpacity,
                               );
                             }
                             return Stack(
@@ -608,13 +695,14 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 ),
                                 buildContent(
                                   lineReveal: lineReveal,
+                                  overlayOpacity: overlayOpacity,
                                   hudOpacity: clampedHudOpacity,
                                   sidebarProgress: sidebarProgress,
                                   sidebarOpacity: sidebarOpacity,
-                                  identityProgress: hudProgress,
-                                  identityOpacity: hudProgress,
-                                  controlsProgress: hudProgress,
-                                  controlsOpacity: hudProgress,
+                                  identityProgress: identityProgress,
+                                  identityOpacity: identityOpacity,
+                                  controlsProgress: controlsProgress,
+                                  controlsOpacity: controlsOpacity,
                                 ),
                               ],
                             );
@@ -626,7 +714,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                 );
               },
           );
-          if (reduced || routeAnimation == null) {
+          if (reduced || routeAnimation == null || !_isHeroTransition) {
             return ColoredBox(
               color: kCosmosBackdropColor,
               child: pageContent,
@@ -636,11 +724,12 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
             animation: routeAnimation,
             child: pageContent,
             builder: (context, child) {
-              final settled =
-                  routeAnimation.status == AnimationStatus.completed &&
-                  routeAnimation.value >= 1.0;
+              final t = routeAnimation.value;
+              final backdropOpacity = HistoryMetro.ease
+                  .transform(t.clamp(0.0, 1.0))
+                  .clamp(0.0, 1.0);
               return ColoredBox(
-                color: settled ? kCosmosBackdropColor : Colors.transparent,
+                color: kCosmosBackdropColor.withValues(alpha: backdropOpacity),
                 child: child,
               );
             },
@@ -663,10 +752,14 @@ class _Stage extends StatefulWidget {
     required this.today,
     required this.access,
     this.initialPose,
+    this.savedCameraState,
+    this.savedSession,
     required this.poseNotifier,
     this.useHero = false,
     this.lineReveal = 1.0,
     this.lineRevealResolver,
+    this.overlayOpacity = 1.0,
+    this.overlayOpacityResolver,
     this.hudOpacity = 1.0,
     this.sidebarProgress = 1.0,
     this.sidebarOpacity = 1.0,
@@ -685,10 +778,14 @@ class _Stage extends StatefulWidget {
   final String today;
   final CosmosAccess access;
   final CosmosCameraPose? initialPose;
+  final CosmosSavedCameraState? savedCameraState;
+  final CosmosSessionState? savedSession;
   final ValueNotifier<CosmosCameraPose?> poseNotifier;
   final bool useHero;
   final double lineReveal;
   final double Function()? lineRevealResolver;
+  final double overlayOpacity;
+  final double Function()? overlayOpacityResolver;
   final double hudOpacity;
   final double sidebarProgress;
   final double sidebarOpacity;
@@ -708,22 +805,94 @@ class _StageState extends State<_Stage> {
   /// Synchronous read of the live camera pose for Hero pop transitions.
   CosmosCameraPose? get currentPose => _sky.currentState?.currentPose;
   late final HistoryScopeProvider _scope;
+  late final int _libraryGeneration;
   ({double right, bool overlay})? _reportedPane;
   ({bool open, bool home, CosmosSidebarMode mode, String? detail})? _lastFocus;
   final _yaw = ValueNotifier(.48);
   final _mapFocus = FocusNode(debugLabel: 'Cosmos map');
   final _panelFocus = FocusNode(debugLabel: 'Cosmos panel back');
   final _panelScope = FocusScopeNode(debugLabel: 'Cosmos panel scope');
-  final _sidebar = CosmosSidebarController();
+  late final CosmosSidebarController _sidebar;
   late final CosmosController _c;
   bool _playing = false;
   bool _openedByKeyboard = false;
+  bool _restoringSession = false;
+  bool _applyingSessionRestore = false;
+  bool _userModifiedDuringRestore = false;
+
+  bool get _restoreInterrupted =>
+      !mounted ||
+      _userModifiedDuringRestore ||
+      _sky.currentState?.hasUserInteracted == true;
+
+  void _markUserModifiedDuringRestore() {
+    if (_restoringSession && !_applyingSessionRestore) {
+      _userModifiedDuringRestore = true;
+    }
+  }
+
+  void _onSidebarChanged() {
+    _markUserModifiedDuringRestore();
+    _persistSession();
+  }
+
+  CosmosSidebarMode? _resolveSavedPathMode(CosmosSessionState saved) {
+    final pathId = saved.pathId;
+    if (pathId == null) return null;
+    final savedMode = CosmosSidebarMode.values
+        .where((m) => m.name == saved.sidebarModeName)
+        .firstOrNull;
+    if (savedMode != null && savedMode != CosmosSidebarMode.nearby) {
+      return savedMode;
+    }
+    return int.tryParse(pathId) != null
+        ? CosmosSidebarMode.routes
+        : CosmosSidebarMode.journeys;
+  }
+
+  void _persistSession([CosmosSavedCameraState? cameraState]) {
+    if (!mounted ||
+        (_restoringSession &&
+            !_userModifiedDuringRestore &&
+            _sky.currentState?.hasUserInteracted != true)) {
+      return;
+    }
+    final existing = _scope.savedCosmosSession(
+      widget.scope,
+      widget.today,
+      generation: _libraryGeneration,
+    );
+    final state = CosmosSessionState(
+      cameraState:
+          cameraState ??
+          _sky.currentState?.currentCameraState ??
+          existing?.cameraState ??
+          widget.savedCameraState,
+      selectedFileId: _c.map.length > 0 ? _c.map.id(_c.selected) : null,
+      selectedTrackKey: _c.track?.track,
+      lens: _c.lens,
+      pathId: _c.pathId,
+      stop: _c.stop,
+      sidebarOpen: _sidebar.isPanelOpen,
+      sidebarModeName: _sidebar.mode.name,
+      sidebarShowingHome: _sidebar.showingHome,
+      sidebarSelectedItemId: _sidebar.selectedItemId,
+    );
+    _scope.saveCosmosSession(
+      widget.scope,
+      widget.today,
+      state,
+      generation: _libraryGeneration,
+    );
+  }
 
   @override
   void initState() {
     super.initState();
     _scope = context.read<HistoryScopeProvider>();
+    _libraryGeneration = _scope.libraryGeneration;
     final param = widget.parameter;
+    final saved = widget.savedSession;
     final mode = switch (param?.initialMode?.toLowerCase()) {
       'nearby' => CosmosSidebarMode.nearby,
       'routes' => CosmosSidebarMode.routes,
@@ -733,7 +902,23 @@ class _StageState extends State<_Stage> {
     final date = parseCalendarDateUtc(param?.focusDate) == null
         ? null
         : param!.focusDate;
+    final now = context.read<PlaybackStatusProvider?>()?.playingItem;
+    final explicit =
+        param?.focusFileId != null ||
+        (param?.focusTrackKey?.isNotEmpty ?? false);
+    final savedMode = saved == null
+        ? null
+        : CosmosSidebarMode.values
+              .where((m) => m.name == saved.sidebarModeName)
+              .firstOrNull;
+    final savedPathMode = saved == null ? null : _resolveSavedPathMode(saved);
+    final initialMode =
+        mode ??
+        (!explicit ? (savedPathMode ?? savedMode) : null) ??
+        CosmosSidebarMode.nearby;
+    _sidebar = CosmosSidebarController(initialMode: initialMode);
     _sidebar.addListener(_restoreFocus);
+    _sidebar.addListener(_onSidebarChanged);
     _c = CosmosController(
       library: widget.library,
       scope: widget.scope,
@@ -743,20 +928,121 @@ class _StageState extends State<_Stage> {
       access: widget.access,
       date: date,
     );
-    final now = context.read<PlaybackStatusProvider?>()?.playingItem;
-    final explicit =
-        param?.focusFileId != null ||
-        (param?.focusTrackKey?.isNotEmpty ?? false);
-    unawaited(
-      _c.start(
-        fileId: explicit ? param?.focusFileId : now?.inLibrary,
-        key: explicit ? param?.focusTrackKey : now?.fileUuid,
-        explicit: explicit,
-      ),
-    );
-    // Start the list independently of the player lookup, after subscribing
-    // the controller. A calendar jump already opened its own panel.
-    if (mode != null && !_sidebar.isPanelOpen) _sidebar.openPanel(mode);
+    _c.onUserInteraction = _markUserModifiedDuringRestore;
+    _c.addListener(_persistSession);
+    final restoreFileId = !explicit ? saved?.selectedFileId : null;
+    final restoreKey = !explicit ? saved?.selectedTrackKey : null;
+    _restoringSession = true;
+    try {
+      // Start the list independently of the player lookup, after subscribing
+      // the controller. A calendar jump already opened its own panel.
+      _applyingSessionRestore = true;
+      try {
+        if (mode != null && !_sidebar.isPanelOpen) {
+          _sidebar.openPanel(mode);
+        } else if (saved != null && saved.sidebarOpen && !_sidebar.isPanelOpen) {
+          final targetMode = savedPathMode ?? savedMode;
+          if (saved.sidebarShowingHome) {
+            _sidebar.openPanel();
+          } else if (targetMode != null) {
+            _sidebar.openPanel(targetMode);
+          }
+          if (saved.sidebarSelectedItemId != null) {
+            _sidebar.openDetail(saved.sidebarSelectedItemId!);
+          }
+        }
+      } finally {
+        _applyingSessionRestore = false;
+      }
+      unawaited(
+        _restoreAndStart(
+          fileId: explicit
+              ? param?.focusFileId
+              : (restoreFileId ?? now?.inLibrary),
+          key: explicit ? param?.focusTrackKey : (restoreKey ?? now?.fileUuid),
+          explicit: explicit,
+          saved: saved,
+        ),
+      );
+    } catch (_) {
+      _restoringSession = false;
+      rethrow;
+    }
+  }
+
+  Future<void> _restoreAndStart({
+    required int? fileId,
+    required String? key,
+    required bool explicit,
+    required CosmosSessionState? saved,
+  }) async {
+    try {
+      await _c.start(fileId: fileId, key: key, explicit: explicit);
+      if (_restoreInterrupted || saved == null) return;
+      final savedLens = saved.lens;
+      if (savedLens != null && savedLens != _c.lens && _c.map.analyzed > 0) {
+        final Future<void> lensFuture;
+        _applyingSessionRestore = true;
+        try {
+          lensFuture = _c.changeLens(savedLens);
+        } finally {
+          _applyingSessionRestore = false;
+        }
+        await lensFuture;
+        if (_restoreInterrupted) return;
+      }
+      final savedPathId = saved.pathId;
+      if (!explicit && savedPathId != null) {
+        final targetMode = _resolveSavedPathMode(saved);
+        final canRestorePath = switch (targetMode) {
+          CosmosSidebarMode.routes =>
+            widget.access.playlists && int.tryParse(savedPathId) != null,
+          CosmosSidebarMode.journeys =>
+            savedPathId == 'months'
+                ? widget.access.months
+                : (savedPathId == 'date'
+                      ? _c.date != null &&
+                            widget.access.resolve &&
+                            widget.access.history
+                      : widget.access.resolve && widget.access.history),
+          CosmosSidebarMode.nearby || null => false,
+        };
+        if (canRestorePath) {
+          final Future<void> pathFuture;
+          _applyingSessionRestore = true;
+          try {
+            pathFuture = _c.openPath(
+              savedPathId,
+              preserveStep: false,
+              preview: true,
+            );
+          } finally {
+            _applyingSessionRestore = false;
+          }
+          await pathFuture;
+          if (_restoreInterrupted) return;
+          if (_c.stops.isNotEmpty && saved.stop >= 0) {
+            _applyingSessionRestore = true;
+            try {
+              _c.selectStop(saved.stop.clamp(0, _c.stops.length - 1));
+            } finally {
+              _applyingSessionRestore = false;
+            }
+          }
+        }
+      }
+      if (_restoreInterrupted) return;
+      if (widget.savedCameraState case final savedCamera?) {
+        _sky.currentState?.restoreCameraState(savedCamera);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!_restoreInterrupted) {
+            _sky.currentState?.restoreCameraState(savedCamera);
+          }
+        });
+      }
+    } finally {
+      _restoringSession = false;
+    }
   }
 
   void _restoreFocus() {
@@ -818,6 +1104,10 @@ class _StageState extends State<_Stage> {
 
   @override
   void dispose() {
+    _persistSession();
+    _c.onUserInteraction = null;
+    _c.removeListener(_persistSession);
+    _sidebar.removeListener(_onSidebarChanged);
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _scope.reportCosmosPane(_paneOwner),
     );
@@ -996,6 +1286,7 @@ class _StageState extends State<_Stage> {
       CosmosCameraPose? flightPose,
       double highlightBlend = 1.0,
       required double lineReveal,
+      required double overlayOpacity,
       double? railWidthOverride,
     }) => CosmosSky(
       key: _sky,
@@ -1005,7 +1296,9 @@ class _StageState extends State<_Stage> {
       inspecting: _c.inspecting,
       nearby: _c.nearby,
       awaitingNeighbors: _c.awaitingNeighbors,
-      suppressInitialNearbyRefit: _c.suppressInitialNearbyRefit,
+      suppressInitialNearbyRefit:
+          _c.suppressInitialNearbyRefit ||
+          (widget.savedCameraState?.userAdjusted ?? false),
       stops: _c.stops,
       stop: _c.stop,
       pathId: _c.pathId,
@@ -1020,10 +1313,13 @@ class _StageState extends State<_Stage> {
       bottomInset: bottomInset,
       yaw: _yaw,
       initialPose: widget.initialPose,
-      poseNotifier: widget.poseNotifier,
+      savedCameraState: flightPose != null ? null : widget.savedCameraState,
+      poseNotifier: flightPose != null ? null : widget.poseNotifier,
+      onCameraStateChanged: flightPose != null ? null : _persistSession,
       flightPose: flightPose,
       highlightBlend: highlightBlend,
       lineReveal: lineReveal,
+      overlayOpacity: overlayOpacity,
       label: selectionLabel,
       title: skyTitle,
       hoverTitle: _c.hoverLabel,
@@ -1043,7 +1339,10 @@ class _StageState extends State<_Stage> {
       autofocus: !_sidebar.isPanelOpen,
       focusNode: _mapFocus,
     );
-    final stationarySky = buildSky(lineReveal: widget.lineReveal);
+    final stationarySky = buildSky(
+      lineReveal: widget.lineReveal,
+      overlayOpacity: widget.overlayOpacity,
+    );
     final sky = widget.useHero
         ? Hero(
             tag: kCosmosHeroTag,
@@ -1054,11 +1353,13 @@ class _StageState extends State<_Stage> {
                 required CosmosCameraPose flightPose,
                 required double highlightBlend,
                 required double lineReveal,
+                required double overlayOpacity,
                 required double railWidth,
               }) => buildSky(
                 flightPose: flightPose,
                 highlightBlend: highlightBlend,
                 lineReveal: lineReveal,
+                overlayOpacity: overlayOpacity,
                 railWidthOverride: railWidth,
               ),
               poseResolver: () =>
@@ -1069,6 +1370,8 @@ class _StageState extends State<_Stage> {
               railWidth: layout.rail,
               lineRevealResolver:
                   widget.lineRevealResolver ?? () => widget.lineReveal,
+              overlayOpacityResolver:
+                  widget.overlayOpacityResolver ?? () => widget.overlayOpacity,
               theme: FluentTheme.of(context),
               textDirection: Directionality.of(context),
               child: stationarySky,
@@ -1220,7 +1523,7 @@ class _StageState extends State<_Stage> {
                 top: 0,
                 bottom: 0,
                 child: Transform.translate(
-                  offset: Offset(48.0 * (1.0 - widget.sidebarProgress), 0.0),
+                  offset: Offset(40.0 * (1.0 - widget.sidebarProgress), 0.0),
                   child: Opacity(
                     opacity: widget.sidebarOpacity,
                     child: CosmosSidebar(
