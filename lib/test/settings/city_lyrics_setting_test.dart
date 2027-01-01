@@ -38,38 +38,38 @@ void main() {
     addTearDown(scenes.dispose);
     await show(tester, scenes);
     SettingsBoxComboBox<CityLyrics> shown() => tester.widget(box);
-    expect(shown().value, CityLyrics.projected);
+    expect(shown().value, CityLyrics.standing);
     expect(shown().items.map((item) => item.value), CityLyrics.values);
 
-    shown().onChanged!(CityLyrics.standing);
+    shown().onChanged!(CityLyrics.projected);
     await tester.pump();
-    expect(shown().value, CityLyrics.standing);
-    expect(scenes.cityLyrics, CityLyrics.standing);
+    expect(shown().value, CityLyrics.projected);
+    expect(scenes.cityLyrics, CityLyrics.projected);
     await tester.pump(const Duration(seconds: 2));
   });
 
   test('is saved, and read back at the next launch', () async {
     final scenes = VisualizerScenesProvider.forTest(scenes: const []);
-    scenes.setCityLyrics(CityLyrics.standing);
+    scenes.setCityLyrics(CityLyrics.projected);
     scenes.dispose();
     expect(
       await SettingsManager().getValue<String>(kVisualizerCityLyricsKey),
-      'standing',
+      'projected',
     );
     final next = VisualizerScenesProvider();
     await pumpEventQueue();
-    expect(next.cityLyrics, CityLyrics.standing);
+    expect(next.cityLyrics, CityLyrics.projected);
     next.dispose();
   });
 
-  test('is projected at first, and for a value it does not know', () async {
+  test('is standing at first, and for a value it does not know', () async {
     final settings = SettingsManager();
     await settings.removeValue<String>(kVisualizerCityLyricsKey);
     for (final unknown in [false, true]) {
       if (unknown) await settings.setValue(kVisualizerCityLyricsKey, 'new');
       final scenes = VisualizerScenesProvider();
       await pumpEventQueue();
-      expect(scenes.cityLyrics, CityLyrics.projected);
+      expect(scenes.cityLyrics, CityLyrics.standing);
       scenes.dispose();
     }
   });

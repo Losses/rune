@@ -62,7 +62,7 @@ use self::palette::{PALETTE_LEN, PaletteTables, TimeOfDay, time_of_day_from_cloc
 use self::picture::{FOCUS, FOCUS_LYRICS, Finish, Placement};
 use self::raster::{DetailBudget, IsoCanvas, RenderParams, render_city};
 use self::schedule::{SkyState, Timeline};
-use self::world::{LayoutCache, WorldConfig};
+use self::world::{CAT_NONE, LayoutCache, WorldConfig};
 
 // `scene.toml` input indices
 const IN_ENERGY: usize = 0;
@@ -81,6 +81,8 @@ const PM_SUNRISE: usize = 3;
 const PM_SUNSET: usize = 4;
 const PM_TWILIGHT: usize = 5;
 
+/// How much of its way to the build front the camera makes a second.
+const CAMERA_PACE: f32 = 1.6;
 /// How fast the city is built while its lyrics are to be read, of the speed that is set.
 const LYRICS_PACE: f32 = 0.7;
 
@@ -140,6 +142,24 @@ pub struct PixelCityState {
     lyrics: Option<CityLyrics>,
     /// How far the picture has gone from [`FOCUS`] to [`FOCUS_LYRICS`].
     reading: f32,
+}
+
+/// What a frame is drawn with, once the city and its camera have moved on.
+struct Step {
+    dt: f32,
+    art: (usize, usize),
+    px_scale: f32,
+    tod: TimeOfDay,
+    cfg: WorldConfig,
+    budget: DetailBudget,
+    eval_t: f32,
+    lyric_t: f32,
+    /// World pixel at the bottom left of the art, and how far into it the picture begins.
+    origin: (i32, i32),
+    frac: (f32, f32),
+    cam_y_shaken: f32,
+    beat: f32,
+    hat: f32,
 }
 
 impl Default for PixelCityState {
@@ -205,7 +225,8 @@ impl PixelCityState {
         (aw, ah, px_scale)
     }
 
-    pub fn update(&mut self, ctx: &mut UpdateContext) -> Vec<f32> {
+    /// Move on to the time of `ctx`: what is built, where the camera is and where lyrics go.
+    fn advance(&mut self, ctx: &UpdateContext) -> Step {
         let dt = ctx.dt();
         self.wall += dt;
 
@@ -235,13 +256,18 @@ impl PixelCityState {
             ctx.frame.resolution.1,
             ctx.frame.tier,
         );
+        let seen = (
+            (ctx.frame.resolution.0 / px_scale).min(art_w as f32),
+            (ctx.frame.resolution.1 / px_scale).min(art_h as f32),
+        );
+        let seen_size = (seen.0.ceil() as usize, seen.1.ceil() as usize);
         match ctx.lyrics {
             Some(song)
                 if self
                     .lyrics
                     .as_ref()
-                    .is_some_and(|l| l.is_of(song, (art_w, art_h))) => {}
-            song => self.lyrics = song.map(|s| CityLyrics::new(Arc::clone(s), (art_w, art_h))),
+                    .is_some_and(|l| l.is_of(song, seen_size)) => {}
+            song => self.lyrics = song.map(|s| CityLyrics::new(Arc::clone(s), seen_size)),
         }
         let to_read = self.lyrics.as_ref().is_some_and(CityLyrics::has_lines);
         if to_read {
@@ -294,6 +320,8 @@ impl PixelCityState {
         if replanned {
             let q_now = self.timeline.q_at(self.last_eval_t.max(0.0));
             self.timeline.reset(q_now, eval_t);
+        }
+        if replanned || jumped_ahead {
             // Impact times may jump: rebuild cached ground shadows from scratch.
             self.canvas.invalidate_ground();
         }
@@ -323,7 +351,11 @@ impl PixelCityState {
             self.cam_y = target_y;
             self.cam_init = true;
         }
-        self.cam_y += (target_y - self.cam_y) * (1.0 - (-dt * 1.6).exp());
+        if jumped_ahead && to_read {
+            // Further behind, it would pass the line that is sung before it can be read.
+            self.cam_y = self.cam_y.max(target_y - seen.1 * 0.25);
+        }
+        self.cam_y += (target_y - self.cam_y) * (1.0 - (-dt * CAMERA_PACE).exp());
         self.cam_x = sway(self.wall);
 
         let (kick_age, kick_s, hat_age, acc_age) = self.timeline.recent_pulses(eval_t);
@@ -390,13 +422,47 @@ impl PixelCityState {
                 let ahead = self.wall - lyric_t;
                 let view = View {
                     cam_x: |t| sway(t + ahead),
+                    cam_y: self.cam_y,
                     art: (art_w, art_h),
+                    seen,
                 };
                 lyrics.place(lyric_t, &self.timeline, &self.layout, &view);
             }
         }
 
-        let budget = DetailBudget::for_tier(ctx.frame.tier);
+        Step {
+            dt,
+            art: (art_w, art_h),
+            px_scale,
+            tod,
+            cfg,
+            budget: DetailBudget::for_tier(ctx.frame.tier),
+            eval_t,
+            lyric_t,
+            origin: (cx, cy),
+            frac: (frac_x, frac_y),
+            cam_y_shaken,
+            beat,
+            hat,
+        }
+    }
+
+    pub fn update(&mut self, ctx: &mut UpdateContext) -> Vec<f32> {
+        let Step {
+            dt,
+            art: (art_w, art_h),
+            px_scale,
+            tod,
+            cfg,
+            budget,
+            eval_t,
+            lyric_t,
+            origin: (cx, cy),
+            frac: (frac_x, frac_y),
+            cam_y_shaken,
+            beat,
+            hat,
+        } = self.advance(ctx);
         self.sky.update(
             cfg,
             self.cam_x,
@@ -503,10 +569,21 @@ impl PixelCityState {
         ];
         ctx.surface = Some(match &self.lyrics {
             Some(lyrics) => {
+                // Traffic does not count: the shade would come and go with it.
+                let built = |x: i32, y: i32| {
+                    let inside = (0..art_w as i32).contains(&x) && (0..art_h as i32).contains(&y);
+                    inside && {
+                        let at = y as usize * art_w + x as usize;
+                        // Over the sprites are banners.
+                        (2..u16::MAX).contains(&self.canvas.depth[at]) && {
+                            let [i, j] = self.canvas.anchor[at];
+                            self.layout.get(i, j).cat != CAT_NONE
+                        }
+                    }
+                };
                 let below = Below {
                     origin: (cx, cy),
-                    depth: &self.canvas.depth,
-                    width: art_w,
+                    built: &built,
                     night: tod.night,
                 };
                 attach(surface, &lyrics.tiles(lyric_t, &below), &mut state)
@@ -519,7 +596,7 @@ impl PixelCityState {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::time::Instant;
 
     use crate::lyrics::{LyricLine, LyricStyle, LyricWord, SongLyrics};
@@ -559,6 +636,19 @@ mod tests {
 
         /// Frame `index` at time `index * dt`.
         fn frame(&self, st: &mut PixelCityState, index: u32, dt: f32) -> (Vec<f32>, CpuSurface) {
+            self.at(index, dt, |ctx| {
+                let floats = st.update(ctx);
+                let surf = (ctx.surface.take()).expect("City Craft must emit CpuSurface");
+                (floats, surf)
+            })
+        }
+
+        /// The same without drawing it.
+        fn step(&self, st: &mut PixelCityState, index: u32, dt: f32) -> Step {
+            self.at(index, dt, |ctx| st.advance(ctx))
+        }
+
+        fn at<T>(&self, index: u32, dt: f32, of: impl FnOnce(&mut UpdateContext) -> T) -> T {
             let mut post = vec![0.0f32; 18];
             let t = index as f32 * dt;
             let mut ctx = UpdateContext {
@@ -590,9 +680,7 @@ mod tests {
                 cover_bytes: None,
                 lyrics: self.lyrics.as_ref(),
             };
-            let floats = st.update(&mut ctx);
-            let surf = ctx.surface.expect("City Craft must emit CpuSurface");
-            (floats, surf)
+            of(&mut ctx)
         }
     }
 
@@ -1411,27 +1499,43 @@ mod tests {
         }
     }
 
+    /// A desktop, and phones upright and on their side.
+    const SCREENS: [((f32, f32), DeviceTier); 4] = [
+        ((1920.0, 1080.0), DeviceTier::T3),
+        ((1080.0, 2400.0), DeviceTier::T2),
+        ((720.0, 1600.0), DeviceTier::T1),
+        ((1600.0, 720.0), DeviceTier::T1),
+    ];
+
     #[test]
     fn after_a_seek_the_line_that_is_sung_is_in_the_picture() {
+        const DT: f32 = 1.0 / 30.0;
         for style in [LyricStyle::Projected, LyricStyle::Standing] {
-            let mut run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
-            run.lyrics = song(style, 3.0);
-            let mut st = PixelCityState::default();
-            for n in 0..360 {
-                run.frame(&mut st, n, 0.1);
-            }
-            // Back into a line that had its place long ago, then ahead past what is planned.
-            for (n, to) in [(360, 2.0), (400, 26.0)] {
-                run.sought = to - n as f32 * 0.1;
-                for n in n..n + 4 {
-                    run.frame(&mut st, n, 0.1);
+            for (size, tier) in SCREENS {
+                let mut run = Run::new(21.5, size, tier);
+                // The city grows as fast as it can.
+                (run.inputs[0], run.params[1]) = (1.0, 2.0);
+                run.lyrics = song(style, 3.0);
+                let mut st = PixelCityState::default();
+                for n in 0..1000 {
+                    run.step(&mut st, n, DT);
                 }
-                let (f, _) = run.frame(&mut st, n + 4, 0.1);
-                let shown = (0..f[7] as usize).filter(|t| {
-                    let at = &f[12 + 12 * t..];
-                    (0.0..f[0]).contains(&at[0]) && (f[1] * 0.1..f[1] * 0.9).contains(&at[1])
-                });
-                assert!(shown.count() > 0, "{style:?}: nothing at {to} s");
+                // Back into a line that had its place long ago, then ahead past what is planned.
+                for (n, to) in [(1000, 2.0), (1200, 26.0)] {
+                    run.sought = to - n as f32 * DT;
+                    for n in n..n + 50 {
+                        let step = run.step(&mut st, n, DT);
+                        let letters = letters_beyond(&run, &st, &step);
+                        let now = step.lyric_t;
+                        assert!(!letters.is_empty(), "{style:?} {size:?}: nothing at {now}");
+                        for (start, _, beyond) in letters {
+                            assert!(
+                                beyond <= spare(tier),
+                                "{style:?} {size:?}: {start} is {beyond} out at {now}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1455,6 +1559,196 @@ mod tests {
         }
     }
 
+    /// The letters of the lines that are sung at `step`: when their line begins, where they are, and
+    /// how many art pixels they are out of the picture.
+    fn letters_beyond(run: &Run, st: &PixelCityState, step: &Step) -> Vec<(f32, [f32; 4], f32)> {
+        let (width, height) = run.resolution;
+        let left = step.origin.0 as f32 + step.frac.0;
+        let bottom = step.origin.1 as f32 + step.frac.1;
+        let letters = (st.lyrics.as_ref().unwrap()).letters(step.lyric_t);
+        (letters.into_iter())
+            .map(|(start, at)| {
+                let beyond = (left - at[0])
+                    .max(at[1] - left - width / step.px_scale)
+                    .max(bottom - at[2])
+                    .max(at[3] - bottom - height / step.px_scale);
+                (start, at, beyond)
+            })
+            .collect()
+    }
+
+    /// A phone shows few places at once: where nothing fits, this many art pixels of a letter may be
+    /// cut.
+    fn spare(tier: DeviceTier) -> f32 {
+        if tier == DeviceTier::T3 { 0.0 } else { 7.0 }
+    }
+
+    /// Every line of a song has a place of its own, stays there and is whole in the picture while it
+    /// is sung, whatever the city is like.
+    fn lines_are_in_the_picture(style: LyricStyle) {
+        // The longest step a frame takes.
+        const DT: f32 = 0.05;
+        let mut out = Vec::new();
+        for (size, tier) in SCREENS {
+            for seed in [7, 21, 99, 1234] {
+                let mut run = Run::new(13.0, size, tier);
+                run.lyrics = song(style, 2.6);
+                let mut st = PixelCityState::default();
+                let mut places = HashMap::new();
+                for n in 0..640 {
+                    // The camera does not keep its pace.
+                    run.inputs[0] = if n / 160 % 2 == 0 { 0.3 } else { 1.0 };
+                    let step = run.step(&mut st, n, DT);
+                    if n == 0 {
+                        st.seed = seed;
+                        st.layout.invalidate();
+                    }
+                    let now = step.lyric_t;
+                    let letters = letters_beyond(&run, &st, &step);
+                    assert!(
+                        !letters.is_empty() || now < 2.0,
+                        "{style:?} {size:?} {seed}: no line at {now}"
+                    );
+                    for (nth, (start, at, beyond)) in letters.into_iter().enumerate() {
+                        let place = *places.entry((start.to_bits(), nth)).or_insert(at);
+                        assert_eq!(place, at, "{seed}: the line of {start} moved at {now}");
+                        if beyond > spare(tier) {
+                            out.push((style, size, seed, start, now, beyond));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            out.is_empty(),
+            "{} out, {:?}",
+            out.len(),
+            out.iter().step_by(15).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn projected_lines_are_in_the_picture_among_tall_buildings() {
+        lines_are_in_the_picture(LyricStyle::Projected);
+    }
+
+    #[test]
+    fn standing_lines_are_in_the_picture_among_tall_buildings() {
+        lines_are_in_the_picture(LyricStyle::Standing);
+    }
+
+    #[test]
+    fn a_short_line_that_takes_its_time_is_in_the_picture_of_a_phone() {
+        const DT: f32 = 0.05;
+        let line = |start: f32, end: f32, text: &str| LyricLine {
+            start,
+            end,
+            words: vec![LyricWord {
+                start,
+                end,
+                text: text.into(),
+            }],
+        };
+        let mut out = Vec::new();
+        for (text, size, tier) in [
+            ("夜空星", (720.0, 1600.0), DeviceTier::T1),
+            ("夜空星光照亮", (720.0, 1600.0), DeviceTier::T1),
+            ("夜空星光照亮", (1080.0, 2400.0), DeviceTier::T2),
+        ] {
+            // Alone, and before a break in a song that is sung much faster.
+            for others in [0, 4] {
+                // Played on, and begun in the middle of the line.
+                for from in [0.0, 6.0] {
+                    let mut lines = vec![line(2.0, 9.0, text)];
+                    lines.extend((0..others).map(|n| {
+                        let start = 9.0 + 3.0 * n as f32;
+                        line(start, start + 3.0, "眠れない午前二時全て")
+                    }));
+                    let mut run = Run::new(13.0, size, tier);
+                    let style = LyricStyle::Projected;
+                    run.lyrics = Some(Arc::new(SongLyrics { style, lines }));
+                    run.sought = from;
+                    let mut st = PixelCityState::default();
+                    let mut worst = 0.0f32;
+                    let mut sung = HashSet::new();
+                    for n in 1..((8.9 - from) / DT) as u32 {
+                        let step = run.step(&mut st, n, DT);
+                        for (start, at, beyond) in letters_beyond(&run, &st, &step) {
+                            sung.insert((start.to_bits(), at[0].to_bits(), at[2].to_bits()));
+                            worst = worst.max(beyond);
+                        }
+                        // The line is there at once, and for as long as it is sung.
+                        if (2.0..4.0).contains(&step.lyric_t) || n == 1 && from > 0.0 {
+                            let any = !letters_beyond(&run, &st, &step).is_empty();
+                            assert!(any, "{text} {size:?} {others}: nothing at {}", step.lyric_t);
+                        }
+                    }
+                    if from == 0.0 {
+                        assert_eq!(sung.len(), text.chars().count(), "{text} {size:?} {others}");
+                    }
+                    if worst > spare(tier) {
+                        out.push((text, size, others, from, worst));
+                    }
+                }
+            }
+        }
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_word_that_is_held_stays_until_its_end() {
+        const DT: f32 = 0.05;
+        let line = |words: &[(f32, f32, &str)]| LyricLine {
+            start: words[0].0,
+            end: words[words.len() - 1].1,
+            words: (words.iter())
+                .map(|&(start, end, text)| LyricWord {
+                    start,
+                    end,
+                    text: text.into(),
+                })
+                .collect(),
+        };
+        let mut out = Vec::new();
+        for first in [2.1, 2.2, 2.33, 2.35, 2.4, 2.8] {
+            let words = [(2.0, first, "夜"), (first, 2.8, "空"), (2.8, 9.0, "星")];
+            let after = (0..5).map(|n| {
+                let start = 9.0 + 3.0 * n as f32;
+                line(&[(start, start + 3.0, "眠れない午前二時全て")])
+            });
+            let lines: Vec<_> = std::iter::once(line(&words)).chain(after).collect();
+            // Played on, begun while the word is held, and played on until a jump there.
+            for (from, jump) in [(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)] {
+                let mut run = Run::new(13.0, (720.0, 1600.0), DeviceTier::T1);
+                let (style, lines) = (LyricStyle::Projected, lines.clone());
+                run.lyrics = Some(Arc::new(SongLyrics { style, lines }));
+                run.sought = from;
+                let mut st = PixelCityState::default();
+                let mut worst = 0.0f32;
+                for n in 1.. {
+                    if n == 60 {
+                        run.sought += jump;
+                    }
+                    let step = run.step(&mut st, n, DT);
+                    let now = step.lyric_t;
+                    if now >= 8.95 {
+                        break;
+                    }
+                    let letters = letters_beyond(&run, &st, &step);
+                    assert!(
+                        !letters.is_empty() || now < 2.0,
+                        "{first} {from} {jump}: nothing at {now}"
+                    );
+                    worst = letters.iter().map(|l| l.2).fold(worst, f32::max);
+                }
+                if worst > spare(DeviceTier::T1) {
+                    out.push((first, from, jump, worst));
+                }
+            }
+        }
+        assert!(out.is_empty(), "{out:?}");
+    }
+
     #[test]
     fn no_building_that_stands_is_taken_down_for_a_line() {
         let mut run = Run::new(13.0, (1280.0, 720.0), DeviceTier::T3);
@@ -1463,7 +1757,7 @@ mod tests {
         let mut standing = HashSet::new();
         let mut among = 0;
         for n in 0..500 {
-            run.frame(&mut st, n, 0.1);
+            run.step(&mut st, n, 0.1);
             let now = n as f32 * 0.1;
             let lyrics = st.lyrics.as_ref().unwrap();
             let Some(&(x, z)) = lyrics.places().last().and_then(|p| p.1.first()) else {
@@ -1501,10 +1795,10 @@ mod tests {
             let mut st = PixelCityState::default();
             let (mut places, mut on_road, mut waited) = (HashSet::new(), 0, 0);
             for n in 0..400 {
-                run.frame(&mut st, n, 0.1);
+                run.step(&mut st, n, 0.1);
                 let lyrics = st.lyrics.as_ref().unwrap();
                 for (start, cells) in lyrics.places() {
-                    if places.insert(start.to_bits()) {
+                    if places.insert((start.to_bits(), cells.to_vec())) {
                         let cell = |c: &(i32, i32)| st.layout.get(c.0, c.1).kind == world::K_ROAD;
                         on_road += usize::from(cells.iter().any(cell));
                         // What would be built on the site while its line is lit comes later.

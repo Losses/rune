@@ -77,11 +77,11 @@ class _SettingsSceneStore implements VisualizerSceneStore {
 
 /// How City Craft shows the lyrics of the song that plays.
 enum CityLyrics {
-  /// As light on the ground along the streets.
-  projected,
-
   /// As letters that stand along the streets.
   standing,
+
+  /// As light on the ground along the streets.
+  projected,
 }
 
 /// The scenes of the visualizer in the order the user arranged them, which
@@ -98,7 +98,7 @@ class VisualizerScenesProvider extends ChangeNotifier {
   /// Paths of scenes the user has disabled (e.g. `builtin:CRT Wall`).
   Set<String> get disabledScenePaths => Set.unmodifiable(_disabled);
   bool _log = false;
-  CityLyrics _cityLyrics = CityLyrics.projected;
+  CityLyrics _cityLyrics = CityLyrics.standing;
   bool _behindLyrics = false;
   String? _lastScene;
   String? _pendingScene;

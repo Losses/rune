@@ -4,11 +4,13 @@
 //! repeats is towed by a plane instead.
 
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::sync::Arc;
 
 use crate::lyrics::{LINE_LETTERS, LyricLine, LyricStyle, SONG_LINES, SongLyrics};
 use crate::scene::rv::CpuSurface;
 
+use super::CAMERA_PACE;
 use super::palette::*;
 use super::schedule::{SkyKind, SkyObj, Timeline};
 use super::world::{A_RAIL, CAT_NONE, CellData, K_ROAD, K_WATER, LayoutCache};
@@ -17,13 +19,21 @@ use super::world::{A_RAIL, CAT_NONE, CellData, K_ROAD, K_WATER, LayoutCache};
 /// are as long as one.
 const EM: i32 = 12;
 /// Fewest and most cells in the longest row.
-const ROW_CELLS: (i32, i32) = (4, 8);
+const ROW_CELLS: (i32, i32) = (3, 8);
+/// Cells in a row that would be cut by the edge of the picture if it was longer.
+const CUT_CELLS: i32 = 2;
+/// From here on a site is so bad that the letters are cut by the edge, or worse.
+const CUT: f32 = 10_000.0;
 /// Most rows of a line at a time; a longer line comes in parts.
 const MAX_ROWS: usize = 2;
+/// Smaller pictures than this have room for one row at a time.
+const TWO_ROWS: (i32, i32) = (96, 130);
 /// From one row of standing letters to the next.
 const STANDING_PITCH: i32 = EM + 2;
 /// Art pixels a font pixel of a standing letter is tall.
 const STANDING_RISE: f32 = 1.2;
+/// Font pixels from the edge of the pavement to standing letters.
+const SET_BACK: f32 = 3.0;
 /// Shorter than this, a line shares its place with its neighbour.
 const SHORT: f32 = 1.6;
 /// Longest a line stays lit without another.
@@ -33,6 +43,8 @@ const LANDS: f32 = 0.8;
 /// A line gets its place this long before it is sung: before anything stands there, and once the
 /// build front is known.
 const AHEAD: f32 = 9.0;
+/// Its place is looked at again this long before it is sung, when the camera's way is surer.
+const AGAIN: f32 = 1.9;
 /// Longest line a plane tows, and the least time between two of them.
 const TOWED_ROW: i32 = 12 * EM;
 const TOWED_EVERY: f32 = 20.0;
@@ -41,12 +53,25 @@ const MAX_TILES: usize = 4;
 /// Texels per font pixel, and font pixels around the letters, of a line's tile.
 const FINE: usize = 3;
 const MARGIN: i32 = 7;
+/// Letters should be this far from the edge of the picture, if there is room.
+const EDGE: f32 = 8.0;
+/// Parts shorter than this are too short to read.
+const PART: f32 = 1.1;
+/// A line that goes on into a break can leave this long after it was sung.
+const REST: f32 = 1.5;
 /// A cell and the four beside it.
 const BESIDE: [(i32, i32); 5] = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)];
 /// How far the glow reaches, in font pixels.
 const GLOW: i32 = 3;
 /// How dark it is right around letters that lie over a building or a tree.
 const COVERED: f32 = 0.8;
+/// The shadow of projected letters by day: how dark it is, its colour, and how far a step of it
+/// falls to the lower right, in art pixels.
+const SHADOW: f32 = 0.85;
+const SHADOW_TINT: [f32; 3] = [0.1, 0.13, 0.3];
+const SHADOW_STEP: [f32; 2] = [0.45, -0.5];
+/// How dark it is at night around projected letters that lie over a building or a tree.
+const DUSK: f32 = 0.88;
 
 // ---- The font ----
 
@@ -124,14 +149,21 @@ struct Letter {
 struct Row {
     letters: Vec<Letter>,
     width: i32,
+    /// What it is set from, with the blanks around it.
+    text: Vec<Timed>,
 }
 
 struct Line {
     start: f32,
     end: f32,
+    /// When it may leave before its end, if that is in a break. Only for a line without times of its
+    /// words: with them a last word may be held until the end.
+    rest: Option<f32>,
     rows: Vec<Row>,
     towed: bool,
     site: Option<Site>,
+    /// Its place has been looked at again.
+    sure: bool,
 }
 
 impl Line {
@@ -244,21 +276,45 @@ fn trim(mut text: &[Timed]) -> &[Timed] {
 struct Fit {
     /// Of a line beside a street, with the blank column after the last letter.
     row: i32,
+    /// How many of them there may be at a time.
+    rows: usize,
     towed: i32,
 }
 
 impl Fit {
-    /// For art of `(width, height)` pixels. A cell is 16 of them across, and so far the second row
-    /// is shifted. A banner flies on and up while its line is sung, a pixel for every two, so it
-    /// has less room. Both go in steps, since the lines are set anew when they change.
+    /// For `(width, height)` art pixels that are seen. A cell is 16 of them across and 8 up, and
+    /// so far the second row is shifted; the camera moves on while a line is sung. A banner flies on
+    /// and up while its line is sung, a pixel for every two, so it has less room. Both go in steps,
+    /// since the lines are set anew when they change.
     fn of((width, height): (usize, usize)) -> Self {
         let [width, height] = [width, height].map(|n| i32::try_from(n.min(1 << 16)).unwrap_or(0));
         let towed = (width - 100).min(2 * height - 158).clamp(0, TOWED_ROW);
-        let cells = ((width - 28) / 16 - 1).clamp(ROW_CELLS.0, ROW_CELLS.1);
+        let two = width >= TWO_ROWS.0 && height >= TWO_ROWS.1;
+        let above = if two { 34 } else { 17 };
+        let cells = ((width - 28) / 16 - 1).min((height * 17 / 20 - 64 - above) / 8);
         Self {
-            row: cells * EM + 1,
+            row: cells.clamp(ROW_CELLS.0, ROW_CELLS.1) * EM + 1,
+            rows: if two { MAX_ROWS } else { 1 },
             towed: towed / (2 * EM) * (2 * EM),
         }
+    }
+}
+
+impl Fit {
+    /// Ever less room, down to the shortest rows, and last to [`CUT_CELLS`].
+    fn shorter(self) -> impl Iterator<Item = Self> {
+        let least = ROW_CELLS.0;
+        let cells = self.row / EM;
+        let two = [cells - 2, cells - 4, least].map(|c| (c.max(least), self.rows));
+        let mut before = (cells, self.rows);
+        two.into_iter()
+            .chain([(least, 1), (CUT_CELLS, 1)])
+            .filter(move |&next| mem::replace(&mut before, next) != next)
+            .map(move |(cells, rows)| Self {
+                row: cells * EM + 1,
+                rows,
+                ..self
+            })
     }
 }
 
@@ -293,7 +349,11 @@ fn break_rows(text: &[Timed], longest: i32) -> Vec<(Row, i32)> {
         let row = trim(&text[from..to]);
         if !row.is_empty() {
             let before = if from > 0 { break_cost(text, from) } else { 0 };
-            rows.push((set_row(row), before));
+            let row = Row {
+                text: text[from..to].to_vec(),
+                ..set_row(row)
+            };
+            rows.push((row, before));
         }
         to = from;
     }
@@ -303,11 +363,11 @@ fn break_rows(text: &[Timed], longest: i32) -> Vec<(Row, i32)> {
 
 /// The rows of a line, in the parts that are shown one after the other. What is in brackets, such
 /// as a translation, does not share a part with the rest unless the whole line fits in one.
-fn parts(text: &[Timed], longest: i32) -> Vec<Vec<Row>> {
+fn parts(text: &[Timed], fit: Fit) -> Vec<Vec<Row>> {
     /// Shorter than this, brackets are a part of what is sung.
     const ASIDE: i32 = 4 * EM;
-    let whole = break_rows(text, longest);
-    if whole.len() <= MAX_ROWS {
+    let whole = break_rows(text, fit.row);
+    if whole.len() <= fit.rows {
         return vec![whole.into_iter().map(|(row, _)| row).collect()];
     }
     let mut cuts = vec![0];
@@ -330,13 +390,13 @@ fn parts(text: &[Timed], longest: i32) -> Vec<Vec<Row>> {
     cuts.push(text.len());
     let mut out = Vec::new();
     for ends in cuts.windows(2).filter(|ends| ends[0] < ends[1]) {
-        let mut rows = break_rows(&text[ends[0]..ends[1]], longest);
+        let mut rows = break_rows(&text[ends[0]..ends[1]], fit.row);
         while !rows.is_empty() {
             // As few parts as there can be, and the next one begins where that reads best.
-            let after = rows.len().div_ceil(MAX_ROWS) - 1;
-            let next = (1..=MAX_ROWS.min(rows.len()))
-                .filter(|&n| rows.len() - n <= after * MAX_ROWS)
-                .min_by_key(|&n| (rows.get(n).map_or(0, |r| r.1), MAX_ROWS - n))
+            let after = rows.len().div_ceil(fit.rows) - 1;
+            let next = (1..=fit.rows.min(rows.len()))
+                .filter(|&n| rows.len() - n <= after * fit.rows)
+                .min_by_key(|&n| (rows.get(n).map_or(0, |r| r.1), fit.rows - n))
                 .unwrap_or(rows.len());
             out.push(rows.drain(..next).map(|(row, _)| row).collect());
         }
@@ -354,16 +414,48 @@ fn set_row(text: &[Timed]) -> Row {
             letter
         })
         .collect();
-    Row { letters, width: x }
+    let text = text.to_vec();
+    Row {
+        letters,
+        width: x,
+        text,
+    }
+}
+
+/// Whether words that all begin together leave `line` without times of their own.
+fn is_whole(line: &LyricLine) -> bool {
+    line.words.windows(2).all(|w| w[0].start == w[1].start)
+}
+
+/// Seconds a font pixel takes at most in the lines that have no times of their words: a line
+/// before a break is over long before the next one begins, which the others tell.
+fn pace_of<'a>(lines: impl Iterator<Item = (&'a LyricLine, f32)>) -> f32 {
+    /// Fewer lines say nothing about the others.
+    const ENOUGH: usize = 5;
+    /// Some lines are sung slower than most.
+    const SLOWER: f32 = 1.3;
+    let mut paces: Vec<f32> = lines
+        .filter(|(line, end)| is_whole(line) && *end > line.start)
+        .filter_map(|(line, end)| {
+            let wide = width(&timed(line, end, f32::MAX)?);
+            (wide > 0).then(|| (end - line.start) / wide as f32)
+        })
+        .collect();
+    if paces.len() < ENOUGH {
+        return f32::MAX;
+    }
+    paces.sort_by(f32::total_cmp);
+    paces[paces.len() / 2] * SLOWER
 }
 
 /// The characters of `line` that the font has, each with the time it is sung. None when the font
 /// lacks too many of its letters to read the line; other signs, such as emoji, can be left out.
-fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
+///
+/// `pace` is how many seconds a font pixel takes at most, where only the line has a time.
+fn timed(line: &LyricLine, end: f32, pace: f32) -> Option<Vec<Timed>> {
     let mut out: Vec<Timed> = Vec::new();
     let (mut had, mut lacked, mut left) = (0, 0, LINE_LETTERS);
-    // Words that all begin together have no times of their own.
-    let whole = line.words.windows(2).all(|w| w[0].start == w[1].start);
+    let whole = is_whole(line);
     for word in line.words.iter().take(LINE_LETTERS) {
         let first = out.len();
         for c in word.text.chars().take(left) {
@@ -385,7 +477,10 @@ fn timed(line: &LyricLine, end: f32) -> Option<Vec<Timed>> {
     }
     if whole {
         // It is sung a little faster than its time allows.
-        let long = (end - line.start - 0.3).max(0.5) * 0.92;
+        let long = (end - line.start - 0.3)
+            .min(width(&out) as f32 * pace)
+            .max(0.5)
+            * 0.92;
         sing_evenly(&mut out, line.start, line.start + long);
     }
     let mut last = line.start;
@@ -408,19 +503,23 @@ fn plain(line: &LyricLine) -> String {
 }
 
 /// Put short lines that follow each other in one place, so that the eye need not jump each second.
-fn pair_short(lines: Vec<Line>) -> Vec<Line> {
+fn pair_short(lines: Vec<Line>, fit: Fit) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     for line in lines {
         match out.last_mut() {
             Some(last)
                 if !last.towed
                     && !line.towed
-                    && last.rows.len() + line.rows.len() <= MAX_ROWS
+                    && last.rows.len() + line.rows.len() <= fit.rows
                     && last.end - last.start < SHORT
                     && line.end - line.start < SHORT
                     && line.start - last.end < 0.1 =>
             {
                 last.end = line.end;
+                last.rest = line.rest;
+                if let (Some(row), Some(blank)) = (last.rows.last_mut(), glyph(' ')) {
+                    row.text.push((' ', blank, line.start));
+                }
                 last.rows.extend(line.rows);
             }
             _ => out.push(line),
@@ -462,11 +561,11 @@ fn breaths(text: &[Timed]) -> Vec<&[Timed]> {
 }
 
 /// The parts of a line beside a street, each lit until the next one is sung.
-fn lit(text: &[Timed], start: f32, end: f32, longest: i32) -> Vec<Line> {
+fn lit(text: &[Timed], start: f32, end: f32, fit: Fit) -> Vec<Line> {
     /// Less time than this is none: the words are not timed apart, or the next line begins before
     /// they are sung.
     const NONE: f32 = 0.3;
-    let parts = breaths(text).into_iter().flat_map(|t| parts(t, longest));
+    let parts = breaths(text).into_iter().flat_map(|t| parts(t, fit));
     let mut parts: Vec<Vec<Row>> = parts.filter(|p| !p.is_empty()).collect();
     let sung = |part: &Vec<Row>| Some(part.first()?.letters.first()?.sung);
     // When each part begins, and when the last one ends.
@@ -528,14 +627,27 @@ fn lit(text: &[Timed], start: f32, end: f32, longest: i32) -> Vec<Line> {
                 };
             }
             before += row.width;
+            let blank = row.text.iter().take_while(|t| t.0 == ' ').count();
+            // The blanks around the letters go with them.
+            let (Some(first), Some(last)) = (row.letters.first(), row.letters.last()) else {
+                continue;
+            };
+            for (n, from) in row.text.iter_mut().enumerate() {
+                let letter = n
+                    .checked_sub(blank)
+                    .map_or(first, |n| row.letters.get(n).unwrap_or(last));
+                from.2 = letter.sung;
+            }
         }
     }
     let line = |(rows, t): (Vec<Row>, &[f32])| Line {
         start: t[0],
         end: t[1].min(t[0] + LONGEST),
+        rest: None,
         rows,
         towed: false,
         site: None,
+        sure: false,
     };
     parts.into_iter().zip(at.windows(2)).map(line).collect()
 }
@@ -561,17 +673,21 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
     for line in &sung {
         *times.entry(plain(line)).or_default() += 1;
     }
-    let mut lines = Vec::new();
-    let mut towed_until = f32::MIN;
-    for (n, line) in sung.iter().enumerate() {
+    // A line without an end is over when the next one begins. One with times of its own words is
+    // lit for as long as they are sung.
+    let end_of = |n: usize, line: &LyricLine| {
         let next = sung.get(n + 1).map_or(f32::MAX, |l| l.start);
-        // A line without an end is over when the next one begins. One with times of its own words
-        // is lit for as long as they are sung.
         let words = line.words.iter().skip(1).map(|w| w.start);
         let longest = words.fold(line.start, f32::max) + LONGEST;
         let end = Some(line.end.min(next)).filter(|&end| end > line.start);
-        let end = end.unwrap_or(next).min(longest);
-        let Some(text) = timed(line, end).filter(|_| end > line.start) else {
+        end.unwrap_or(next).min(longest)
+    };
+    let pace = pace_of((sung.iter().enumerate()).map(|(n, &line)| (line, end_of(n, line))));
+    let mut lines = Vec::new();
+    let mut towed_until = f32::MIN;
+    for (n, line) in sung.iter().enumerate() {
+        let end = end_of(n, line);
+        let Some(text) = timed(line, end, pace).filter(|_| end > line.start) else {
             continue;
         };
         let start = line.start;
@@ -586,15 +702,22 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
             lines.push(Line {
                 start,
                 end,
+                rest: None,
                 rows,
                 towed,
                 site: None,
+                sure: false,
             });
             continue;
         }
-        lines.extend(lit(&text, start, end, fit.row));
+        lines.extend(lit(&text, start, end, fit));
+        let needs = width(&text) as f32 * pace;
+        if let Some(last) = lines.last_mut() {
+            let in_break = is_whole(line) && needs < end - start - 0.3;
+            last.rest = in_break.then(|| start + needs.max(0.5) + REST);
+        }
     }
-    pair_short(lines)
+    pair_short(lines, fit)
 }
 
 // ---- A place in the city ----
@@ -633,17 +756,71 @@ struct Site {
     run: Run,
     /// The cells under the letters.
     cells: Vec<(i32, i32)>,
+    /// Whether a street runs under them.
+    on_road: bool,
+}
+
+/// How much room the letters of a line take, in font pixels along their rows and up from the lowest.
+#[derive(Clone, Copy)]
+struct Extent {
+    width: f32,
+    height: f32,
+    stands: bool,
+}
+
+impl Extent {
+    fn of(line: &Line, style: LyricStyle) -> Self {
+        let stands = style == LyricStyle::Standing;
+        let above = line.rows.len().saturating_sub(1) as i32;
+        Self {
+            width: line.rows.iter().map(|r| r.width).max().unwrap_or(0) as f32,
+            height: (above * if stands { STANDING_PITCH } else { EM } + EM) as f32,
+            stands,
+        }
+    }
+
+    /// The world pixels round the letters at `corner`: from the least to the most x, and y.
+    fn at(self, run: Run, corner: (i32, i32)) -> [(f32, f32); 2] {
+        let (along, across) = run.ground();
+        let up = if self.stands {
+            [0.0, STANDING_RISE]
+        } else {
+            across
+        };
+        let back = if self.stands { SET_BACK } else { 0.0 };
+        let (x, y) = corner_at(corner);
+        [(x, 0), (y, 1)].map(|(from, n)| {
+            let from = from + across[n] * back;
+            let (a, b) = (along[n] * self.width, up[n] * self.height);
+            (
+                from + a.min(0.0) + b.min(0.0),
+                from + a.max(0.0) + b.max(0.0),
+            )
+        })
+    }
+
+    /// How far the letters at `corner` reach out of `x` and `y`: least in the middle when there is
+    /// too little room.
+    fn beyond(self, run: Run, corner: (i32, i32), x: (f32, f32), y: (f32, f32)) -> f32 {
+        let past = |(from, to): (f32, f32), room: (f32, f32)| {
+            let (before, after) = ((room.0 - from).max(0.0), (to - room.1).max(0.0));
+            before + after + before.max(after)
+        };
+        let [across, high] = self.at(run, corner);
+        past(across, x) + past(high, y)
+    }
 }
 
 /// What a site must be like.
 struct Want {
     around: (f32, f32),
+    letters: Extent,
     /// Cells under lines that are still lit, those beside them, and those the letters hide or are
     /// hidden from.
     taken: HashSet<(i32, i32)>,
     /// Nothing may have been built over it by this time.
     from: f32,
-    /// The world pixels on the screen, away from its edges, for as long as the line is lit.
+    /// The world pixels on the screen for as long as the line is lit.
     x: (f32, f32),
     y: (f32, f32),
 }
@@ -667,42 +844,40 @@ fn over(cell: (i32, i32), reach: i32, layout: &LayoutCache) -> impl Iterator<Ite
     })
 }
 
-/// The site closest to `want.around` along a street, where no letter touches a road or rails.
-/// `lengths` are those of the rows of cells the line covers, the closest to the viewer first.
-/// Letters that are `tall` rise over what is behind them: they stand on the near side of a block,
-/// where that is no street.
+/// The best site near `want.around` along a street. `lengths` are those of the rows of cells the
+/// line covers, the closest to the viewer first.
+///
+/// First of all the letters are clear of other lines and whole in the picture. Then they keep off
+/// roads and rails, and last they stay clear of buildings. Letters that stand rise over what is
+/// behind them: they are on the near side of a block, where that is no street.
+///
+/// With it comes what is wrong with it, and whether that can be borne.
 fn find_site(
     lengths: &[i32],
-    tall: bool,
     want: &Want,
     timeline: &Timeline,
     layout: &LayoutCache,
-) -> Site {
+) -> (Site, f32, bool) {
     #[derive(Clone, Copy)]
     struct Ground {
         road: bool,
         water: bool,
         built: bool,
         taken: bool,
-        outside: bool,
     }
     let mut seen: HashMap<(i32, i32), Ground> = HashMap::new();
     let mut look = |cell: (i32, i32)| {
         *seen.entry(cell).or_insert_with(|| {
             let c = layout.get(cell.0, cell.1);
-            let (x, y) = corner_at(cell);
             Ground {
                 road: c.kind == K_ROAD || c.arch == A_RAIL,
                 water: c.kind == K_WATER,
                 built: over(cell, 12, layout).any(|a| timeline.schedule_cell(a).0 < want.from),
                 taken: want.taken.contains(&cell),
-                outside: x - 8.0 < want.x.0
-                    || x + 8.0 > want.x.1
-                    || y - 12.0 < want.y.0
-                    || y - 4.0 > want.y.1,
             }
         })
     };
+    let inner = |(from, to): (f32, f32)| (from + EDGE, to - EDGE);
     let longest = lengths.iter().copied().max().unwrap_or(1);
     let deep = lengths.len() as i32;
     let cells = |run: Run, corner: (i32, i32)| {
@@ -711,7 +886,7 @@ fn find_site(
             .zip(0..)
             .flat_map(move |(&n, d)| (0..n).map(move |a| run.cell(corner, a, d)))
     };
-    let mut best: Option<(f32, Run, (i32, i32))> = None;
+    let mut best: Option<(f32, bool, Run, (i32, i32))> = None;
     for run in [Run::Down, Run::Up] {
         let (along, across) = run.ground();
         let (gx, gh) = ((longest * EM) as f32 * 0.5, (deep * EM) as f32 * 0.5);
@@ -723,11 +898,11 @@ fn find_site(
                     continue;
                 }
                 let corner = ((sum + diff) / 2, (sum - diff) / 2);
-                let mut bad = [0.0f32; 5];
+                let mut bad = [0.0f32; 4];
                 let mut all = 0.0f32;
                 for cell in cells(run, corner) {
                     let g = look(cell);
-                    let found = [g.road, g.built, g.taken, g.outside, g.water];
+                    let found = [g.road, g.built, g.taken, g.water];
                     for (n, is) in bad.iter_mut().zip(found) {
                         *n += f32::from(u8::from(is));
                     }
@@ -741,7 +916,7 @@ fn find_site(
                     });
                     roads.count() as f32 / longest as f32
                 };
-                let (kerb, behind) = if tall {
+                let (kerb, behind) = if want.letters.stands {
                     (beside(-1), beside(deep) + beside(deep + 1))
                 } else {
                     (beside(-1).max(beside(deep)), 0.0)
@@ -754,27 +929,37 @@ fn find_site(
                     }
                 };
                 let (cx, cy) = corner_at(corner);
+                let cut = want.letters.beyond(run, corner, want.x, want.y);
+                let near = want
+                    .letters
+                    .beyond(run, corner, inner(want.x), inner(want.y));
+                let good = bad[0] == 0.0 && bad[2] == 0.0 && cut == 0.0;
                 let cost = some(bad[0], 5000.0, 4000.0)
                     + some(bad[1], 200.0, 1400.0)
-                    + some(bad[2], 9000.0, 4000.0)
-                    + some(bad[3], 900.0, 4000.0)
-                    + some(bad[4], 0.0, 60.0)
+                    + some(bad[2], 16000.0, 4000.0)
+                    + some(bad[3], 0.0, 60.0)
+                    + if cut > 0.0 { CUT + 1000.0 * cut } else { 0.0 }
+                    + 60.0 * near
                     + 1100.0 * (1.0 - kerb)
                     + 1500.0 * behind
                     + (cx - x).abs() * 0.5
                     + (cy - y).abs();
-                if best.is_none_or(|b| cost < b.0) {
-                    best = Some((cost, run, corner));
+                // What can be borne comes before all that cannot.
+                if best.is_none_or(|b| good && !b.1 || good == b.1 && cost < b.0) {
+                    best = Some((cost, good, run, corner));
                 }
             }
         }
     }
-    let (_, run, corner) = best.unwrap_or((0.0, Run::Down, (0, 0)));
-    Site {
+    let (cost, good, run, corner) = best.unwrap_or((f32::MAX, false, Run::Down, (0, 0)));
+    let cells: Vec<_> = cells(run, corner).collect();
+    let site = Site {
         corner,
         run,
-        cells: cells(run, corner).collect(),
-    }
+        on_road: cells.iter().any(|&c| look(c).road),
+        cells,
+    };
+    (site, cost, good)
 }
 
 // ---- Drawing ----
@@ -790,9 +975,8 @@ pub struct Stamp {
 pub struct Below<'a> {
     /// World pixel at the bottom left of the art.
     pub origin: (i32, i32),
-    /// Painter's depth of the art, a row of `width` after the other from the bottom: 1 is ground.
-    pub depth: &'a [u16],
-    pub width: usize,
+    /// Whether a building or a tree stands at an art pixel, counted from there.
+    pub built: &'a dyn Fn(i32, i32) -> bool,
     pub night: f32,
 }
 
@@ -836,16 +1020,29 @@ fn defer(holds: &mut HashMap<(i32, i32), f32>, waiting: Vec<((i32, i32), f32)>) 
     }
 }
 
-/// Where the camera is at a time, and the size of the art.
+/// Where the camera is at a time, and the size of the picture.
 pub struct View<X: Fn(f32) -> f32> {
     pub cam_x: X,
+    /// Where the camera is now: after a jump ahead it is behind the build front for a while.
+    pub cam_y: f32,
     pub art: (usize, usize),
+    /// How much of the art is on the screen, from its left and its bottom.
+    pub seen: (f32, f32),
+}
+
+impl<X: Fn(f32) -> f32> View<X> {
+    /// Where the camera will be at `t`, as it follows the build front from where it is `now`.
+    fn cam_y_at(&self, t: f32, now: f32, timeline: &Timeline) -> f32 {
+        let front = |t: f32| 8.0 * timeline.q_ahead(t);
+        let late = front(now) - self.cam_y;
+        front(t) - late * (-CAMERA_PACE * (t - now).max(0.0)).exp()
+    }
 }
 
 impl CityLyrics {
-    /// The lyrics of `song` for `art` of that width and height.
-    pub fn new(song: Arc<SongLyrics>, art: (usize, usize)) -> Self {
-        let fit = Fit::of(art);
+    /// The lyrics of `song` for a picture of that many art pixels across and up.
+    pub fn new(song: Arc<SongLyrics>, seen: (usize, usize)) -> Self {
+        let fit = Fit::of(seen);
         Self {
             lines: set_lines(&song, fit),
             song,
@@ -862,9 +1059,52 @@ impl CityLyrics {
         (self.lines.iter()).filter_map(|l| Some((l.start, l.site.as_ref()?.cells.as_slice())))
     }
 
-    /// Whether these are the lyrics of `song`, set for `art` of that width and height.
-    pub fn is_of(&self, song: &Arc<SongLyrics>, art: (usize, usize)) -> bool {
-        Arc::ptr_eq(&self.song, song) && self.fit == Fit::of(art)
+    /// When each line that is sung at `now` begins, and the world pixels round each of its letters:
+    /// the least and the most x, the least and the most y.
+    #[cfg(test)]
+    pub fn letters(&self, now: f32) -> Vec<(f32, [f32; 4])> {
+        let stands = self.song.style == LyricStyle::Standing;
+        let sung = |l: &&Line| (l.start..l.end).contains(&now);
+        let mut found = Vec::new();
+        for line in self.lines.iter().filter(sung) {
+            let Some(site) = &line.site else { continue };
+            let (along, across) = site.run.ground();
+            let (up, pitch) = if stands {
+                ([0.0, STANDING_RISE], STANDING_PITCH)
+            } else {
+                (across, EM)
+            };
+            let back = if stands { SET_BACK } else { 0.0 };
+            let (x, y) = corner_at(site.corner);
+            let (x, y) = (x + across[0] * back, y + across[1] * back);
+            for (row, above) in line.rows.iter().rev().zip(0..) {
+                for letter in &row.letters {
+                    let at = |gx: i32, gh: i32| {
+                        let (gx, gh) = ((letter.x + gx) as f32, (above * pitch + gh) as f32);
+                        let [x, y] =
+                            [(x, 0), (y, 1)].map(|(from, n)| from + along[n] * gx + up[n] * gh);
+                        (x, y)
+                    };
+                    let g = letter.glyph;
+                    let (right, top) = (g.left + g.width, g.low + g.height);
+                    let ends = [(g.left, g.low), (right, g.low), (g.left, top), (right, top)];
+                    let ends = ends.map(|(gx, gh)| at(gx, gh));
+                    let least = ends
+                        .iter()
+                        .fold((f32::MAX, f32::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
+                    let most = ends
+                        .iter()
+                        .fold((f32::MIN, f32::MIN), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+                    found.push((line.start, [least.0, most.0, least.1, most.1]));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether these are the lyrics of `song`, set for a picture of that many art pixels.
+    pub fn is_of(&self, song: &Arc<SongLyrics>, seen: (usize, usize)) -> bool {
+        Arc::ptr_eq(&self.song, song) && self.fit == Fit::of(seen)
     }
 
     /// Whether there is a line to show.
@@ -882,6 +1122,7 @@ impl CityLyrics {
             let line = &mut self.lines[n];
             if !goes_on || now < line.start - 1.2 || now > line.end + 1.2 {
                 line.site = None;
+                line.sure = false;
             }
             defer(&mut held, self.waiting(n, now, timeline, layout));
         }
@@ -898,12 +1139,102 @@ impl CityLyrics {
         layout: &LayoutCache,
     ) -> Vec<((i32, i32), f32)> {
         let line = &self.lines[n];
-        let cells = line.site.iter().flat_map(|site| &site.cells);
+        // All that waited for a line lands within this time after it.
+        let site = line.site.iter().filter(|_| line.end + 1.5 > now);
+        let cells = site.flat_map(|site| &site.cells);
         cells
             .flat_map(|&c| over(c, 5, layout))
             .filter(|a| self.held(a, timeline.schedule_cell(a).0) >= now + LANDS)
             .map(|a| (anchor_of(a), line.end + 0.3 + (a.seed % 16) as f32 * 0.07))
             .collect()
+    }
+
+    /// Take the site from line `n`. What waited for it alone lands soon, one after the other.
+    fn leave(&mut self, n: usize, now: f32, timeline: &Timeline, layout: &LayoutCache) {
+        for (anchor, later) in self.waiting(n, now, timeline, layout) {
+            let soon = now + LANDS + later - self.lines[n].end;
+            self.holds.insert(anchor, soon);
+        }
+        self.lines[n].site = None;
+        for other in 0..self.lines.len() {
+            let waiting = self.waiting(other, now, timeline, layout);
+            defer(&mut self.holds, waiting);
+        }
+    }
+
+    /// The world pixels that are in the picture for as long as `line` is lit, `margin` from its
+    /// edges and over what is played.
+    fn room(
+        &self,
+        line: &Line,
+        now: f32,
+        timeline: &Timeline,
+        view: &View<impl Fn(f32) -> f32>,
+        margin: f32,
+    ) -> ((f32, f32), (f32, f32)) {
+        let (on, off) = ((line.start - 0.6).max(now).min(line.end), line.end);
+        let [x_on, x_off] = [on, off].map(&view.cam_x);
+        let [y_on, y_off] = [on, off].map(|t| view.cam_y_at(t, now, timeline));
+        let left = |cam: f32| cam - view.art.0 as f32 * 0.5;
+        let bottom = |cam: f32| cam - view.art.1 as f32 * 0.5;
+        (
+            (
+                left(x_on.max(x_off)) + margin,
+                left(x_on.min(x_off)) + view.seen.0 - margin,
+            ),
+            (
+                bottom(y_off) + view.seen.1 * 0.12 + margin,
+                bottom(y_on) + view.seen.1 * 0.97 - margin,
+            ),
+        )
+    }
+
+    /// The best site for `line` as the `n`th, what is wrong with it, and whether that can be borne.
+    fn site_for(
+        &self,
+        n: usize,
+        line: &Line,
+        now: f32,
+        timeline: &Timeline,
+        layout: &LayoutCache,
+        view: &View<impl Fn(f32) -> f32>,
+    ) -> (Site, f32, bool) {
+        let mid = (line.start * 0.45 + line.end * 0.55).max(now);
+        // Not every line in the middle.
+        let side = if n.is_multiple_of(2) { 26.0 } else { -26.0 };
+        let cam_x = &view.cam_x;
+        let (art_w, art_h) = (view.art.0 as f32, view.art.1 as f32);
+        let (x, y) = self.room(line, now, timeline, view, 4.0);
+        // Two rows of standing letters hide the ground of two cells behind them.
+        let rise = match self.song.style {
+            LyricStyle::Projected => 1,
+            LyricStyle::Standing => MAX_ROWS as i32,
+        };
+        let near = self.lines[n.saturating_sub(6)..].iter().take(12);
+        let taken = near
+            .filter(|l| l.end + 1.2 > line.start - 1.2 && l.start - 1.2 < line.end + 1.2)
+            .filter_map(|l| l.site.as_ref())
+            .flat_map(|s| s.cells.iter())
+            .flat_map(|c| BESIDE.map(|d| (c.0 + d.0, c.1 + d.1)))
+            .flat_map(|c| (-rise..=rise).map(move |d| (c.0 + d, c.1 + d)))
+            .collect();
+        let want = Want {
+            letters: Extent::of(line, self.song.style),
+            around: (
+                cam_x(mid) + (view.seen.0 - art_w) * 0.5 + side,
+                view.cam_y_at(mid, now, timeline) - art_h * 0.5 + view.seen.1 * 0.675,
+            ),
+            taken,
+            from: now + LANDS,
+            x,
+            y,
+        };
+        let cells = |r: &Row| ((r.width - 1).max(1) as u32).div_ceil(EM as u32) as i32;
+        let lengths: Vec<i32> = match self.song.style {
+            LyricStyle::Projected => line.rows.iter().rev().map(cells).collect(),
+            LyricStyle::Standing => vec![line.rows.iter().map(cells).max().unwrap_or(1)],
+        };
+        find_site(&lengths, &want, timeline, layout)
     }
 
     /// Give the next line that comes soon a site. One a frame: a site takes some looking.
@@ -914,55 +1245,83 @@ impl CityLyrics {
         layout: &LayoutCache,
         view: &View<impl Fn(f32) -> f32>,
     ) {
+        // Until a line is seen it can still go elsewhere.
+        for n in 0..self.lines.len() {
+            let line = &self.lines[n];
+            let left = line.start - now;
+            if line.sure || left > AGAIN || line.site.is_none() {
+                continue;
+            }
+            let (x, y) = self.room(line, now, timeline, view, 0.0);
+            let letters = Extent::of(line, self.song.style);
+            let out =
+                (line.site.as_ref()).is_some_and(|s| letters.beyond(s.run, s.corner, x, y) > 0.0);
+            self.lines[n].sure = true;
+            if out && !self.lines[n].is_lit(now) {
+                self.leave(n, now, timeline, layout);
+            }
+        }
         let next = self
             .lines
             .iter()
             .position(|l| !l.towed && l.site.is_none() && l.end > now && l.start - now <= AHEAD);
         let Some(n) = next else { return };
         let line = &self.lines[n];
-        let mid = line.start * 0.45 + line.end * 0.55;
-        // Not every line in the middle.
-        let side = if n % 2 == 0 { 26.0 } else { -26.0 };
-        let cam_x = &view.cam_x;
-        let front = |t: f32| 8.0 * timeline.q_ahead(t);
-        let (on, off) = (line.start - 0.6, line.end);
-        let (half_w, half_h) = (view.art.0 as f32 * 0.5, view.art.1 as f32 * 0.5);
-        // Two rows of standing letters hide the ground of two cells behind them.
-        let rise = match self.song.style {
-            LyricStyle::Projected => 1,
-            LyricStyle::Standing => MAX_ROWS as i32,
+        let (site, cost, good) = self.site_for(n, line, now, timeline, layout, view);
+        let mut best = (cost, site, None);
+        // What has no room at once comes bit by bit.
+        if !good {
+            let shape = |l: &Line| {
+                let widths: Vec<_> = l.rows.iter().map(|r| r.width).collect();
+                (widths, l.start, l.end)
+            };
+            let mut tried = shape(line);
+            let text: Vec<Timed> = line.rows.iter().flat_map(|r| &r.text).copied().collect();
+            let rest = line.rest;
+            let early = rest.filter(|&t| line.start < t && t < line.end);
+            let early = early.map(|t| (self.fit, t));
+            let bit_by_bit = self.fit.shorter().map(|fit| (fit, line.end));
+            for (fit, end) in bit_by_bit.chain(early) {
+                let tiny = fit.row < ROW_CELLS.0 * EM;
+                if (tiny || end < line.end) && best.0 < CUT {
+                    break;
+                }
+                let mut parts = lit(&text, line.start, end, fit);
+                // One or two letters can be read while they come and go.
+                let least = if tiny { 0.0 } else { PART };
+                if let Some(last) = parts.last_mut() {
+                    last.rest = rest;
+                }
+                if parts.len() > 1 && parts.iter().any(|p| p.end - p.start < least) {
+                    continue;
+                }
+                // After a seek the first of them may be over.
+                let Some(at) = parts.iter().position(|p| p.end > now) else {
+                    continue;
+                };
+                let this = shape(&parts[at]);
+                if this == tried {
+                    continue;
+                }
+                tried = this;
+                let (site, cost, good) = self.site_for(n, &parts[at], now, timeline, layout, view);
+                if good || cost < best.0 {
+                    best = (cost, site, Some((at, parts)));
+                }
+                if good {
+                    break;
+                }
+            }
+        }
+        let (_, site, parts) = best;
+        let n = if let Some((at, parts)) = parts {
+            self.lines.splice(n..=n, parts);
+            n + at
+        } else {
+            n
         };
-        let old = self.lines[..n].iter().rev().take(6);
-        let taken = old
-            .filter(|l| l.end + 1.2 > line.start - 1.2)
-            .filter_map(|l| l.site.as_ref())
-            .flat_map(|s| s.cells.iter())
-            .flat_map(|c| BESIDE.map(|d| (c.0 + d.0, c.1 + d.1)))
-            .flat_map(|c| (-rise..=rise).map(move |d| (c.0 + d, c.1 + d)))
-            .collect();
-        let want = Want {
-            around: (cam_x(mid) + side, front(mid) + half_h * 0.35),
-            taken,
-            from: now + LANDS,
-            x: (
-                cam_x(on).max(cam_x(off)) - half_w + 14.0,
-                cam_x(on).min(cam_x(off)) + half_w - 14.0,
-            ),
-            y: (front(off) - half_h * 0.66, front(on) + half_h * 0.68),
-        };
-        let cells = |r: &Row| ((r.width - 1).max(1) as u32).div_ceil(EM as u32) as i32;
-        let lengths: Vec<i32> = match self.song.style {
-            LyricStyle::Projected => line.rows.iter().rev().map(cells).collect(),
-            LyricStyle::Standing => vec![line.rows.iter().map(cells).max().unwrap_or(1)],
-        };
-        let site = find_site(
-            &lengths,
-            self.song.style == LyricStyle::Standing,
-            &want,
-            timeline,
-            layout,
-        );
         self.lines[n].site = Some(site);
+        self.lines[n].sure = self.lines[n].start - now <= AGAIN;
         let waiting = self.waiting(n, now, timeline, layout);
         defer(&mut self.holds, waiting);
     }
@@ -1042,20 +1401,27 @@ fn tile(line: &Line, n: usize, style: LyricStyle, now: f32, below: &Below<'_>) -
     let gone = line.gone(now);
     let dark = below.night > 0.4;
     let stands = style == LyricStyle::Standing;
-    let tint: [f32; 3] = match (dark, stands) {
-        (true, _) => [
-            [1.0, 0.86, 0.6],
-            [0.5, 0.93, 1.0],
-            [1.0, 0.62, 0.86],
-            [0.78, 1.0, 0.7],
-        ][n % 4],
-        (false, true) => [
+    let tint: [f32; 3] = if stands && !dark {
+        [
             [1.0, 0.5, 0.15],
             [0.1, 0.78, 1.0],
             [1.0, 0.42, 0.7],
             [0.45, 0.92, 0.3],
-        ][n % 4],
-        (false, false) => [1.0; 3],
+        ][n % 4]
+    } else if !dark {
+        [
+            [1.0, 0.76, 0.3],
+            [0.35, 0.85, 1.0],
+            [1.0, 0.52, 0.8],
+            [0.56, 0.96, 0.4],
+        ][n % 4]
+    } else {
+        [
+            [1.0, 0.86, 0.6],
+            [0.5, 0.93, 1.0],
+            [1.0, 0.62, 0.86],
+            [0.78, 1.0, 0.7],
+        ][n % 4]
     };
 
     // The letters, one value per font pixel.
@@ -1085,19 +1451,17 @@ fn tile(line: &Line, n: usize, style: LyricStyle, now: f32, below: &Below<'_>) -
             if solid <= 0.01 {
                 continue;
             }
-            let rgb = if stands {
-                let plain = if dark {
-                    [0.5, 0.54, 0.68]
-                } else {
-                    [0.97, 0.96, 0.93]
-                };
-                // Sung letters are lit from within.
-                let lit = tint.map(|c| if dark { c * 0.8 + 0.2 } else { c } + 0.35 * flash);
-                [0, 1, 2].map(|c| plain[c] + (lit[c] - plain[c]) * sung)
-            } else {
-                let level = 0.4 + 0.6 * sung + 0.25 * flash;
-                tint.map(|c| (c + 0.35 * flash) * level * solid)
+            let plain = match (stands, dark) {
+                (true, true) => [0.5, 0.54, 0.68],
+                (true, false) => [0.97, 0.96, 0.93],
+                (false, true) => [0.85; 3],
+                // Pale enough for a street, and not as white as snow.
+                (false, false) => [0.72, 0.79, 0.94],
             };
+            // Standing letters are lit from within when they are sung.
+            let lit = tint.map(|c| if stands && dark { c * 0.8 + 0.2 } else { c } + 0.35 * flash);
+            let there = if stands { 1.0 } else { solid };
+            let rgb = [0, 1, 2].map(|c| (plain[c] + (lit[c] - plain[c]) * sung) * there);
             for (gx, gh) in l.glyph.pixels() {
                 let (x, y) = (l.x + gx, base + gh + lift.round() as i32);
                 // What has sunk below the ground is gone.
@@ -1116,23 +1480,26 @@ fn tile(line: &Line, n: usize, style: LyricStyle, now: f32, below: &Below<'_>) -
     let (along, across) = site.run.ground();
     let up = if stands { [0.0, STANDING_RISE] } else { across };
     // Standing letters are a little behind the edge of the pavement.
-    let set_back = if stands { 3.0 } else { 0.0 };
+    let set_back = if stands { SET_BACK } else { 0.0 };
     let (x, y) = corner_at(site.corner);
-    let at = [
-        x - below.origin.0 as f32 + across[0] * set_back,
-        y - below.origin.1 as f32 + across[1] * set_back,
-    ];
+    let corner = (x as i32 - below.origin.0, y as i32 - below.origin.1);
+    let from = [across[0] * set_back, across[1] * set_back];
+    let at = [corner.0 as f32 + from[0], corner.1 as f32 + from[1]];
     let det = along[0] * up[1] - along[1] * up[0];
     let into = [up[1] / det, -up[0] / det, -along[1] / det, along[0] / det];
 
-    let glow = blur(&lights, w, h);
-    let shapes: Vec<Light> = (lights.iter())
-        .map(|l| Light {
-            rgb: [l.solid; 3],
-            solid: l.solid,
-        })
-        .collect();
-    let around = blur(&shapes, w, h);
+    // By day projected letters have their shadow alone.
+    let glows = stands || dark;
+    let glow = glows.then(|| blur(&lights, w, h));
+    let around = glows.then(|| {
+        let shapes: Vec<Light> = (lights.iter())
+            .map(|l| Light {
+                rgb: [l.solid; 3],
+                solid: l.solid,
+            })
+            .collect();
+        blur(&shapes, w, h)
+    });
     let light = |x: i32, y: i32| {
         if (0..w).contains(&x) && (0..h).contains(&y) {
             lights[(y * w + x) as usize]
@@ -1148,43 +1515,47 @@ fn tile(line: &Line, n: usize, style: LyricStyle, now: f32, below: &Below<'_>) -
                 (tx as f32 + 0.5) / FINE as f32,
                 (ty as f32 + 0.5) / FINE as f32,
             );
-            let halo = between(&glow, w, h, fx - 0.5, fy - 0.5);
+            let halo = (glow.as_ref()).map_or([0.0; 3], |g| between(g, w, h, fx - 0.5, fy - 0.5));
             let l = light(fx as i32, fy as i32);
-            // Behind a standing letter is its side, away from the viewer.
-            let side = stands && l.solid < 0.01 && {
-                (1..=3).any(|k| {
-                    let (dx, dy) = (across[0] * k as f32 * 0.6, across[1] * k as f32 * 0.6);
-                    let (gx, gy) = (
-                        fx - into[0] * dx - into[1] * dy,
-                        fy - into[2] * dx - into[3] * dy,
-                    );
-                    light(gx.floor() as i32, gy.floor() as i32).solid > 0.5
-                })
+            // How solid the letters are that many steps away in the art.
+            let behind = |step: [f32; 2], steps: f32| {
+                let (dx, dy) = (step[0] * steps, step[1] * steps);
+                let (gx, gy) = (
+                    fx - into[0] * dx - into[1] * dy,
+                    fy - into[2] * dx - into[3] * dy,
+                );
+                light(gx.floor() as i32, gy.floor() as i32).solid
             };
-            if l.solid < 0.01 && !side && halo.iter().all(|&c| c < 0.004) {
+            // Behind a standing letter is its side, away from the viewer.
+            let side = stands
+                && l.solid < 0.01
+                && [0.6, 1.2, 1.8].iter().any(|&k| behind(across, k) > 0.5);
+            let cast = if glows {
+                0.0
+            } else {
+                behind(SHADOW_STEP, 1.0).max(behind(SHADOW_STEP, 2.0))
+            };
+            if l.solid.max(cast) < 0.01 && !side && halo.iter().all(|&c| c < 0.004) {
                 rgba.extend([0; 4]);
                 continue;
             }
             let (gx, gh) = (fx - MARGIN as f32, fy - MARGIN as f32);
-            let ax = (at[0] + along[0] * gx + up[0] * gh).floor() as i32;
-            let ay = (at[1] + along[1] * gx + up[1] * gh).floor() as i32;
-            let depth = (ax >= 0 && ay >= 0 && (ax as usize) < below.width)
-                .then(|| {
-                    below
-                        .depth
-                        .get(ay as usize * below.width + ax as usize)
-                        .copied()
-                })
-                .flatten()
-                .unwrap_or(1);
-            let glowing = halo[0].max(halo[1]).max(halo[2]).min(1.0);
-            // Lit windows and bright walls would run into the strokes.
-            let aura = if depth == 1 {
-                0.0
-            } else {
-                let near = between(&around, w, h, fx - 0.5, fy - 0.5)[0];
-                let most = if dark { COVERED } else { COVERED * 0.6 };
-                most * (near * 3.0).min(1.0)
+            // Rounded apart from the corner, or it would change as the camera moves.
+            let ax = corner.0 + (from[0] + along[0] * gx + up[0] * gh).floor() as i32;
+            let ay = corner.1 + (from[1] + along[1] * gx + up[1] * gh).floor() as i32;
+            // Lit windows, bright walls and the traffic would run into the strokes.
+            let most = match (stands, dark) {
+                (false, false) => 0.0,
+                _ if !(stands && site.on_road || (below.built)(ax, ay)) => 0.0,
+                (false, true) => DUSK,
+                (true, false) => COVERED * 0.6,
+                (true, true) => COVERED,
+            };
+            let aura = match &around {
+                Some(around) if most > 0.0 => {
+                    most * (between(around, w, h, fx - 0.5, fy - 0.5)[0] * 3.0).min(1.0)
+                }
+                _ => 0.0,
             };
             let texel = if stands {
                 let glare = if dark { 0.55 } else { 0.0 };
@@ -1212,22 +1583,15 @@ fn tile(line: &Line, n: usize, style: LyricStyle, now: f32, below: &Below<'_>) -
                     [halo[0] * glare, halo[1] * glare, halo[2] * glare, aura]
                 }
             } else {
-                let core = l.rgb.map(|c| c.min(1.4));
-                if dark {
-                    // Darker right beside the strokes, so that they stay apart.
-                    let c = [0, 1, 2].map(|c| core[c] * 0.88 + halo[c] * 0.16);
-                    [c[0], c[1], c[2], aura.max(0.35 * glowing)]
+                // The strokes hide the ground, or its pattern would show in them.
+                let free = 1.0 - l.solid;
+                let (under, tint, glare) = if dark {
+                    (aura * free, [0.0; 3], 0.4 * free)
                 } else {
-                    let shade = core[0].min(1.0);
-                    if depth == 1 {
-                        // By day the letters are shade, like a cloud's.
-                        [0.0, 0.03 * shade, 0.11 * shade, 0.8 * shade]
-                    } else {
-                        // Walls and trees are too dark for that.
-                        let lit = 0.92 * shade;
-                        [lit, lit, 0.97 * lit, aura.max(lit)]
-                    }
-                }
+                    (SHADOW * cast * free, SHADOW_TINT, 0.0)
+                };
+                let c = [0, 1, 2].map(|c| l.rgb[c] + halo[c] * glare + tint[c] * under);
+                [c[0], c[1], c[2], l.solid + under]
             };
             rgba.extend(texel.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
         }
@@ -1530,6 +1894,7 @@ fn tow(
 
 #[cfg(test)]
 mod tests {
+    use super::super::world::WorldConfig;
     use super::*;
     use crate::lyrics::LyricWord;
 
@@ -1710,6 +2075,66 @@ mod tests {
             assert_eq!(lyrics.holds.get(&(0, 0)), kept);
             assert_eq!(lyrics.holds.len(), usize::from(goes_on));
         }
+    }
+
+    #[test]
+    fn a_line_that_moves_lets_what_waited_for_it_land() {
+        let song = Arc::new(SongLyrics {
+            style: LyricStyle::Projected,
+            lines: vec![line(9.0, 14.0, "眠れない"), line(14.0, 19.0, "街の夜")],
+        });
+        let mut lyrics = CityLyrics::new(song, (481, 271));
+        let mut layout = LayoutCache::new();
+        let seed = 21;
+        let forced_style = -1;
+        layout.update(-128, -128, WorldConfig { seed, forced_style });
+        // Nothing is scheduled before it is far off.
+        let timeline = Timeline::new();
+        let built = |at: &(i32, i32)| {
+            let a = layout.get(at.0, at.1);
+            a.cat != CAT_NONE && anchor_of(a) == *at && timeline.schedule_cell(a).0 > 2.0
+        };
+        let mut all = (-40..40).flat_map(|x| (-40..40).map(move |z| (x, z)));
+        let anchor = all.find(built).unwrap();
+        let site = |cells| {
+            Some(Site {
+                corner: anchor,
+                run: Run::Up,
+                cells,
+                on_road: false,
+            })
+        };
+        lyrics.lines[0].site = site(vec![anchor]);
+        let waiting = lyrics.waiting(0, 1.0, &timeline, &layout);
+        assert!(waiting.iter().any(|w| w.0 == anchor));
+        defer(&mut lyrics.holds, waiting);
+        assert!(lyrics.holds[&anchor] > 14.0);
+        lyrics.leave(0, 1.0, &timeline, &layout);
+        assert!((1.0 + LANDS..5.0).contains(&lyrics.holds[&anchor]));
+        // Another line that is there still keeps it waiting.
+        lyrics.lines[0].site = site(vec![anchor]);
+        lyrics.lines[1].site = site(vec![anchor]);
+        lyrics.leave(0, 1.0, &timeline, &layout);
+        assert!(lyrics.holds[&anchor] > 19.0);
+    }
+
+    #[test]
+    fn a_line_before_a_break_is_sung_as_fast_as_the_others() {
+        let song = |others: usize| {
+            let mut lines: Vec<_> = (0..others)
+                .map(|n| line(3.0 * n as f32, 3.0 * n as f32 + 3.0, "夜の街を歩いて行く人"))
+                .collect();
+            let start = 3.0 * others as f32;
+            lines.push(line(start, start + 20.0, "朝の街を歩いて行く人"));
+            let last = set(lines).into_iter().filter(|l| l.start >= start - 0.01);
+            let sung = last.flat_map(|l| l.rows).flat_map(|r| r.letters);
+            sung.map(|l| l.sung - start).fold(0.0, f32::max)
+        };
+        // It has about the time of the others, not all of its own.
+        let last = song(8);
+        assert!((2.0..4.0).contains(&last), "{last}");
+        // Too few lines say nothing.
+        assert!(song(2) > 5.0);
     }
 
     #[test]
@@ -1955,7 +2380,7 @@ mod tests {
     #[test]
     fn a_narrow_picture_gets_short_rows() {
         let text = "核融合炉に飛び込んでみたいと思う";
-        for (width, cells) in [(481, 8), (136, 5), (96, 4)] {
+        for (width, cells) in [(481, 8), (136, 5), (96, 3), (81, 3)] {
             let song = SongLyrics {
                 style: LyricStyle::Projected,
                 lines: (0..9)
@@ -1965,6 +2390,8 @@ mod tests {
             let lines = set_lines(&song, Fit::of((width, 271)));
             let widest = lines.iter().flat_map(|l| &l.rows).map(|r| r.width).max();
             assert!(widest.unwrap() <= cells * EM + 1);
+            let most = if width < 96 { 1 } else { MAX_ROWS };
+            assert!(lines.iter().all(|l| l.rows.len() <= most));
             assert!(lines.iter().all(|l| !l.towed));
         }
     }
@@ -1989,12 +2416,12 @@ mod tests {
                 corner: (n, -n),
                 run: Run::Up,
                 cells: Vec::new(),
+                on_road: false,
             });
         }
         let below = Below {
             origin: (0, 0),
-            width: 1,
-            depth: &[1],
+            built: &|_, _| false,
             night: 1.0,
         };
         let tiles = city.tiles(5.01, &below);
@@ -2063,36 +2490,198 @@ mod tests {
     }
 
     #[test]
-    fn letters_stay_readable_over_buildings() {
+    fn a_roof_keeps_its_shade_as_the_camera_moves() {
+        for (style, run) in [
+            (LyricStyle::Projected, Run::Down),
+            (LyricStyle::Projected, Run::Up),
+            (LyricStyle::Standing, Run::Down),
+        ] {
+            let mut lines = set(vec![line(2.0, 6.0, "夜空星光")]);
+            lines[0].site = Some(Site {
+                corner: (0, 0),
+                run,
+                cells: Vec::new(),
+                on_road: false,
+            });
+            let drawn = |(x, y): (i32, i32)| {
+                let below = Below {
+                    origin: (x, y),
+                    built: &|ax, ay| (ax + x + 2 * (ay + y)) % 7 < 3,
+                    night: 1.0,
+                };
+                tile(&lines[0], 0, style, 6.0, &below).unwrap().rgba
+            };
+            let first = drawn((0, 0));
+            for n in 1..200 {
+                assert!(drawn((-n / 2, -n)) == first, "{style:?}: step {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_set_twice_keeps_the_time_of_its_blanks() {
+        let text = "眠れない 午前二時 全てが 急速に変わる";
+        let glyphs = text.chars().map(|c| (c, glyph(c).or(glyph('、')).unwrap()));
+        // No time of its own for the second half: its parts get theirs when they are set.
+        let timed = glyphs.enumerate().map(|(n, (c, g))| {
+            let sung = if n < 9 { 2.0 + n as f32 * 0.1 } else { 2.9 };
+            (c, g, sung)
+        });
+        let wide = Fit {
+            row: 4 * EM + 1,
+            rows: 1,
+            towed: 0,
+        };
+        let again = |lines: &[Line]| -> Vec<Timed> {
+            let rows = lines.iter().flat_map(|l| &l.rows);
+            rows.flat_map(|r| r.text.clone()).collect()
+        };
+        let once = again(&lit(&timed.collect::<Vec<_>>(), 2.0, 9.0, wide));
+        let twice = again(&lit(
+            &once,
+            2.0,
+            9.0,
+            Fit {
+                row: 2 * EM + 1,
+                ..wide
+            },
+        ));
+        for text in [once, twice] {
+            assert!(text.iter().any(|t| t.0 == ' '));
+            for pair in text.windows(2) {
+                let [(a, _, from), (b, _, to)] = pair else {
+                    unreachable!()
+                };
+                assert!(from <= to, "{a} {from} then {b} {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn projected_strokes_have_one_colour_and_hide_the_ground() {
         let mut lines = set(vec![line(2.0, 6.0, "眠れない")]);
         lines[0].site = Some(Site {
             corner: (0, 0),
             run: Run::Up,
             cells: Vec::new(),
+            on_road: false,
+        });
+        for night in [0.0, 1.0] {
+            let below = Below {
+                origin: (-40, -40),
+                built: &|_, _| false,
+                night,
+            };
+            // Before the line is sung, when all of it shows, and once it is sung.
+            for now in [1.99, 6.0] {
+                let tile = tile(&lines[0], 0, LyricStyle::Projected, now, &below).unwrap();
+                let texels: &[[u8; 4]] = tile.rgba.as_chunks().0;
+                let strokes: HashSet<_> = texels.iter().filter(|t| t[3] == 255).collect();
+                assert_eq!(strokes.len(), 1, "{night} {now}: {strokes:?}");
+                let shade = texels.iter().map(|t| t[3]).filter(|&a| a < 255).max();
+                assert!(shade.unwrap() as f32 <= SHADOW * 255.0 + 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn projected_letters_show_on_snow_and_on_a_street_before_they_are_sung() {
+        let mut lines = set(vec![line(2.0, 6.0, "眠れない")]);
+        lines[0].site = Some(Site {
+            corner: (0, 0),
+            run: Run::Up,
+            cells: Vec::new(),
+            on_road: false,
+        });
+        let below = Below {
+            origin: (-40, -40),
+            built: &|_, _| false,
+            night: 0.0,
+        };
+        let tile = tile(&lines[0], 0, LyricStyle::Projected, 1.99, &below).unwrap();
+        let texels: &[[u8; 4]] = tile.rgba.as_chunks().0;
+        let stroke = texels.iter().find(|t| t[3] == 255).unwrap();
+        let of_255 = |rgb: [u8; 3]| {
+            0.3 * f32::from(rgb[0]) + 0.59 * f32::from(rgb[1]) + 0.11 * f32::from(rgb[2])
+        };
+        let level = of_255([stroke[0], stroke[1], stroke[2]]);
+        assert!((150.0..210.0).contains(&level), "{level}");
+        // The shadow falls on one side only: to the lower right in the art.
+        let (w, solid) = (tile.width, |t: &[u8; 4]| t[3] == 255);
+        let shadow = |t: &[u8; 4]| t[3] > 0 && t[3] < 255;
+        let [a, b, c, d] = tile.into;
+        let side = |x: f32, y: f32| {
+            let (dx, dy) = ((a * x + b * y) * FINE as f32, (c * x + d * y) * FINE as f32);
+            let at = |n: usize| {
+                let x = (n % w) as i32 + dx.round() as i32;
+                let y = (n / w) as i32 + dy.round() as i32;
+                &texels[y as usize * w + x as usize]
+            };
+            (0..texels.len())
+                .filter(|&n| solid(&texels[n]) && shadow(at(n)))
+                .count()
+        };
+        let (right, left) = (side(0.9, -1.0), side(-0.9, 1.0));
+        assert!(right > 4 * left, "{right} and {left}");
+    }
+
+    #[test]
+    fn letters_stay_readable_over_buildings_and_roads() {
+        let mut lines = set(vec![line(2.0, 6.0, "眠れない")]);
+        lines[0].site = Some(Site {
+            corner: (0, 0),
+            run: Run::Up,
+            cells: Vec::new(),
+            on_road: false,
         });
         fn texels(rgba: &[u8]) -> &[[u8; 4]] {
             rgba.as_chunks().0
         }
-        let drawn = |style, night, depth: u16| {
+        let drawn = |lines: &[Line], style, night, built: bool| {
             let below = Below {
                 origin: (-40, -40),
-                width: 200,
-                depth: &vec![depth; 200 * 200],
+                built: &|_, _| built,
                 night,
             };
             tile(&lines[0], 0, style, 6.0, &below).unwrap().rgba
         };
+        let mut across = set(vec![line(2.0, 6.0, "眠れない")]);
+        across[0].site = Some(Site {
+            corner: (0, 0),
+            run: Run::Up,
+            cells: Vec::new(),
+            on_road: true,
+        });
         for style in [LyricStyle::Projected, LyricStyle::Standing] {
             for night in [0.0, 1.0] {
-                let (ground, wall) = (drawn(style, night, 1), drawn(style, night, 300));
+                let (ground, wall) = (
+                    drawn(&lines, style, night, false),
+                    drawn(&lines, style, night, true),
+                );
                 assert_eq!(ground.len(), wall.len());
                 let shaded = (texels(&ground).iter().zip(texels(&wall)))
                     .filter(|(g, w)| w[3] > g[3])
                     .count();
-                assert!(shaded > 0, "{style:?} at {night} has no shade on a wall");
+                let projected = style == LyricStyle::Projected;
+                if projected && night == 0.0 {
+                    // By day their own shadow is enough everywhere.
+                    assert!(ground == wall);
+                } else {
+                    assert!(shaded > 0, "{style:?} at {night} has no shade on a wall");
+                }
                 let lit = |rgba| texels(rgba).iter().filter(|t| t[0] > 180).count();
                 assert!(lit(&wall) > 0, "{style:?} at {night} is dark on a wall");
                 assert!(lit(&wall) >= lit(&ground));
+                // Standing letters over a road have the same shade as over a wall. The ground is dark
+                // enough for the light of the others.
+                if projected && night > 0.0 {
+                    let solid = lines[0].rows.iter().flat_map(|r| &r.letters);
+                    let solid: usize = solid.map(|l| l.glyph.pixels().count()).sum();
+                    let shown = texels(&ground).iter().filter(|t| t[3] > 0).count();
+                    assert_eq!(shown, solid * FINE * FINE);
+                }
+                let road = drawn(&across, style, night, false);
+                assert!(road == if projected { &ground } else { &wall }[..]);
             }
         }
     }

@@ -629,7 +629,7 @@ pub struct IsoCanvas {
     sched_t: Vec<f32>,
     frame_tick: u32,
     /// Anchor cell `(i, j)` of the sprite each `depth > 1` pixel shows.
-    anchor: Vec<[i32; 2]>,
+    pub(super) anchor: Vec<[i32; 2]>,
     composite: CompositeScratch,
     /// Composited colour and light map of the current frame.
     rgb: Planes,
