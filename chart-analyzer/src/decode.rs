@@ -20,13 +20,15 @@ use rubato::{
     WindowFunction, calculate_cutoff,
 };
 use symphonia::core::{
-    audio::SampleBuffer,
+    audio::{AudioBuffer, AudioBufferRef, Signal},
     codecs::{CODEC_TYPE_NULL, DecoderOptions},
+    conv::IntoSample,
     errors::Error,
     formats::FormatOptions,
     io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
     probe::Hint,
+    sample::Sample,
 };
 
 use ::fsio::{FsIo, OpenMode};
@@ -159,7 +161,6 @@ pub fn decode_source_with_raw_and_resampled(
     let mut resampler: Option<Resampler> = None;
     let mut source_rate: Option<u32> = None;
     let (mut errors, mut mono) = (0, Vec::new());
-    let mut buffer: Option<SampleBuffer<f32>> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
@@ -221,39 +222,18 @@ pub fn decode_source_with_raw_and_resampled(
                 spec.rate
             );
         }
-        let channels = spec.channels.count().max(1);
-        let buf = match &mut buffer {
-            Some(b) if b.capacity() >= decoded.capacity() * channels => b,
-            slot => slot.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
-        };
-        buf.copy_interleaved_ref(decoded);
-        #[cfg(test)]
-        crate::probe::peak(
-            "MAX_SAMPLE_MAGNITUDE",
-            buf.samples()
-                .iter()
-                .fold(0.0f64, |m, s| m.max(f64::from(s.abs()))),
-        );
-        #[cfg(test)]
-        crate::probe::seen(
-            "MAX_SAMPLE_MAGNITUDE",
-            buf.samples()
-                .iter()
-                .any(|sample| !(-MAX_SAMPLE_MAGNITUDE..=MAX_SAMPLE_MAGNITUDE).contains(sample)),
-        );
-        if buf
-            .samples()
-            .iter()
-            .any(|sample| !(-MAX_SAMPLE_MAGNITUDE..=MAX_SAMPLE_MAGNITUDE).contains(sample))
-        {
-            bail!("audio contains an invalid sample amplitude");
+        match decoded {
+            AudioBufferRef::U8(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
+            AudioBufferRef::U16(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
+            AudioBufferRef::U24(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
+            AudioBufferRef::U32(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
+            AudioBufferRef::S8(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
+            AudioBufferRef::S16(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
+            AudioBufferRef::S24(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
+            AudioBufferRef::S32(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
+            AudioBufferRef::F32(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
+            AudioBufferRef::F64(buf) => mix_planar_into(buf.as_ref(), &mut mono)?,
         }
-        mono.clear();
-        mono.extend(
-            buf.samples()
-                .chunks_exact(channels)
-                .map(|f| f.iter().sum::<f32>() / channels as f32),
-        );
         raw_sink(spec.rate, &mono);
         // The rate is the first packet's.
         let r = match &mut resampler {
@@ -286,6 +266,123 @@ pub fn resample(samples: Vec<f32>, from: u32, to: u32) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+/// Convert planar samples directly into mono `f32`, validating each raw channel sample against
+/// `MAX_SAMPLE_MAGNITUDE` before averaging and preserving the `-0.0` accumulator order of
+/// `Iterator::sum::<f32>()`.
+fn mix_planar_into<T>(buf: &AudioBuffer<T>, mono: &mut Vec<f32>) -> Result<()>
+where
+    T: Sample + IntoSample<f32>,
+{
+    let frames = buf.frames();
+    let channels = buf.spec().channels.count();
+    mono.clear();
+    mono.reserve(frames);
+    #[cfg(test)]
+    let mut peak = 0.0f64;
+    #[cfg(test)]
+    let mut out_of_range = false;
+
+    match channels {
+        1 => {
+            for &raw in &buf.chan(0)[..frames] {
+                let s: f32 = raw.into_sample();
+                #[cfg(test)]
+                {
+                    peak = peak.max(f64::from(s.abs()));
+                }
+                if !(-MAX_SAMPLE_MAGNITUDE..=MAX_SAMPLE_MAGNITUDE).contains(&s) {
+                    #[cfg(test)]
+                    {
+                        out_of_range = true;
+                        continue;
+                    }
+                    #[cfg(not(test))]
+                    bail!("audio contains an invalid sample amplitude");
+                }
+                mono.push(-0.0 + s);
+            }
+        }
+        2 => {
+            let c0 = &buf.chan(0)[..frames];
+            let c1 = &buf.chan(1)[..frames];
+            for (&raw0, &raw1) in c0.iter().zip(c1.iter()) {
+                let s0: f32 = raw0.into_sample();
+                let s1: f32 = raw1.into_sample();
+                #[cfg(test)]
+                {
+                    peak = peak.max(f64::from(s0.abs())).max(f64::from(s1.abs()));
+                }
+                if !(-MAX_SAMPLE_MAGNITUDE..=MAX_SAMPLE_MAGNITUDE).contains(&s0)
+                    || !(-MAX_SAMPLE_MAGNITUDE..=MAX_SAMPLE_MAGNITUDE).contains(&s1)
+                {
+                    #[cfg(test)]
+                    {
+                        out_of_range = true;
+                        continue;
+                    }
+                    #[cfg(not(test))]
+                    bail!("audio contains an invalid sample amplitude");
+                }
+                mono.push(((-0.0 + s0) + s1) / 2.0);
+            }
+        }
+        _ => {
+            let denom = channels.max(1) as f32;
+            for i in 0..frames {
+                let mut sum = -0.0f32;
+                #[cfg(test)]
+                let mut frame_invalid = false;
+                for ch in 0..channels {
+                    let s: f32 = buf.chan(ch)[i].into_sample();
+                    #[cfg(test)]
+                    {
+                        peak = peak.max(f64::from(s.abs()));
+                    }
+                    if !(-MAX_SAMPLE_MAGNITUDE..=MAX_SAMPLE_MAGNITUDE).contains(&s) {
+                        #[cfg(test)]
+                        {
+                            out_of_range = true;
+                            frame_invalid = true;
+                            continue;
+                        }
+                        #[cfg(not(test))]
+                        bail!("audio contains an invalid sample amplitude");
+                    }
+                    sum += s;
+                }
+                #[cfg(test)]
+                if !frame_invalid {
+                    mono.push(sum / denom);
+                }
+                #[cfg(not(test))]
+                mono.push(sum / denom);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    {
+        crate::probe::peak("MAX_SAMPLE_MAGNITUDE", peak);
+        crate::probe::seen("MAX_SAMPLE_MAGNITUDE", out_of_range);
+        if out_of_range {
+            bail!("audio contains an invalid sample amplitude");
+        }
+    }
+    Ok(())
+}
+
+/// Drop consumed prefix only when the buffer is drained or the cursor reaches half capacity,
+/// avoiding per-chunk memmoves.
+fn compact_buffer(buf: &mut Vec<f32>, offset: &mut usize) {
+    if *offset == buf.len() {
+        buf.clear();
+        *offset = 0;
+    } else if *offset > 0 && *offset * 2 >= buf.capacity() {
+        buf.drain(..*offset);
+        *offset = 0;
+    }
+}
+
 /// A sinc resampler fed as the samples come. What it has made is held back by `HELD` samples,
 /// which are the only ones the song's end may cut off (the output is exactly
 /// `round(input * to / from)` long).
@@ -293,11 +390,13 @@ struct Resampler {
     /// `None` when the rates are the same and the samples pass through.
     sinc: Option<SincFixedIn<f32>>,
     ratio: f64,
-    /// Input not yet resampled: less than a chunk.
+    /// Input not yet resampled; unread slice starts at `pending_offset`.
     pending: Vec<f32>,
+    pending_offset: usize,
     out: Vec<Vec<f32>>,
-    /// Output made but not handed on yet.
+    /// Output made but not handed on yet; unread slice starts at `held_offset`.
     held: Vec<f32>,
+    held_offset: usize,
     /// How many samples came in, and how many were handed on.
     taken: usize,
     given: usize,
@@ -309,13 +408,22 @@ struct Resampler {
 /// How much output is held back until more has come, so that the end can be trimmed.
 const HELD: usize = 2 * CHUNK;
 
-/// Hands on all but the last `keep` samples of `held`, counting them in `given`.
-fn release(held: &mut Vec<f32>, given: &mut usize, keep: usize, sink: &mut dyn FnMut(&[f32])) {
-    let n = held.len().saturating_sub(keep);
+/// Hands on all but the last `keep` unread samples of `held`, counting them in `given`.
+fn release(
+    held: &mut Vec<f32>,
+    held_offset: &mut usize,
+    given: &mut usize,
+    keep: usize,
+    sink: &mut dyn FnMut(&[f32]),
+) {
+    let avail = held.len() - *held_offset;
+    let n = avail.saturating_sub(keep);
     if n > 0 {
-        sink(&held[..n]);
+        let start = *held_offset;
+        sink(&held[start..start + n]);
         *given += n;
-        held.drain(..n);
+        *held_offset = start + n;
+        compact_buffer(held, held_offset);
     }
 }
 
@@ -372,8 +480,10 @@ impl Resampler {
             sinc,
             ratio,
             pending: Vec::new(),
+            pending_offset: 0,
             out,
             held: Vec::new(),
+            held_offset: 0,
             taken: 0,
             given: 0,
             #[cfg(test)]
@@ -393,15 +503,23 @@ impl Resampler {
             return Ok(());
         };
         self.pending.extend_from_slice(x);
-        while self.pending.len() >= sinc.input_frames_next() {
+        while self.pending.len() - self.pending_offset >= sinc.input_frames_next() {
             let n = sinc.input_frames_next();
+            let start = self.pending_offset;
             let (used, written) = sinc
-                .process_into_buffer(&[&self.pending[..n]], &mut self.out, None)
+                .process_into_buffer(&[&self.pending[start..start + n]], &mut self.out, None)
                 .map_err(|e| anyhow!("resampling failed: {e}"))?;
             self.held.extend_from_slice(&self.out[0][..written]);
-            self.pending.drain(..used);
-            release(&mut self.held, &mut self.given, hold, sink);
+            self.pending_offset = start + used;
+            release(
+                &mut self.held,
+                &mut self.held_offset,
+                &mut self.given,
+                hold,
+                sink,
+            );
         }
+        compact_buffer(&mut self.pending, &mut self.pending_offset);
         Ok(())
     }
 
@@ -410,8 +528,9 @@ impl Resampler {
     fn finish(mut self, sink: &mut dyn FnMut(&[f32])) -> Result<()> {
         if let Some(sinc) = &mut self.sinc {
             let wanted = (self.taken as f64 * self.ratio).round() as usize;
-            let mut rest = (!self.pending.is_empty()).then_some(&self.pending[..]);
-            while self.given + self.held.len() < wanted {
+            let pending_rest = &self.pending[self.pending_offset..];
+            let mut rest = (!pending_rest.is_empty()).then_some(pending_rest);
+            while self.given + (self.held.len() - self.held_offset) < wanted {
                 let input = rest.take().map(|r| [r]);
                 let (_, written) = sinc
                     .process_partial_into_buffer(
@@ -422,9 +541,16 @@ impl Resampler {
                     .map_err(|e| anyhow!("resampling failed: {e}"))?;
                 self.held.extend_from_slice(&self.out[0][..written]);
             }
-            self.held.truncate(wanted.saturating_sub(self.given));
+            let keep = wanted.saturating_sub(self.given);
+            self.held.truncate(self.held_offset + keep);
         }
-        release(&mut self.held, &mut self.given, 0, sink);
+        release(
+            &mut self.held,
+            &mut self.held_offset,
+            &mut self.given,
+            0,
+            sink,
+        );
         Ok(())
     }
 }
@@ -814,5 +940,81 @@ mod tests {
             decoded_mp3(mp3_with_corrupt_frames(&[(4, limit), (limit + 8, limit)])).is_ok(),
             "MAX_CONSECUTIVE_DECODE_ERRORS 16 and 16"
         );
+    }
+
+    fn check_planar_downmix_parity<T>(values: &[T])
+    where
+        T: Sample + IntoSample<f32> + Copy,
+    {
+        use symphonia::core::audio::{Channels, SampleBuffer, SignalSpec};
+        for channels in [1usize, 2, 6] {
+            for frames in [1usize, 3, 15, 16, 17, 127, 4096] {
+                let spec =
+                    SignalSpec::new(44100, Channels::from_bits_truncate((1 << channels) - 1));
+                let mut buf = AudioBuffer::<T>::new(frames as u64, spec);
+                buf.render_reserved(Some(frames));
+                for ch in 0..channels {
+                    for (i, v) in buf.chan_mut(ch).iter_mut().enumerate() {
+                        *v = values[(i + ch) % values.len()];
+                    }
+                }
+                let mut interleaved = SampleBuffer::<f32>::new(frames as u64, spec);
+                interleaved.copy_interleaved_typed(&buf);
+                let expected: Vec<u32> = interleaved
+                    .samples()
+                    .chunks_exact(channels)
+                    .map(|f| (f.iter().sum::<f32>() / channels as f32).to_bits())
+                    .collect();
+
+                let mut actual = Vec::new();
+                mix_planar_into(&buf, &mut actual).unwrap();
+                let actual_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(actual_bits, expected, "channels={channels} frames={frames}");
+            }
+        }
+    }
+
+    #[test]
+    fn planar_downmix_matches_interleaved_reference_bit_for_bit() {
+        check_planar_downmix_parity(&[0i16, 1, -1, i16::MIN, i16::MAX, 12345]);
+        check_planar_downmix_parity(&[0i32, 1, -1, i32::MIN, i32::MAX, 16_777_217, 16_777_219]);
+        check_planar_downmix_parity(&[
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            0.333_333_34,
+            -0.125,
+        ]);
+    }
+
+    #[test]
+    fn planar_downmix_rejects_raw_channel_magnitude_before_averaging() {
+        use symphonia::core::audio::{Channels, SignalSpec};
+        let spec = SignalSpec::new(44100, Channels::from_bits_truncate(0b11));
+        let mut buf = AudioBuffer::<f32>::new(4, spec);
+        buf.render_reserved(Some(4));
+        buf.chan_mut(0).copy_from_slice(&[0.0, 1.1e12, 0.0, 0.0]);
+        buf.chan_mut(1).copy_from_slice(&[0.0, -1.1e12, 0.0, 0.0]);
+        let mut mono = Vec::new();
+        let error = mix_planar_into(&buf, &mut mono).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid sample amplitude"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn cursor_resampler_matches_single_push_across_compactions() {
+        for (from, to) in [(44_100u32, 22_050u32), (48_000, 22_050), (22_050, 22_050)] {
+            let input = tone_for_test(from, CHUNK * 6 + 333);
+            let want = resampled(&input, from, to, CHUNK, HELD, input.len());
+            for slice in [113usize, 1024, 4097] {
+                let got = resampled(&input, from, to, CHUNK, HELD, slice);
+                assert_eq!(got, want, "{from} -> {to} Hz, slice={slice}");
+            }
+        }
     }
 }
