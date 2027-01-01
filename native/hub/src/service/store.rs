@@ -255,12 +255,14 @@ impl Inner {
     }
 }
 
-/// Writes `bytes` to a file beside `path` and moves it into place, so `path` holds the old value
-/// or the new one, never a part of either. Each write has a file of its own, as another store of
-/// the same library, such as one a binding closed a moment ago left writing, may write the same
-/// name at once.
-fn write_atomically(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
-    create_private_dir(dir)?;
+/// Writes `bytes` to a private temporary file in `dir`, optionally calls `sync_all()`, closes
+/// it, and atomically replaces `path`. Removes the temp file on failure.
+fn write_bytes_atomically_in_dir(
+    dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+    sync: bool,
+) -> io::Result<()> {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -269,12 +271,162 @@ fn write_atomically(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let written = (|| {
         let mut file = create_private_file(&temporary)?;
         file.write_all(bytes)?;
-        fs::rename(&temporary, path)
+        if sync {
+            file.sync_all()?;
+        }
+        drop(file);
+        rename_replacing(&temporary, path)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+/// Writes `bytes` to a file beside `path` and moves it into place, so `path` holds the old value
+/// or the new one, never a part of either. Each write has a file of its own, as another store of
+/// the same library, such as one a binding closed a moment ago left writing, may write the same
+/// name at once.
+fn write_atomically(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    create_private_dir(dir)?;
+    write_bytes_atomically_in_dir(dir, path, bytes, true)
+}
+
+/// Atomically replaces `to` with `from`, retrying briefly on Windows when either path is
+/// transiently held open by an antivirus scanner or concurrent reader.
+pub(crate) fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(error.raw_os_error(), Some(5 | 32))
+                || matches!(
+                    error.kind(),
+                    ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
+                ) =>
+        {
+            for delay_ms in [10u64, 25, 50] {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                if fs::rename(from, to).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes `bytes` to a private temporary file beside `path`, optionally calls `sync_all()`,
+/// closes it, and atomically replaces `path`. Ensures `path`'s parent directory exists with
+/// private (`0o700` Unix) leaf permissions, and removes the temp file on failure.
+pub(crate) fn write_private_atomically_with_sync(
+    path: &Path,
+    bytes: &[u8],
+    sync: bool,
+) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "target path has no parent"))?;
+    if let Some(grandparent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(grandparent)?;
+    }
+    create_private_dir(dir)?;
+    write_bytes_atomically_in_dir(dir, path, bytes, sync)
+}
+
+/// Writes `bytes` to a private temporary file beside `path`, fsyncs, closes it, and atomically
+/// replaces `path`. Ensures `path`'s parent directory exists with private (`0o700` Unix) leaf
+/// permissions, and removes the temp file on failure.
+pub(crate) fn write_private_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_atomically_with_sync(path, bytes, true)
+}
+
+fn remove_symlink_path(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) => fs::remove_dir(path),
+        #[cfg(not(windows))]
+        Err(error) => Err(error),
+    }
+}
+
+/// Removes all entries inside `dir` and then `dir` itself, continuing past individual errors so
+/// unlocked files are still deleted. Never traverses symlinks at `dir` or inside it.
+pub(crate) fn remove_dir_all_best_effort(dir: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        return match remove_symlink_path(dir) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
+    }
+    if !meta.file_type().is_dir() {
+        return match fs::remove_file(dir) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
+    }
+    let mut first_error: Option<io::Error> = None;
+    remove_unlocked_dir_entries(dir, &mut first_error);
+    match fs::remove_dir(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn remove_unlocked_dir_entries(dir: &Path, first_error: &mut Option<io::Error>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => {
+            if first_error.is_none() {
+                *first_error = Some(error);
+            }
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                if first_error.is_none() {
+                    *first_error = Some(error);
+                }
+                continue;
+            }
+        };
+        let path = entry.path();
+        let result = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => remove_symlink_path(&path),
+            Ok(ft) if ft.is_dir() => {
+                remove_unlocked_dir_entries(&path, first_error);
+                fs::remove_dir(&path)
+            }
+            Ok(_) | Err(_) => fs::remove_file(&path),
+        };
+        if let Err(error) = result
+            && error.kind() != ErrorKind::NotFound
+            && first_error.is_none()
+        {
+            *first_error = Some(error);
+        }
+    }
 }
 
 /// Makes the folder, readable by its owner only: what it keeps is the user's library. Its parent
@@ -431,5 +583,34 @@ mod tests {
         assert_eq!(store.load::<Vec<String>>("missing"), None);
         store.clear(None);
         assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_all_best_effort_does_not_traverse_root_or_nested_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap();
+        let outside = root.path().join("outside");
+        let sentinel = outside.join("sentinel.txt");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(&sentinel, b"keep-me").unwrap();
+
+        // Root symlink must be unlinked without touching the target directory.
+        let root_link = root.path().join("root-link");
+        symlink(&outside, &root_link).unwrap();
+        super::remove_dir_all_best_effort(&root_link).unwrap();
+        assert!(fs::symlink_metadata(&root_link).is_err());
+        assert!(sentinel.exists());
+
+        // Nested symlink inside a real directory must also not be traversed.
+        let container = root.path().join("container");
+        fs::create_dir_all(&container).unwrap();
+        let nested_link = container.join("nested-link");
+        symlink(&outside, &nested_link).unwrap();
+        fs::write(container.join("local.txt"), b"remove-me").unwrap();
+        super::remove_dir_all_best_effort(&container).unwrap();
+        assert!(!container.exists());
+        assert!(sentinel.exists());
     }
 }

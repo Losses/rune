@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,12 +26,11 @@ use crate::{
     library_pool::LibraryHandle,
     messages::*,
     node::NodeContext,
-    request_error::ExpectedRequestError,
+    request_error::{ExpectedRequestError, classify},
     rpc::{Slot, TargetRequest},
     service::{
         ServiceBinding,
         lrclib::{self, SongQuery},
-        online_lyrics,
     },
     utils::{GlobalParams, ParamsExtractor, require_library},
 };
@@ -85,17 +83,35 @@ impl Signal for GetLyricByTrackIdRequest {
             return match slot {
                 Slot::Translate => {
                     let binding = binding.context("Streaming library is not available")?;
-                    let response = binding
+                    match binding
                         .translate_get_lyric_by_track_id_request(dart_signal)
-                        .await?;
-                    let Some(mut response) = response else {
-                        return Ok(None);
-                    };
-                    if response.lines.is_empty() && node.online_lyrics.allowed() {
-                        response.lines =
-                            online_lyrics_for_service(&node, binding.as_ref(), item).await;
+                        .await
+                    {
+                        Ok(Some(mut response)) => {
+                            if response.lines.is_empty() && node.online_lyrics.allowed() {
+                                response.lines =
+                                    online_lyrics_for_service(&node, binding.as_ref(), item).await;
+                            }
+                            Ok(Some(response))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(err)
+                            if node.online_lyrics.allowed()
+                                && classify(&err) == RequestErrorKind::Unavailable =>
+                        {
+                            let lines =
+                                online_lyrics_for_service(&node, binding.as_ref(), item).await;
+                            if !lines.is_empty() {
+                                return Ok(Some(GetLyricByTrackIdResponse {
+                                    call_id: None,
+                                    item: item.clone(),
+                                    lines,
+                                }));
+                            }
+                            Err(err)
+                        }
+                        Err(err) => Err(err),
                     }
-                    Ok(Some(response))
                 }
                 Slot::Native => {
                     let binding = binding.context("Streaming library is not available")?;
@@ -159,8 +175,12 @@ impl Signal for GetOnlineLyricsRequest {
         _: Option<Session>,
         _: &Self,
     ) -> Result<Option<Self::Response>> {
+        let stats = node.online_lyrics.cache_stats().await;
         Ok(Some(GetOnlineLyricsResponse {
             enabled: node.online_lyrics.allowed(),
+            cached_tracks: stats.cached_tracks,
+            cache_entries: stats.cache_entries,
+            cache_size_bytes: stats.cache_size_bytes,
             call_id: None,
         }))
     }
@@ -192,17 +212,79 @@ impl Signal for SetOnlineLyricsRequest {
         }
         let _guard = node.online_lyrics_update.lock().await;
         if request.clear_cache {
-            node.online_lyrics.reset().await?;
+            let clear_result = node.online_lyrics.clear_cache().await;
+            let stats = match &clear_result {
+                Ok(stats) => *stats,
+                Err(_) => node.online_lyrics.cache_stats().await,
+            };
+            node.gui_broadcaster
+                .broadcast(&OnlineLyricsSettingsUpdated {
+                    enabled: node.online_lyrics.allowed(),
+                    cached_tracks: stats.cached_tracks,
+                    cache_entries: stats.cache_entries,
+                    cache_size_bytes: stats.cache_size_bytes,
+                    cache_generation: node.online_lyrics.cache_generation(),
+                });
+            clear_result?;
         }
-        let config_dir = Path::new(&*node.config_path).to_owned();
         let enabled = request.enabled;
-        tokio::task::spawn_blocking(move || online_lyrics::set_allowed(&config_dir, enabled))
-            .await??;
-        node.online_lyrics.set_allowed(enabled);
+        node.online_lyrics.persist_allowed(enabled).await?;
         node.item_capabilities_changed();
+        let stats = node.online_lyrics.cache_stats().await;
         node.gui_broadcaster
-            .broadcast(&OnlineLyricsSettingsUpdated { enabled });
+            .broadcast(&OnlineLyricsSettingsUpdated {
+                enabled,
+                cached_tracks: stats.cached_tracks,
+                cache_entries: stats.cache_entries,
+                cache_size_bytes: stats.cache_size_bytes,
+                cache_generation: node.online_lyrics.cache_generation(),
+            });
         Ok(Some(SetOnlineLyricsResponse { call_id: None }))
+    }
+}
+
+impl ParamsExtractor for ClearOnlineLyricsCacheRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, params: &GlobalParams) -> Self::Params {
+        params.node.clone()
+    }
+}
+
+impl Signal for ClearOnlineLyricsCacheRequest {
+    type Params = Arc<NodeContext>;
+    type Response = ClearOnlineLyricsCacheResponse;
+
+    /// Removes cached online lyrics on disk and in memory while preserving user consent.
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _: Option<Session>,
+        _: &Self,
+    ) -> Result<Option<Self::Response>> {
+        let _guard = node.online_lyrics_update.lock().await;
+        let clear_result = node.online_lyrics.clear_cache().await;
+        let stats = match &clear_result {
+            Ok(stats) => *stats,
+            Err(_) => node.online_lyrics.cache_stats().await,
+        };
+        let enabled = node.online_lyrics.allowed();
+        node.gui_broadcaster
+            .broadcast(&OnlineLyricsSettingsUpdated {
+                enabled,
+                cached_tracks: stats.cached_tracks,
+                cache_entries: stats.cache_entries,
+                cache_size_bytes: stats.cache_size_bytes,
+                cache_generation: node.online_lyrics.cache_generation(),
+            });
+        let stats = clear_result?;
+        Ok(Some(ClearOnlineLyricsCacheResponse {
+            enabled,
+            cached_tracks: stats.cached_tracks,
+            cache_entries: stats.cache_entries,
+            cache_size_bytes: stats.cache_size_bytes,
+            call_id: None,
+        }))
     }
 }
 

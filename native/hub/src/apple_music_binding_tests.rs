@@ -1949,11 +1949,13 @@ fn the_songs_of_catalog_collections_are_kept_within_their_bounds_least_used_firs
 
 #[tokio::test]
 async fn kept_online_lyrics_survive_a_restart() {
-    use crate::service::lrclib::{OnlineLyrics, fake::FakeLrclib};
-    use crate::service::online_lyrics::{kept_lyrics_folder, set_allowed};
+    use crate::service::lrclib::{OnlineLyrics, cache_entry_path, fake::FakeLrclib};
+    use crate::service::online_lyrics::set_allowed;
 
     let dir = tempfile::tempdir().unwrap();
-    set_allowed(dir.path(), true).unwrap();
+    let config_dir = dir.path().join("config");
+    let cache_dir = dir.path().join("cache");
+    set_allowed(&config_dir, true).unwrap();
     let song = SongQuery {
         title: "Kept".into(),
         artist: "Artist".into(),
@@ -1968,14 +1970,24 @@ async fn kept_online_lyrics_survive_a_restart() {
             r#"{"instrumental":false,"plainLyrics":"one","syncedLyrics":null}"#,
         )),
     );
-    let first = OnlineLyrics::new(dir.path(), first_lrclib.lrclib(), Arc::new(SystemClock));
+    let first = OnlineLyrics::new(
+        &config_dir,
+        &cache_dir,
+        first_lrclib.lrclib(),
+        Arc::new(SystemClock),
+    );
     assert!(first.allowed());
     assert!(first.lyrics_of(&song).await.is_some());
-    let kept = kept_lyrics_folder(dir.path()).join("lyrics.json");
-    until(|| kept.exists()).await;
+    let kept = cache_entry_path(&cache_dir, &song.cache_key());
+    assert!(kept.exists());
 
     let gone = Arc::new(FakeLrclib::default());
-    let second = OnlineLyrics::new(dir.path(), gone.lrclib(), Arc::new(SystemClock));
+    let second = OnlineLyrics::new(
+        &config_dir,
+        &cache_dir,
+        gone.lrclib(),
+        Arc::new(SystemClock),
+    );
     assert!(second.lyrics_of(&song).await.is_some());
     assert!(gone.asked().is_empty());
 }

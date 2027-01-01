@@ -18,12 +18,14 @@ bool get isNodeInitialized => _nodeInitialized;
 
 Future<void> _defaultInitializeNode() async {
   final configPath = await getSettingsPath();
+  final cachePath = await getCachePath();
   await awaitResponse(
     'InitializeNodeRequest',
     InitializeNodeResponse.rustSignalStream,
     responseCallId: (response) => response.message.callId?.toInt(),
     send: (callId) => InitializeNodeRequest(
       configPath: configPath,
+      cachePath: cachePath,
       callId: callId,
     ).sendSignalToRust(),
   );

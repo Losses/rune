@@ -17,7 +17,7 @@ use cli::{
     server::handle_server,
 };
 use hub::{
-    node::initialize_node,
+    node::initialize_node_with_cache,
     server::{WebSocketService, utils::device::RunMode},
     utils::GlobalParams,
 };
@@ -108,15 +108,20 @@ fn setup_logging() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
-async fn initialize_global_params(lib_path: &str, config_path: &str) -> Result<Arc<GlobalParams>> {
+async fn initialize_global_params(
+    lib_path: &str,
+    config_path: &str,
+    cache_path: Option<&str>,
+) -> Result<Arc<GlobalParams>> {
     #[cfg(not(target_os = "android"))]
     let fsio = Arc::new(FsIo::new());
     #[cfg(target_os = "android")]
     let fsio = Arc::new(FsIo::new(Path::new(".rune/.android-fs.db"), &lib_path)?);
 
-    let node = initialize_node(
+    let node = initialize_node_with_cache(
         config_path,
         config_path,
+        cache_path,
         Arc::new(WebSocketService::new()),
         RunMode::Server,
     )

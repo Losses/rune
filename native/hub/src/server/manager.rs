@@ -1926,6 +1926,7 @@ mod lifecycle_tests {
             "ListLocalLibrariesRequest",
             "GetOnlineLyricsRequest",
             "SetOnlineLyricsRequest",
+            "ClearOnlineLyricsCacheRequest",
             "SyncShareLibraryRequest",
             "SyncAppleMusicLibraryRequest",
             "SetAppleMusicSyncMixesRequest",
@@ -2718,6 +2719,7 @@ mod lifecycle_tests {
         let request = InitializeNodeRequest {
             call_id: None,
             config_path: first.path().to_string_lossy().into_owned(),
+            cache_path: None,
         };
         let node = slot
             .initialize(
@@ -2762,6 +2764,7 @@ mod lifecycle_tests {
                 &InitializeNodeRequest {
                     call_id: None,
                     config_path: second.path().to_string_lossy().into_owned(),
+                    cache_path: None,
                 },
                 Arc::new(Quiet),
             )
@@ -2772,6 +2775,28 @@ mod lifecycle_tests {
         };
         assert_eq!(classify(&error), RequestErrorKind::InvalidInput);
         assert!(format!("{error:#}").contains("configuration path cannot change"));
+        let cache_error = match slot
+            .handle(
+                &InitializeNodeRequest {
+                    call_id: None,
+                    config_path: first.path().to_string_lossy().into_owned(),
+                    cache_path: Some(
+                        second
+                            .path()
+                            .join("other-cache")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                },
+                Arc::new(Quiet),
+            )
+            .await
+        {
+            Ok(_) => anyhow::bail!("another cache path must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(classify(&cache_error), RequestErrorKind::InvalidInput);
+        assert!(format!("{cache_error:#}").contains("cache path cannot change"));
         node.shutdown().await?;
         Ok(())
     }

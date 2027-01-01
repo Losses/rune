@@ -779,5 +779,12 @@
   "settingsLayoutGroup": "Aranĝo",
   "visualizerPreparing": "Preparado de la vidigilo…",
   "visualizerPreparingProgress": "Preparado de la vidigilo ({completed}/{total})…",
-  "playbackBuffering": "Bufrado"
+  "playbackBuffering": "Bufrado",
+  "onlineLyricsCache": "Kaŝmemoro de reta kantoteksto",
+  "clearOnlineLyricsCache": "Viŝi kaŝmemoron",
+  "clearOnlineLyricsCacheSubtitle": "Ĉi tio forigas la tutan kaŝmemorigitan retan kantotekston de ĉi tiu aparato. Rune denove serĉos ĝin ĉe LRCLIB kiam necesos.",
+  "onlineLyricsCacheEmpty": "Neniu kaŝmemorigita kantoteksto",
+  "onlineLyricsCacheSummary": "{count, plural, =1{1 trako kaŝmemorigita ({size})} other{{count} trakoj kaŝmemorigitaj ({size})}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, =1{1 kaŝmemorigita ero ({size})} other{{count} kaŝmemorigitaj eroj ({size})}}",
+  "retry": "Reprovi"
 }

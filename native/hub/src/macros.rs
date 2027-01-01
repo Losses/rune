@@ -232,6 +232,11 @@ mod node_request_loop_tests {
             SetOnlineLyricsResponse
         );
         error_handler!(
+            handle_clear_online_lyrics_cache_request,
+            ClearOnlineLyricsCacheRequest,
+            ClearOnlineLyricsCacheResponse
+        );
+        error_handler!(
             handle_set_mix_with_others_request,
             SetMixWithOthersRequest,
             ()
@@ -529,6 +534,7 @@ mod node_request_loop_tests {
         let (_sync_mixes_tx, sync_mixes_rx) = signal_channel();
         let (_get_online_lyrics_tx, get_online_lyrics_rx) = signal_channel();
         let (_online_lyrics_tx, online_lyrics_rx) = signal_channel();
+        let (_clear_online_lyrics_tx, clear_online_lyrics_rx) = signal_channel();
         let (output_tx, mut output_rx) = mpsc::unbounded_channel();
         let emit = move |signal: &dyn RinfRustSignal| {
             output_tx
@@ -603,6 +609,7 @@ mod node_request_loop_tests {
                 set_apple_music_sync_mixes_request_receiver: sync_mixes_rx,
                 get_online_lyrics_request_receiver: get_online_lyrics_rx,
                 set_online_lyrics_request_receiver: online_lyrics_rx,
+                clear_online_lyrics_cache_request_receiver: clear_online_lyrics_rx,
             },
         ));
 

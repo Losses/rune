@@ -779,5 +779,12 @@
   "settingsLayoutGroup": "Disposition",
   "visualizerPreparing": "Préparation du visualiseur...",
   "visualizerPreparingProgress": "Préparation du visualiseur ({completed}/{total})...",
-  "playbackBuffering": "Mise en mémoire tampon"
+  "playbackBuffering": "Mise en mémoire tampon",
+  "onlineLyricsCache": "Cache des paroles en ligne",
+  "clearOnlineLyricsCache": "Vider le cache",
+  "clearOnlineLyricsCacheSubtitle": "Cette opération supprime toutes les paroles en ligne mises en cache sur cet appareil. Rune les recherchera de nouveau sur LRCLIB si nécessaire.",
+  "onlineLyricsCacheEmpty": "Aucune parole en cache",
+  "onlineLyricsCacheSummary": "{count, plural, one{{count} piste en cache ({size})} other{{count} pistes en cache ({size})}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, one{{count} entrée en cache ({size})} other{{count} entrées en cache ({size})}}",
+  "retry": "Réessayer"
 }

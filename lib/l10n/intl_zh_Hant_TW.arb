@@ -1654,5 +1654,12 @@
   },
   "visualizerPreparing": "正在準備視覺化...",
   "visualizerPreparingProgress": "正在準備視覺化 ({completed}/{total})...",
-  "playbackBuffering": "緩衝中"
+  "playbackBuffering": "緩衝中",
+  "onlineLyricsCache": "線上歌詞快取",
+  "clearOnlineLyricsCache": "清除快取",
+  "clearOnlineLyricsCacheSubtitle": "這會移除此裝置上所有快取的線上歌詞。需要時，Rune 會重新從 LRCLIB 查詢。",
+  "onlineLyricsCacheEmpty": "沒有快取的歌詞",
+  "onlineLyricsCacheSummary": "{count, plural, other{已快取 {count} 首曲目（{size}）}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, other{已快取 {count} 個項目（{size}）}}",
+  "retry": "重試"
 }

@@ -407,23 +407,25 @@ async fn removing_one_library_keeps_global_online_lyrics_while_factory_reset_cle
     set_online_lyrics(&apple.node, true).await?;
     apple.lrclib.answer("/api/get", Some((200, SYNCED_LYRICS)));
     assert_eq!(lyric_lines(&apple, "i.s1").await?.len(), 2);
+    use crate::service::online_lyrics::cache_root;
     let config = Path::new(&*apple.node.config_path).to_owned();
+    let cache = Path::new(&*apple.node.cache_path).to_owned();
     let folder = kept_lyrics_folder(&config);
-    wait_until("the lyrics to be kept on disk", || async {
-        Ok(folder.join("lyrics.json").exists().then_some(()))
-    })
-    .await?;
+    let cache_folder = cache_root(&cache);
+    assert!(cache_folder.join("entries").is_dir());
 
     // Removing a single service library record does not erase device-wide online lyrics.
     remove_apple(&apple, apple.record, false).await?;
     assert!(folder.exists());
+    assert!(cache_folder.exists());
     assert!(allowed(&config));
     assert!(get_online_lyrics(&apple.node).await?);
 
-    // A factory reset (clear_cache: true) deletes config_dir/online-lyrics/, disables lookups,
-    // and notifies the UI even when no library records remain.
+    // A factory reset (clear_cache: true) deletes both config and cache online-lyrics folders,
+    // disables lookups, and notifies the UI even when no library records remain.
     reset_online_lyrics_request(&apple.node).await?;
     assert!(!folder.exists());
+    assert!(!cache_folder.exists());
     assert!(!allowed(&config));
     assert!(!get_online_lyrics(&apple.node).await?);
     let last_update = heard
@@ -939,6 +941,239 @@ async fn subsonic_tracks_prefer_server_lyrics_and_fall_back_to_lrclib_when_empty
     assert_eq!(lines[0].sections[0].content, "one");
     assert_eq!(lrclib.asked().len(), 1);
     assert!(lrclib.asked()[0].contains("track_name=Subsonic+Track&artist_name=Subsonic+Artist"));
+
+    apple.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subsonic_offline_falls_back_to_cached_online_lyrics_and_clear_cache_keeps_consent()
+-> Result<()> {
+    use crate::messages::{ClearOnlineLyricsCacheRequest, GetOnlineLyricsRequest};
+    use crate::service::lrclib::SongQuery;
+    use crate::service::online_lyrics::allowed;
+
+    struct OfflineSubsonicStandIn {
+        library_id: uuid::Uuid,
+        offline: AtomicBool,
+    }
+
+    impl crate::macros::RequestTranslator for OfflineSubsonicStandIn {
+        fn translate_get_lyric_by_track_id_request<'a>(
+            &'a self,
+            request: &'a GetLyricByTrackIdRequest,
+        ) -> crate::service::ServiceFuture<'a, Option<GetLyricByTrackIdResponse>> {
+            Box::pin(async move {
+                if self.offline.load(Ordering::SeqCst) {
+                    return Err(crate::request_error::ExpectedRequestError::Unavailable {
+                        what: "subsonic server",
+                    }
+                    .into());
+                }
+                Ok(Some(GetLyricByTrackIdResponse {
+                    item: request.item.clone().context("item")?,
+                    lines: Vec::new(),
+                    call_id: None,
+                }))
+            })
+        }
+    }
+
+    impl crate::service::ServiceBinding for OfflineSubsonicStandIn {
+        fn library_id(&self) -> uuid::Uuid {
+            self.library_id
+        }
+        fn slots(&self) -> RequestSlots {
+            subsonic_slots()
+        }
+        fn service(&self) -> ServiceKind {
+            ServiceKind::Subsonic
+        }
+        fn lyric_query<'a>(
+            &'a self,
+            _track: &'a str,
+        ) -> crate::service::ServiceFuture<'a, Option<SongQuery>> {
+            Box::pin(async {
+                Ok(Some(SongQuery {
+                    title: "Offline Track".into(),
+                    artist: "Offline Artist".into(),
+                    album: Some("Offline Album".into()),
+                    duration: Some(Duration::from_secs(200)),
+                }))
+            })
+        }
+        fn item_metadata<'a>(
+            &'a self,
+            _track: &'a str,
+            _with_cover: bool,
+        ) -> crate::service::ServiceFuture<
+            'a,
+            (
+                ::database::playing_item::PlayingItemMetadataSummary,
+                Option<String>,
+            ),
+        > {
+            Box::pin(async { anyhow::bail!("unused") })
+        }
+        fn visualizer_covers<'a>(
+            &'a self,
+            _track: &'a str,
+        ) -> crate::service::ServiceFuture<'a, (Option<String>, Vec<String>)> {
+            Box::pin(async { Ok((None, Vec::new())) })
+        }
+        fn playback_source<'a>(
+            &'a self,
+            _track: &'a str,
+        ) -> crate::service::ServiceFuture<'a, ::playback::player::ServiceTarget> {
+            Box::pin(async { anyhow::bail!("unused") })
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let heard = Arc::new(Heard::default());
+    let apple = open_apple_with(
+        dir.path(),
+        AppleOptions {
+            heard: Some(heard.clone()),
+            ..AppleOptions::default()
+        },
+    )
+    .await?;
+    set_online_lyrics(&apple.node, true).await?;
+    apple.lrclib.answer("/api/get", Some((200, SYNCED_LYRICS)));
+    let subsonic_record = write_subsonic_record(&apple.node, "http://127.0.0.1:9".into()).await?;
+    let binding = Arc::new(OfflineSubsonicStandIn {
+        library_id: subsonic_record.0,
+        offline: AtomicBool::new(false),
+    });
+    apple
+        .node
+        .open_service_catalog(Some(subsonic_record), binding.clone())
+        .await?;
+    let ui = apple.node.current_ui().await.context("subsonic ui")?;
+    let item = PlayingItemRef::LibraryTrack {
+        library_id: subsonic_record.0.to_string(),
+        track: "sub-off".into(),
+    };
+
+    // Populate the online lyrics cache while the server returns empty lyrics.
+    let online_lines = dispatch_gui_request(
+        &ui,
+        &GetLyricByTrackIdRequest {
+            call_id: None,
+            item: Some(item.clone()),
+        },
+    )
+    .await?
+    .context("online lyrics")?
+    .lines;
+    assert_eq!(online_lines.len(), 2);
+
+    // Now the remote server becomes unreachable (Unavailable). Cached online lyrics must still
+    // be served without contacting LRCLIB again.
+    binding.offline.store(true, Ordering::SeqCst);
+    apple.lrclib.answer("/api/get", None);
+    let offline_lines = dispatch_gui_request(
+        &ui,
+        &GetLyricByTrackIdRequest {
+            call_id: None,
+            item: Some(item.clone()),
+        },
+    )
+    .await?
+    .context("offline cached fallback")?
+    .lines;
+    assert_eq!(offline_lines.len(), 2);
+    assert_eq!(offline_lines[0].sections[0].content, "one");
+
+    // Verify GetOnlineLyricsRequest reports live cache stats.
+    let status = GetOnlineLyricsRequest { call_id: None }
+        .handle(
+            apple.node.clone(),
+            None,
+            &GetOnlineLyricsRequest { call_id: None },
+        )
+        .await?
+        .context("status")?;
+    assert!(status.enabled);
+    assert_eq!(status.cached_tracks, 1);
+    assert_eq!(status.cache_entries, 1);
+    assert!(status.cache_size_bytes > 0);
+
+    // Clear cache preserves consent while zeroing cache stats and bumping cache_generation.
+    let cleared = ClearOnlineLyricsCacheRequest { call_id: None }
+        .handle(
+            apple.node.clone(),
+            None,
+            &ClearOnlineLyricsCacheRequest { call_id: None },
+        )
+        .await?
+        .context("clear response")?;
+    assert!(cleared.enabled);
+    assert_eq!(cleared.cached_tracks, 0);
+    assert_eq!(cleared.cache_entries, 0);
+    assert_eq!(cleared.cache_size_bytes, 0);
+    assert!(get_online_lyrics(&apple.node).await?);
+    assert!(allowed(Path::new(&*apple.node.config_path)));
+
+    let updates = heard.placed::<OnlineLyricsSettingsUpdated>("OnlineLyricsSettingsUpdated");
+    let (_, last_update) = updates.last().context("broadcast update")?;
+    assert!(last_update.enabled);
+    assert_eq!(last_update.cache_entries, 0);
+    assert!(last_update.cache_generation >= 1);
+
+    // With cache cleared and both remote & LRCLIB unreachable, the Unavailable error propagates.
+    let err = dispatch_gui_request(
+        &ui,
+        &GetLyricByTrackIdRequest {
+            call_id: None,
+            item: Some(item),
+        },
+    )
+    .await;
+    assert!(err.is_err());
+
+    apple.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clear_cache_partial_failure_still_broadcasts_updated_stats_and_generation() -> Result<()> {
+    use crate::messages::ClearOnlineLyricsCacheRequest;
+    use crate::service::online_lyrics::{LEGACY_LYRICS_FILE, kept_lyrics_folder};
+
+    let dir = tempfile::tempdir()?;
+    let heard = Arc::new(Heard::default());
+    let apple = open_apple_with(
+        dir.path(),
+        AppleOptions {
+            heard: Some(heard.clone()),
+            ..AppleOptions::default()
+        },
+    )
+    .await?;
+    set_online_lyrics(&apple.node, true).await?;
+    apple.lrclib.answer("/api/get", Some((200, SYNCED_LYRICS)));
+    assert_eq!(lyric_lines(&apple, "i.s1").await?.len(), 2);
+
+    // Block legacy `lyrics.json` deletion with a non-empty directory so clear_cache partially
+    // succeeds (removes entries/) and then returns an error.
+    let legacy_blocker =
+        kept_lyrics_folder(Path::new(&*apple.node.config_path)).join(LEGACY_LYRICS_FILE);
+    std::fs::create_dir_all(legacy_blocker.join("inner"))?;
+
+    let err = ClearOnlineLyricsCacheRequest { call_id: None }
+        .handle(
+            apple.node.clone(),
+            None,
+            &ClearOnlineLyricsCacheRequest { call_id: None },
+        )
+        .await;
+    assert!(err.is_err());
+
+    let updates = heard.placed::<OnlineLyricsSettingsUpdated>("OnlineLyricsSettingsUpdated");
+    let (_, last_update) = updates.last().context("broadcast update on partial fail")?;
+    assert!(last_update.enabled);
+    assert_eq!(last_update.cache_entries, 0);
+    assert!(last_update.cache_generation >= 1);
 
     apple.finish().await
 }

@@ -3666,5 +3666,11 @@
   "@historySubsecond": {
     "description": "Spoken equivalent of a listening duration below one second."
   },
-  "playbackBuffering": "バッファリングちゅう"
+  "playbackBuffering": "バッファリングちゅう",
+  "onlineLyricsCache": "オンラインリリクスのキャッシュ",
+  "clearOnlineLyricsCache": "キャッシュをクリア",
+  "clearOnlineLyricsCacheSubtitle": "このデバイスにキャッシュされているオンラインリリクスをオールリムーブします。ニードになったとき、エルアールシーリブからルックアップしなおします。",
+  "onlineLyricsCacheEmpty": "キャッシュされたリリクスはありません",
+  "onlineLyricsCacheSummary": "{count, plural, other{{count} トラックをキャッシュ（{size}）}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, other{{count} エントリーをキャッシュ（{size}）}}"
 }

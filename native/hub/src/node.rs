@@ -263,10 +263,23 @@ struct RendererSlot {
     detach_generation: u64,
 }
 
+/// Resolves the effective cache directory for a node, falling back to `<config_path>/cache` when
+/// no platform cache directory was supplied so tests stay isolated inside their temp directories.
+fn resolve_cache_path(config_path: &str, cache_path: Option<&str>) -> String {
+    match cache_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => path.to_owned(),
+        None => Path::new(config_path)
+            .join("cache")
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
 /// Process services shared by every local library and remote controller.
 pub struct NodeContext {
     protocol_version: StdMutex<ProtocolVersion>,
     pub config_path: Arc<String>,
+    pub cache_path: Arc<String>,
     pub run_mode: RunMode,
     pub node_id: Arc<String>,
     pub library_pool: Arc<LibraryPool>,
@@ -712,6 +725,7 @@ impl NodeContext {
     ///
     /// `visualizer` is the one every writer of this node's visualizer state uses: the app passes
     /// its own, and every other node gets an instance of its own.
+    #[cfg(test)]
     pub(crate) async fn new(
         config_path: &str,
         db_path: &str,
@@ -720,9 +734,31 @@ impl NodeContext {
         run_mode: RunMode,
         visualizer: Arc<Visualizer>,
     ) -> Result<Arc<Self>> {
-        Self::with_reconnect_config(
+        Self::new_with_cache(
             config_path,
             db_path,
+            None,
+            broadcaster,
+            os_media_controls,
+            run_mode,
+            visualizer,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_cache(
+        config_path: &str,
+        db_path: &str,
+        cache_path: Option<&str>,
+        broadcaster: Arc<dyn Broadcaster>,
+        os_media_controls: bool,
+        run_mode: RunMode,
+        visualizer: Arc<Visualizer>,
+    ) -> Result<Arc<Self>> {
+        Self::with_reconnect_config_and_cache(
+            config_path,
+            db_path,
+            cache_path,
             broadcaster,
             os_media_controls,
             run_mode,
@@ -735,6 +771,7 @@ impl NodeContext {
     }
 
     /// `services` says how the streaming service libraries reach their services.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn with_reconnect_config(
         config_path: &str,
@@ -747,9 +784,39 @@ impl NodeContext {
         visualizer: Arc<Visualizer>,
         services: ServiceSetup,
     ) -> Result<Arc<Self>> {
+        Self::with_reconnect_config_and_cache(
+            config_path,
+            db_path,
+            None,
+            broadcaster,
+            os_media_controls,
+            run_mode,
+            reconnect_config,
+            wrap_player,
+            visualizer,
+            services,
+        )
+        .await
+    }
+
+    /// `services` says how the streaming service libraries reach their services.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn with_reconnect_config_and_cache(
+        config_path: &str,
+        db_path: &str,
+        cache_path: Option<&str>,
+        broadcaster: Arc<dyn Broadcaster>,
+        os_media_controls: bool,
+        run_mode: RunMode,
+        reconnect_config: ReconnectConfig,
+        wrap_player: PlayerWrap,
+        visualizer: Arc<Visualizer>,
+        services: ServiceSetup,
+    ) -> Result<Arc<Self>> {
         #[cfg(unix)]
         raise_nofile_soft_limit();
         fs::create_dir_all(config_path).context("Create node configuration directory")?;
+        let resolved_cache_path = resolve_cache_path(config_path, cache_path);
         let node_id = Arc::new(get_or_create_node_id(config_path).await?.to_string());
         let websocket_service = Arc::new(WebSocketService::new());
         let ui_library = Arc::new(StdMutex::new(UiLibrary::Closed));
@@ -774,6 +841,7 @@ impl NodeContext {
         keep_service_records_on_this_device(&access_policy, Path::new(config_path));
         let online_lyrics = Arc::new(OnlineLyrics::new(
             Path::new(config_path),
+            Path::new(&resolved_cache_path),
             services.lyrics.clone(),
             Arc::clone(&services.clock),
         ));
@@ -781,6 +849,7 @@ impl NodeContext {
         let node = Arc::new(Self {
             protocol_version: StdMutex::new(PROTOCOL_VERSION),
             config_path: Arc::new(config_path.to_owned()),
+            cache_path: Arc::new(resolved_cache_path),
             run_mode,
             library_pool: LibraryPool::new_with_credentials(
                 Path::new(config_path),
@@ -1029,8 +1098,15 @@ impl NodeContext {
         let _guard = self.online_lyrics_update.lock().await;
         let result = self.online_lyrics.reset().await;
         self.item_capabilities_changed();
+        let stats = self.online_lyrics.cache_stats().await;
         self.gui_broadcaster
-            .broadcast(&crate::messages::OnlineLyricsSettingsUpdated { enabled: false });
+            .broadcast(&crate::messages::OnlineLyricsSettingsUpdated {
+                enabled: false,
+                cached_tracks: stats.cached_tracks,
+                cache_entries: stats.cache_entries,
+                cache_size_bytes: stats.cache_size_bytes,
+                cache_generation: self.online_lyrics.cache_generation(),
+            });
         result
     }
 
@@ -3308,8 +3384,14 @@ impl NodeSlot {
         broadcaster: Arc<dyn Broadcaster>,
     ) -> Result<InitializeNodeResponse> {
         let path = &request.config_path;
-        self.initialize(path, path, broadcaster, RunMode::App)
-            .await?;
+        self.initialize_with_cache(
+            path,
+            path,
+            request.cache_path.as_deref(),
+            broadcaster,
+            RunMode::App,
+        )
+        .await?;
         Ok(InitializeNodeResponse { call_id: None })
     }
     pub async fn initialize(
@@ -3319,6 +3401,18 @@ impl NodeSlot {
         broadcaster: Arc<dyn Broadcaster>,
         run_mode: RunMode,
     ) -> Result<Arc<NodeContext>> {
+        self.initialize_with_cache(config_path, db_path, None, broadcaster, run_mode)
+            .await
+    }
+    pub async fn initialize_with_cache(
+        &self,
+        config_path: &str,
+        db_path: &str,
+        cache_path: Option<&str>,
+        broadcaster: Arc<dyn Broadcaster>,
+        run_mode: RunMode,
+    ) -> Result<Arc<NodeContext>> {
+        let resolved_cache_path = resolve_cache_path(config_path, cache_path);
         let mut slot = self.entry.lock().await;
         let current_generation = self.generation.load(Ordering::Acquire);
         if let Some(existing) = slot.as_ref() {
@@ -3329,6 +3423,12 @@ impl NodeSlot {
                         "Node configuration path cannot change while the node exists"
                     )
                 );
+                ensure!(
+                    Path::new(existing.node.cache_path.as_str()) == Path::new(&resolved_cache_path),
+                    ExpectedRequestError::invalid_input(
+                        "Node cache path cannot change while the node exists"
+                    )
+                );
                 return Ok(existing.node.clone());
             }
             if let Some(stale) = slot.take()
@@ -3337,9 +3437,10 @@ impl NodeSlot {
                 log::error!("Stale node shutdown failed during reinitialization: {error:#}");
             }
         }
-        let node = NodeContext::new(
+        let node = NodeContext::new_with_cache(
             config_path,
             db_path,
+            cache_path,
             broadcaster,
             true,
             run_mode,
@@ -3377,6 +3478,17 @@ pub async fn initialize_node(
     run_mode: RunMode,
 ) -> Result<Arc<NodeContext>> {
     NODE.initialize(config_path, db_path, broadcaster, run_mode)
+        .await
+}
+
+pub async fn initialize_node_with_cache(
+    config_path: &str,
+    db_path: &str,
+    cache_path: Option<&str>,
+    broadcaster: Arc<dyn Broadcaster>,
+    run_mode: RunMode,
+) -> Result<Arc<NodeContext>> {
+    NODE.initialize_with_cache(config_path, db_path, cache_path, broadcaster, run_mode)
         .await
 }
 
@@ -3542,6 +3654,7 @@ mod tests {
         tokio::task::yield_now().await;
         let request = |path: &std_path::Path| InitializeNodeRequest {
             config_path: path.to_string_lossy().into_owned(),
+            cache_path: None,
             call_id: None,
         };
         let file = root.path().join("file");
@@ -3588,6 +3701,7 @@ mod tests {
 
         let request = |path: &std_path::Path, call_id| InitializeNodeRequest {
             config_path: path.to_string_lossy().into_owned(),
+            cache_path: None,
             call_id: Some(call_id),
         };
         answer_initialize_node(

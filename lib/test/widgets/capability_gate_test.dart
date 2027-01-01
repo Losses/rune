@@ -221,6 +221,7 @@ RequestCapabilities snapshot({
     cancelHandoffRequest: capability,
     emptyLibraryCleanupRequest: capability,
     getOnlineLyricsRequest: capability,
+    clearOnlineLyricsCacheRequest: capability,
     compactLibraryDatabaseRequest: capability,
     characterCommandRequest: capability,
     characterStatusRequest: capability,

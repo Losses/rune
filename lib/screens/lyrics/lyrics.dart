@@ -8,6 +8,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../../utils/rune_log.dart';
 import '../../utils/playing_item.dart';
 import '../../utils/api/get_lyric_by_track_id.dart';
+import '../../utils/api/online_lyrics.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../widgets/visualizer/visualizer_controller.dart';
 import '../../widgets/visualizer/visualizer_lyrics.dart';
@@ -25,6 +26,7 @@ class LyricsPage extends StatefulWidget {
     super.key,
     this.loadLyrics,
     this.onlineLyricsUpdates,
+    this.onlineLyricsStatusUpdates,
     this.buildSceneSurface = LyricsBackdrop.visualizer,
     this.loadScene = LyricsBackdrop.loadInVisualizer,
     this.sendSceneLyrics = VisualizerLyrics.sendToRust,
@@ -36,6 +38,10 @@ class LyricsPage extends StatefulWidget {
   /// Notifies when device-wide online lyrics are toggled; the hub's broadcast
   /// by default.
   final Stream<bool>? onlineLyricsUpdates;
+
+  /// Notifies when online lyrics settings or cache generation change; the hub's
+  /// broadcast by default.
+  final Stream<OnlineLyricsStatus>? onlineLyricsStatusUpdates;
 
   /// Builds what draws the scene behind the lyrics; the visualizer by default.
   final Widget Function(VisualizerController controller) buildSceneSurface;
@@ -74,6 +80,10 @@ class _LyricsPageState extends State<LyricsPage>
   int _lyricLoad = 0;
   PlayingItemCapabilitiesProvider? _capabilities;
   StreamSubscription<bool>? _onlineLyricsSubscription;
+  StreamSubscription<({bool enabled, int cacheGeneration})>?
+  _onlineLyricsEventSubscription;
+  bool? _lastOnlineLyricsEnabled;
+  int? _lastOnlineLyricsCacheGeneration;
 
   List<LyricContentLine> _normalizedLyrics = [];
   List<LyricContentLine>? _normalizedSource;
@@ -158,25 +168,78 @@ class _LyricsPageState extends State<LyricsPage>
   @override
   void didUpdateWidget(covariant LyricsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.onlineLyricsUpdates != oldWidget.onlineLyricsUpdates) {
+    if (widget.onlineLyricsUpdates != oldWidget.onlineLyricsUpdates ||
+        widget.onlineLyricsStatusUpdates !=
+            oldWidget.onlineLyricsStatusUpdates) {
       _onlineLyricsSubscription?.cancel();
+      _onlineLyricsSubscription = null;
+      _onlineLyricsEventSubscription?.cancel();
+      _onlineLyricsEventSubscription = null;
       _subscribeOnlineLyrics();
     }
   }
 
   void _subscribeOnlineLyrics() {
-    final updates =
-        widget.onlineLyricsUpdates ??
-        OnlineLyricsSettingsUpdated.rustSignalStream.map(
-          (event) => event.message.enabled,
-        );
-    _onlineLyricsSubscription = updates.listen((_) {
-      if (!mounted) return;
-      if (_offered is RequestCapabilityAvailable &&
-          _cachedPlayingItem != null) {
-        _startLyricLoad(_cachedPlayingItem);
-      }
-    });
+    if (widget.onlineLyricsStatusUpdates != null) {
+      _onlineLyricsEventSubscription = widget.onlineLyricsStatusUpdates!
+          .map(
+            (status) => (
+              enabled: status.enabled,
+              cacheGeneration: status.cacheGeneration,
+            ),
+          )
+          .listen((event) {
+            if (!mounted) return;
+            _handleOnlineLyricsUpdate(
+              enabled: event.enabled,
+              cacheGeneration: event.cacheGeneration,
+            );
+          });
+      return;
+    }
+    if (widget.onlineLyricsUpdates != null) {
+      _onlineLyricsSubscription = widget.onlineLyricsUpdates!.listen((enabled) {
+        if (!mounted) return;
+        _handleOnlineLyricsUpdate(enabled: enabled);
+      });
+      return;
+    }
+    _onlineLyricsEventSubscription = OnlineLyricsSettingsUpdated
+        .rustSignalStream
+        .map(
+          (event) => (
+            enabled: event.message.enabled,
+            cacheGeneration: event.message.cacheGeneration.toInt(),
+          ),
+        )
+        .listen((event) {
+          if (!mounted) return;
+          _handleOnlineLyricsUpdate(
+            enabled: event.enabled,
+            cacheGeneration: event.cacheGeneration,
+          );
+        });
+  }
+
+  void _handleOnlineLyricsUpdate({
+    required bool enabled,
+    int? cacheGeneration,
+  }) {
+    final toggled =
+        _lastOnlineLyricsEnabled == null || _lastOnlineLyricsEnabled != enabled;
+    final cleared =
+        cacheGeneration != null &&
+        (_lastOnlineLyricsCacheGeneration == null ||
+            _lastOnlineLyricsCacheGeneration != cacheGeneration);
+    _lastOnlineLyricsEnabled = enabled;
+    if (cacheGeneration != null) {
+      _lastOnlineLyricsCacheGeneration = cacheGeneration;
+    }
+    if (!toggled && !cleared && cacheGeneration != null) return;
+    _cachedDisplay = null;
+    if (_offered is RequestCapabilityAvailable && _cachedPlayingItem != null) {
+      _startLyricLoad(_cachedPlayingItem);
+    }
   }
 
   @override
@@ -222,6 +285,7 @@ class _LyricsPageState extends State<LyricsPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _onlineLyricsSubscription?.cancel();
+    _onlineLyricsEventSubscription?.cancel();
     playbackStatus.removeListener(_handlePlaybackStatusUpdate);
     playbackStatus.progressNotifier.removeListener(_syncInterpolatedTime);
     _capabilities?.removeListener(_handlePlaybackStatusUpdate);
@@ -310,6 +374,7 @@ class _LyricsPageState extends State<LyricsPage>
 
   void _startLyricLoad(PlayingItem? item) {
     setState(() {
+      _cachedDisplay = null;
       _setRawLyrics(const []);
       _updateTickerState();
       _loadingLyrics = true;

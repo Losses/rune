@@ -7,12 +7,17 @@ use hub::server::utils::device::{RunMode, load_device_info};
 
 use crate::initialize_global_params;
 
-use ::discovery::{DiscoveryParams, config::get_config_dir};
+use ::discovery::{
+    DiscoveryParams,
+    config::{get_cache_dir, get_config_dir},
+};
 
 pub async fn handle_server(addr: String, lib_path: String) -> Result<()> {
     let config_path = get_config_dir()?;
+    let cache_path = get_cache_dir().ok().and_then(|path| path.to_str());
     let device_info = load_device_info(config_path, RunMode::Server).await?;
-    let global_params = initialize_global_params(&lib_path, config_path.to_str().unwrap()).await?;
+    let global_params =
+        initialize_global_params(&lib_path, config_path.to_str().unwrap(), cache_path).await?;
 
     let server_manager = global_params.node.manager()?;
     // The headless server exists to serve, whatever the settings saved by the app say, so

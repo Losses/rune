@@ -3663,5 +3663,11 @@
   "@historySubsecond": {
     "description": "Spoken equivalent of a listening duration below one second."
   },
-  "playbackBuffering": "バッファリング中"
+  "playbackBuffering": "バッファリング中",
+  "onlineLyricsCache": "通信回線経由歌詞暫存",
+  "clearOnlineLyricsCache": "暫存削除",
+  "clearOnlineLyricsCacheSubtitle": "此端末保存通信回線経由歌詞暫存全部削除。必要時、自 LRCLIB 再検索。",
+  "onlineLyricsCacheEmpty": "暫存歌詞無",
+  "onlineLyricsCacheSummary": "{count, plural, other{{count} 曲暫存（{size}）}}",
+  "onlineLyricsCacheEntriesSummary": "{count, plural, other{{count} 件暫存（{size}）}}"
 }
