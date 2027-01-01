@@ -6,14 +6,14 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use sea_orm::{
-    ColumnTrait, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
-};
-use semantic_tone::{CalibratedKnn, l2_normalize, unpack_f32_blob};
+use sea_orm::{ColumnTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
+use semantic_tone::{l2_normalize, unpack_f32_blob};
 
 use crate::actions::analysis::{current_analysis_condition, get_centralized_analysis_result};
 use crate::actions::recommendation::get_recommendation_by_parameter;
-use crate::actions::semantic_tone::current_semantic_tone_condition;
+use crate::actions::semantic_tone::{
+    current_semantic_tone_condition, get_or_build_semantic_tone_knn,
+};
 use crate::connection::{MainDbConnection, RecommendationDbConnection};
 use crate::entities::{audio_artists, media_analysis, media_analysis_semantic_tone, media_files};
 
@@ -143,117 +143,63 @@ pub async fn semantic_anchored_ranking(
     }
 
     let seed_ids_owned = seed_file_ids.to_vec();
-    let Some((seed_model, seed_dim_i32, seed_dim, anchor)) =
-        tokio::task::spawn_blocking(move || {
-            let mut seed_by_id: HashMap<i32, (String, i32, Vec<f32>)> =
-                HashMap::with_capacity(raw_seed_rows.len());
-            for (file_id, model_sha256, embedding_dim, embedding_blob) in raw_seed_rows {
-                let Ok(embedding) = unpack_f32_blob(
-                    &embedding_blob,
-                    Some(usize::try_from(embedding_dim).unwrap_or(0)),
-                ) else {
-                    continue;
-                };
-                seed_by_id.insert(file_id, (model_sha256, embedding_dim, embedding));
+    let Some((seed_model, seed_dim_i32, anchor)) = tokio::task::spawn_blocking(move || {
+        let mut seed_by_id: HashMap<i32, (String, i32, Vec<f32>)> =
+            HashMap::with_capacity(raw_seed_rows.len());
+        for (file_id, model_sha256, embedding_dim, embedding_blob) in raw_seed_rows {
+            let Ok(embedding) = unpack_f32_blob(
+                &embedding_blob,
+                Some(usize::try_from(embedding_dim).unwrap_or(0)),
+            ) else {
+                continue;
+            };
+            seed_by_id.insert(file_id, (model_sha256, embedding_dim, embedding));
+        }
+
+        let first_seed = seed_ids_owned
+            .iter()
+            .filter_map(|id| seed_by_id.get(id))
+            .find(|(_, _, embedding)| !embedding.is_empty());
+
+        let (seed_model, seed_dim_i32, first_emb) = first_seed?;
+        let seed_model = seed_model.clone();
+        let seed_dim_i32 = *seed_dim_i32;
+        let seed_dim = first_emb.len();
+
+        let mut anchor_sum = vec![0.0_f32; seed_dim];
+        let mut seed_count = 0usize;
+        let mut seen_seeds = HashSet::new();
+        for &seed_id in &seed_ids_owned {
+            if !seen_seeds.insert(seed_id) {
+                continue;
             }
-
-            let first_seed = seed_ids_owned
-                .iter()
-                .filter_map(|id| seed_by_id.get(id))
-                .find(|(_, _, embedding)| !embedding.is_empty());
-
-            let (seed_model, seed_dim_i32, first_emb) = first_seed?;
-            let seed_model = seed_model.clone();
-            let seed_dim_i32 = *seed_dim_i32;
-            let seed_dim = first_emb.len();
-
-            let mut anchor_sum = vec![0.0_f32; seed_dim];
-            let mut seed_count = 0usize;
-            let mut seen_seeds = HashSet::new();
-            for &seed_id in &seed_ids_owned {
-                if !seen_seeds.insert(seed_id) {
-                    continue;
-                }
-                let Some((model_sha256, _, embedding)) = seed_by_id.get(&seed_id) else {
-                    continue;
-                };
-                if model_sha256 != &seed_model || embedding.len() != seed_dim {
-                    continue;
-                }
-                let unit = l2_normalize(embedding);
-                for (acc, val) in anchor_sum.iter_mut().zip(unit) {
-                    *acc += val;
-                }
-                seed_count += 1;
+            let Some((model_sha256, _, embedding)) = seed_by_id.get(&seed_id) else {
+                continue;
+            };
+            if model_sha256 != &seed_model || embedding.len() != seed_dim {
+                continue;
             }
-
-            if seed_count == 0 {
-                return None;
+            let unit = l2_normalize(embedding);
+            for (acc, val) in anchor_sum.iter_mut().zip(unit) {
+                *acc += val;
             }
+            seed_count += 1;
+        }
 
-            Some((
-                seed_model,
-                seed_dim_i32,
-                seed_dim,
-                l2_normalize(&anchor_sum),
-            ))
-        })
-        .await
-        .context("Roaming seed anchor worker panicked")?
+        if seed_count == 0 {
+            return None;
+        }
+
+        Some((seed_model, seed_dim_i32, l2_normalize(&anchor_sum)))
+    })
+    .await
+    .context("Roaming seed anchor worker panicked")?
     else {
         return Ok(None);
     };
 
-    let candidate_rows: Vec<(i32, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
-        .join(
-            JoinType::InnerJoin,
-            media_analysis_semantic_tone::Relation::MediaFiles.def(),
-        )
-        .filter(current_semantic_tone_condition())
-        .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(&seed_model))
-        .filter(media_analysis_semantic_tone::Column::EmbeddingDim.eq(seed_dim_i32))
-        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
-        .select_only()
-        .columns([
-            media_analysis_semantic_tone::Column::FileId,
-            media_analysis_semantic_tone::Column::EmbeddingDim,
-            media_analysis_semantic_tone::Column::EmbeddingBlob,
-        ])
-        .into_tuple::<(i32, i32, Vec<u8>)>()
-        .all(main_db)
-        .await?;
-
+    let knn = get_or_build_semantic_tone_knn(main_db, &seed_model, seed_dim_i32).await?;
     tokio::task::spawn_blocking(move || {
-        let mut ids: Vec<u32> = Vec::with_capacity(candidate_rows.len());
-        let mut vectors: Vec<f32> = Vec::with_capacity(candidate_rows.len() * seed_dim);
-        for (file_id, embedding_dim, embedding_blob) in candidate_rows {
-            let Ok(id) = u32::try_from(file_id) else {
-                continue;
-            };
-            let Ok(dim) = usize::try_from(embedding_dim) else {
-                continue;
-            };
-            if dim != seed_dim || embedding_blob.len() != seed_dim * 4 {
-                continue;
-            }
-            let start = vectors.len();
-            let mut valid = true;
-            for &chunk in embedding_blob.as_chunks::<4>().0 {
-                let v = f32::from_le_bytes(chunk);
-                if !v.is_finite() {
-                    valid = false;
-                    break;
-                }
-                vectors.push(v);
-            }
-            if !valid {
-                vectors.truncate(start);
-                continue;
-            }
-            ids.push(id);
-        }
-
-        let knn = CalibratedKnn::from_flat(seed_dim, ids, vectors);
         if knn.is_empty() {
             return None;
         }

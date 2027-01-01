@@ -168,6 +168,20 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Returns `true` if this DSL expression references the track embedding (`SIM(...)`).
+    ///
+    /// Built-in channels in [`SEMANTIC_TONE_CHANNELS`] only reference scalar tones, tags,
+    /// and boolean/weight combinators, so `Channel(_)` returns `false`.
+    pub fn uses_embedding(&self) -> bool {
+        match self {
+            Self::And(args) | Self::Or(args) => args.iter().any(Self::uses_embedding),
+            Self::Not(arg) => arg.uses_embedding(),
+            Self::Weight(terms) => terms.iter().any(|(_, e)| e.uses_embedding()),
+            Self::Channel(_) | Self::Range { .. } | Self::Gauss { .. } | Self::Tag { .. } => false,
+            Self::Sim { .. } => true,
+        }
+    }
+
     /// Canonical DSL string representation.
     pub fn to_dsl(&self) -> String {
         match self {
@@ -1059,5 +1073,42 @@ mod tests {
         assert!((ctx.get_tag("drum and bass", Some("genre")) - 0.74).abs() < 1e-12);
         assert!((ctx.get_tag("Drum--and   Bass", None) - 0.74).abs() < 1e-12);
         assert!((ctx.get_tag("FILM", Some("mood")) - 0.82).abs() < 1e-12);
+    }
+
+    #[test]
+    fn uses_embedding_detects_sim_recursively_across_ast() {
+        for scalar in [
+            "RANGE(bpm, 90, 130, 10)",
+            "GAUSS(energy, 0.7, 0.2)",
+            "TAG(\"happy\", \"mood\")",
+            "TAG(\"electronic\")",
+            "CHANNEL(\"morning\")",
+            "AND(RANGE(valence, 0.5, 1.0), NOT(TAG(\"ambient\", \"genre\")))",
+            "OR(CHANNEL(\"dance\"), WEIGHT(0.6: GAUSS(bpm, 120, 15), 0.4: TAG(\"pop\")))",
+        ] {
+            let expr = parse_dsl(scalar).unwrap();
+            assert!(!expr.uses_embedding(), "expected false for {scalar}");
+        }
+
+        for emb in [
+            "SIM(\"warm\")",
+            "SIM(\"warm\", \"l2\")",
+            "NOT(SIM(\"warm\"))",
+            "AND(RANGE(bpm, 90, 130), SIM(\"warm\"))",
+            "OR(TAG(\"ambient\"), WEIGHT(0.2: SIM(\"dark\", \"cosine\"), 0.8: GAUSS(energy, 0.3, 0.2)))",
+        ] {
+            let expr = parse_dsl(emb).unwrap();
+            assert!(expr.uses_embedding(), "expected true for {emb}");
+        }
+
+        // Confirm none of the static built-in channels depend on embeddings.
+        for spec in &SEMANTIC_TONE_CHANNELS {
+            let parsed = parse_dsl(spec.dsl).unwrap();
+            assert!(
+                !parsed.uses_embedding(),
+                "built-in channel {} unexpectedly uses embedding",
+                spec.slug
+            );
+        }
     }
 }

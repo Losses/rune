@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 use analysis::analysis::{
     NormalizedAnalysisResult, StreamingAnalyzer, analyze_audio, normalize_analysis_result,
@@ -17,9 +17,9 @@ use fsio::FsIo;
 use rayon::prelude::*;
 use sea_orm::sea_query::{Alias, Condition, Expr, Func, OnConflict, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, FromQueryResult,
-    JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
-    TransactionSession, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, ExprTrait,
+    FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    RelationTrait, Statement, TransactionSession, TransactionTrait,
 };
 use semantic_tone::{
     BorrowedTrackContext, CURRENT_ANALYSIS_VERSION, CalibratedKnn, ChartFeatureInputs,
@@ -1365,6 +1365,9 @@ pub async fn upsert_semantic_tone_prediction_with(
     )
     .await?;
     txn.commit().await?;
+    if wrote {
+        invalidate_semantic_tone_knn_cache();
+    }
     Ok(wrote)
 }
 
@@ -1418,6 +1421,9 @@ async fn upsert_semantic_tone_preview(
     )
     .await?;
     txn.commit().await?;
+    if wrote {
+        invalidate_semantic_tone_knn_cache();
+    }
     Ok(wrote)
 }
 
@@ -1597,6 +1603,7 @@ where
         }
 
         let txn = main_db.begin().await?;
+        let mut batch_wrote = false;
         for (file_id, content_hash, content_size, source_uuid, pred) in &predictions {
             if upsert_semantic_tone_preview_on(
                 &txn,
@@ -1610,9 +1617,13 @@ where
             .await?
             {
                 processed += 1;
+                batch_wrote = true;
             }
         }
         txn.commit().await?;
+        if batch_wrote {
+            invalidate_semantic_tone_knn_cache();
+        }
         progress_callback(processed.min(total), total);
     }
 
@@ -1897,6 +1908,7 @@ pub async fn analyze_library_semantic_tone(
                 ));
                 if pending_writes.len() >= TXN_BATCH_SIZE {
                     let txn = main_db.begin().await?;
+                    let mut batch_wrote = false;
                     for (file_id, hash, size, source_uuid, pred) in pending_writes.drain(..) {
                         if upsert_semantic_tone_prediction_on(
                             &txn,
@@ -1912,11 +1924,15 @@ pub async fn analyze_library_semantic_tone(
                         .await?
                         {
                             analyzed += 1;
+                            batch_wrote = true;
                         } else {
                             skipped += 1;
                         }
                     }
                     txn.commit().await?;
+                    if batch_wrote {
+                        invalidate_semantic_tone_knn_cache();
+                    }
                 }
             }
             FileAnalyzeOutcome::Skipped => skipped += 1,
@@ -1926,6 +1942,7 @@ pub async fn analyze_library_semantic_tone(
 
     if !pending_writes.is_empty() {
         let txn = main_db.begin().await?;
+        let mut batch_wrote = false;
         for (file_id, hash, size, source_uuid, pred) in pending_writes.drain(..) {
             if upsert_semantic_tone_prediction_on(
                 &txn,
@@ -1941,11 +1958,15 @@ pub async fn analyze_library_semantic_tone(
             .await?
             {
                 analyzed += 1;
+                batch_wrote = true;
             } else {
                 skipped += 1;
             }
         }
         txn.commit().await?;
+        if batch_wrote {
+            invalidate_semantic_tone_knn_cache();
+        }
     }
 
     Ok(SemanticToneAnalyzeSummary {
@@ -2160,6 +2181,262 @@ pub async fn load_current_semantic_tone_records(
     load_current_semantic_tone_records_scoped(main_db, None, true).await
 }
 
+const MAX_KNN_CACHE_ENTRIES: usize = 16;
+
+type FileStamp = Option<(u64, u128)>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct KnnCacheKey {
+    db_file: String,
+    model_sha256: String,
+    embedding_dim: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
+struct KnnCacheSqlSignature {
+    row_count: i64,
+    min_file_id: i64,
+    max_file_id: i64,
+    sum_file_id: i64,
+    max_row_id: i64,
+    sum_row_id: i64,
+    min_updated_at: String,
+    max_updated_at: String,
+    sum_source_size: i64,
+    total_blob_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KnnCacheSignature {
+    sql: KnnCacheSqlSignature,
+    db_stamp: FileStamp,
+    wal_stamp: FileStamp,
+}
+
+struct CachedKnnEntry {
+    signature: KnnCacheSignature,
+    knn: Arc<CalibratedKnn>,
+}
+
+struct KnnCacheState {
+    generation: u64,
+    entries: HashMap<KnnCacheKey, CachedKnnEntry>,
+}
+
+fn knn_cache() -> &'static Mutex<KnnCacheState> {
+    static CACHE: OnceLock<Mutex<KnnCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(KnnCacheState {
+            generation: 0,
+            entries: HashMap::new(),
+        })
+    })
+}
+
+/// Clear all cached `CalibratedKnn` indices so subsequent queries rebuild from SQLite.
+pub fn invalidate_semantic_tone_knn_cache() {
+    let mut state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    state.generation = state.generation.wrapping_add(1);
+    state.entries.clear();
+}
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((len, modified_nanos))
+}
+
+async fn query_db_file(main_db: &MainDbConnection) -> String {
+    let stmt = Statement::from_string(DbBackend::Sqlite, "PRAGMA database_list".to_owned());
+    let Ok(rows) = main_db.query_all_raw(stmt).await else {
+        return String::new();
+    };
+    for row in rows {
+        if let Ok(name) = row.try_get::<String>("", "name")
+            && name == "main"
+        {
+            return row.try_get::<String>("", "file").unwrap_or_default();
+        }
+    }
+    String::new()
+}
+
+async fn query_knn_signature(
+    main_db: &MainDbConnection,
+    db_file: &str,
+    model_sha256: &str,
+    embedding_dim: i32,
+) -> Result<KnnCacheSignature> {
+    let db_stamp = file_stamp(Path::new(db_file));
+    let wal_stamp = file_stamp(Path::new(&format!("{db_file}-wal")));
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        r#"
+        SELECT
+            COUNT(*) AS row_count,
+            COALESCE(MIN(ms.file_id), 0) AS min_file_id,
+            COALESCE(MAX(ms.file_id), 0) AS max_file_id,
+            CAST(COALESCE(TOTAL(ms.file_id), 0) AS INTEGER) AS sum_file_id,
+            COALESCE(MAX(ms.id), 0) AS max_row_id,
+            CAST(COALESCE(TOTAL(ms.id), 0) AS INTEGER) AS sum_row_id,
+            COALESCE(MIN(ms.updated_at), '') AS min_updated_at,
+            COALESCE(MAX(ms.updated_at), '') AS max_updated_at,
+            CAST(COALESCE(TOTAL(ms.source_size), 0) AS INTEGER) AS sum_source_size,
+            CAST(COALESCE(TOTAL(LENGTH(ms.embedding_blob)), 0) AS INTEGER) AS total_blob_bytes
+        FROM media_analysis_semantic_tone AS ms
+        INNER JOIN media_files AS mf ON mf.id = ms.file_id
+        WHERE ms.analysis_version = ?
+          AND ms.source_hash = mf.content_hash
+          AND ms.source_size = mf.content_size
+          AND ms.model_sha256 = ?
+          AND ms.embedding_dim = ?
+        "#,
+        [
+            CURRENT_ANALYSIS_VERSION.into(),
+            model_sha256.to_owned().into(),
+            embedding_dim.into(),
+        ],
+    );
+    let sql = KnnCacheSqlSignature::find_by_statement(stmt)
+        .one(main_db)
+        .await?
+        .context("Failed to compute Semantic Tone k-NN cache signature")?;
+    Ok(KnnCacheSignature {
+        sql,
+        db_stamp,
+        wal_stamp,
+    })
+}
+
+async fn build_semantic_tone_knn(
+    main_db: &MainDbConnection,
+    model_sha256: &str,
+    embedding_dim_i32: i32,
+) -> Result<Arc<CalibratedKnn>> {
+    let dim = usize::try_from(embedding_dim_i32).unwrap_or(0);
+    let Some(expected_blob_bytes) = dim.checked_mul(4) else {
+        return Ok(Arc::new(CalibratedKnn::from_flat(
+            0,
+            Vec::new(),
+            Vec::new(),
+        )));
+    };
+    let rows: Vec<(i32, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(model_sha256))
+        .filter(media_analysis_semantic_tone::Column::EmbeddingDim.eq(embedding_dim_i32))
+        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+        .select_only()
+        .columns([
+            media_analysis_semantic_tone::Column::FileId,
+            media_analysis_semantic_tone::Column::EmbeddingDim,
+            media_analysis_semantic_tone::Column::EmbeddingBlob,
+        ])
+        .into_tuple::<(i32, i32, Vec<u8>)>()
+        .all(main_db)
+        .await?;
+
+    tokio::task::spawn_blocking(move || {
+        let mut ids: Vec<u32> = Vec::with_capacity(rows.len());
+        let mut vectors: Vec<f32> = Vec::with_capacity(rows.len().saturating_mul(dim));
+        for (file_id, embedding_dim, embedding_blob) in rows {
+            let Ok(id) = u32::try_from(file_id) else {
+                continue;
+            };
+            let Ok(row_dim) = usize::try_from(embedding_dim) else {
+                continue;
+            };
+            if row_dim != dim || embedding_blob.len() != expected_blob_bytes {
+                continue;
+            }
+            let start = vectors.len();
+            let mut valid = true;
+            for &chunk in embedding_blob.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                if !v.is_finite() {
+                    valid = false;
+                    break;
+                }
+                vectors.push(v);
+            }
+            if !valid {
+                vectors.truncate(start);
+                continue;
+            }
+            ids.push(id);
+        }
+        Arc::new(CalibratedKnn::from_flat(dim, ids, vectors))
+    })
+    .await
+    .context("Semantic Tone k-NN build worker panicked")
+}
+
+/// Return a cached `Arc<CalibratedKnn>` for `(db_file, model_sha256, embedding_dim)` when its
+/// lightweight OS file-stamp and SQLite metadata signature still matches, otherwise rebuild using
+/// `from_flat`. In-memory SQLite DBs bypass the process-global cache entirely.
+pub(crate) async fn get_or_build_semantic_tone_knn(
+    main_db: &MainDbConnection,
+    model_sha256: &str,
+    embedding_dim_i32: i32,
+) -> Result<Arc<CalibratedKnn>> {
+    if embedding_dim_i32 <= 0 {
+        return Ok(Arc::new(CalibratedKnn::from_flat(
+            0,
+            Vec::new(),
+            Vec::new(),
+        )));
+    }
+
+    let db_file = query_db_file(main_db).await;
+    if db_file.is_empty() {
+        return build_semantic_tone_knn(main_db, model_sha256, embedding_dim_i32).await;
+    }
+
+    let key = KnnCacheKey {
+        db_file: db_file.clone(),
+        model_sha256: model_sha256.to_owned(),
+        embedding_dim: embedding_dim_i32,
+    };
+    let signature = query_knn_signature(main_db, &db_file, model_sha256, embedding_dim_i32).await?;
+
+    let observed_generation = {
+        let state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = state.entries.get(&key)
+            && entry.signature == signature
+        {
+            return Ok(Arc::clone(&entry.knn));
+        }
+        state.generation
+    };
+
+    let knn = build_semantic_tone_knn(main_db, model_sha256, embedding_dim_i32).await?;
+
+    let mut state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    if state.generation == observed_generation {
+        if state.entries.len() >= MAX_KNN_CACHE_ENTRIES && !state.entries.contains_key(&key) {
+            state.entries.clear();
+        }
+        state.entries.insert(
+            key,
+            CachedKnnEntry {
+                signature,
+                knn: Arc::clone(&knn),
+            },
+        );
+    }
+    Ok(knn)
+}
+
 /// Evaluate a Semantic Tone Tone+Operator DSL expression over all verified tracks, ranked descending.
 pub async fn query_semantic_tone_dsl(
     main_db: &MainDbConnection,
@@ -2168,7 +2445,8 @@ pub async fn query_semantic_tone_dsl(
     limit: usize,
 ) -> Result<Vec<(i32, f64)>> {
     let ast = parse_dsl(dsl_expr).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let records = load_current_semantic_tone_records(main_db).await?;
+    let records =
+        load_current_semantic_tone_records_scoped(main_db, None, ast.uses_embedding()).await?;
     tokio::task::spawn_blocking(move || -> Result<Vec<(i32, f64)>> {
         let mut scored: Vec<(i32, f64)> = Vec::new();
         for rec in &records {
@@ -2194,7 +2472,7 @@ pub async fn recommend_semantic_tone_knn(
     k: usize,
     exclude_self: bool,
 ) -> Result<Vec<(u32, f32)>> {
-    let seed_row: Option<(String, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
+    let seed_row: Option<(String, i32)> = media_analysis_semantic_tone::Entity::find()
         .join(
             JoinType::InnerJoin,
             media_analysis_semantic_tone::Relation::MediaFiles.def(),
@@ -2205,57 +2483,17 @@ pub async fn recommend_semantic_tone_knn(
         .columns([
             media_analysis_semantic_tone::Column::ModelSha256,
             media_analysis_semantic_tone::Column::EmbeddingDim,
-            media_analysis_semantic_tone::Column::EmbeddingBlob,
         ])
-        .into_tuple::<(String, i32, Vec<u8>)>()
+        .into_tuple::<(String, i32)>()
         .one(main_db)
         .await?;
 
-    let (seed_model, seed_dim_i32, seed_blob) =
+    let (seed_model, seed_dim_i32) =
         seed_row.context("Seed file_id has no current Semantic Tone analysis")?;
-    let seed_embedding =
-        unpack_f32_blob(&seed_blob, Some(usize::try_from(seed_dim_i32).unwrap_or(0)))
-            .map_err(|_| anyhow::anyhow!("Seed file_id has no current Semantic Tone analysis"))?;
-    let seed_dim = seed_embedding.len();
-
-    let rows: Vec<(i32, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
-        .join(
-            JoinType::InnerJoin,
-            media_analysis_semantic_tone::Relation::MediaFiles.def(),
-        )
-        .filter(current_semantic_tone_condition())
-        .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(&seed_model))
-        .filter(media_analysis_semantic_tone::Column::EmbeddingDim.eq(seed_dim_i32))
-        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
-        .select_only()
-        .columns([
-            media_analysis_semantic_tone::Column::FileId,
-            media_analysis_semantic_tone::Column::EmbeddingDim,
-            media_analysis_semantic_tone::Column::EmbeddingBlob,
-        ])
-        .into_tuple::<(i32, i32, Vec<u8>)>()
-        .all(main_db)
-        .await?;
-
     let seed = u32::try_from(seed_file_id).context("Invalid seed_file_id")?;
-    tokio::task::spawn_blocking(move || -> Result<Vec<(u32, f32)>> {
-        let mut items: Vec<(u32, Vec<f32>)> = Vec::with_capacity(rows.len());
-        for (file_id, embedding_dim, embedding_blob) in rows {
-            let Ok(embedding) = unpack_f32_blob(
-                &embedding_blob,
-                Some(usize::try_from(embedding_dim).unwrap_or(0)),
-            ) else {
-                continue;
-            };
-            if embedding.len() != seed_dim {
-                continue;
-            }
-            if let Ok(id) = u32::try_from(file_id) {
-                items.push((id, embedding));
-            }
-        }
+    let knn = get_or_build_semantic_tone_knn(main_db, &seed_model, seed_dim_i32).await?;
 
-        let knn = CalibratedKnn::new_with_dim(seed_dim, items);
+    tokio::task::spawn_blocking(move || -> Result<Vec<(u32, f32)>> {
         knn.nearest_by_id(seed, k, exclude_self)
             .context("Seed file_id has no current Semantic Tone analysis")
     })
@@ -2551,6 +2789,285 @@ mod tests {
         );
         assert!(!out.tags.contains_key("instrument:piano"));
         assert!(out.tags.get("instrument:vocals").copied().unwrap_or(0.0) > 0.9);
+    }
+
+    async fn open_memory_migrated_db() -> MainDbConnection {
+        use sea_orm::{ConnectOptions, Database};
+        use sea_orm_migration::MigratorTrait;
+
+        let mut opts = ConnectOptions::new("sqlite::memory:");
+        opts.max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None);
+        let db = Database::connect(opts).await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
+        db
+    }
+
+    async fn insert_test_track_with_tone(
+        db: &MainDbConnection,
+        id: i32,
+        hash: &str,
+        bpm: f64,
+        energy: f64,
+        tag_json: &str,
+        embedding: Vec<f32>,
+    ) {
+        use sea_orm::ActiveValue::Set;
+        let uuid = format!("uuid-{id}");
+        media_files::Entity::insert(media_files::ActiveModel {
+            id: Set(id),
+            source_uuid: Set(uuid.clone()),
+            file_name: Set(format!("track_{id}.flac")),
+            directory: Set("/music".to_owned()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set(hash.to_owned()),
+            content_hash: Set(Some(hash.to_owned())),
+            content_size: Set(Some(1000 + i64::from(id))),
+            last_modified: Set("2026-01-01T00:00:00Z".to_owned()),
+            sample_rate: Set(44_100),
+            duration: Set(rust_decimal::Decimal::from(180)),
+            local_available: Set(true),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+
+        let pred = SemanticToneFilePrediction {
+            bpm,
+            bpm_confidence: 0.9,
+            feel_hz: 2.0,
+            key_id: 0,
+            tones: HashMap::from([("energy".to_owned(), energy), ("valence".to_owned(), 0.5)]),
+            channels: HashMap::from([("morning".to_owned(), energy)]),
+            tags: serde_json::from_str(tag_json).unwrap(),
+            embedding,
+        };
+        let wrote = upsert_semantic_tone_prediction(
+            db,
+            id,
+            hash,
+            1000 + i64::from(id),
+            &uuid,
+            "model-u08",
+            &pred,
+        )
+        .await
+        .unwrap();
+        assert!(wrote);
+    }
+
+    #[tokio::test]
+    async fn dsl_without_embedding_matches_full_load_bit_exact() {
+        let db = open_memory_migrated_db().await;
+        insert_test_track_with_tone(
+            &db,
+            1,
+            "h1",
+            120.0,
+            0.8,
+            r#"{"mood:happy":0.9,"genre:electronic":0.7}"#,
+            vec![1.0, 0.0, 0.0, 0.0],
+        )
+        .await;
+        insert_test_track_with_tone(
+            &db,
+            2,
+            "h2",
+            92.0,
+            0.3,
+            r#"{"mood:calm":0.85,"genre:ambient":0.8}"#,
+            vec![0.0, 1.0, 0.0, 0.0],
+        )
+        .await;
+        insert_test_track_with_tone(
+            &db,
+            3,
+            "h3",
+            128.0,
+            0.65,
+            r#"{"mood:happy":0.5,"genre:pop":0.6}"#,
+            vec![0.7, 0.7, 0.0, 0.0],
+        )
+        .await;
+
+        let full_records = load_current_semantic_tone_records_scoped(&db, None, true)
+            .await
+            .unwrap();
+        for dsl in [
+            "RANGE(bpm, 110, 135, 10)",
+            "AND(GAUSS(energy, 0.7, 0.25), TAG(\"happy\", \"mood\"))",
+            "OR(CHANNEL(\"morning\"), TAG(\"ambient\", \"genre\"))",
+        ] {
+            let ast = parse_dsl(dsl).unwrap();
+            assert!(!ast.uses_embedding());
+            let mut want: Vec<(i32, f64)> = full_records
+                .iter()
+                .map(|r| {
+                    (
+                        r.file_id,
+                        evaluate_dsl(&ast, &r.as_track_context()).unwrap(),
+                    )
+                })
+                .filter(|(_, s)| *s >= 0.0)
+                .collect();
+            want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+            let got = query_semantic_tone_dsl(&db, dsl, 0.0, 10).await.unwrap();
+            assert_eq!(got.len(), want.len(), "len mismatch for {dsl}");
+            for ((gid, gs), (wid, ws)) in got.iter().zip(want.iter()) {
+                assert_eq!(gid, wid, "id mismatch for {dsl}");
+                assert_eq!(gs.to_bits(), ws.to_bits(), "score mismatch for {dsl}");
+            }
+        }
+
+        // Embedding DSL must report uses_embedding() == true and still error cleanly without prototypes.
+        let sim_dsl = "SIM(\"warm\")";
+        assert!(parse_dsl(sim_dsl).unwrap().uses_embedding());
+        assert!(
+            query_semantic_tone_dsl(&db, sim_dsl, 0.0, 10)
+                .await
+                .is_err()
+        );
+    }
+
+    async fn open_file_migrated_db(path: &Path) -> MainDbConnection {
+        use sea_orm::{ConnectOptions, Database};
+        use sea_orm_migration::MigratorTrait;
+
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let mut opts = ConnectOptions::new(url);
+        opts.max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None);
+        let db = Database::connect(opts).await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn knn_cache_hits_invalidates_and_isolates_multiple_dbs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_a = open_file_migrated_db(&dir.path().join("db_a.sqlite")).await;
+        let db_b = open_file_migrated_db(&dir.path().join("db_b.sqlite")).await;
+
+        // Populate db_a: track 1 is closest to track 2.
+        insert_test_track_with_tone(&db_a, 1, "a1", 120.0, 0.5, "{}", vec![1.0, 0.0, 0.0, 0.0])
+            .await;
+        insert_test_track_with_tone(&db_a, 2, "a2", 120.0, 0.5, "{}", vec![0.99, 0.1, 0.0, 0.0])
+            .await;
+        insert_test_track_with_tone(&db_a, 3, "a3", 120.0, 0.5, "{}", vec![0.0, 1.0, 0.0, 0.0])
+            .await;
+
+        // Populate db_b with identical IDs/hashes/sizes/counts, but flipped embeddings: track 1 is closest to track 3.
+        insert_test_track_with_tone(&db_b, 1, "a1", 120.0, 0.5, "{}", vec![1.0, 0.0, 0.0, 0.0])
+            .await;
+        insert_test_track_with_tone(&db_b, 2, "a2", 120.0, 0.5, "{}", vec![0.0, 1.0, 0.0, 0.0])
+            .await;
+        insert_test_track_with_tone(&db_b, 3, "a3", 120.0, 0.5, "{}", vec![0.99, 0.1, 0.0, 0.0])
+            .await;
+
+        let knn_a1 = get_or_build_semantic_tone_knn(&db_a, "model-u08", 4)
+            .await
+            .unwrap();
+        let knn_a2 = get_or_build_semantic_tone_knn(&db_a, "model-u08", 4)
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&knn_a1, &knn_a2),
+            "repeated calls on unchanged db_a must hit Arc cache"
+        );
+
+        let rec_a = recommend_semantic_tone_knn(&db_a, 1, 2, true)
+            .await
+            .unwrap();
+        let rec_b = recommend_semantic_tone_knn(&db_b, 1, 2, true)
+            .await
+            .unwrap();
+        assert_eq!(rec_a[0].0, 2, "db_a must rank track 2 nearest to track 1");
+        assert_eq!(rec_b[0].0, 3, "db_b must rank track 3 nearest to track 1");
+
+        // Update track 3 in db_a to match track 1 closely; upsert must invalidate cache.
+        let flipped_pred = SemanticToneFilePrediction {
+            bpm: 120.0,
+            bpm_confidence: 0.9,
+            feel_hz: 2.0,
+            key_id: 0,
+            tones: HashMap::from([("energy".to_owned(), 0.5)]),
+            channels: HashMap::new(),
+            tags: HashMap::new(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+        };
+        let wrote = upsert_semantic_tone_prediction(
+            &db_a,
+            3,
+            "a3",
+            1003,
+            "uuid-3",
+            "model-u08",
+            &flipped_pred,
+        )
+        .await
+        .unwrap();
+        assert!(wrote);
+        let rec_a_after_upsert = recommend_semantic_tone_knn(&db_a, 1, 2, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            rec_a_after_upsert[0].0, 3,
+            "cache must invalidate after upsert so track 3 becomes nearest"
+        );
+
+        // In-place raw SQL UPDATE of embedding_blob with same byte length and unchanged metadata columns
+        // must still invalidate the cached entry via DB/WAL OS file-stamp change.
+        let knn_before_inplace = get_or_build_semantic_tone_knn(&db_a, "model-u08", 4)
+            .await
+            .unwrap();
+        // Ensure filesystem mtime advances on filesystems with coarse timestamp resolution.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let orthogonal_blob = pack_f32_blob(&[0.0, 1.0, 0.0, 0.0]).unwrap();
+        db_a.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "UPDATE media_analysis_semantic_tone SET embedding_blob = ? WHERE file_id = ?",
+            [orthogonal_blob.into(), 3_i32.into()],
+        ))
+        .await
+        .unwrap();
+        let knn_after_inplace = get_or_build_semantic_tone_knn(&db_a, "model-u08", 4)
+            .await
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&knn_before_inplace, &knn_after_inplace),
+            "in-place raw SQL BLOB UPDATE must invalidate cache via file stamp"
+        );
+        let rec_a_after_inplace = recommend_semantic_tone_knn(&db_a, 1, 2, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            rec_a_after_inplace[0].0, 2,
+            "after in-place UPDATE of track 3 to orthogonal vector, track 2 must rank nearest"
+        );
+
+        // Delete track 3 via raw SQL (testing signature invalidation without explicit helper).
+        media_analysis_semantic_tone::Entity::delete_many()
+            .filter(media_analysis_semantic_tone::Column::FileId.eq(3))
+            .exec(&db_a)
+            .await
+            .unwrap();
+        let rec_a_after_delete = recommend_semantic_tone_knn(&db_a, 1, 2, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            rec_a_after_delete
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "cache signature must detect raw SQL deletion of track 3"
+        );
     }
 }
 
