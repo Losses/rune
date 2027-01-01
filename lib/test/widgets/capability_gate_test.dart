@@ -52,6 +52,7 @@ RequestCapabilities snapshot({
     syncShareLibraryRequest: capability,
     listPeerLibrariesRequest: capability,
     addRemoteLibraryRequest: capability,
+    verifyOpenDalConnectionRequest: capability,
     getSyncSettingsRequest: capability,
     setSyncSettingsRequest: capability,
     setUiVisibilityRequest: capability,
