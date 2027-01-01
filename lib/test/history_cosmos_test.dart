@@ -6056,6 +6056,269 @@ void main() {
       expect(debugCosmosShuttleHighlightBlend(builtAtZero), closeTo(0.0, 1e-6));
     },
   );
+
+  testWidgets(
+    'CosmosIdentity and CosmosControls stay at opacity 0.0 during Hero pop',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      final controller = AnimationController(
+        vsync: const TestVSync(),
+        duration: HistoryMetro.cosmosPushDuration,
+        reverseDuration: HistoryMetro.cosmosPopDuration,
+      );
+      var routeOwnsController = false;
+      addTearDown(() {
+        if (!routeOwnsController) {
+          controller.dispose();
+        }
+      });
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      addTearDown(() {
+        history.dispose();
+        responsive.dispose();
+        screen.dispose();
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              onGenerateRoute: (settings) {
+                routeOwnsController = true;
+                return _ControlledRoute<void>(
+                  settings: settings,
+                  controlledAnimation: controller,
+                  builder: (_) => HistoryCosmosPage(
+                    library: library,
+                    isHeroTransition: true,
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      double ancestorOpacity(Finder finder) {
+        final opacityFinder = find.ancestor(
+          of: finder.first,
+          matching: find.byType(Opacity),
+        );
+        return tester.widget<Opacity>(opacityFinder.first).opacity;
+      }
+
+      // Push to completed and let the entrance reveal settle at 1.0.
+      controller.value = 1.0;
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(ancestorOpacity(find.byType(CosmosIdentity)), 1.0);
+      expect(ancestorOpacity(find.byType(CosmosControls)), 1.0);
+
+      // Start Hero pop (AnimationStatus.reverse) and verify zero peek-out.
+      unawaited(controller.reverse(from: 1.0));
+      for (final t in [0.9, 0.75, 0.5]) {
+        controller.value = t;
+        await tester.pump();
+        expect(
+          ancestorOpacity(find.byType(CosmosIdentity)),
+          0.0,
+          reason: 'CosmosIdentity peeked out during Hero pop at t=$t',
+        );
+        expect(
+          ancestorOpacity(find.byType(CosmosControls)),
+          0.0,
+          reason: 'CosmosControls peeked out during Hero pop at t=$t',
+        );
+      }
+
+      // Verify dismissed state (t = 0.0) also stays at 0.0.
+      controller.value = 0.0;
+      await tester.pump();
+      expect(
+        ancestorOpacity(find.byType(CosmosIdentity)),
+        0.0,
+        reason: 'CosmosIdentity peeked out at dismissed state',
+      );
+      expect(
+        ancestorOpacity(find.byType(CosmosControls)),
+        0.0,
+        reason: 'CosmosControls peeked out at dismissed state',
+      );
+
+      // Interrupt pop by pushing back in while t > 0.62 (0.85 -> forward).
+      // Identity and controls must remain 0.0 during forward and smoothly
+      // return to 1.0 after completed settles.
+      controller.value = 1.0;
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(ancestorOpacity(find.byType(CosmosIdentity)), 1.0);
+      expect(ancestorOpacity(find.byType(CosmosControls)), 1.0);
+
+      unawaited(controller.reverse(from: 1.0));
+      controller.value = 0.85;
+      await tester.pump();
+      expect(ancestorOpacity(find.byType(CosmosIdentity)), 0.0);
+      expect(ancestorOpacity(find.byType(CosmosControls)), 0.0);
+
+      unawaited(controller.forward(from: 0.85));
+      await tester.pump();
+      expect(
+        ancestorOpacity(find.byType(CosmosIdentity)),
+        0.0,
+        reason: 'CosmosIdentity snapped on pop-interrupted-by-push at t=0.85',
+      );
+      expect(
+        ancestorOpacity(find.byType(CosmosControls)),
+        0.0,
+        reason: 'CosmosControls snapped on pop-interrupted-by-push at t=0.85',
+      );
+
+      controller.value = 0.95;
+      await tester.pump();
+      expect(
+        ancestorOpacity(find.byType(CosmosIdentity)),
+        0.0,
+        reason: 'CosmosIdentity snapped during forward recovery at t=0.95',
+      );
+      expect(
+        ancestorOpacity(find.byType(CosmosControls)),
+        0.0,
+        reason: 'CosmosControls snapped during forward recovery at t=0.95',
+      );
+
+      unawaited(controller.forward(from: 0.95));
+      await tester.pumpAndSettle();
+      expect(ancestorOpacity(find.byType(CosmosIdentity)), 1.0);
+      expect(ancestorOpacity(find.byType(CosmosControls)), 1.0);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'CosmosIdentity and CosmosControls stay at 0.0 when push is interrupted by pop',
+    (tester) async {
+      final library = _Library();
+      final history = HistoryScopeProvider(initialScope: _scope);
+      final today = history.todayLocalDate;
+      final response = await library.map(_scope, today, 0);
+      final fullMap = await CosmosMap.fromSignal(response);
+      history.cacheCosmosPreview(_scope, today, response);
+      history.cacheCosmosMap(_scope, today, fullMap);
+
+      final controller = AnimationController(
+        vsync: const TestVSync(),
+        duration: HistoryMetro.cosmosPushDuration,
+        reverseDuration: HistoryMetro.cosmosPopDuration,
+      );
+      var routeOwnsController = false;
+      addTearDown(() {
+        if (!routeOwnsController) {
+          controller.dispose();
+        }
+      });
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 800);
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      addTearDown(() {
+        history.dispose();
+        responsive.dispose();
+        screen.dispose();
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: screen),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: history),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Navigator(
+              onGenerateRoute: (settings) {
+                routeOwnsController = true;
+                return _ControlledRoute<void>(
+                  settings: settings,
+                  controlledAnimation: controller,
+                  builder: (_) => HistoryCosmosPage(
+                    library: library,
+                    isHeroTransition: true,
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      double ancestorOpacity(Finder finder) {
+        final opacityFinder = find.ancestor(
+          of: finder.first,
+          matching: find.byType(Opacity),
+        );
+        return tester.widget<Opacity>(opacityFinder.first).opacity;
+      }
+
+      // Push partway (_hasEntered remains false), then interrupt with pop.
+      unawaited(controller.forward(from: 0.0));
+      controller.value = 0.5;
+      await tester.pump();
+      expect(ancestorOpacity(find.byType(CosmosIdentity)), 0.0);
+      expect(ancestorOpacity(find.byType(CosmosControls)), 0.0);
+
+      unawaited(controller.reverse(from: 0.5));
+      for (final t in [0.4, 0.2, 0.0]) {
+        controller.value = t;
+        await tester.pump();
+        expect(
+          ancestorOpacity(find.byType(CosmosIdentity)),
+          0.0,
+          reason: 'CosmosIdentity peeked out during interrupted push at t=$t',
+        );
+        expect(
+          ancestorOpacity(find.byType(CosmosControls)),
+          0.0,
+          reason: 'CosmosControls peeked out during interrupted push at t=$t',
+        );
+      }
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }
 
 class _GatedNearbyLibrary extends _Library {

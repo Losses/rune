@@ -68,6 +68,9 @@ class RuneRouterFrameImplementation extends StatefulWidget {
   static final Set<Object> _activeCosmosHeroPops = <Object>{};
   static bool _cosmosHeroPopNotifyScheduled = false;
 
+  static bool get isCosmosHeroPopActive =>
+      _activeCosmosHeroPops.isNotEmpty || cosmosHeroPopInProgress.value;
+
   static void _publishCosmosHeroPopState() {
     final active = _activeCosmosHeroPops.isNotEmpty;
     if (SchedulerBinding.instance.schedulerPhase ==
@@ -127,11 +130,14 @@ class _RuneRouterFrameImplementationState
   bool _pendingLabMode = false;
   bool _pendingShowDisk = false;
   bool _chromeSyncScheduled = false;
+  bool _holdingCosmosPopChrome = false;
+  String? _lastPath;
 
   void _syncChromeState() {
     final mainContentBehindChrome =
         _baseMainContentBehindChrome ||
-        RuneRouterFrameImplementation.cosmosHeroPopInProgress.value;
+        _holdingCosmosPopChrome ||
+        RuneRouterFrameImplementation.isCosmosHeroPopActive;
     isMainContentBehindChrome = mainContentBehindChrome;
     NativeSpectrumUnderlayController.instance.updateChromeState(
       mainContentBehindChrome: mainContentBehindChrome,
@@ -196,7 +202,10 @@ class _RuneRouterFrameImplementationState
 
   @override
   Widget build(BuildContext context) {
-    if ($router.path == '/') {
+    final currentPath = $router.path;
+    if (currentPath == '/') {
+      _lastPath = currentPath;
+      _holdingCosmosPopChrome = false;
       return widget.child;
     }
 
@@ -211,6 +220,8 @@ class _RuneRouterFrameImplementationState
     final showDisk = isZune || isCar;
 
     if (crash.report != null) {
+      _lastPath = currentPath;
+      _holdingCosmosPopChrome = false;
       // The report is on a dark background in both themes.
       return StatusBarStyle(
         brightness: Brightness.dark,
@@ -219,12 +230,18 @@ class _RuneRouterFrameImplementationState
     }
 
     if (!library.hasOpenLibrary) {
+      _lastPath = currentPath;
+      _holdingCosmosPopChrome = false;
       return library.isOpeningAtStartup
           ? const StartupOpenRing()
           : Container();
     }
 
     final path = Provider.of<RouterPathProvider>(context).path;
+    if (_lastPath == historyCosmosRoute && path == historyRoute) {
+      _holdingCosmosPopChrome = true;
+    }
+    _lastPath = path;
     final mainContentInvalidationKey = context.select<
       PlaybackStatusProvider,
       ({String? item, PlaybackState state})
@@ -253,7 +270,6 @@ class _RuneRouterFrameImplementationState
     final labMode = watchVisualizerLabMode(context);
     final keptClear = context.keptClear;
     final appTheme = FluentTheme.of(context);
-    final cosmosDarkChrome = isCosmos && !appTheme.brightness.isDark;
 
     final showsScenes =
         path == '/cover_wall' ||
@@ -266,26 +282,14 @@ class _RuneRouterFrameImplementationState
     // and the lyrics page while they show a scene; the chrome over it is dark
     // as well. The scene's theme is the inner one: a theme between it and the
     // chrome would hide it.
-    Widget chromeTheme({required Widget child}) => FluentTheme(
-      data: cosmosDarkChrome ? darkVariantOf(appTheme) : appTheme,
-      child: VisualizerDarkTheme(
-        enabled: showsScenes,
-        child: child,
-      ),
-    );
-    // Create the PlaybackController with a key once
-    final playbackController = KeyedSubtree(
-      key: _playbackControllerKey,
-      child: RepaintBoundary(
-        key: playbackControllerRepaintKey,
-        child: chromeTheme(
-          child: const FocusTraversalOrder(
-            order: NumericFocusOrder(3),
-            child: PlaybackController(),
+    Widget chromeTheme({required bool darkCosmos, required Widget child}) =>
+        FluentTheme(
+          data: darkCosmos ? darkVariantOf(appTheme) : appTheme,
+          child: VisualizerDarkTheme(
+            enabled: showsScenes,
+            child: child,
           ),
-        ),
-      ),
-    );
+        );
 
     final baseBehindChrome = isSpecialLayout || isCosmos;
     _pendingBaseBehindChrome = baseBehindChrome;
@@ -294,7 +298,8 @@ class _RuneRouterFrameImplementationState
     if (!_chromeSyncScheduled &&
         (_pendingBaseBehindChrome != _baseMainContentBehindChrome ||
             _pendingLabMode != _labMode ||
-            _pendingShowDisk != _showDisk)) {
+            _pendingShowDisk != _showDisk ||
+            _holdingCosmosPopChrome)) {
       _chromeSyncScheduled = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _chromeSyncScheduled = false;
@@ -302,7 +307,14 @@ class _RuneRouterFrameImplementationState
         _baseMainContentBehindChrome = _pendingBaseBehindChrome;
         _labMode = _pendingLabMode;
         _showDisk = _pendingShowDisk;
+        final wasHoldingCosmosPopChrome = _holdingCosmosPopChrome;
+        _holdingCosmosPopChrome = false;
+        final heroPopActive =
+            RuneRouterFrameImplementation.isCosmosHeroPopActive;
         _syncChromeState();
+        if (wasHoldingCosmosPopChrome && !heroPopActive) {
+          setState(() {});
+        }
       });
     }
 
@@ -349,8 +361,26 @@ class _RuneRouterFrameImplementationState
                   valueListenable:
                       RuneRouterFrameImplementation.cosmosHeroPopInProgress,
                   builder: (context, cosmosHeroPopPending, _) {
+                    final popChromeActive =
+                        _holdingCosmosPopChrome || cosmosHeroPopPending;
                     final mainContentBehindChrome =
-                        baseBehindChrome || cosmosHeroPopPending;
+                        baseBehindChrome || popChromeActive;
+                    final cosmosDarkChrome =
+                        (isCosmos || popChromeActive) &&
+                        !appTheme.brightness.isDark;
+                    final playbackController = KeyedSubtree(
+                      key: _playbackControllerKey,
+                      child: RepaintBoundary(
+                        key: playbackControllerRepaintKey,
+                        child: chromeTheme(
+                          darkCosmos: cosmosDarkChrome,
+                          child: const FocusTraversalOrder(
+                            order: NumericFocusOrder(3),
+                            child: PlaybackController(),
+                          ),
+                        ),
+                      ),
+                    );
                     return RuneStack(
                   alignment: diskOnRight
                       ? Alignment.centerRight
@@ -416,6 +446,7 @@ class _RuneRouterFrameImplementationState
                                       ),
                                     ),
                                 child: chromeTheme(
+                                  darkCosmos: cosmosDarkChrome,
                                   child: RepaintBoundary(
                                     key: navigationBarRepaintKey,
                                     child: StaticContentSnapshot(
@@ -433,6 +464,7 @@ class _RuneRouterFrameImplementationState
                               top: -12 + keptClear.top,
                               left: -12 + keptClear.left,
                               child: chromeTheme(
+                                darkCosmos: cosmosDarkChrome,
                                 child: const NavigationBackButton(),
                               ),
                             );

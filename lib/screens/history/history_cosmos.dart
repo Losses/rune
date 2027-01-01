@@ -67,7 +67,7 @@ class HistoryCosmosPage extends StatefulWidget {
 
 class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     with
-        SingleTickerProviderStateMixin,
+        TickerProviderStateMixin,
         HistoryScopedLoaderMixin<HistoryCosmosPage, CosmosMap> {
   static const _sidebarInterval = Interval(
     0.0,
@@ -97,8 +97,10 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   GlobalKey<_StageState> _stageKey = GlobalKey<_StageState>();
   final _livePose = ValueNotifier<CosmosCameraPose?>(null);
   late final AnimationController _entranceController;
+  late final AnimationController _hudRevealController;
   Animation<double>? _routeAnimation;
   bool _hasEntered = false;
+  bool _awaitingInterruptedPopReveal = false;
   int _revealGeneration = 0;
   bool _isHeroTransition = true;
   final Object _popChromeToken = Object();
@@ -131,6 +133,10 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
       vsync: this,
       duration: HistoryMetro.cosmosEntranceTotalDuration,
     );
+    _hudRevealController = AnimationController(
+      vsync: this,
+      duration: HistoryMetro.cosmosEntranceTotalDuration,
+    );
   }
 
   void _syncPopChrome(AnimationStatus status) {
@@ -149,23 +155,38 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     _syncPopChrome(status);
     if (!_isHeroTransition) {
       _hasEntered = true;
+      _awaitingInterruptedPopReveal = false;
       _entranceController.value = 1.0;
+      _hudRevealController.value = 1.0;
       return;
     }
-    if (status == AnimationStatus.completed) {
+    if (status == AnimationStatus.reverse ||
+        status == AnimationStatus.dismissed) {
+      _awaitingInterruptedPopReveal = _hasEntered;
+      _hudRevealController.value = 0.0;
+    } else if (status == AnimationStatus.completed) {
       _hasEntered = true;
+      _awaitingInterruptedPopReveal = false;
       final reduced =
           MediaQuery.disableAnimationsOf(context) ||
           MediaQuery.accessibleNavigationOf(context);
       if (reduced) {
         _entranceController.value = 1.0;
-      } else if (_entranceController.value < 1.0) {
-        unawaited(_entranceController.forward(from: 0.0));
+        _hudRevealController.value = 1.0;
+      } else {
+        if (_entranceController.value < 1.0) {
+          unawaited(_entranceController.forward(from: 0.0));
+        }
+        if (_hudRevealController.value < 1.0) {
+          unawaited(_hudRevealController.forward(from: 0.0));
+        }
       }
     } else if (status == AnimationStatus.forward &&
         ((_routeAnimation?.value ?? 0.0) == 0.0 || !_hasEntered)) {
       _hasEntered = false;
+      _awaitingInterruptedPopReveal = false;
       _entranceController.value = 0.0;
+      _hudRevealController.value = 0.0;
       _revealGeneration++;
     }
   }
@@ -175,6 +196,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     RuneRouterFrameImplementation.endCosmosHeroPop(_popChromeToken);
     _routeAnimation?.removeStatusListener(_handleRouteStatus);
     _entranceController.dispose();
+    _hudRevealController.dispose();
     _livePose.dispose();
     super.dispose();
   }
@@ -241,17 +263,24 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
       if (routeAnimation != null) {
         if (!_isHeroTransition) {
           _hasEntered = true;
+          _awaitingInterruptedPopReveal = false;
           _entranceController.value = 1.0;
+          _hudRevealController.value = 1.0;
         } else if (routeAnimation.status == AnimationStatus.reverse) {
           _syncPopChrome(AnimationStatus.reverse);
+          _hudRevealController.value = 0.0;
         } else if (routeAnimation.status == AnimationStatus.completed) {
           _hasEntered = true;
+          _awaitingInterruptedPopReveal = false;
           _entranceController.value = 1.0;
+          _hudRevealController.value = 1.0;
         } else if (!_hasEntered ||
             (routeAnimation.status == AnimationStatus.forward &&
                 routeAnimation.value == 0.0)) {
           _hasEntered = false;
+          _awaitingInterruptedPopReveal = false;
           _entranceController.value = 0.0;
+          _hudRevealController.value = 0.0;
         }
       }
     }
@@ -597,43 +626,52 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                         final stageAnimation = Listenable.merge([
                           routeAnimation,
                           _entranceController,
+                          _hudRevealController,
                         ]);
                         return AnimatedBuilder(
                           animation: stageAnimation,
                           builder: (context, _) {
                             final t = routeAnimation.value;
                             final status = routeAnimation.status;
-                            final reversing =
-                                status == AnimationStatus.reverse;
+                            final isPopping =
+                                status == AnimationStatus.reverse ||
+                                status == AnimationStatus.dismissed;
+                            final hideHud =
+                                isPopping || _awaitingInterruptedPopReveal;
                             final entranceT = _entranceController.value;
+                            final hudT = _hudRevealController.value;
                             final popExit = _hasEntered
                                 ? (1.0 -
                                           HistoryMetro.exit.transform(
                                             ((1.0 - t) / 0.38).clamp(0.0, 1.0),
                                           ))
                                       .clamp(0.0, 1.0)
-                                : 1.0;
+                                : (isPopping ? 0.0 : 1.0);
                             final showEntrance =
                                 _hasEntered ||
                                 status == AnimationStatus.completed ||
-                                reversing;
+                                isPopping;
                             final sidebarProgress = ((showEntrance
                                         ? _sidebarInterval.transform(entranceT)
                                         : 0.0) *
                                     popExit)
                                 .clamp(0.0, 1.0);
                             final sidebarOpacity = sidebarProgress;
-                            final identityProgress = ((showEntrance
-                                        ? _identityInterval.transform(entranceT)
-                                        : 0.0) *
-                                    popExit)
-                                .clamp(0.0, 1.0);
+                            final identityProgress = hideHud
+                                ? 0.0
+                                : ((showEntrance
+                                            ? _identityInterval.transform(hudT)
+                                            : 0.0) *
+                                        popExit)
+                                    .clamp(0.0, 1.0);
                             final identityOpacity = identityProgress;
-                            final controlsProgress = ((showEntrance
-                                        ? _controlsInterval.transform(entranceT)
-                                        : 0.0) *
-                                    popExit)
-                                .clamp(0.0, 1.0);
+                            final controlsProgress = hideHud
+                                ? 0.0
+                                : ((showEntrance
+                                            ? _controlsInterval.transform(hudT)
+                                            : 0.0) *
+                                        popExit)
+                                    .clamp(0.0, 1.0);
                             final controlsOpacity = controlsProgress;
                             final clampedHudOpacity = hasMap
                                 ? controlsOpacity
