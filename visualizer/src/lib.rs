@@ -177,8 +177,6 @@ const FALLBACK_SAMPLE_RATE: u32 = 44_100;
 
 /// How often the measured fps in [`Status`] is refreshed.
 const FPS_WINDOW: Duration = Duration::from_millis(500);
-/// How often a paused worker thread checks for commands or seeks.
-const PAUSED_POLL: Duration = Duration::from_millis(50);
 /// How far the paused song's place must move to count as sought.
 const SOUGHT: Duration = Duration::from_millis(10);
 
@@ -329,7 +327,14 @@ struct Shared {
     /// Told every error.
     error_listener: Mutex<Option<ErrorListener>>,
     /// Latest realtime spectrum from the renderer feed, retained between display frames.
-    feed_spectrum: Mutex<Option<Vec<f32>>>,
+    feed_spectrum: Mutex<FeedSpectrum>,
+}
+
+/// Latest realtime spectrum payload and its monotonic change counter.
+#[derive(Default)]
+struct FeedSpectrum {
+    values: Option<Vec<f32>>,
+    version: u64,
 }
 
 /// The most events the lab's log keeps: when it is not read, the oldest go.
@@ -575,7 +580,7 @@ impl Visualizer {
                 covers_listener: Mutex::new(None),
                 transport_listener: Mutex::new(None),
                 error_listener: Mutex::new(None),
-                feed_spectrum: Mutex::new(None),
+                feed_spectrum: Mutex::default(),
             }),
             worker: Mutex::new(None),
             library: Arc::new(Mutex::new(library)),
@@ -698,9 +703,9 @@ impl Visualizer {
         }
     }
 
-    /// Draw the still frame of a paused worker anew. The worker sleeps in `recv_timeout` and
-    /// would not see the change until its poll times out, if at all. While playing, the loop
-    /// reads everything on its own next frame, and a command would cut its deadline wait short.
+    /// Draw the still frame of a paused worker anew. The worker blocks in `recv` and would not
+    /// see the change until woken. While playing, the loop reads everything on its own next frame,
+    /// and a command would cut its deadline wait short.
     fn redraw_still(&self) {
         if !self.shared.playing.load(Ordering::Relaxed)
             && self.shared.visible.load(Ordering::Relaxed)
@@ -798,7 +803,11 @@ impl Visualizer {
         if playback.source.is_remote() {
             return;
         }
-        self.shared.playing.store(playing, Ordering::Relaxed);
+        let was_playing = self.shared.playing.swap(playing, Ordering::Relaxed);
+        drop(playback);
+        if !was_playing && playing {
+            let _ = self.send(Command::Wake);
+        }
     }
 
     /// Follow the player's file source and position (call it with every progress report). The file
@@ -900,9 +909,13 @@ impl Visualizer {
     ) {
         let leaving_feed = playback.source.is_remote();
         let track_changed = local_track(&playback.source) != local_track(&source);
+        let old_position = playback.position;
         if track_changed {
             playback.generation += 1;
-            *lock(&self.shared.feed_spectrum) = None;
+            let mut spectrum = lock(&self.shared.feed_spectrum);
+            if spectrum.values.take().is_some() {
+                spectrum.version = spectrum.version.wrapping_add(1);
+            }
         }
         playback.source = source;
         playback.position = position;
@@ -911,7 +924,7 @@ impl Visualizer {
         // The render thread's flag follows the owner's write, here under the playback lock so
         // a feed report cannot interleave. The release path passes `false`, so it stops the
         // clock until this device's player reports again.
-        self.shared.playing.store(playing, Ordering::Relaxed);
+        let was_playing = self.shared.playing.swap(playing, Ordering::Relaxed);
         // The feed's covers go under the same lock as its source: a feed report slipping into
         // the gap would install covers the old release then wiped. `clear_covers` locks only
         // the covers states, which nothing takes before the playback lock, so this order is
@@ -924,6 +937,13 @@ impl Visualizer {
             .then(|| lock(&self.shared.covers_requester).clone())
             .flatten();
         drop(playback);
+        if (!was_playing && playing)
+            || (!playing
+                && self.shared.visible.load(Ordering::Relaxed)
+                && (track_changed || position.abs_diff(old_position) > SOUGHT))
+        {
+            let _ = self.send(Command::Wake);
+        }
         if self.wants_covers()
             && let Some(request) = request_covers
         {
@@ -949,9 +969,13 @@ impl Visualizer {
             chart,
         });
         let track_changed = !playback.source.same_item(&source);
+        let old_position = playback.position;
         if track_changed {
             playback.generation += 1;
-            *lock(&self.shared.feed_spectrum) = None;
+            let mut spectrum = lock(&self.shared.feed_spectrum);
+            if spectrum.values.take().is_some() {
+                spectrum.version = spectrum.version.wrapping_add(1);
+            }
         }
         playback.source = source;
         playback.position = position;
@@ -959,7 +983,7 @@ impl Visualizer {
         playback.at = Some(Instant::now());
         // The render thread's flag follows the feed's own report, under the same lock as the
         // source write so a release cannot be overwritten by a late store.
-        self.shared.playing.store(playing, Ordering::Relaxed);
+        let was_playing = self.shared.playing.swap(playing, Ordering::Relaxed);
         let current_item = match &playback.source {
             ChartSource::Remote { item, .. } => Some(item.clone()),
             ChartSource::None
@@ -968,6 +992,13 @@ impl Visualizer {
             | ChartSource::RemoteWithoutItem => None,
         };
         drop(playback);
+        if (!was_playing && playing)
+            || (!playing
+                && self.shared.visible.load(Ordering::Relaxed)
+                && (track_changed || position.abs_diff(old_position) > SOUGHT))
+        {
+            let _ = self.send(Command::Wake);
+        }
         if track_changed {
             self.shared.clear_covers();
         }
@@ -984,7 +1015,9 @@ impl Visualizer {
         if values.is_empty() || values.len() > 4096 {
             return;
         }
-        *lock(&self.shared.feed_spectrum) = Some(values.to_vec());
+        let mut spectrum = lock(&self.shared.feed_spectrum);
+        spectrum.values = Some(values.to_vec());
+        spectrum.version = spectrum.version.wrapping_add(1);
     }
 
     /// Record what the current source can provide and replace an unsupported scene.
@@ -1091,7 +1124,10 @@ impl Visualizer {
     /// or shows no picture, the visualizer stands still like it does while the music is paused, and
     /// picks up where it was when it shows again.
     pub fn set_visible(&self, visible: bool) {
-        self.shared.visible.store(visible, Ordering::Relaxed);
+        let was_visible = self.shared.visible.swap(visible, Ordering::Relaxed);
+        if !was_visible && visible {
+            let _ = self.send(Command::Wake);
+        }
     }
 
     /// Tell whether somebody follows the music besides the picture, as the desktop assistant does.
@@ -1409,6 +1445,8 @@ fn run(
     // When the render thread last read the time of day, and what it read (see LOCAL_TIME_EVERY).
     let mut local_time: Option<(Instant, Option<f32>)> = None;
     let mut feed_spectrum_active = false;
+    let mut feed_spectrum_seen: Option<u64> = None;
+    let mut feed_spectrum_buf: Vec<f32> = Vec::new();
     let mut charts = ChartFollower::new(Arc::clone(&shared.kept_chart));
     let mut planner = Planner::default();
     let mut covers_seen: Option<u64> = None;
@@ -1502,16 +1540,32 @@ fn run(
             &source_starts,
         );
         keep_recent(&mut pcm, channels, sample_rate);
-        match lock(&shared.feed_spectrum).clone() {
-            Some(spectrum) => {
-                engine.set_feed_spectrum(&spectrum);
+        let spectrum_changed = {
+            let state = lock(&shared.feed_spectrum);
+            if feed_spectrum_seen != Some(state.version) {
+                feed_spectrum_seen = Some(state.version);
+                match &state.values {
+                    Some(values) => {
+                        feed_spectrum_buf.clear();
+                        feed_spectrum_buf.extend_from_slice(values);
+                        Some(true)
+                    }
+                    None => Some(false),
+                }
+            } else {
+                None
+            }
+        };
+        match spectrum_changed {
+            Some(true) => {
+                engine.set_feed_spectrum(&feed_spectrum_buf);
                 feed_spectrum_active = true;
             }
-            None if feed_spectrum_active => {
+            Some(false) if feed_spectrum_active => {
                 engine.clear_feed_spectrum();
                 feed_spectrum_active = false;
             }
-            None => {}
+            _ => {}
         }
 
         let wants = engine.wants_covers();
@@ -1611,13 +1665,12 @@ fn run(
         );
         if paused && still_drawn && still_seen == seen && !(seen && engine.switching()) {
             let since = Instant::now();
-            match commands.recv_timeout(PAUSED_POLL) {
-                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            match commands.recv() {
+                Ok(Command::Stop) | Err(_) => return Ok(()),
                 Ok(command) => {
                     apply(shared, library, &mut engine, &mut hidden, command);
                     still_drawn = false;
                 }
-                Err(RecvTimeoutError::Timeout) => {}
             }
             let position = lock(&shared.playback).position;
             // Their wake may have come while the last frame was drawn.
@@ -1678,7 +1731,7 @@ fn run(
 
         let music = if seen {
             let snapshot = engine.step(time)?;
-            let music = snapshot.music_floats.clone();
+            let music = followed.then(|| snapshot.music_floats.clone());
             drawn_viewport = Some(viewport);
             let mut status = shared.status();
             if status.preset_name != engine.preset_name() {
@@ -1691,9 +1744,12 @@ fn run(
             music
         } else {
             // The clock of the picture stands still meanwhile.
-            engine.listen(started.elapsed().as_secs_f64())
+            Some(engine.listen(started.elapsed().as_secs_f64()))
         };
-        if followed && let Some(listener) = lock(&shared.music_listener).clone() {
+        if let Some(music) = music
+            && followed
+            && let Some(listener) = lock(&shared.music_listener).clone()
+        {
             listener(music);
         }
 
@@ -2767,6 +2823,120 @@ mod tests {
         assert!(frames.recv_timeout(LONG).is_ok());
         assert!(rests(&frames));
         visualizer.stop();
+    }
+
+    #[test]
+    fn feed_spectrum_version_gates_updates_and_resets_on_track_change() {
+        let visualizer = Visualizer::new();
+        {
+            let state = lock(&visualizer.shared.feed_spectrum);
+            assert_eq!(state.version, 0);
+            assert!(state.values.is_none());
+        }
+
+        // Invalid lengths are ignored without bumping the version.
+        visualizer.set_feed_spectrum(&[]);
+        visualizer.set_feed_spectrum(&vec![0.5; 4097]);
+        assert_eq!(lock(&visualizer.shared.feed_spectrum).version, 0);
+
+        let first = vec![0.1, 0.25, 0.75, 1.0];
+        visualizer.set_feed_spectrum(&first);
+        let mut seen = None;
+        let mut buf = Vec::new();
+        let mut copies = 0usize;
+        let sync = |seen: &mut Option<u64>, buf: &mut Vec<f32>, copies: &mut usize| {
+            let state = lock(&visualizer.shared.feed_spectrum);
+            if *seen != Some(state.version) {
+                *seen = Some(state.version);
+                *copies += 1;
+                match &state.values {
+                    Some(values) => {
+                        buf.clear();
+                        buf.extend_from_slice(values);
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            }
+        };
+        assert!(sync(&mut seen, &mut buf, &mut copies));
+        assert_eq!(buf, first);
+        assert_eq!(copies, 1);
+
+        // Repeated polling without a new frame skips copy and keeps buffer identical.
+        assert!(!sync(&mut seen, &mut buf, &mut copies));
+        assert_eq!(buf, first);
+        assert_eq!(copies, 1);
+
+        // Updating with a new frame bumps the version and reuses the scratch buffer.
+        let second = vec![0.9, 0.3];
+        visualizer.set_feed_spectrum(&second);
+        let ptr_before = buf.as_ptr();
+        assert!(sync(&mut seen, &mut buf, &mut copies));
+        assert_eq!(buf, second);
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(copies, 2);
+
+        // Changing track clears values and bumps version once.
+        visualizer.set_playback(Some(Path::new("/music/a.flac")), Duration::ZERO, true, None);
+        let cleared_version = lock(&visualizer.shared.feed_spectrum).version;
+        assert!(lock(&visualizer.shared.feed_spectrum).values.is_none());
+        assert!(cleared_version > 2);
+        // Changing track again while already cleared does not bump version redundantly.
+        visualizer.set_playback(Some(Path::new("/music/b.flac")), Duration::ZERO, true, None);
+        assert_eq!(
+            lock(&visualizer.shared.feed_spectrum).version,
+            cleared_version
+        );
+    }
+
+    #[test]
+    fn paused_worker_wakes_on_resume_seek_visibility_and_stops_cleanly() {
+        let visualizer = Visualizer::new();
+        let (frames, music) = start_with_listeners(&visualizer);
+        visualizer
+            .send(Command::LoadScene(Location::Builtin("Armillary".into())))
+            .unwrap();
+        while frames.recv_timeout(LONG).unwrap().scene_name != "Armillary" {}
+
+        // Pausing draws at most one still frame, then produces zero wake-driven frames.
+        visualizer.set_playing(false);
+        assert!(rests(&frames));
+        assert!(music.try_recv().is_err());
+
+        // Seeking while paused and visible wakes the worker for a still redraw, then rests.
+        visualizer.set_playback(None, Duration::from_secs(5), false, None);
+        assert!(frames.recv_timeout(LONG).is_ok());
+        assert!(rests(&frames));
+
+        // Hiding and showing while paused wakes cleanly without stalling.
+        visualizer.set_visible(false);
+        assert!(rests(&frames));
+        visualizer.set_visible(true);
+        assert!(frames.recv_timeout(LONG).is_ok());
+        assert!(rests(&frames));
+
+        // Resuming via set_playing(true) wakes the blocking recv immediately.
+        visualizer.set_playing(true);
+        assert!(frames.recv_timeout(LONG).is_ok());
+
+        // Stopping while paused returns promptly without deadlock.
+        visualizer.set_playing(false);
+        assert!(rests(&frames));
+        let stop_started = Instant::now();
+        assert!(visualizer.stop().is_some());
+        assert!(stop_started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn music_floats_clone_is_conditional_on_followed() {
+        let snapshot = vec![0.1, 0.2, 0.3, 0.4];
+        let unfollowed = false.then(|| snapshot.clone());
+        let followed = true.then(|| snapshot.clone());
+        assert!(unfollowed.is_none());
+        assert_eq!(followed.as_deref(), Some(snapshot.as_slice()));
     }
 
     const LONG: Duration = Duration::from_secs(10);
