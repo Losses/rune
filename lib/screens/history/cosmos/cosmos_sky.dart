@@ -65,6 +65,7 @@ class CosmosSky extends StatefulWidget {
     this.flightPose,
     this.highlightBlend = 1.0,
     this.railWidthOverride,
+    this.parallaxShift = 0.0,
   });
 
   final CosmosMap map;
@@ -153,6 +154,10 @@ class CosmosSky extends StatefulWidget {
   /// Optional rail clip width override during Hero flight so the clip opens
   /// and closes smoothly with the expanding/shrinking card.
   final double? railWidthOverride;
+
+  /// Horizontal parallax shift carried from the overview preview tile during
+  /// Hero flight so guide rings, dust, and lit stars match 1:1 on landing.
+  final double parallaxShift;
 
   int get _index => stops.isEmpty ? selected : stop;
   int get _total => stops.isEmpty ? map.length : stops.length;

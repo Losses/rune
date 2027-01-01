@@ -30,7 +30,20 @@ class HistoryArtworkCache {
 
   static const _capacity = 512;
   final _paths = <_Reference, Future<String?>>{};
+  final _resolved = <_Reference, String?>{};
   final _pending = <_Reference, Completer<String?>>{};
+
+  /// Returns whether [key] (with optional [kind]) has already resolved.
+  bool hasResolved(String key, {HistoryEntityKindSignal? kind}) =>
+      _resolved.containsKey((kind: kind, key: key));
+
+  /// Returns the synchronously cached path for [key], or null if unresolved.
+  String? peek(String key, {HistoryEntityKindSignal? kind}) {
+    final reference = (kind: kind, key: key);
+    final hit = _paths.remove(reference);
+    if (hit != null) _paths[reference] = hit;
+    return _resolved[reference];
+  }
 
   /// Requests an artwork UUID if [kind] is omitted, otherwise an entity.
   Future<String?> resolve(String key, {HistoryEntityKindSignal? kind}) {
@@ -41,7 +54,11 @@ class HistoryArtworkCache {
     if (pending != null) return pending.future;
     final request = Completer<String?>();
     _paths[reference] = request.future;
-    if (_paths.length > _capacity) _paths.remove(_paths.keys.first);
+    if (_paths.length > _capacity) {
+      final evicted = _paths.keys.first;
+      _paths.remove(evicted);
+      _resolved.remove(evicted);
+    }
     if (_pending.isEmpty) scheduleMicrotask(_flush);
     _pending[reference] = request;
     return request.future;
@@ -70,17 +87,22 @@ class HistoryArtworkCache {
             (kind: item.entity.kind, key: item.entity.key): item.path,
         };
         for (final entry in chunk) {
-          entry.value.complete(
-            entry.key.kind == null
-                ? response.coverPaths[entry.key.key]
-                : paths[entry.key],
-          );
+          final value = entry.key.kind == null
+              ? response.coverPaths[entry.key.key]
+              : paths[entry.key];
+          if (identical(_paths[entry.key], entry.value.future)) {
+            _resolved[entry.key] = value;
+          }
+          entry.value.complete(value);
         }
       } catch (_) {
         // Artwork is optional. Preserve Rune's generated cover on failure
         // and allow a later visit to retry a transient lookup error.
         for (final entry in chunk) {
-          _paths.remove(entry.key);
+          if (identical(_paths[entry.key], entry.value.future)) {
+            _paths.remove(entry.key);
+            _resolved.remove(entry.key);
+          }
           entry.value.complete(null);
         }
       }
@@ -123,7 +145,11 @@ class HistoryArtwork extends StatelessWidget {
     final uuid = coverArtUuid?.trim();
     final hasUuid = uuid != null && uuid.isNotEmpty;
     final key = hasUuid ? uuid : entityKey;
+    final resolvedKind = hasUuid ? null : kind;
+    HistoryArtworkCache? cache;
     Future<String?>? path;
+    bool isResolved = false;
+    String? resolvedPath;
     if (scope != null &&
         key != null &&
         key.isNotEmpty &&
@@ -133,11 +159,16 @@ class HistoryArtwork extends StatelessWidget {
           (s) => s.historyArtworkRequest,
           listen: true,
         )) {
-      var cache = _caches[scope];
+      cache = _caches[scope];
       if (cache == null || cache.generation != generation) {
         cache = _caches[scope] = HistoryArtworkCache(generation);
       }
-      path = cache.resolve(key, kind: hasUuid ? null : kind);
+      if (cache.hasResolved(key, kind: resolvedKind)) {
+        isResolved = true;
+        resolvedPath = cache.peek(key, kind: resolvedKind);
+      } else {
+        path = cache.resolve(key, kind: resolvedKind);
+      }
     }
     return ExcludeSemantics(
       child: SizedBox.square(
@@ -162,6 +193,7 @@ class HistoryArtwork extends StatelessWidget {
                       size: side,
                       hash: title.hashCode,
                     );
+              if (isResolved) return sleeve(resolvedPath);
               if (path == null) return sleeve(null);
               return FutureBuilder<String?>(
                 key: ValueKey(path),

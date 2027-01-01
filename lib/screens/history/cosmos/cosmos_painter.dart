@@ -200,6 +200,7 @@ class _SkyPainter extends CustomPainter {
       highlightBlend = state.widget.highlightBlend.clamp(0.0, 1.0),
       flightPose = state.widget.flightPose,
       railWidthOverride = state.widget.railWidthOverride,
+      parallaxShift = state.widget.parallaxShift,
       super(repaint: state._frame);
 
   final CosmosSkyState state;
@@ -212,6 +213,7 @@ class _SkyPainter extends CustomPainter {
   final double highlightBlend;
   final CosmosCameraPose? flightPose;
   final double? railWidthOverride;
+  final double parallaxShift;
   final _boxes = CosmosLabelBounds();
   final _stroke = Paint()..style = PaintingStyle.stroke;
   final _fill = Paint();
@@ -247,7 +249,14 @@ class _SkyPainter extends CustomPainter {
         size.height,
       ),
     );
-    _grid(canvas);
+    if (parallaxShift != 0.0) {
+      canvas.save();
+      canvas.translate(-parallaxShift * 0.10, 0);
+      _grid(canvas);
+      canvas.restore();
+    } else {
+      _grid(canvas);
+    }
     final route = state._route;
     final seed = _project(state._position(sky.selected))?.point;
     if (route != null && lineReveal > 0.0) {
@@ -405,7 +414,9 @@ class _SkyPainter extends CustomPainter {
       _partialPath(path, lineReveal),
       _stroke
         ..strokeWidth = 1.1 * (m.highContrast ? 1.4 : 1)
-        ..color = _routeAccent.withValues(alpha: m.highContrast ? .9 : .44),
+        ..color = _routeAccent.withValues(
+          alpha: (m.highContrast ? .9 : .44) * lineReveal,
+        ),
     );
 
     // Slide a one-stop window over the same spline. On the final leg both
@@ -431,9 +442,9 @@ class _SkyPainter extends CustomPainter {
           alpha: .94 * math.min(1.0, length * 4) * math.min(1.0, lineReveal * 1.4),
         ),
     );
-    if (length > .35 && lineReveal > .6 && mid != null && next != null) {
+    if (length > .35 && lineReveal > .35 && mid != null && next != null) {
       final center = (mid + next) * .5;
-      final arrowAlpha = ((lineReveal - .6) / .4).clamp(0.0, 1.0);
+      final arrowAlpha = ((lineReveal - .35) / .65).clamp(0.0, 1.0);
       canvas.save();
       canvas.translate(center.dx, center.dy);
       canvas.rotate((next - mid).direction);
@@ -462,14 +473,24 @@ class _SkyPainter extends CustomPainter {
         ? (routeActive ? .32 : .52)
         : (routeActive ? .14 : .28);
     final alpha = previewAlpha + (skyAlpha - previewAlpha) * highlightBlend;
-    final batch = map.sample.length > 1024;
+    final inHeroLanding =
+        parallaxShift.abs() > 1e-3 ||
+        (highlightBlend == 0.0 && lineReveal == 0.0 && overlayOpacity == 0.0);
+    final batch = map.sample.length > 1024 && !inHeroLanding;
     final bounds = (Offset.zero & _size).inflate(18);
     final hovered = state._hover;
     double hoverRadius = 0;
+    double shiftFor(int index) =>
+        parallaxShift == 0.0
+            ? 0.0
+            : -parallaxShift * (map.plays(index) > 0 ? 0.28 : 0.10);
     void star(int index, bool highlight) {
       final p = _project(state._position(index));
-      if (p == null || !bounds.contains(p.point)) return;
-      buffers.record(index, p.point);
+      if (p == null) return;
+      final dx = shiftFor(index);
+      final point = dx == 0.0 ? p.point : Offset(p.point.dx + dx, p.point.dy);
+      if (!bounds.contains(point)) return;
+      buffers.record(index, point);
       final baseR = cosmosStarRadius(map.plays(index), p.depth);
       final fog = cosmosStarFog(p.depth);
       var r = baseR;
@@ -488,7 +509,7 @@ class _SkyPainter extends CustomPainter {
         final opacity =
             baseOpacity + (targetOpacity - baseOpacity) * highlightBlend;
         canvas.drawCircle(
-          p.point,
+          point,
           r,
           _fill..color = m.ink.withValues(alpha: opacity),
         );
@@ -496,13 +517,13 @@ class _SkyPainter extends CustomPainter {
         buffers.group(r, fog);
       } else {
         canvas.drawCircle(
-          p.point,
+          point,
           r,
           _fill..color = ink.withValues(alpha: alpha * fog),
         );
       }
       if (hovered != null && !hovered.stop && hovered.index == index) {
-        _hoverPoint = p.point;
+        _hoverPoint = point;
         hoverRadius = r + 5;
       }
     }
@@ -516,13 +537,13 @@ class _SkyPainter extends CustomPainter {
     for (final i in bright) {
       star(i, true);
     }
-    if (_hoverPoint case final at?) {
+    if (_hoverPoint case final at? when overlayOpacity > 0.0) {
       canvas.drawCircle(
         at,
         hoverRadius,
         _stroke
           ..strokeWidth = 1
-          ..color = m.ink,
+          ..color = m.ink.withValues(alpha: m.ink.a * overlayOpacity),
       );
     }
   }
@@ -633,7 +654,13 @@ class _SkyPainter extends CustomPainter {
           : name.startsWith(prefix)
           ? name
           : '$prefix  $name';
-      _label(canvas, 'title', title, point, leader: _routeAccent);
+      _label(
+        canvas,
+        'title',
+        title,
+        point,
+        leader: _routeAccent.withValues(alpha: _routeAccent.a * overlayOpacity),
+      );
     }
     for (final entry in buffers.stops.entries) {
       if (moving || entry.key != sky.stop) {
@@ -805,6 +832,7 @@ class _SkyPainter extends CustomPainter {
         oldDelegate.overlayOpacity != overlayOpacity ||
         oldDelegate.highlightBlend != highlightBlend ||
         oldDelegate.flightPose != flightPose ||
-        oldDelegate.railWidthOverride != railWidthOverride;
+        oldDelegate.railWidthOverride != railWidthOverride ||
+        oldDelegate.parallaxShift != parallaxShift;
   }
 }

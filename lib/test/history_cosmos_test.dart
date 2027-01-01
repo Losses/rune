@@ -19,6 +19,7 @@ import '../providers/app_scale.dart';
 import '../providers/history_scope.dart';
 import '../providers/request_capabilities.dart';
 import '../providers/responsive_providers.dart';
+import '../screens/history/collection/history_artwork.dart';
 import '../screens/history/cosmos/cosmos_camera.dart';
 import '../screens/history/cosmos/cosmos_controller.dart';
 import '../screens/history/cosmos/cosmos_controls.dart';
@@ -2962,12 +2963,12 @@ void main() {
         tileKey.currentContext!,
         null,
       );
-      expect(pushAt0, isA<ClipRRect>());
+      expect(pushAt0, isA<ClipRect>());
       expect(debugCosmosShuttleOpacity(pushAt0), 1.0);
       expectPoseClose(debugCosmosShuttlePose(pushAt0)!, kCosmosPreviewPose);
       controller.value = 1.0;
       final pushAt1 = pushShuttle.builder(stageKey.currentContext!, null);
-      expect(pushAt1, isA<ClipRRect>());
+      expect(pushAt1, isA<ClipRect>());
       expect(debugCosmosShuttleOpacity(pushAt1), 1.0);
       expectPoseClose(debugCosmosShuttlePose(pushAt1)!, popPose);
 
@@ -2986,12 +2987,12 @@ void main() {
         stageKey.currentContext!,
         null,
       );
-      expect(popAt1, isA<ClipRRect>());
+      expect(popAt1, isA<ClipRect>());
       expect(debugCosmosShuttleOpacity(popAt1), 1.0);
       expectPoseClose(debugCosmosShuttlePose(popAt1)!, popPose);
       controller.value = 0.0;
       final popAt0 = popShuttle.builder(tileKey.currentContext!, null);
-      expect(popAt0, isA<ClipRRect>());
+      expect(popAt0, isA<ClipRect>());
       expect(debugCosmosShuttleOpacity(popAt0), 1.0);
       expectPoseClose(debugCosmosShuttlePose(popAt0)!, kCosmosPreviewPose);
       expect(tester.takeException(), isNull);
@@ -3727,18 +3728,17 @@ void main() {
             'Shuttle must land on the highlighted track pose '
             '(shuttle=${lastShuttlePose.focus.x}, sky=$skyFocusX)',
       );
-      // highlightBlend must interpolate smoothly from 0 -> 1 inside the single surface.
-      final midBlend = pushSamples.where(
-        (s) =>
-            s.highlightBlend != null &&
-            s.highlightBlend! > 0.01 &&
-            s.highlightBlend! < 0.99,
-      );
+      // highlightBlend must stay 0.0 during push flight so star highlights do
+      // not jump before _c.start() completes, then ramp smoothly after landing.
+      final pushBlends = pushSamples
+          .where((s) => s.highlightBlend != null)
+          .map((s) => s.highlightBlend!);
+      expect(pushBlends, isNotEmpty);
       expect(
-        midBlend,
-        isNotEmpty,
+        pushBlends.every((b) => b == 0.0),
+        isTrue,
         reason:
-            'Push highlightBlend must interpolate smoothly (0 < blend < 1); '
+            'Push highlightBlend must stay 0.0 during push flight; '
             'samples=$pushSamples',
       );
 
@@ -3798,7 +3798,7 @@ void main() {
         'samePop=${identical(stateBeforePop, skyState)} '
         'shuttleEndFocusX=${lastShuttlePose.focus.x.toStringAsFixed(4)} '
         'skyFocusX=${skyFocusX.toStringAsFixed(4)} '
-        'pushMidBlendCount=${midBlend.length} '
+        'pushBlends=${pushBlends.length} '
         'popSamples=${popSamples.length}',
       );
 
@@ -4098,16 +4098,14 @@ void main() {
         lessThan(0.15),
         reason: 'Shuttle focusX jumped discontinuously: maxStep=$maxStep',
       );
-      final midBlend = frames.where(
-        (f) =>
-            f.highlightBlend != null &&
-            f.highlightBlend! > 0.01 &&
-            f.highlightBlend! < 0.99,
-      );
+      final pushBlends = frames
+          .where((f) => f.highlightBlend != null)
+          .map((f) => f.highlightBlend!);
+      expect(pushBlends, isNotEmpty);
       expect(
-        midBlend,
-        isNotEmpty,
-        reason: 'Push highlightBlend must interpolate smoothly (0 < blend < 1)',
+        pushBlends.every((b) => b == 0.0),
+        isTrue,
+        reason: 'Push highlightBlend must stay 0.0 during push flight',
       );
 
       // ignore: avoid_print
@@ -4118,7 +4116,7 @@ void main() {
         'skyEndFocusX=${finalSkyFocusX.toStringAsFixed(4)} '
         'diff=${(lastShuttlePose.focus.x - finalSkyFocusX).abs().toStringAsFixed(4)} '
         'maxStep=${maxStep.toStringAsFixed(4)} '
-        'midBlend=${midBlend.length}',
+        'pushBlends=${pushBlends.length}',
       );
       // ignore: avoid_print
       for (final f in frames) {
@@ -5822,6 +5820,256 @@ void main() {
       expect(endDx, closeTo(0.0, 1e-6));
     },
   );
+
+  test(
+    'HistoryArtworkCache serves resolved paths synchronously via hasResolved and peek',
+    () async {
+      final cache = HistoryArtworkCache(
+        1,
+        fetch: ({required entities, required coverArtUuids}) async {
+          return HistoryArtworkResponse(
+            items: [
+              for (final entity in entities)
+                HistoryArtworkItem(
+                  entity: entity,
+                  path: '/tmp/${entity.key}.png',
+                ),
+            ],
+            coverPaths: {
+              for (final uuid in coverArtUuids) uuid: '/tmp/$uuid.png',
+            },
+          );
+        },
+      );
+
+      expect(cache.hasResolved('uuid-1'), isFalse);
+      expect(cache.peek('uuid-1'), isNull);
+
+      final future = cache.resolve('uuid-1');
+      expect(cache.hasResolved('uuid-1'), isFalse);
+
+      final resolved = await future;
+      expect(resolved, '/tmp/uuid-1.png');
+      expect(cache.hasResolved('uuid-1'), isTrue);
+      expect(cache.peek('uuid-1'), '/tmp/uuid-1.png');
+
+      final entityFuture = cache.resolve(
+        'track-42',
+        kind: HistoryEntityKindSignal.track,
+      );
+      expect(
+        cache.hasResolved('track-42', kind: HistoryEntityKindSignal.track),
+        isFalse,
+      );
+      expect(
+        await entityFuture,
+        '/tmp/track-42.png',
+      );
+      expect(
+        cache.hasResolved('track-42', kind: HistoryEntityKindSignal.track),
+        isTrue,
+      );
+      expect(
+        cache.peek('track-42', kind: HistoryEntityKindSignal.track),
+        '/tmp/track-42.png',
+      );
+    },
+  );
+
+  testWidgets(
+    'Stage holds lineReveal and highlightBlend at 0 until start completes, then ramps smoothly',
+    (tester) async {
+      final map = CosmosMap.decode(_signal(count: 24), interactive: true);
+      final gate = Completer<void>();
+      final library = _GatedNearbyLibrary(gate);
+      final scopeProvider = HistoryScopeProvider();
+      final screen = ScreenSizeProvider.withWriter(
+        null,
+        (_) async {},
+        persistenceEnabled: false,
+      );
+      final responsive = ResponsiveProvider(screen, () async => null);
+      addTearDown(scopeProvider.dispose);
+      addTearDown(responsive.dispose);
+      addTearDown(screen.dispose);
+
+      await tester.pumpWidget(
+        FluentApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: MultiProvider(
+            providers: [
+              ChangeNotifierProvider<ScreenSizeProvider>.value(value: screen),
+              ChangeNotifierProvider<HistoryScopeProvider>.value(
+                value: scopeProvider,
+              ),
+              ChangeNotifierProvider<ResponsiveProvider>.value(
+                value: responsive,
+              ),
+              Provider<RequestCapabilities>.value(value: _Grants()),
+            ],
+            child: HistoryCosmosPage(
+              library: library,
+              isHeroTransition: true,
+            ),
+          ),
+        ),
+      );
+      scopeProvider.cacheCosmosMap(_scope, scopeProvider.todayLocalDate, map);
+      await tester.pump();
+
+      final skyFinder = find.byType(CosmosSky);
+      expect(skyFinder, findsOneWidget);
+      {
+        final state = tester.state<CosmosSkyState>(skyFinder);
+        expect(state.debugLineReveal, 0.0);
+        expect(state.debugHighlightBlend, 0.0);
+      }
+
+      gate.complete();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(skyFinder, findsOneWidget);
+      {
+        final state = tester.state<CosmosSkyState>(skyFinder);
+        expect(state.debugLineReveal, greaterThan(0.0));
+        expect(state.debugLineReveal, lessThan(1.0));
+      }
+
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(skyFinder, findsOneWidget);
+      {
+        final state = tester.state<CosmosSkyState>(skyFinder);
+        expect(state.debugLineReveal, closeTo(1.0, 1e-6));
+        expect(state.debugHighlightBlend, closeTo(1.0, 1e-6));
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'cosmosHeroFlightShuttle preserves parallaxShift with liveBridge and uses ClipRect',
+    (tester) async {
+      final animation = AnimationController(
+        vsync: tester,
+        duration: const Duration(milliseconds: 300),
+      );
+      addTearDown(animation.dispose);
+      final shift = ValueNotifier<double>(42.0);
+      addTearDown(shift.dispose);
+      final map = CosmosMap.decode(_signal(count: 16), interactive: true);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+
+      await tester.pumpWidget(
+        FluentApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Stack(
+            children: [
+              Hero(
+                tag: kCosmosHeroTag,
+                child: CosmosHeroSurface(
+                  data: CosmosPreviewData.fromMap(map),
+                  ink: Colors.white,
+                  accent: Colors.blue,
+                  pose: kCosmosPreviewPose,
+                  parallaxShift: shift,
+                ),
+              ),
+              Hero(
+                tag: 'stage_bridge_holder',
+                child: CosmosSkyHeroBridge(
+                  buildFlightSky: ({
+                    required CosmosCameraPose flightPose,
+                    required double highlightBlend,
+                    required double lineReveal,
+                    required double overlayOpacity,
+                    required double railWidth,
+                    required double parallaxShift,
+                  }) => CosmosSky(
+                    map: map,
+                    lens: CosmosLens.semantic,
+                    selected: 0,
+                    nearby: const [],
+                    stops: const [],
+                    stop: 0,
+                    label: 'test',
+                    title: 'test',
+                    hoverTitle: (_) async => null,
+                    onSelect: (_) {},
+                    onSelectStop: (_) {},
+                    onMove: (_) {},
+                    onActivate: null,
+                    focusNode: focusNode,
+                    flightPose: flightPose,
+                    highlightBlend: highlightBlend,
+                    lineReveal: lineReveal,
+                    overlayOpacity: overlayOpacity,
+                    railWidthOverride: railWidth,
+                    parallaxShift: parallaxShift,
+                  ),
+                  poseResolver: () => kCosmosStagePose,
+                  railWidth: 48.0,
+                  lineRevealResolver: () => 1.0,
+                  overlayOpacityResolver: () => 1.0,
+                  highlightBlendResolver: () => 1.0,
+                  theme: FluentThemeData.dark(),
+                  textDirection: TextDirection.ltr,
+                  child: const SizedBox.shrink(),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final fromHeroContext = tester.element(find.byType(Hero).first);
+      final toHeroContext = tester.element(find.byType(Hero).last);
+
+      await tester.pumpWidget(
+        FluentApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Builder(
+            builder: (context) => cosmosHeroFlightShuttle(
+              context,
+              animation,
+              HeroFlightDirection.push,
+              fromHeroContext,
+              toHeroContext,
+            ),
+          ),
+        ),
+      );
+
+      final animatedBuilder = tester.widget<AnimatedBuilder>(
+        find.byType(AnimatedBuilder).last,
+      );
+      final builtAtZero = animatedBuilder.builder(
+        tester.element(find.byType(AnimatedBuilder).last),
+        null,
+      );
+      expect(builtAtZero, isA<ClipRect>());
+      expect(builtAtZero, isNot(isA<ClipRRect>()));
+      expect(debugCosmosShuttleParallaxShift(builtAtZero), closeTo(42.0, 1e-6));
+      expect(debugCosmosShuttleHighlightBlend(builtAtZero), closeTo(0.0, 1e-6));
+    },
+  );
+}
+
+class _GatedNearbyLibrary extends _Library {
+  _GatedNearbyLibrary(this.gate);
+  final Completer<void> gate;
+
+  @override
+  Future<List<int>> nearby(
+    int seedFileId,
+    List<CosmosSteerWeight> weights,
+  ) async {
+    await gate.future;
+    return super.nearby(seedFileId, weights);
+  }
 }
 
 class _DelayedMetadataLibrary extends _Library {

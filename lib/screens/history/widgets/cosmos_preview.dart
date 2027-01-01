@@ -14,7 +14,6 @@ import '../../../providers/request_capabilities.dart';
 import '../../../utils/api/history/cosmos_library.dart';
 import '../../../utils/history/history_formatters.dart';
 import '../../../utils/l10n.dart';
-import '../../../widgets/tile/tile.dart';
 import '../../../widgets/visualizer/visualizer_dark_theme.dart';
 import '../cosmos/cosmos_camera.dart';
 import '../cosmos/cosmos_map.dart';
@@ -216,6 +215,7 @@ class CosmosSkyHeroBridge extends StatelessWidget {
     required this.railWidth,
     required this.lineRevealResolver,
     this.overlayOpacityResolver,
+    this.highlightBlendResolver,
     required this.theme,
     required this.textDirection,
   });
@@ -227,12 +227,14 @@ class CosmosSkyHeroBridge extends StatelessWidget {
     required double lineReveal,
     required double overlayOpacity,
     required double railWidth,
+    required double parallaxShift,
   })
   buildFlightSky;
   final CosmosCameraPose Function() poseResolver;
   final double railWidth;
   final double Function() lineRevealResolver;
   final double Function()? overlayOpacityResolver;
+  final double Function()? highlightBlendResolver;
   final FluentThemeData theme;
   final TextDirection textDirection;
 
@@ -266,6 +268,7 @@ CosmosSkyHeroBridge? _extractHeroBridge(BuildContext context) {
 
 CosmosSky? _extractShuttleSky(Widget widget) {
   Widget? node = widget is Opacity ? widget.child : widget;
+  if (node is ClipRect) node = node.child;
   if (node is ClipRRect) node = node.child;
   if (node is ColoredBox) node = node.child;
   if (node is IgnorePointer) node = node.child;
@@ -281,14 +284,16 @@ CosmosSky? _extractShuttleSky(Widget widget) {
 CosmosCameraPose? debugCosmosShuttlePose(Widget widget) {
   if (_extractShuttleSky(widget) case final sky?) return sky.flightPose;
   final inner = widget is Opacity ? widget.child : widget;
-  if (inner is ClipRRect && inner.child is ColoredBox) {
-    final colored = inner.child! as ColoredBox;
-    if (colored.child is RepaintBoundary) {
-      final boundary = colored.child! as RepaintBoundary;
-      if (boundary.child is CustomPaint) {
-        final painter = (boundary.child! as CustomPaint).painter;
-        if (painter is _PreviewPainter) return painter.pose;
-      }
+  final child = inner is ClipRect
+      ? inner.child
+      : inner is ClipRRect
+      ? inner.child
+      : null;
+  if (child is ColoredBox && child.child is RepaintBoundary) {
+    final boundary = child.child! as RepaintBoundary;
+    if (boundary.child is CustomPaint) {
+      final painter = (boundary.child! as CustomPaint).painter;
+      if (painter is _PreviewPainter) return painter.pose;
     }
   }
   return null;
@@ -312,12 +317,33 @@ double? debugCosmosShuttleLineReveal(Widget widget) =>
 double? debugCosmosShuttleOverlayOpacity(Widget widget) =>
     _extractShuttleSky(widget)?.overlayOpacity;
 
+/// Extracts the horizontal parallax shift from a widget built by
+/// [cosmosHeroFlightShuttle] for frame-by-frame transition verification.
+@visibleForTesting
+double? debugCosmosShuttleParallaxShift(Widget widget) {
+  if (_extractShuttleSky(widget) case final sky?) return sky.parallaxShift;
+  final inner = widget is Opacity ? widget.child : widget;
+  final child = inner is ClipRect
+      ? inner.child
+      : inner is ClipRRect
+      ? inner.child
+      : null;
+  if (child is ColoredBox && child.child is RepaintBoundary) {
+    final boundary = child.child! as RepaintBoundary;
+    if (boundary.child is CustomPaint) {
+      final painter = (boundary.child! as CustomPaint).painter;
+      if (painter is _PreviewPainter) return painter.staticShift;
+    }
+  }
+  return null;
+}
+
 /// Extracts the shuttle opacity from a widget built by
 /// [cosmosHeroFlightShuttle] for frame-by-frame transition verification.
 @visibleForTesting
 double? debugCosmosShuttleOpacity(Widget widget) {
   if (widget is Opacity) return widget.opacity;
-  if (widget is ClipRRect) return 1.0;
+  if (widget is ClipRect || widget is ClipRRect) return 1.0;
   return null;
 }
 
@@ -364,6 +390,12 @@ Widget cosmosHeroFlightShuttle(
           0.0,
           1.0,
         );
+  final initialPopHighlightBlend = isPush
+      ? 0.0
+      : (initialStageBridge?.highlightBlendResolver?.call() ?? 1.0).clamp(
+          0.0,
+          1.0,
+        );
   final fromHero = fromHeroContext.widget;
   final toHero = toHeroContext.widget;
   final fromChild = fromHero is Hero ? fromHero.child : fromHero;
@@ -404,29 +436,26 @@ Widget cosmosHeroFlightShuttle(
         }
         lastRawT = rawT;
       }
-      final radius = BorderRadius.lerp(
-        BorderRadius.circular(Tile.defaultRadius),
-        BorderRadius.zero,
-        t,
-      )!;
       final pose = CosmosCameraPose.lerp(tilePose, trackedStagePose, t);
+      final currentShift = lerpDouble(tileShift, 0.0, t)!;
       if (liveBridge != null) {
-        final highlightBlend = t.clamp(0.0, 1.0);
+        final popExit = 1.0 -
+            HistoryMetro.exit.transform(((1.0 - rawT) / 0.38).clamp(0.0, 1.0));
+        final highlightBlend = isPush
+            ? 0.0
+            : (initialPopHighlightBlend * popExit).clamp(0.0, 1.0);
         final railWidth = lerpDouble(
           0.0,
           liveBridge.railWidth,
-          highlightBlend,
+          t.clamp(0.0, 1.0),
         )!;
-        final popExit = 1.0 -
-            HistoryMetro.exit.transform(((1.0 - rawT) / 0.38).clamp(0.0, 1.0));
         final lineReveal = isPush
             ? 0.0
             : (initialPopLineReveal * popExit).clamp(0.0, 1.0);
         final overlayOpacity = isPush
             ? 0.0
             : (initialPopOverlayOpacity * popExit).clamp(0.0, 1.0);
-        return ClipRRect(
-          borderRadius: radius,
+        return ClipRect(
           child: ColoredBox(
             color: kCosmosBackdropColor,
             child: IgnorePointer(
@@ -440,6 +469,7 @@ Widget cosmosHeroFlightShuttle(
                     lineReveal: lineReveal,
                     overlayOpacity: overlayOpacity,
                     railWidth: railWidth,
+                    parallaxShift: currentShift,
                   ),
                 ),
               ),
@@ -452,9 +482,7 @@ Widget cosmosHeroFlightShuttle(
           ? liveStageSurface
           : surface;
       if (activeSurface != null) {
-        final currentShift = lerpDouble(tileShift, 0.0, t)!;
-        return ClipRRect(
-          borderRadius: radius,
+        return ClipRect(
           child: ColoredBox(
             color: kCosmosBackdropColor,
             child: RepaintBoundary(
@@ -475,8 +503,7 @@ Widget cosmosHeroFlightShuttle(
           ),
         );
       }
-      return ClipRRect(
-        borderRadius: radius,
+      return ClipRect(
         child: ColoredBox(
           color: kCosmosBackdropColor,
           child: RepaintBoundary(

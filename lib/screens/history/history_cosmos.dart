@@ -84,11 +84,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     1.0,
     curve: HistoryMetro.ease,
   );
-  static const _overlayInterval = Interval(
-    0.0,
-    300 / 333,
-    curve: HistoryMetro.ease,
-  );
 
   HistoryCosmosParameter? _parameter;
   int? _source;
@@ -104,6 +99,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   late final AnimationController _entranceController;
   Animation<double>? _routeAnimation;
   bool _hasEntered = false;
+  int _revealGeneration = 0;
   bool _isHeroTransition = true;
   final Object _popChromeToken = Object();
   CosmosSessionState? _savedSession;
@@ -170,6 +166,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
         ((_routeAnimation?.value ?? 0.0) == 0.0 || !_hasEntered)) {
       _hasEntered = false;
       _entranceController.value = 0.0;
+      _revealGeneration++;
     }
   }
 
@@ -487,8 +484,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 bottomInset: targetBottomInset,
                               );
                         Widget buildContent({
-                          double lineReveal = 1.0,
-                          double overlayOpacity = 1.0,
                           double hudOpacity = 1.0,
                           double sidebarProgress = 1.0,
                           double sidebarOpacity = 1.0,
@@ -496,6 +491,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                           double identityOpacity = 1.0,
                           double controlsProgress = 1.0,
                           double controlsOpacity = 1.0,
+                          bool skySettled = true,
+                          double popExit = 1.0,
                         }) => !hasMap
                             ? (isLoading && hasPreview
                                   ? const SizedBox.expand()
@@ -545,12 +542,9 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                     _isHeroTransition &&
                                     !reduced &&
                                     routeAnimation != null,
-                                lineReveal: lineReveal,
-                                lineRevealResolver: () => _overlayInterval
-                                    .transform(_entranceController.value),
-                                overlayOpacity: overlayOpacity,
-                                overlayOpacityResolver: () => _overlayInterval
-                                    .transform(_entranceController.value),
+                                skySettled: skySettled,
+                                revealGeneration: _revealGeneration,
+                                popExit: popExit,
                                 hudOpacity: hudOpacity,
                                 sidebarProgress: sidebarProgress,
                                 sidebarOpacity: sidebarOpacity,
@@ -623,17 +617,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 _hasEntered ||
                                 status == AnimationStatus.completed ||
                                 reversing;
-                            final rawOverlay = showEntrance
-                                ? _overlayInterval.transform(entranceT)
-                                : 0.0;
-                            final lineReveal = (rawOverlay * popExit).clamp(
-                              0.0,
-                              1.0,
-                            );
-                            final overlayOpacity = (rawOverlay * popExit).clamp(
-                              0.0,
-                              1.0,
-                            );
                             final sidebarProgress = ((showEntrance
                                         ? _sidebarInterval.transform(entranceT)
                                         : 0.0) *
@@ -657,8 +640,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 : 1.0;
                             if (hasMap) {
                               return buildContent(
-                                lineReveal: lineReveal,
-                                overlayOpacity: overlayOpacity,
                                 hudOpacity: clampedHudOpacity,
                                 sidebarProgress: sidebarProgress,
                                 sidebarOpacity: sidebarOpacity,
@@ -666,6 +647,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                 identityOpacity: identityOpacity,
                                 controlsProgress: controlsProgress,
                                 controlsOpacity: controlsOpacity,
+                                skySettled: status == AnimationStatus.completed,
+                                popExit: popExit,
                               );
                             }
                             return Stack(
@@ -694,8 +677,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                                   ),
                                 ),
                                 buildContent(
-                                  lineReveal: lineReveal,
-                                  overlayOpacity: overlayOpacity,
                                   hudOpacity: clampedHudOpacity,
                                   sidebarProgress: sidebarProgress,
                                   sidebarOpacity: sidebarOpacity,
@@ -756,10 +737,9 @@ class _Stage extends StatefulWidget {
     this.savedSession,
     required this.poseNotifier,
     this.useHero = false,
-    this.lineReveal = 1.0,
-    this.lineRevealResolver,
-    this.overlayOpacity = 1.0,
-    this.overlayOpacityResolver,
+    this.skySettled = true,
+    this.revealGeneration = 0,
+    this.popExit = 1.0,
     this.hudOpacity = 1.0,
     this.sidebarProgress = 1.0,
     this.sidebarOpacity = 1.0,
@@ -782,10 +762,9 @@ class _Stage extends StatefulWidget {
   final CosmosSessionState? savedSession;
   final ValueNotifier<CosmosCameraPose?> poseNotifier;
   final bool useHero;
-  final double lineReveal;
-  final double Function()? lineRevealResolver;
-  final double overlayOpacity;
-  final double Function()? overlayOpacityResolver;
+  final bool skySettled;
+  final int revealGeneration;
+  final double popExit;
   final double hudOpacity;
   final double sidebarProgress;
   final double sidebarOpacity;
@@ -798,7 +777,7 @@ class _Stage extends StatefulWidget {
   State<_Stage> createState() => _StageState();
 }
 
-class _StageState extends State<_Stage> {
+class _StageState extends State<_Stage> with SingleTickerProviderStateMixin {
   final _sky = GlobalKey<CosmosSkyState>();
   final _paneOwner = Object();
 
@@ -806,6 +785,8 @@ class _StageState extends State<_Stage> {
   CosmosCameraPose? get currentPose => _sky.currentState?.currentPose;
   late final HistoryScopeProvider _scope;
   late final int _libraryGeneration;
+  late final AnimationController _skyRevealController;
+  bool _skyDataReady = false;
   ({double right, bool overlay})? _reportedPane;
   ({bool open, bool home, CosmosSidebarMode mode, String? detail})? _lastFocus;
   final _yaw = ValueNotifier(.48);
@@ -819,6 +800,49 @@ class _StageState extends State<_Stage> {
   bool _restoringSession = false;
   bool _applyingSessionRestore = false;
   bool _userModifiedDuringRestore = false;
+
+  double get _rawLineReveal => _skyRevealController.value;
+
+  double get _rawOverlayOpacity =>
+      HistoryMetro.ease.transform(_skyRevealController.value);
+
+  double get _rawHighlightBlend =>
+      HistoryMetro.ease.transform(_skyRevealController.value);
+
+  double get _effectiveLineReveal =>
+      (_skyRevealController.value * widget.popExit).clamp(0.0, 1.0);
+
+  double get _effectiveOverlayOpacity =>
+      (HistoryMetro.ease.transform(_skyRevealController.value) * widget.popExit)
+          .clamp(0.0, 1.0);
+
+  double get _effectiveHighlightBlend =>
+      (HistoryMetro.ease.transform(_skyRevealController.value) * widget.popExit)
+          .clamp(0.0, 1.0);
+
+  void _maybeStartSkyReveal() {
+    if (!mounted || !_skyDataReady || !widget.skySettled) return;
+    if (widget.useHero) {
+      // On frame 0, TransitionRoute may transiently report completed before
+      // didPush resets the animation to forward at t=0.0, leaving
+      // widget.skySettled stale until the next AnimatedBuilder rebuild.
+      final routeAnim = ModalRoute.of(context)?.animation;
+      if (routeAnim != null && routeAnim.status != AnimationStatus.completed) {
+        return;
+      }
+    }
+    if (_skyRevealController.value >= 1.0 || _skyRevealController.isAnimating) {
+      return;
+    }
+    final reduced =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context);
+    if (reduced) {
+      _skyRevealController.value = 1.0;
+    } else {
+      unawaited(_skyRevealController.forward());
+    }
+  }
 
   bool get _restoreInterrupted =>
       !mounted ||
@@ -889,6 +913,10 @@ class _StageState extends State<_Stage> {
   @override
   void initState() {
     super.initState();
+    _skyRevealController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 300),
+    );
     _scope = context.read<HistoryScopeProvider>();
     _libraryGeneration = _scope.libraryGeneration;
     final param = widget.parameter;
@@ -1042,6 +1070,10 @@ class _StageState extends State<_Stage> {
       }
     } finally {
       _restoringSession = false;
+      if (mounted) {
+        _skyDataReady = true;
+        _maybeStartSkyReveal();
+      }
     }
   }
 
@@ -1083,6 +1115,12 @@ class _StageState extends State<_Stage> {
     super.didUpdateWidget(oldWidget);
     if (widget.today != oldWidget.today) _c.updateToday(widget.today);
     if (widget.access != oldWidget.access) _c.updateAccess(widget.access);
+    if (widget.revealGeneration != oldWidget.revealGeneration) {
+      _skyRevealController.value = 0.0;
+    }
+    if (widget.skySettled && !oldWidget.skySettled) {
+      _maybeStartSkyReveal();
+    }
   }
 
   // Header and page are siblings of RuneStack. Publish only changes in
@@ -1112,6 +1150,7 @@ class _StageState extends State<_Stage> {
       (_) => _scope.reportCosmosPane(_paneOwner),
     );
     _yaw.dispose();
+    _skyRevealController.dispose();
     _c.dispose();
     _sidebar.dispose();
     _panelScope.dispose();
@@ -1288,6 +1327,7 @@ class _StageState extends State<_Stage> {
       required double lineReveal,
       required double overlayOpacity,
       double? railWidthOverride,
+      double parallaxShift = 0.0,
     }) => CosmosSky(
       key: _sky,
       map: _c.map,
@@ -1309,6 +1349,7 @@ class _StageState extends State<_Stage> {
       hudInset: inset,
       railWidth: layout.rail,
       railWidthOverride: railWidthOverride,
+      parallaxShift: parallaxShift,
       topInset: titleSpace > 0 ? 0.0 : topInset,
       bottomInset: bottomInset,
       yaw: _yaw,
@@ -1339,9 +1380,13 @@ class _StageState extends State<_Stage> {
       autofocus: !_sidebar.isPanelOpen,
       focusNode: _mapFocus,
     );
-    final stationarySky = buildSky(
-      lineReveal: widget.lineReveal,
-      overlayOpacity: widget.overlayOpacity,
+    final stationarySky = AnimatedBuilder(
+      animation: _skyRevealController,
+      builder: (context, _) => buildSky(
+        lineReveal: _effectiveLineReveal,
+        overlayOpacity: _effectiveOverlayOpacity,
+        highlightBlend: _effectiveHighlightBlend,
+      ),
     );
     final sky = widget.useHero
         ? Hero(
@@ -1355,12 +1400,14 @@ class _StageState extends State<_Stage> {
                 required double lineReveal,
                 required double overlayOpacity,
                 required double railWidth,
+                required double parallaxShift,
               }) => buildSky(
                 flightPose: flightPose,
                 highlightBlend: highlightBlend,
                 lineReveal: lineReveal,
                 overlayOpacity: overlayOpacity,
                 railWidthOverride: railWidth,
+                parallaxShift: parallaxShift,
               ),
               poseResolver: () =>
                   _sky.currentState?.currentPose ??
@@ -1368,10 +1415,9 @@ class _StageState extends State<_Stage> {
                   widget.initialPose ??
                   kCosmosStagePose,
               railWidth: layout.rail,
-              lineRevealResolver:
-                  widget.lineRevealResolver ?? () => widget.lineReveal,
-              overlayOpacityResolver:
-                  widget.overlayOpacityResolver ?? () => widget.overlayOpacity,
+              lineRevealResolver: () => _rawLineReveal,
+              overlayOpacityResolver: () => _rawOverlayOpacity,
+              highlightBlendResolver: () => _rawHighlightBlend,
               theme: FluentTheme.of(context),
               textDirection: Directionality.of(context),
               child: stationarySky,

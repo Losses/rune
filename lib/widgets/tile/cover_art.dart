@@ -167,6 +167,7 @@ class _CoverArtState extends State<CoverArt> {
         fit: BoxFit.cover,
         cacheHeight: cachedSize,
         filterQuality: filterQuality,
+        gaplessPlayback: true,
         errorBuilder: (_, _, _) => _buildFallback(),
       );
     }
@@ -195,6 +196,7 @@ class _CoverArtState extends State<CoverArt> {
           fit: BoxFit.cover,
           cacheHeight: cachedSize,
           filterQuality: filterQuality,
+          gaplessPlayback: true,
           errorBuilder: (_, _, _) => _buildFallback(),
         );
       },
