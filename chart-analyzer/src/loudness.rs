@@ -135,9 +135,8 @@ impl KWeighting {
 /// heard past a cut. The result does not depend on how the samples are cut into pushes.
 pub struct KPower {
     filter: KWeighting,
-    /// The index of the next sample, the frame it belongs to, and the sum and count so far.
-    next: usize,
-    frame: usize,
+    /// Samples remaining in the current frame before flushing, and the sum and count so far.
+    remaining: usize,
     sum: f64,
     count: usize,
     out: Vec<f64>,
@@ -153,8 +152,7 @@ impl KPower {
     pub fn new() -> KPower {
         KPower {
             filter: KWeighting::new(SR as f64),
-            next: 0,
-            frame: 0,
+            remaining: CHOP - CHOP / 2,
             sum: 0.0,
             count: 0,
             out: Vec::new(),
@@ -170,18 +168,53 @@ impl KPower {
     }
 
     /// The next samples of the song.
-    pub fn push(&mut self, x: &[f32]) {
-        for &s in x {
-            let y = self.filter.process(f64::from(s));
-            let frame = (self.next + CHOP / 2) / CHOP;
-            if frame != self.frame {
-                self.flush();
-                self.frame = frame;
-            }
-            self.sum += y * y;
-            self.count += 1;
-            self.next += 1;
+    pub fn push(&mut self, mut x: &[f32]) {
+        if x.is_empty() {
+            return;
         }
+        let (sb, sa, mut sz) = (
+            self.filter.shelf.b,
+            self.filter.shelf.a,
+            self.filter.shelf.z,
+        );
+        let (hb, ha, mut hz) = (
+            self.filter.high_pass.b,
+            self.filter.high_pass.a,
+            self.filter.high_pass.z,
+        );
+        let mut sum = self.sum;
+        let mut count = self.count;
+        let mut remaining = self.remaining;
+        while !x.is_empty() {
+            if remaining == 0 {
+                if count > 0 {
+                    self.out.push(sum / count as f64);
+                }
+                sum = 0.0;
+                count = 0;
+                remaining = CHOP;
+            }
+            let take = x.len().min(remaining);
+            let (chunk, rest) = x.split_at(take);
+            for &s in chunk {
+                let v = f64::from(s);
+                let y = sb[0] * v + sz[0];
+                sz[0] = sb[1] * v - sa[0] * y + sz[1];
+                sz[1] = sb[2] * v - sa[1] * y;
+                let k = hb[0] * y + hz[0];
+                hz[0] = hb[1] * y - ha[0] * k + hz[1];
+                hz[1] = hb[2] * y - ha[1] * k;
+                sum += k * k;
+            }
+            count += take;
+            remaining -= take;
+            x = rest;
+        }
+        self.filter.shelf.z = sz;
+        self.filter.high_pass.z = hz;
+        self.sum = sum;
+        self.count = count;
+        self.remaining = remaining;
     }
 
     /// The song is over: the mean squares of the first `frames` frames (the coarse frames of the
@@ -490,6 +523,70 @@ mod tests {
             assert_eq!(k.finish(frames), whole, "chunk {chunk}");
         }
         assert_eq!(whole.len(), 41);
+    }
+
+    #[test]
+    fn k_power_push_bit_exact_across_chunk_splits() {
+        let mut seed = 0x1234_5678_u32;
+        let x: Vec<f32> = (0..(CHOP * 5 + 37))
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (f64::from(seed >> 8) / f64::from(1u32 << 24) - 0.5) * 0.25;
+                let tone = 0.35 * (TAU * 440.0 * i as f64 / SR as f64).sin();
+                (noise + tone) as f32
+            })
+            .collect();
+        let frames = (x.len() + 1).div_ceil(CHOP);
+
+        // Reference: direct sample-by-sample formula using `(next + CHOP / 2) / CHOP`.
+        let mut ref_filter = KWeighting::new(SR as f64);
+        let mut ref_frame = 0usize;
+        let mut ref_sum = 0.0f64;
+        let mut ref_count = 0usize;
+        let mut want = Vec::new();
+        for (next, &s) in x.iter().enumerate() {
+            let y = ref_filter.process(f64::from(s));
+            let frame = (next + CHOP / 2) / CHOP;
+            if frame != ref_frame {
+                if ref_count > 0 {
+                    want.push(ref_sum / ref_count as f64);
+                }
+                ref_sum = 0.0;
+                ref_count = 0;
+                ref_frame = frame;
+            }
+            ref_sum += y * y;
+            ref_count += 1;
+        }
+        if ref_count > 0 {
+            want.push(ref_sum / ref_count as f64);
+        }
+        want.resize(frames, 0.0);
+        let want_bits: Vec<u64> = want.iter().map(|v| v.to_bits()).collect();
+
+        for chunk in [1, 7, 1102, 4096] {
+            let mut k = KPower::new();
+            k.push(&[]);
+            for c in x.chunks(chunk) {
+                k.push(c);
+                k.push(&[]);
+            }
+            let got = k.finish(frames);
+            assert_eq!(got.len(), frames, "chunk {chunk} frame count");
+            let got_bits: Vec<u64> = got.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got_bits, want_bits, "chunk {chunk} bit mismatch");
+        }
+
+        // Exact first-frame boundary check: CHOP / 2 samples produces 1 frame without early flush.
+        let mut boundary = KPower::new();
+        boundary.push(&x[..CHOP / 2]);
+        assert!(boundary.out.is_empty());
+        assert_eq!(boundary.remaining, 0);
+        boundary.push(&[]);
+        assert!(boundary.out.is_empty());
+        boundary.push(&x[CHOP / 2..CHOP / 2 + 1]);
+        assert_eq!(boundary.out.len(), 1);
+        assert_eq!(boundary.out[0].to_bits(), want_bits[0]);
     }
 
     #[test]
