@@ -608,11 +608,19 @@ async fn local_maps_and_months_use_measured_audio_and_listening_data() -> Result
     )
     .await?;
     assert_eq!(path.points.len(), 2);
-    for (point, record) in path.points.iter().zip(&records) {
-        assert_eq!(point.representative_file_id, record.file_id as i32);
-        assert_eq!(point.plays, i64::from(record.play_weight));
-        assert_eq!(point.centroid, record.coords);
-    }
+    // January has only analyzed track 1; February has only unanalyzed track 2.
+    assert_eq!(
+        path.points[0].representative_file_id,
+        records[0].file_id as i32
+    );
+    assert_eq!(path.points[0].plays, i64::from(records[0].play_weight));
+    assert_eq!(path.points[0].centroid, records[0].coords);
+    assert_eq!(
+        path.points[1].representative_file_id,
+        records[1].file_id as i32
+    );
+    assert_eq!(path.points[1].plays, i64::from(records[1].play_weight));
+    assert!(path.points[1].centroid.iter().all(|v| v.is_nan()));
     let mut replacement = analyzed.into_active_model();
     replacement.content_hash = Set(Some("new-recording".into()));
     replacement.update(db).await?;
@@ -895,6 +903,53 @@ async fn overview_and_taste_limit_projection_to_their_played_tracks() -> Result<
     assert!(Map::find_by_id(6).one(db).await?.is_none());
     let sky = query_cosmos_init(db, &scope, today, &LOCAL_COSMOS_PIPELINE, 0).await?;
     assert_eq!((sky.total_tracks, sky.lit_tracks), (6, 3));
+    Ok(())
+}
+
+#[tokio::test]
+async fn monthly_journey_centroids_exclude_unanalyzed_tracks_and_emit_nan_for_empty_buckets()
+-> Result<()> {
+    let device = Uuid::new_v4();
+    let library = SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &library.db;
+    let analyzed = analyzed_file(db, 1).await?;
+    let unanalyzed = local_file(db, 2, Uuid::new_v4(), "raw.flac").await?;
+    // January: 1 analyzed play + 2 unanalyzed plays.
+    // February: 1 unanalyzed play only.
+    play(&library, device, &analyzed, 1, 10).await?;
+    play(&library, device, &unanalyzed, 1, 11).await?;
+    play(&library, device, &unanalyzed, 1, 12).await?;
+    play(&library, device, &unanalyzed, 2, 10).await?;
+
+    let today = Utc
+        .with_ymd_and_hms(2026, 3, 1, 0, 0, 0)
+        .unwrap()
+        .date_naive();
+    let scope = PeriodScope::Year { year: 2026 };
+    query_overview_core(db, &scope, today).await?;
+    let sky = query_cosmos_init(db, &scope, today, &LOCAL_COSMOS_PIPELINE, 0).await?;
+    let records = decode_cosmos_soa_20b(&sky.packed_soa_20b)?;
+    let analyzed_record = records.iter().find(|r| r.file_id == 1).unwrap();
+
+    let path = query_cosmos_journeys(
+        db,
+        &scope,
+        today,
+        CosmosJourneyMode::ByMonth,
+        &LOCAL_COSMOS_PIPELINE,
+        0,
+    )
+    .await?;
+    assert_eq!(path.points.len(), 2);
+    assert_eq!(path.points[0].label, "2026-01");
+    assert_eq!(path.points[0].plays, 3);
+    assert_eq!(path.points[0].representative_file_id, 1);
+    assert_eq!(path.points[0].centroid, analyzed_record.coords);
+
+    assert_eq!(path.points[1].label, "2026-02");
+    assert_eq!(path.points[1].plays, 1);
+    assert_eq!(path.points[1].representative_file_id, 2);
+    assert!(path.points[1].centroid.iter().all(|v| v.is_nan()));
     Ok(())
 }
 

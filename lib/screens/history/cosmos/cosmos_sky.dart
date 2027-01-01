@@ -159,11 +159,28 @@ class CosmosSky extends StatefulWidget {
   /// Hero flight so guide rings, dust, and lit stars match 1:1 on landing.
   final double parallaxShift;
 
+  List<int> get _analyzedStops => [
+    for (var i = 0; i < stops.length; i++)
+      if (stops[i].isAnalyzed(map)) i,
+  ];
   int get _index => stops.isEmpty ? selected : stop;
   int get _total => stops.isEmpty ? map.length : stops.length;
-  bool get _canBack => stops.isEmpty ? map.length > 1 : stop > 0;
-  bool get _canForward =>
-      stops.isEmpty ? map.length > 1 : stop < stops.length - 1;
+  bool get _canBack {
+    if (stops.isEmpty) return map.length > 1;
+    if (stop < 0) return false;
+    for (var i = stop - 1; i >= 0; i--) {
+      if (stops[i].isAnalyzed(map)) return true;
+    }
+    return false;
+  }
+  bool get _canForward {
+    if (stops.isEmpty) return map.length > 1;
+    if (stop < 0) return false;
+    for (var i = stop + 1; i < stops.length; i++) {
+      if (stops[i].isAnalyzed(map)) return true;
+    }
+    return false;
+  }
 
   @override
   State<CosmosSky> createState() => CosmosSkyState();
@@ -193,7 +210,7 @@ class CosmosSkyState extends State<CosmosSky>
   ({int start, List<int> indices, List<int> stopIndices, Set<int> stars})?
   _window;
   final _cursor = CosmosRouteCursor();
-  List<CosmosPosition>? _oldMonthly;
+  Map<String, CosmosPosition>? _oldMonthly;
   Timer? _hoverTimer;
   int _hoverGeneration = 0;
   _Hit? _hover;
@@ -408,9 +425,31 @@ class CosmosSkyState extends State<CosmosSky>
               ])
                 oldWidget.map.id(i): _position(i, oldWidget.map),
             };
-      final oldMonths = oldWidget.stops.firstOrNull?.month == null
-          ? null
-          : _route?.stops ?? _monthly(oldWidget.stops);
+      Map<String, CosmosPosition>? oldMonths;
+      if (oldWidget.stops.firstOrNull?.month != null) {
+        final route = _route;
+        if (route != null && route.stops.isNotEmpty) {
+          oldMonths = {
+            for (
+              var i = 0;
+              i < route.stops.length && i < route.indices.length;
+              i++
+            )
+              if (route.indices[i] >= 0 &&
+                  route.indices[i] < oldWidget.stops.length)
+                if (oldWidget.stops[route.indices[i]].month?.yearMonth
+                    case final ym?)
+                  ym: route.stops[i],
+          };
+        } else if (_monthly(oldWidget.stops) case final m?) {
+          oldMonths = {
+            for (var i = 0; i < m.positions.length; i++)
+              if (oldWidget.stops[m.stopIndices[i]].month?.yearMonth
+                  case final ym?)
+                ym: m.positions[i],
+          };
+        }
+      }
       _finishMorph();
       if (!_reduced) {
         _interrupted = interrupted;
@@ -486,12 +525,21 @@ class CosmosSkyState extends State<CosmosSky>
     return j == null ? to : from.position(j).toward(to, _blend);
   }
 
-  List<CosmosPosition>? _monthly(List<CosmosStop> stops) {
+  ({List<CosmosPosition> positions, List<int> stopIndices})? _monthly(
+    List<CosmosStop> stops,
+  ) {
     if (stops.isEmpty || stops.first.month == null) return null;
-    return CosmosRoute.monthly([
-      for (final row in stops)
-        if (row.month case final m?) (x: m.x, y: m.y, z: m.z),
-    ]);
+    final raw = <({double x, double y, double z})>[];
+    final stopIndices = <int>[];
+    for (var i = 0; i < stops.length; i++) {
+      final m = stops[i].month;
+      if (m != null && m.x.isFinite && m.y.isFinite && m.z.isFinite) {
+        raw.add((x: m.x, y: m.y, z: m.z));
+        stopIndices.add(i);
+      }
+    }
+    if (raw.isEmpty) return null;
+    return (positions: CosmosRoute.monthly(raw), stopIndices: stopIndices);
   }
 
   CosmosRoute _buildRoute(int at) {
@@ -509,7 +557,8 @@ class CosmosSkyState extends State<CosmosSky>
       final indices = <int>[];
       final stopIndices = <int>[];
       for (var i = start; i < end; i++) {
-        if (widget.map.indexOf(widget.stops[i].fileId) case final index?) {
+        if (widget.map.indexOf(widget.stops[i].fileId) case final index?
+            when widget.map.world(index) != null) {
           indices.add(index);
           stopIndices.add(i);
         }
@@ -521,17 +570,25 @@ class CosmosSkyState extends State<CosmosSky>
         stars: indices.toSet(),
       );
     }
-    final monthly = _monthly(widget.stops);
-    final old = _oldMonthly;
-    if (monthly != null) {
+    if (widget.stops.firstOrNull?.month != null) {
+      final monthly = _monthly(widget.stops);
+      if (monthly == null) {
+        return CosmosRoute(0, const [], indices: const []);
+      }
+      final old = _oldMonthly;
       return CosmosRoute(
-        0,
-        old == null || old.length != monthly.length
-            ? monthly
+        monthly.stopIndices.first,
+        old == null
+            ? monthly.positions
             : [
-                for (var i = 0; i < monthly.length; i++)
-                  old[i].toward(monthly[i], _blend),
+                for (var i = 0; i < monthly.positions.length; i++)
+                  if (old[widget.stops[monthly.stopIndices[i]].month?.yearMonth]
+                      case final from?)
+                    from.toward(monthly.positions[i], _blend)
+                  else
+                    monthly.positions[i],
               ],
+        indices: monthly.stopIndices,
       );
     }
     return CosmosRoute(
@@ -546,6 +603,7 @@ class CosmosSkyState extends State<CosmosSky>
   void _followCursor() {
     final route = _route;
     if (route != null &&
+        route.stops.isNotEmpty &&
         (_cursor.position < route.start ||
             _cursor.position + 1 > route.end &&
                 route.end < widget.stops.length - 1)) {
@@ -555,11 +613,12 @@ class CosmosSkyState extends State<CosmosSky>
 
   List<CosmosPosition> _highlights() {
     if (widget.stops.isNotEmpty) {
-      final route = _route ??= _buildRoute(widget.stop);
-      if (widget.stop < route.start || widget.stop > route.end) {
-        _route = _buildRoute(widget.stop);
+      final route = _route ??= _buildRoute(math.max(0, widget.stop));
+      if (route.stops.isNotEmpty &&
+          (widget.stop < route.start || widget.stop > route.end)) {
+        _route = _buildRoute(math.max(0, widget.stop));
       }
-      return _route!.stops;
+      if (_route!.stops.isNotEmpty) return _route!.stops;
     }
     return [
       _position(widget.selected),
@@ -770,8 +829,40 @@ class CosmosSkyState extends State<CosmosSky>
     _wake();
   }
 
-  int _step(int delta) => (widget._index + delta) % widget._total;
-  String _counter(int delta) => '${_step(delta) + 1} / ${widget._total}';
+  int _firstAnalyzedStop() {
+    for (var i = 0; i < widget.stops.length; i++) {
+      if (widget.stops[i].isAnalyzed(widget.map)) return i;
+    }
+    return -1;
+  }
+
+  int _lastAnalyzedStop() {
+    for (var i = widget.stops.length - 1; i >= 0; i--) {
+      if (widget.stops[i].isAnalyzed(widget.map)) return i;
+    }
+    return -1;
+  }
+
+  int _step(int delta) {
+    if (widget.stops.isEmpty) {
+      return (widget._index + delta) % widget._total;
+    }
+    final analyzed = widget._analyzedStops;
+    if (analyzed.isEmpty) return -1;
+    final pos = analyzed.indexOf(widget.stop);
+    if (pos < 0) return -1;
+    return (pos + delta).clamp(0, analyzed.length - 1);
+  }
+
+  String _counter(int delta) {
+    if (widget.stops.isEmpty) {
+      return '${_step(delta) + 1} / ${widget._total}';
+    }
+    final analyzed = widget._analyzedStops;
+    final step = _step(delta);
+    if (analyzed.isEmpty || step < 0) return '';
+    return '${step + 1} / ${analyzed.length}';
+  }
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
     final hardware = HardwareKeyboard.instance;
@@ -798,8 +889,14 @@ class CosmosSkyState extends State<CosmosSky>
       }
     } else if (key == LogicalKeyboardKey.home ||
         key == LogicalKeyboardKey.end) {
-      final index = key == LogicalKeyboardKey.home ? 0 : widget._total - 1;
-      (widget.stops.isEmpty ? widget.onSelect : widget.onSelectStop)(index);
+      if (widget.stops.isEmpty) {
+        widget.onSelect(key == LogicalKeyboardKey.home ? 0 : widget._total - 1);
+      } else {
+        final target = key == LogicalKeyboardKey.home
+            ? _firstAnalyzedStop()
+            : _lastAnalyzedStop();
+        if (target >= 0) widget.onSelectStop(target);
+      }
     } else if (key == LogicalKeyboardKey.equal ||
         key == LogicalKeyboardKey.add ||
         key == LogicalKeyboardKey.numpadAdd) {
@@ -977,7 +1074,10 @@ class CosmosSkyState extends State<CosmosSky>
           focusable: true,
           focused: widget.focusNode.hasPrimaryFocus,
           label: s.historyCosmosMap,
-          value: '${widget.label}, ${_counter(0)}',
+          value: switch (_counter(0)) {
+            '' => widget.label,
+            final counter => '${widget.label}, $counter',
+          },
           hint: '${s.historyCosmosMapHelp} ${s.historyCosmosKeyHelp}',
           increasedValue: widget._canForward ? _counter(1) : null,
           decreasedValue: widget._canBack ? _counter(-1) : null,

@@ -725,45 +725,73 @@ pub async fn query_cosmos_journeys(
         .await?
         .into_iter()
         .filter(|track| track.plays > 0)
-        .map(|track| (track.track_uuid, (track.file_id, track.coords)))
+        .map(|track| {
+            (
+                track.track_uuid,
+                (track.file_id, track.sector.is_some(), track.coords),
+            )
+        })
         .collect();
     tx.commit().await?;
 
     #[derive(Default)]
     struct Bucket {
         sum: [f64; 3],
+        analyzed_plays: i64,
         plays: i64,
+        analyzed_top_plays: i64,
+        analyzed_file_id: i32,
         top_plays: i64,
         file_id: i32,
     }
     let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
     for (label, key, count) in grouped_rows {
-        let Some(&(id, xyz)) = tracks.get(&key) else {
+        let Some(&(id, analyzed, xyz)) = tracks.get(&key) else {
             continue;
         };
         if id <= 0 {
             continue;
         }
         let bucket = buckets.entry(label).or_default();
-        for (axis, value) in bucket.sum.iter_mut().zip(xyz) {
-            *axis += f64::from(value) * count as f64;
-        }
         bucket.plays += count;
         if count > bucket.top_plays || (count == bucket.top_plays && id < bucket.file_id) {
             bucket.top_plays = count;
             bucket.file_id = id;
         }
+        if analyzed {
+            for (axis, value) in bucket.sum.iter_mut().zip(xyz) {
+                *axis += f64::from(value) * count as f64;
+            }
+            bucket.analyzed_plays += count;
+            if count > bucket.analyzed_top_plays
+                || (count == bucket.analyzed_top_plays && id < bucket.analyzed_file_id)
+            {
+                bucket.analyzed_top_plays = count;
+                bucket.analyzed_file_id = id;
+            }
+        }
     }
 
     let points = buckets
         .into_iter()
-        .map(|(label, bucket)| CosmosJourneyPoint {
-            label,
-            centroid: bucket
-                .sum
-                .map(|value| (value / bucket.plays.max(1) as f64) as f32),
-            plays: bucket.plays,
-            representative_file_id: bucket.file_id,
+        .map(|(label, bucket)| {
+            if bucket.analyzed_plays > 0 {
+                CosmosJourneyPoint {
+                    label,
+                    centroid: bucket
+                        .sum
+                        .map(|value| (value / bucket.analyzed_plays as f64) as f32),
+                    plays: bucket.plays,
+                    representative_file_id: bucket.analyzed_file_id,
+                }
+            } else {
+                CosmosJourneyPoint {
+                    label,
+                    centroid: [f32::NAN, f32::NAN, f32::NAN],
+                    plays: bucket.plays,
+                    representative_file_id: bucket.file_id,
+                }
+            }
         })
         .collect();
     Ok(CosmosJourney { mode, points })

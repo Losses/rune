@@ -110,6 +110,7 @@ class CosmosController extends ChangeNotifier {
   int _route = 0;
   int _sessionsGeneration = 0;
   int _projection = 0;
+  int? _monthlyProjectionRoute;
   bool _disposed = false;
   bool _openingDay = false;
   String? _playlistId;
@@ -293,15 +294,57 @@ class CosmosController extends ChangeNotifier {
     pendingLens = next == lens && today == day ? null : next;
     lensError = null;
     _failedLens = null;
+    final reloadingMonths = pathId == 'months' && pendingLens != null;
+    final routeGeneration = reloadingMonths ? ++_route : null;
+    if (reloadingMonths) {
+      _monthlyProjectionRoute = routeGeneration;
+      _preservedMonth ??= _selectedMonth;
+      _preservedStep ??= stop;
+      loadingPanel = true;
+      panelError = null;
+    }
+    if (pendingLens == null) {
+      if (_monthlyProjectionRoute != null &&
+          _monthlyProjectionRoute == _route &&
+          pathId == 'months') {
+        loadingPanel = false;
+        _monthlyProjectionRoute = null;
+        _preservedMonth = null;
+        _preservedStep = null;
+      }
+      notifyListeners();
+      return;
+    }
     notifyListeners();
-    if (pendingLens == null) return;
     try {
-      final raw = await library.map(scope, day, next.index);
+      final changedDay = day != today;
+      CosmosInitResponse? raw;
+      Object? mapError;
+      List<CosmosMonthlyStop>? monthRows;
+      Object? monthsError;
+      if (reloadingMonths) {
+        final mapFuture = library
+            .map(scope, day, next.index)
+            .then<void>(
+              (value) => raw = value,
+              onError: (Object error) => mapError = error,
+            );
+        final monthsFuture = library
+            .months(scope, day, next.index)
+            .then<void>(
+              (value) => monthRows = value,
+              onError: (Object error) => monthsError = error,
+            );
+        await Future.wait([mapFuture, monthsFuture]);
+        if (_disposed || generation != _projection) return;
+        if (mapError != null) throw mapError!;
+      } else {
+        raw = await library.map(scope, day, next.index);
+      }
       if (_disposed || generation != _projection) return;
-      final newMap = await CosmosMap.fromSignal(raw);
+      final newMap = await CosmosMap.fromSignal(raw!);
       if (_disposed || generation != _projection) return;
       if (newMap.length == 0) throw const FormatException('Empty projection');
-      final changedDay = day != today;
       final keptNearby = _replaceMap(newMap);
       today = day;
       lens = next;
@@ -313,8 +356,30 @@ class CosmosController extends ChangeNotifier {
         loadingSessions = false;
         monthStops = [];
       }
+      final sameMonthRoute =
+          routeGeneration == null ||
+          (routeGeneration == _route && pathId == 'months');
       if (pathId == 'months') {
-        await openPath('months', preserveStep: true);
+        if (sameMonthRoute && monthRows != null) {
+          _monthlyProjectionRoute = null;
+          loadingPanel = false;
+          _commitMonths(monthRows!, preserveStep: true);
+          if (stops.isNotEmpty && stop >= 0) {
+            _activateStop(stop, clearPreserved: true);
+          } else {
+            await refreshTracks();
+          }
+        } else if (sameMonthRoute && monthsError != null) {
+          _monthlyProjectionRoute = null;
+          monthStops = [];
+          stops = [];
+          stop = 0;
+          loadingPanel = false;
+          panelError = monthsError;
+          notifyListeners();
+        } else {
+          await openPath('months', preserveStep: true);
+        }
       } else if (changedDay &&
           _mode == CosmosSidebarMode.journeys &&
           bySession &&
@@ -326,14 +391,30 @@ class CosmosController extends ChangeNotifier {
         stops = stops.where((row) => map.indexOf(row.fileId) != null).toList();
         if (stops.isEmpty) inspecting = false;
         if (stops.isNotEmpty) {
-          stop = stop.clamp(0, stops.length - 1);
-          if (!inspecting) selected = map.indexOf(stops[stop].fileId)!;
+          stop = _restoreStop(
+            stops,
+            preserveStep: true,
+            month: _selectedMonth,
+            fallback: stop,
+          );
+          if (!inspecting && stop >= 0) {
+            selected = map.indexOf(stops[stop].fileId)!;
+          }
         }
         await refreshTracks();
       }
     } catch (error) {
       if (_disposed || generation != _projection) return;
       pendingLens = null;
+      if (routeGeneration != null &&
+          routeGeneration == _monthlyProjectionRoute) {
+        _monthlyProjectionRoute = null;
+      }
+      if (routeGeneration != null &&
+          routeGeneration == _route &&
+          pathId == 'months') {
+        loadingPanel = false;
+      }
       _failedLens = next;
       lensError = error;
       notifyListeners();
@@ -380,11 +461,54 @@ class CosmosController extends ChangeNotifier {
     unawaited(refreshTracks());
   }
 
+  bool _isStopAnalyzed(CosmosStop row) => row.isAnalyzed(map);
+
+  /// True when the stop at [index] has measured audio coordinates and can be
+  /// plotted or selected on the 3D journey curve.
+  bool isStopAnalyzed(int index) =>
+      index >= 0 && index < stops.length && _isStopAnalyzed(stops[index]);
+
+  /// True when the month tile at [monthIndex] has measured audio coordinates.
+  bool isMonthAnalyzed(int monthIndex) =>
+      monthIndex >= 0 &&
+      monthIndex < monthStops.length &&
+      _isStopAnalyzed(monthStops[monthIndex]);
+
+  /// Ordered indices into [stops] that have measured audio coordinates.
+  List<int> get analyzedStopIndices => [
+    for (var i = 0; i < stops.length; i++)
+      if (_isStopAnalyzed(stops[i])) i,
+  ];
+
+  /// Whether there is an analyzed stop before [stop].
+  bool get hasPreviousStop {
+    for (var i = stop - 1; i >= 0; i--) {
+      if (_isStopAnalyzed(stops[i])) return true;
+    }
+    return false;
+  }
+
+  /// Whether there is an analyzed stop after [stop].
+  bool get hasNextStop {
+    if (stop < 0) return false;
+    for (var i = stop + 1; i < stops.length; i++) {
+      if (_isStopAnalyzed(stops[i])) return true;
+    }
+    return false;
+  }
+
   /// Walk all stars with keyboard/assistive actions, including sampled-out ones.
   void move(int delta) {
     onUserInteraction?.call();
     if (stops.isNotEmpty) {
-      selectStop(stop + delta);
+      final step = delta.sign;
+      if (step == 0 || stop < 0) return;
+      for (var i = stop + step; i >= 0 && i < stops.length; i += step) {
+        if (_isStopAnalyzed(stops[i])) {
+          selectStop(i);
+          return;
+        }
+      }
     } else {
       select((selected + delta) % map.length);
     }
@@ -519,8 +643,9 @@ class CosmosController extends ChangeNotifier {
       if (hadPath && _mode == CosmosSidebarMode.nearby) {
         unawaited(refreshTracks());
       }
-    } else if (restart && stops.isNotEmpty && stop != 0) {
-      selectStop(0);
+    } else if (restart && stops.isNotEmpty) {
+      final first = analyzedStopIndices.firstOrNull;
+      if (first != null && stop != first) selectStop(first);
     }
     if (!_openingDay && !sidebar.showingHome && sidebar.level == 1) {
       _ensurePath();
@@ -532,6 +657,7 @@ class CosmosController extends ChangeNotifier {
   /// active session trajectory immediately when monthly stops are cached.
   void selectMonth(int monthIndex, {bool openDetail = false}) {
     if (_disposed || monthIndex < 0 || monthIndex >= monthStops.length) return;
+    if (!isMonthAnalyzed(monthIndex)) return;
     final month = monthStops[monthIndex].month;
     if (pathId == 'months' && stops.length == monthStops.length) {
       selectStop(monthIndex);
@@ -713,6 +839,10 @@ class CosmosController extends ChangeNotifier {
     }
     _suppressInitialNearbyRefit = false;
     final generation = ++_route;
+    if (!preserveStep) {
+      _preservedMonth = null;
+      _preservedStep = null;
+    }
     if (!append) {
       if (preserveStep && id == 'months') {
         _preservedMonth ??= _selectedMonth;
@@ -781,10 +911,7 @@ class CosmosController extends ChangeNotifier {
           }
         }
         for (final row in rows) {
-          if (map.indexOf(row.fileId) != null &&
-              row.x.isFinite &&
-              row.y.isFinite &&
-              row.z.isFinite) {
+          if (map.indexOf(row.fileId) != null) {
             mapped.add(CosmosStop(row.fileId, month: row));
           }
         }
@@ -862,11 +989,32 @@ class CosmosController extends ChangeNotifier {
     if (_disposed || generation != _route) return;
     loadingPanel = false;
     _openingPath = false;
-    if (stops.isNotEmpty) {
+    if (stops.isNotEmpty && stop >= 0) {
       _activateStop(stop, clearPreserved: panelError == null);
     } else {
       await refreshTracks();
     }
+  }
+
+  void _commitMonths(
+    List<CosmosMonthlyStop> rows, {
+    required bool preserveStep,
+  }) {
+    final valid = [
+      for (final row in rows)
+        if (map.indexOf(row.fileId) != null) CosmosStop(row.fileId, month: row),
+    ];
+    monthStops = List<CosmosStop>.of(valid);
+    final month = _preservedMonth ?? _selectedMonth;
+    stops = valid;
+    stop = _restoreStop(
+      stops,
+      preserveStep: preserveStep,
+      month: month,
+      fallback: _preservedStep ?? stop,
+    );
+    _preservedMonth = null;
+    _preservedStep = null;
   }
 
   int _restoreStop(
@@ -877,10 +1025,20 @@ class CosmosController extends ChangeNotifier {
   }) {
     if (next.isEmpty) return 0;
     if (preserveStep && month != null) {
-      final match = next.indexWhere((row) => row.month?.yearMonth == month);
+      final match = next.indexWhere(
+        (row) => row.month?.yearMonth == month && _isStopAnalyzed(row),
+      );
       if (match >= 0) return match;
     }
-    return fallback.clamp(0, next.length - 1);
+    final clamped = fallback.clamp(0, next.length - 1);
+    if (_isStopAnalyzed(next[clamped])) return clamped;
+    for (var i = clamped + 1; i < next.length; i++) {
+      if (_isStopAnalyzed(next[i])) return i;
+    }
+    for (var i = clamped - 1; i >= 0; i--) {
+      if (_isStopAnalyzed(next[i])) return i;
+    }
+    return -1;
   }
 
   /// Activate an occurrence, including repeated visits to the same track.
@@ -891,6 +1049,7 @@ class CosmosController extends ChangeNotifier {
 
   void _activateStop(int index, {required bool clearPreserved}) {
     if (index < 0 || index >= stops.length) return;
+    if (!_isStopAnalyzed(stops[index])) return;
     final match = map.indexOf(stops[index].fileId);
     if (match == null) return;
     if (clearPreserved) {

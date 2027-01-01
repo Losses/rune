@@ -252,8 +252,8 @@ class CosmosControls extends StatelessWidget {
       Symbols.skip_next,
       () => c.move(1),
     );
-    final canBack = c.stops.isNotEmpty && c.stop > 0;
-    final canForward = c.stops.isNotEmpty && c.stop + 1 < c.stops.length;
+    final canBack = c.hasPreviousStop;
+    final canForward = c.hasNextStop;
     return LayoutBuilder(
       builder: (context, constraints) {
         final w = constraints.maxWidth;

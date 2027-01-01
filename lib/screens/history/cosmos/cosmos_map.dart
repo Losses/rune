@@ -303,4 +303,18 @@ class CosmosStop {
 
   final int fileId;
   final CosmosMonthlyStop? month;
+
+  /// True when this stop has measured audio coordinates in [map] and can be
+  /// plotted or selected on the 3D journey curve.
+  bool isAnalyzed(CosmosMap map) {
+    final m = month;
+    if (m != null) {
+      return m.x.isFinite &&
+          m.y.isFinite &&
+          m.z.isFinite &&
+          map.indexOf(fileId) != null;
+    }
+    final mapIndex = map.indexOf(fileId);
+    return mapIndex != null && map.world(mapIndex) != null;
+  }
 }

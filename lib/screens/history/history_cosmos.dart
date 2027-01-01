@@ -1344,7 +1344,9 @@ class _StageState extends State<_Stage> with SingleTickerProviderStateMixin {
     final error = _c.missing || _c.canRetryMap;
     final selectionLabel = cosmosSelection(context, _c);
     final skyTitle = _c.title(
-      _c.stops.isEmpty ? _c.map.id(_c.selected) : _c.stops[_c.stop].fileId,
+      _c.stops.isEmpty || _c.stop < 0 || _c.stop >= _c.stops.length
+          ? _c.map.id(_c.selected)
+          : _c.stops[_c.stop].fileId,
     );
     Widget buildSky({
       CosmosCameraPose? flightPose,

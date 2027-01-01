@@ -2139,7 +2139,8 @@ void main() {
       library.failMonths = true;
       await tester.sendKeyEvent(LogicalKeyboardKey.digit3);
       await tester.pumpAndSettle();
-      expect(_sky(tester).stops, hasLength(3));
+      expect(_sky(tester).stops, isEmpty);
+      expect(find.text('Retry'), findsOneWidget);
       library.failMonths = false;
       await tester.tap(find.text('Retry'));
       await tester.pumpAndSettle();
@@ -2631,6 +2632,64 @@ void main() {
       expect(sky.stop, 0);
       expect(sky.stops[sky.stop].month?.yearMonth, '2026-02');
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  test(
+    'same-day partial monthly lens reload failure clears stale stops and retries cleanly',
+    () async {
+      final library = _ShiftedMonthsLibrary();
+      final initialMap = await CosmosMap.fromSignal(
+        await library.map(_scope, '2026-12-14', CosmosLens.semantic.index),
+      );
+      final sidebar = CosmosSidebarController(
+        initialMode: CosmosSidebarMode.journeys,
+      );
+      final controller = CosmosController(
+        library: library,
+        scope: _scope,
+        today: '2026-12-14',
+        map: initialMap,
+        access: (
+          metadata: true,
+          resolve: true,
+          steering: true,
+          playlists: true,
+          months: true,
+          history: true,
+          playback: true,
+        ),
+        sidebar: sidebar,
+      );
+      addTearDown(controller.dispose);
+      addTearDown(sidebar.dispose);
+
+      await controller.openPath('months', preview: true);
+      expect(controller.stops, hasLength(3));
+      expect(controller.monthStops, hasLength(3));
+      controller.selectStop(1);
+      expect(controller.stop, 1);
+      expect(controller.stops[1].month?.yearMonth, '2026-02');
+
+      // Same-day lens reload: library.map succeeds, library.months fails.
+      library.failMonths = true;
+      await controller.changeLens(CosmosLens.mood);
+      expect(controller.lens, CosmosLens.mood);
+      expect(controller.today, '2026-12-14');
+      expect(controller.stops, isEmpty);
+      expect(controller.monthStops, isEmpty);
+      expect(controller.stop, 0);
+      expect(controller.panelError, isNotNull);
+      expect(controller.loadingPanel, isFalse);
+
+      // Retry preserves the target month on the new lens.
+      library.failMonths = false;
+      await controller.openPath('months', preserveStep: true);
+      expect(controller.panelError, isNull);
+      expect(controller.stops, hasLength(3));
+      expect(controller.monthStops, hasLength(3));
+      expect(controller.stops[controller.stop].month?.yearMonth, '2026-02');
+      expect(controller.stops.every((s) => s.month!.y == .2), isTrue);
     },
   );
 
@@ -6349,6 +6408,505 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets(
+    'unanalyzed stops are kept in the panel, dimmed with tooltip, and skipped by navigation',
+    (tester) async {
+      final signal = _signal(count: 5);
+      final bytes = ByteData.sublistView(signal.packedSoa20b as Uint8List);
+      // Mark tracks 1, 3, 5 as unanalyzed (flags bit 1 set, sector 255).
+      for (final i in [0, 2, 4]) {
+        bytes
+          ..setUint8(i * 20 + 16, 255)
+          ..setUint8(i * 20 + 17, 2);
+      }
+      final map = CosmosMap.decode(signal);
+      final library = _UnanalyzedRouteLibrary();
+      final controller = _controller(library, map: map);
+      controller.sidebar.openPanel(CosmosSidebarMode.routes);
+      await controller.loadPanel();
+      await controller.openPath('1', preview: true);
+
+      expect(controller.stops.length, 5);
+      expect(controller.analyzedStopIndices, [1, 3]);
+      // Start lands on first analyzed stop (index 1, track 2).
+      expect(controller.stop, 1);
+      expect(controller.hasPreviousStop, isFalse);
+      expect(controller.hasNextStop, isTrue);
+
+      // Selecting an unanalyzed stop is ignored.
+      controller.selectStop(0);
+      expect(controller.stop, 1);
+      controller.selectStop(2);
+      expect(controller.stop, 1);
+
+      // Stepping forward skips unanalyzed index 2 and lands on index 3.
+      controller.move(1);
+      expect(controller.stop, 3);
+      expect(controller.hasPreviousStop, isTrue);
+      expect(controller.hasNextStop, isFalse);
+
+      // Stepping back skips unanalyzed index 2 and returns to index 1.
+      controller.move(-1);
+      expect(controller.stop, 1);
+
+      // Verify panel renders unanalyzed rows with tooltip and without HistoryAction.
+      await _page(
+        tester,
+        library: library,
+        child: SizedBox(
+          width: 480,
+          height: 600,
+          child: CosmosPanel(
+            controller: controller,
+            overlay: false,
+            drillDown: false,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is Tooltip &&
+              w.message ==
+                  'Analyze your library to unlock sound lenses and trait filters.',
+        ),
+        findsNWidgets(3),
+      );
+    },
+  );
+
+  testWidgets(
+    'unanalyzed months remain in monthStops and panel, but are unclickable and excluded from curve navigation',
+    (tester) async {
+      final library = _MixedMonthsLibrary();
+      final controller = _controller(library);
+      controller.sidebar.openPanel(CosmosSidebarMode.journeys);
+      await controller.openPath('months', preview: true);
+
+      expect(controller.monthStops.length, 3);
+      expect(controller.stops.length, 3);
+      expect(controller.isMonthAnalyzed(0), isFalse);
+      expect(controller.isMonthAnalyzed(1), isTrue);
+      expect(controller.isMonthAnalyzed(2), isFalse);
+      expect(controller.stop, 1);
+      expect(controller.hasPreviousStop, isFalse);
+      expect(controller.hasNextStop, isFalse);
+
+      // Trying to select an unanalyzed month does nothing.
+      controller.selectMonth(0);
+      expect(controller.stop, 1);
+      controller.selectMonth(2);
+      expect(controller.stop, 1);
+
+      // When all months are unanalyzed, stop is -1 and nav is disabled.
+      library.allUnanalyzed = true;
+      await controller.openPath('months', preview: true);
+      expect(controller.stops.length, 3);
+      expect(controller.stop, -1);
+      expect(controller.hasPreviousStop, isFalse);
+      expect(controller.hasNextStop, isFalse);
+
+      // Render panel and verify tooltip + non-interactive HistoryStatTile.
+      library.allUnanalyzed = false;
+      await controller.openPath('months', preview: true);
+      await _page(
+        tester,
+        library: library,
+        child: SizedBox(
+          width: 480,
+          height: 600,
+          child: CosmosPanel(
+            controller: controller,
+            overlay: false,
+            drillDown: false,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is Tooltip &&
+              w.message ==
+                  'Analyze your library to unlock sound lenses and trait filters.',
+        ),
+        findsNWidgets(2),
+      );
+    },
+  );
+
+  test(
+    'monthly lens switch fetches map and months concurrently and commits atomically',
+    () async {
+      final library = _Library();
+      final controller = _controller(library);
+      controller.sidebar.openPanel(CosmosSidebarMode.journeys);
+      await controller.openPath('months', preview: true);
+      expect(controller.lens, CosmosLens.semantic);
+      expect(controller.stops.first.month!.y, 0.0);
+
+      final map1 = Completer<CosmosInitResponse>();
+      final months1 = Completer<List<CosmosMonthlyStop>>();
+      library.pending[1] = map1;
+      library.pendingMonths = months1;
+      final monthsBefore = library.monthDates.length;
+
+      var notifies = 0;
+      CosmosLens? observedLens;
+      double? observedMonthY;
+      controller.addListener(() {
+        notifies++;
+        observedLens = controller.lens;
+        observedMonthY = controller.stops.firstOrNull?.month?.y;
+      });
+
+      final switchFuture = controller.changeLens(CosmosLens.instruments);
+      await pumpEventQueue(times: 4);
+
+      // Both requests should be in flight concurrently before either completes.
+      expect(library.calls, [1]);
+      expect(library.monthDates.length, monthsBefore + 1);
+      // Map completing first must NOT update lens or month stops early.
+      map1.complete(_signal(lens: 1));
+      await pumpEventQueue(times: 4);
+      expect(controller.lens, CosmosLens.semantic);
+      expect(controller.stops.first.month!.y, 0.0);
+
+      // Completing months commits map, lens, and monthly stops together.
+      notifies = 0;
+      months1.complete([
+        for (var i = 1; i <= 3; i++)
+          CosmosMonthlyStop(
+            yearMonth: '2026-0$i',
+            plays: 60 * i,
+            fileId: i + 1,
+            x: i * .2,
+            y: .1,
+            z: 0,
+          ),
+      ]);
+      await switchFuture;
+      expect(notifies, greaterThanOrEqualTo(1));
+      expect(observedLens, CosmosLens.instruments);
+      expect(observedMonthY, .1);
+      expect(controller.lens, CosmosLens.instruments);
+      expect(controller.stops.first.month!.y, .1);
+    },
+  );
+
+  testWidgets(
+    'CosmosSky semantics count only analyzed stops and omit counter when none are analyzed',
+    (tester) async {
+      final signal = _signal(count: 5);
+      final bytes = ByteData.sublistView(signal.packedSoa20b as Uint8List);
+      for (final i in [0, 2, 4]) {
+        bytes
+          ..setUint8(i * 20 + 16, 255)
+          ..setUint8(i * 20 + 17, 2);
+      }
+      final map = CosmosMap.decode(signal);
+      final stops = [for (var i = 1; i <= 5; i++) CosmosStop(i)];
+      final focus = FocusNode();
+      addTearDown(focus.dispose);
+
+      Widget skyWith(int stop, List<CosmosStop> list) => FluentApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: CosmosSky(
+          map: map,
+          lens: CosmosLens.semantic,
+          selected: 1,
+          nearby: const [],
+          stops: list,
+          stop: stop,
+          label: 'Route',
+          title: 'Track',
+          hoverTitle: (_) async => null,
+          onSelect: (_) {},
+          onSelectStop: (_) {},
+          onMove: (_) {},
+          onActivate: null,
+          focusNode: focus,
+        ),
+      );
+
+      final sem = tester.ensureSemantics();
+
+      // First analyzed stop (index 1 of [U, A, U, B, U]) -> 1 / 2, forward only.
+      await tester.pumpWidget(skyWith(1, stops));
+      var node = tester.getSemantics(find.bySemanticsLabel('Track map'));
+      expect(node.value, 'Route, 1 / 2');
+      expect(node.decreasedValue, isEmpty);
+      expect(node.increasedValue, '2 / 2');
+
+      // Last analyzed stop (index 3) -> 2 / 2, back only.
+      await tester.pumpWidget(skyWith(3, stops));
+      node = tester.getSemantics(find.bySemanticsLabel('Track map'));
+      expect(node.value, 'Route, 2 / 2');
+      expect(node.decreasedValue, '1 / 2');
+      expect(node.increasedValue, isEmpty);
+
+      // All stops unanalyzed (stop = -1) -> counter omitted, nav disabled.
+      final allUnanalyzed = [stops[0], stops[2], stops[4]];
+      await tester.pumpWidget(skyWith(-1, allUnanalyzed));
+      node = tester.getSemantics(find.bySemanticsLabel('Track map'));
+      expect(node.value, 'Route');
+      expect(node.decreasedValue, isEmpty);
+      expect(node.increasedValue, isEmpty);
+
+      sem.dispose();
+    },
+  );
+
+  test(
+    'switching away from months while monthly lens reload is in flight preserves new path loading state',
+    () async {
+      final library = _Library();
+      final controller = _controller(library);
+      controller.sidebar.openPanel(CosmosSidebarMode.journeys);
+      await controller.openPath('months', preview: true);
+
+      final map1 = Completer<CosmosInitResponse>();
+      final months1 = Completer<List<CosmosMonthlyStop>>();
+      library.pending[1] = map1;
+      library.pendingMonths = months1;
+
+      final switchFuture = controller.changeLens(CosmosLens.instruments);
+      await pumpEventQueue(times: 4);
+
+      // Switch to routes while the monthly lens reload is still in flight.
+      final pendingRoute = library.pendingRoute = Completer();
+      controller.sidebar.openPanel(CosmosSidebarMode.routes);
+      final routeFuture = controller.openPath('25', preview: true);
+      await pumpEventQueue(times: 4);
+      expect(controller.loadingPanel, isTrue);
+      expect(controller.pathId, '25');
+
+      // Failing the stale monthly lens reload must NOT clear routes' loadingPanel.
+      map1.completeError(StateError('stale map error'));
+      months1.completeError(StateError('stale months error'));
+      await switchFuture;
+      expect(controller.pathId, '25');
+      expect(controller.loadingPanel, isTrue);
+
+      pendingRoute.complete(PlaylistOccurrencePage([_track(4)], null));
+      await routeFuture;
+      expect(controller.loadingPanel, isFalse);
+      expect(controller.pathId, '25');
+    },
+  );
+
+  test(
+    'earlier in-flight openPath(months) cannot overwrite a newer monthly lens reload',
+    () async {
+      final library = _Library();
+      final controller = _controller(library);
+      controller.sidebar.openPanel(CosmosSidebarMode.journeys);
+      await controller.openPath('months', preview: true);
+
+      // Start an earlier openPath('months') that hangs.
+      final oldOpen = Completer<List<CosmosMonthlyStop>>();
+      library.pendingMonths = oldOpen;
+      final oldOpenFuture = controller.openPath('months', preview: true);
+      await pumpEventQueue(times: 4);
+
+      // Start a newer monthly lens reload that completes immediately.
+      final newMonths = Completer<List<CosmosMonthlyStop>>();
+      library.pendingMonths = newMonths;
+      final lensFuture = controller.changeLens(CosmosLens.instruments);
+      await pumpEventQueue(times: 4);
+      newMonths.complete([
+        CosmosMonthlyStop(
+          yearMonth: '2026-02',
+          plays: 120,
+          fileId: 3,
+          x: .4,
+          y: .9,
+          z: 0,
+        ),
+      ]);
+      await lensFuture;
+      expect(controller.stops.single.month!.y, .9);
+
+      // Now complete the stale earlier openPath('months') with different data.
+      oldOpen.complete([
+        CosmosMonthlyStop(
+          yearMonth: '2026-01',
+          plays: 10,
+          fileId: 2,
+          x: .1,
+          y: -.5,
+          z: 0,
+        ),
+      ]);
+      await oldOpenFuture;
+      expect(controller.stops.single.month!.yearMonth, '2026-02');
+      expect(controller.stops.single.month!.y, .9);
+    },
+  );
+
+  test(
+    'cancelling an in-flight monthly lens reload resets loadingPanel immediately and stays idle',
+    () async {
+      final library = _Library();
+      final controller = _controller(library);
+      controller.sidebar.openPanel(CosmosSidebarMode.journeys);
+      await controller.openPath('months', preview: true);
+      expect(controller.loadingPanel, isFalse);
+
+      final pendingMap = Completer<CosmosInitResponse>();
+      final pendingMonths = Completer<List<CosmosMonthlyStop>>();
+      library.pending[1] = pendingMap;
+      library.pendingMonths = pendingMonths;
+
+      final reloadFuture = controller.changeLens(CosmosLens.instruments);
+      await pumpEventQueue(times: 4);
+      expect(controller.pendingLens, CosmosLens.instruments);
+      expect(controller.loadingPanel, isTrue);
+
+      // Cancel by switching back to the active lens while both requests hang.
+      await controller.changeLens(CosmosLens.semantic);
+      expect(controller.pendingLens, isNull);
+      expect(controller.loadingPanel, isFalse);
+
+      // Settling the cancelled futures must not flip loadingPanel or mutate stops.
+      pendingMap.complete(_signal(count: 10));
+      pendingMonths.complete([
+        CosmosMonthlyStop(
+          yearMonth: '2026-09',
+          plays: 99,
+          fileId: 3,
+          x: .2,
+          y: .8,
+          z: 0,
+        ),
+      ]);
+      await reloadFuture;
+      expect(controller.lens, CosmosLens.semantic);
+      expect(controller.loadingPanel, isFalse);
+      expect(
+        controller.stops.any((stop) => stop.month?.yearMonth == '2026-09'),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'concurrent openPath(months) during changeLens still notifies and syncs stops to the new lens',
+    () async {
+      final library = _Library();
+      final controller = _controller(library);
+      controller.sidebar.openPanel(CosmosSidebarMode.journeys);
+      await controller.openPath('months', preview: true);
+
+      final pendingMap = Completer<CosmosInitResponse>();
+      final initialLensMonths = Completer<List<CosmosMonthlyStop>>();
+      library.pending[1] = pendingMap;
+      library.pendingMonths = initialLensMonths;
+
+      final lensFuture = controller.changeLens(CosmosLens.instruments);
+      await pumpEventQueue(times: 4);
+      expect(controller.loadingPanel, isTrue);
+
+      // Trigger a concurrent openPath('months') so _route advances (sameMonthRoute == false).
+      final concurrentMonths = Completer<List<CosmosMonthlyStop>>();
+      library.pendingMonths = concurrentMonths;
+      final concurrentOpenFuture = controller.openPath(
+        'months',
+        preserveStep: true,
+        preview: true,
+      );
+      await pumpEventQueue(times: 4);
+      concurrentMonths.complete([
+        CosmosMonthlyStop(
+          yearMonth: '2026-01',
+          plays: 15,
+          fileId: 2,
+          x: .1,
+          y: .1,
+          z: 0,
+        ),
+      ]);
+      await concurrentOpenFuture;
+      expect(controller.stops.single.month!.yearMonth, '2026-01');
+      expect(controller.stops.single.month!.y, .1);
+
+      // Now complete the lens reload with a different months payload for the new lens.
+      final resyncMonths = Completer<List<CosmosMonthlyStop>>();
+      library.pendingMonths = resyncMonths;
+      var notifications = 0;
+      void onNotify() => notifications++;
+      controller.addListener(onNotify);
+
+      pendingMap.complete(_signal(count: 10));
+      initialLensMonths.complete([
+        CosmosMonthlyStop(
+          yearMonth: '2026-02',
+          plays: 40,
+          fileId: 3,
+          x: .3,
+          y: .5,
+          z: 0,
+        ),
+      ]);
+      await pumpEventQueue(times: 4);
+      expect(controller.lens, CosmosLens.instruments);
+      expect(notifications, greaterThan(0));
+
+      resyncMonths.complete([
+        CosmosMonthlyStop(
+          yearMonth: '2026-02',
+          plays: 120,
+          fileId: 3,
+          x: .4,
+          y: .9,
+          z: 0,
+        ),
+      ]);
+      await lensFuture;
+      controller.removeListener(onNotify);
+
+      expect(controller.loadingPanel, isFalse);
+      expect(controller.lens, CosmosLens.instruments);
+      expect(controller.stops.single.month!.yearMonth, '2026-02');
+      expect(controller.stops.single.month!.y, .9);
+    },
+  );
+}
+
+class _UnanalyzedRouteLibrary extends _Library {
+  @override
+  Future<PlaylistOccurrencePage> occurrences(
+    int id,
+    PlaylistOccurrenceCursor? cursor,
+  ) async => PlaylistOccurrencePage([
+    for (var i = 1; i <= 5; i++) _track(i),
+  ], null);
+}
+
+class _MixedMonthsLibrary extends _Library {
+  bool allUnanalyzed = false;
+
+  @override
+  Future<List<CosmosMonthlyStop>> months(
+    HistoryPeriodScope scope,
+    String today,
+    int lens,
+  ) async {
+    return [
+      for (var i = 1; i <= 3; i++)
+        CosmosMonthlyStop(
+          yearMonth: '2026-0$i',
+          plays: 10 * i,
+          fileId: i + 1,
+          x: !allUnanalyzed && i == 2 ? .4 : double.nan,
+          y: !allUnanalyzed && i == 2 ? lens * .1 : double.nan,
+          z: !allUnanalyzed && i == 2 ? 0 : double.nan,
+        ),
+    ];
+  }
 }
 
 class _GatedNearbyLibrary extends _Library {

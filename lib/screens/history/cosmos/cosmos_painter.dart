@@ -530,11 +530,14 @@ class _SkyPainter extends CustomPainter {
 
     // All unselected dots share one color. Compositing translucent pixels
     // of that color is order-independent; only highlights need a later pass.
+    final hideUnanalyzed = map.analyzed > 0;
     for (final i in map.sample) {
+      if (hideUnanalyzed && map.world(i) == null) continue;
       if (!bright.contains(i)) star(i, false);
     }
     if (batch) buffers.draw(canvas, ink, alpha);
     for (final i in bright) {
+      if (hideUnanalyzed && map.world(i) == null) continue;
       star(i, true);
     }
     if (_hoverPoint case final at? when overlayOpacity > 0.0) {

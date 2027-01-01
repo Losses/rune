@@ -225,6 +225,8 @@ class HistoryTrackRow extends StatelessWidget {
     this.highlighted = false,
     this.highlightColor,
     this.highlightTitle = false,
+    this.disabled = false,
+    this.disabledColor,
     this.decoration,
     this.compact = false,
     this.compactMeta,
@@ -238,6 +240,8 @@ class HistoryTrackRow extends StatelessWidget {
   final bool highlighted;
   final Color? highlightColor;
   final bool highlightTitle;
+  final bool disabled;
+  final Color? disabledColor;
   final TextDecoration? decoration;
   final bool compact;
   final List<Widget>? compactMeta;
@@ -249,6 +253,7 @@ class HistoryTrackRow extends StatelessWidget {
     final m = HistoryMetro.of(context);
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
     final accent = highlightColor ?? m.accent;
+    final faded = disabled ? (disabledColor ?? m.faint) : null;
     final position = Text(
       '$rank',
       style: m.type(
@@ -257,7 +262,7 @@ class HistoryTrackRow extends StatelessWidget {
         height: 1.0,
         tracking: -.02,
         tabular: true,
-        color: highlighted ? accent : m.muted,
+        color: faded ?? (highlighted ? accent : m.muted),
       ),
     );
     final titleText = Text(
@@ -268,7 +273,7 @@ class HistoryTrackRow extends StatelessWidget {
           .type(
             18,
             height: 1.25,
-            color: highlightTitle && highlighted ? accent : null,
+            color: faded ?? (highlightTitle && highlighted ? accent : null),
           )
           .copyWith(decoration: decoration),
     );
@@ -278,7 +283,7 @@ class HistoryTrackRow extends StatelessWidget {
             subtitle!,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: m.type(13, color: m.muted, height: 1.35),
+            style: m.type(13, color: faded ?? m.muted, height: 1.35),
           )
         : null;
     if (compact) {

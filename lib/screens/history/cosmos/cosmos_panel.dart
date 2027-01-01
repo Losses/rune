@@ -366,15 +366,21 @@ class _CosmosPanelState extends State<CosmosPanel> {
                     : stop != null
                     ? _title(stop.fileId)
                     : '';
-                final monthSelected =
-                    !_c.showingSession &&
+                final monthAnalyzed =
                     group.monthIndex != null &&
+                    _c.isMonthAnalyzed(group.monthIndex!);
+                final monthSelected =
+                    monthAnalyzed &&
+                    !_c.showingSession &&
                     group.monthIndex == _c.stop;
                 final label = [
                   if (date != null) fullMonth.format(date) else monthText,
                   if (month != null) s.historyPlaysCount(month.plays),
                 ].join(', ');
-                final tileColor = monthSelected
+                final disabledColor = theme.resources.textFillColorDisabled;
+                final tileColor = !monthAnalyzed
+                    ? theme.resources.cardBackgroundFillColorSecondary
+                    : monthSelected
                     ? m.accent.withValues(alpha: 0.22)
                     : theme.resources.cardBackgroundFillColorDefault;
                 return Padding(
@@ -399,19 +405,25 @@ class _CosmosPanelState extends State<CosmosPanel> {
                               fillColor: tileColor,
                               padding: const EdgeInsets.all(6),
                               alignment: AlignmentDirectional.bottomEnd,
-                              label: label,
-                              tooltip: label,
+                              label: monthAnalyzed
+                                  ? label
+                                  : '$label, ${s.historyCosmosAnalyze}',
+                              tooltip: monthAnalyzed
+                                  ? label
+                                  : s.historyCosmosAnalyze,
                               selected: monthSelected,
-                              onPressed: () {
-                                if (_scroll.hasClients) _scroll.jumpTo(0);
-                                _c.selectMonth(
-                                  group.monthIndex!,
-                                  openDetail: widget.drillDown,
-                                );
-                                if (widget.overlay && !widget.drillDown) {
-                                  _c.sidebar.collapseAll();
-                                }
-                              },
+                              onPressed: monthAnalyzed
+                                  ? () {
+                                      if (_scroll.hasClients) _scroll.jumpTo(0);
+                                      _c.selectMonth(
+                                        group.monthIndex!,
+                                        openDetail: widget.drillDown,
+                                      );
+                                      if (widget.overlay && !widget.drillDown) {
+                                        _c.sidebar.collapseAll();
+                                      }
+                                    }
+                                  : null,
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 crossAxisAlignment: CrossAxisAlignment.end,
@@ -423,7 +435,9 @@ class _CosmosPanelState extends State<CosmosPanel> {
                                       overflow: TextOverflow.ellipsis,
                                       style: m.type(
                                         10,
-                                        color: monthSelected
+                                        color: !monthAnalyzed
+                                            ? disabledColor
+                                            : monthSelected
                                             ? m.accent
                                             : m.muted,
                                         tabular: true,
@@ -439,7 +453,9 @@ class _CosmosPanelState extends State<CosmosPanel> {
                                       weight: monthSelected
                                           ? FontWeight.w600
                                           : FontWeight.w500,
-                                      color: monthSelected
+                                      color: !monthAnalyzed
+                                          ? disabledColor
+                                          : monthSelected
                                           ? m.accent
                                           : m.ink,
                                       height: 1.15,
@@ -549,9 +565,27 @@ class _CosmosPanelState extends State<CosmosPanel> {
   Widget _monthDetail(BuildContext context, {required DateFormat fullMonth}) {
     final s = S.of(context);
     final m = HistoryMetro.of(context);
-    if (_c.stops.isEmpty) return const SizedBox.shrink();
-    final safeIndex = _c.stop.clamp(0, _c.stops.length - 1);
-    final activeStop = _c.stops[safeIndex];
+    if (_c.stops.isEmpty || _c.stop < 0 || _c.stop >= _c.stops.length) {
+      if (_c.loadingPanel || _c.panelError != null) {
+        return ListView(
+          primary: false,
+          padding: EdgeInsets.fromLTRB(4, 4, 4, 16 + widget.bottomInset),
+          children: [
+            HistoryRawStateBanner(
+              isLoading: _c.loadingPanel,
+              error: _c.panelError,
+              onRetry: () => _c.openPath(
+                'months',
+                preserveStep: _c.stops.isNotEmpty || _c.preservingMonth,
+                preview: !widget.drillDown || !_c.twoColumns,
+              ),
+            ),
+          ],
+        );
+      }
+      return const SizedBox.shrink();
+    }
+    final activeStop = _c.stops[_c.stop];
     final month = activeStop.month;
     final date = month == null
         ? null
@@ -842,6 +876,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
               final date = month == null
                   ? null
                   : parseCalendarDateUtc('${month.yearMonth}-01');
+              final analyzed = _c.isStopAnalyzed(index);
               final row = _PanelTrackRow(
                 number: index + 1,
                 title: date == null
@@ -850,11 +885,14 @@ class _CosmosPanelState extends State<CosmosPanel> {
                 subtitle: month == null
                     ? _c.artist(stop.fileId)
                     : s.historyPlaysCount(month.plays),
-                selected: index == _c.stop,
-                onPressed: () {
-                  _c.selectStop(index);
-                  if (widget.overlay) _c.sidebar.collapseAll();
-                },
+                selected: analyzed && index == _c.stop,
+                disabledTooltip: analyzed ? null : s.historyCosmosAnalyze,
+                onPressed: analyzed
+                    ? () {
+                        _c.selectStop(index);
+                        if (widget.overlay) _c.sidebar.collapseAll();
+                      }
+                    : null,
               );
               // Never fade in every new row while scrolling a long playlist.
               final key = ValueKey((path, index));
@@ -1053,21 +1091,24 @@ class _PanelTrackRow extends StatelessWidget {
   const _PanelTrackRow({
     required this.number,
     required this.title,
-    required this.onPressed,
+    this.onPressed,
     this.subtitle,
     this.selected,
+    this.disabledTooltip,
   });
 
   final int number;
   final String title;
   final String? subtitle;
   final bool? selected;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
+  final String? disabledTooltip;
 
   @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
-    final isSelected = selected == true;
+    final theme = FluentTheme.of(context);
+    final isSelected = selected == true && onPressed != null;
     final label = [
       '$number',
       title,
@@ -1076,24 +1117,42 @@ class _PanelTrackRow extends StatelessWidget {
     final decoration = m.highContrast && isSelected
         ? TextDecoration.underline
         : null;
+    final content = Padding(
+      padding: const EdgeInsets.only(top: 2, bottom: 4),
+      child: HistoryTrackRow(
+        rank: number,
+        title: title,
+        subtitle: subtitle,
+        highlighted: isSelected,
+        highlightColor: m.accent,
+        highlightTitle: isSelected,
+        disabled: onPressed == null,
+        disabledColor: theme.resources.textFillColorDisabled,
+        decoration: decoration,
+      ),
+    );
+    if (onPressed == null) {
+      final tip = disabledTooltip ?? S.of(context).historyCosmosAnalyze;
+      return Semantics(
+        enabled: false,
+        label: '$label, $tip',
+        excludeSemantics: true,
+        child: Tooltip(
+          message: tip,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: historyActionExtent),
+            child: content,
+          ),
+        ),
+      );
+    }
     return HistoryAction(
       label: label,
       tooltip: label,
       selected: selected,
-      onPressed: onPressed,
+      onPressed: onPressed!,
       showHoverDecoration: false,
-      child: Padding(
-        padding: const EdgeInsets.only(top: 2, bottom: 4),
-        child: HistoryTrackRow(
-          rank: number,
-          title: title,
-          subtitle: subtitle,
-          highlighted: isSelected,
-          highlightColor: m.accent,
-          highlightTitle: isSelected,
-          decoration: decoration,
-        ),
-      ),
+      child: content,
     );
   }
 }
