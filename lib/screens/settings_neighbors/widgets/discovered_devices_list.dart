@@ -5,6 +5,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../bindings/bindings.dart';
+import '../../../utils/android_multicast_lock.dart';
 import '../../../utils/l10n.dart';
 import '../../../widgets/settings/settings_tile_title.dart';
 
@@ -57,6 +58,10 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList>
         if (_appInForeground) return;
         _appInForeground = true;
         if (_isActive) {
+          unawaited(setAndroidMulticastLock(true, holder: this));
+          if (_discoveryStarted) {
+            StartListeningRequest(alias: 'discovery').sendSignalToRust();
+          }
           _startPolling();
           _fetchDevices();
         }
@@ -66,6 +71,7 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList>
         _appInForeground = false;
         _pollingTimer?.cancel();
         _pollingTimer = null;
+        unawaited(setAndroidMulticastLock(false, holder: this));
       case AppLifecycleState.inactive:
         break;
     }
@@ -81,11 +87,16 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList>
     if (_isActive == nextActive) return;
     _isActive = nextActive;
     if (_isActive && _appInForeground) {
+      unawaited(setAndroidMulticastLock(true, holder: this));
+      if (_discoveryStarted) {
+        StartListeningRequest(alias: 'discovery').sendSignalToRust();
+      }
       _startPolling();
       _fetchDevices();
     } else if (!_isActive) {
       _pollingTimer?.cancel();
       _pollingTimer = null;
+      unawaited(setAndroidMulticastLock(false, holder: this));
     }
   }
 
@@ -107,6 +118,7 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList>
   void _startDiscovery() {
     if (_discoveryStarted) return;
     _discoveryStarted = true;
+    unawaited(setAndroidMulticastLock(true, holder: this));
     StartListeningRequest(alias: 'discovery').sendSignalToRust();
 
     _startPolling();
@@ -133,6 +145,7 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList>
       WidgetsBinding.instance.removeObserver(this);
       final stopRequest = StopListeningRequest();
       stopRequest.sendSignalToRust();
+      unawaited(setAndroidMulticastLock(false, holder: this));
       _subscription?.cancel();
     }
 

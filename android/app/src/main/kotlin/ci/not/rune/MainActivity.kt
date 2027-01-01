@@ -26,6 +26,7 @@ class MainActivity: FlutterActivity() {
     private var cachedRendererGpu: String? = null
     private var systemVolume: SystemVolume? = null
     private var syncForeground: SyncForeground? = null
+    private var multicastLock: MulticastLock? = null
     private var documentTreeRecovery: DocumentTreeRecovery? = null
     private var mediaPermissions: MediaPermissions? = null
     private var peerSyncNotification: PeerSyncNotification? = null
@@ -72,6 +73,12 @@ class MainActivity: FlutterActivity() {
 
         // The foreground service that keeps scans and replica sync running in the background.
         syncForeground = SyncForeground(applicationContext).also {
+            it.attach(flutterEngine.dartExecutor.binaryMessenger)
+        }
+
+        // Wi-Fi multicast lock held only while LAN device discovery listens.
+        multicastLock?.detach()
+        multicastLock = MulticastLock(applicationContext).also {
             it.attach(flutterEngine.dartExecutor.binaryMessenger)
         }
 
@@ -204,8 +211,16 @@ class MainActivity: FlutterActivity() {
         systemVolume = null
         syncForeground?.detach()
         syncForeground = null
+        multicastLock?.detach()
+        multicastLock = null
         mainHandler.removeCallbacksAndMessages(null)
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onDestroy() {
+        multicastLock?.detach()
+        multicastLock = null
+        super.onDestroy()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

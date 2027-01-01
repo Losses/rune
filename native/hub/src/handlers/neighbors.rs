@@ -23,7 +23,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use log::info;
+use log::{info, warn};
 use reqwest::redirect::Policy;
 use rustls::pki_types::CertificateDer;
 use tokio::{sync::RwLock, time::timeout};
@@ -35,7 +35,7 @@ use ::database::error::ExpectedError;
 use ::discovery::{
     client::{CertValidator, CertValidatorError, fetch_server_certificate, select_best_host},
     endpoint::{DEFAULT_DEVICE_PORT, DeviceAddress, DeviceScheme},
-    protocol::DiscoveryService,
+    protocol::{DiscoveryService, is_no_multicast_interface_error},
     server::{PermissionError, PermissionManager, UserStatus},
 };
 
@@ -131,7 +131,13 @@ impl Signal for StartListeningRequest {
         let certificate_id = get_or_generate_alias(path).await?;
         let (fingerprint, _, _) = generate_or_load_certificates(path, &certificate_id).await?;
 
-        scanner.start_listening(Some(fingerprint)).await?;
+        if let Err(error) = scanner.start_listening(Some(fingerprint)).await {
+            if is_no_multicast_interface_error(&error) {
+                warn!("Could not start device discovery: {error}");
+                return Ok(None);
+            }
+            return Err(error);
+        }
 
         Ok(None)
     }

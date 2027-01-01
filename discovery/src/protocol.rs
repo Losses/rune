@@ -154,6 +154,64 @@ pub struct AnnouncementsAlreadyRunning {
     pub indefinite: bool,
 }
 
+/// No multicast-capable IPv4 interface was available for socket initialization.
+#[derive(Debug, thiserror::Error)]
+#[error("No valid multicast interfaces found")]
+pub struct NoMulticastInterfacesError;
+
+/// Returns `true` when `error` indicates no valid multicast interface is available
+/// (for example, when the device is offline or has no multicast-capable IPv4 interface).
+pub fn is_no_multicast_interface_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<NoMulticastInterfacesError>())
+}
+
+/// Resolves the list of `(interface_name, ipv4_addr)` pairs to join multicast on.
+/// When discovery returns no interfaces and `allow_unspecified_fallback` is `true`
+/// (used on Android where SELinux restricts `NETLINK_ROUTE` interface enumeration),
+/// falls back to `Ipv4Addr::UNSPECIFIED` so the kernel selects the default interface.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn resolve_multicast_interfaces(
+    discovered: Vec<(String, Ipv4Addr)>,
+    allow_unspecified_fallback: bool,
+) -> Vec<(String, Ipv4Addr)> {
+    if discovered.is_empty() && allow_unspecified_fallback {
+        vec![("unspecified".to_owned(), Ipv4Addr::UNSPECIFIED)]
+    } else {
+        discovered
+    }
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[derive(Debug, thiserror::Error)]
+#[error("{error}: {cause}")]
+struct NoMulticastInterfacesWithCause {
+    #[source]
+    error: NoMulticastInterfacesError,
+    cause: anyhow::Error,
+}
+
+/// Preserves [`NoMulticastInterfacesError`] in the error chain when the Android
+/// unspecified-interface fallback fails so callers can classify it as offline while
+/// retaining the underlying OS error for diagnostics.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn wrap_multicast_init_failure(
+    used_unspecified_fallback: bool,
+    last_error: Option<anyhow::Error>,
+) -> anyhow::Error {
+    match last_error {
+        Some(cause) if used_unspecified_fallback => {
+            anyhow::Error::new(NoMulticastInterfacesWithCause {
+                error: NoMulticastInterfacesError,
+                cause,
+            })
+        }
+        Some(error) => error,
+        None => anyhow::Error::new(NoMulticastInterfacesError),
+    }
+}
+
 /// Configuration for defining the retry behavior of network operations.
 ///
 /// The `RetryPolicy` allows customization of the maximum number of retry attempts and the initial backoff duration
@@ -375,7 +433,7 @@ impl DiscoveryService {
     /// On Windows, per-interface sockets are preserved for compatibility with Windows multicast binding.
     #[cfg(not(target_os = "windows"))]
     async fn try_init_sockets(multicast_loop: bool) -> Result<MulticastSockets> {
-        let interfaces: Vec<(String, Ipv4Addr)> = get_multicast_interfaces()
+        let discovered: Vec<(String, Ipv4Addr)> = get_multicast_interfaces()
             .into_iter()
             .flat_map(|iface| {
                 let name = iface.name;
@@ -385,9 +443,11 @@ impl DiscoveryService {
                     .map(move |ipv4_net| (name.clone(), ipv4_net.addr()))
             })
             .collect();
+        let used_unspecified_fallback = discovered.is_empty() && cfg!(target_os = "android");
+        let interfaces = resolve_multicast_interfaces(discovered, cfg!(target_os = "android"));
 
         if interfaces.is_empty() {
-            return Err(anyhow!("No valid multicast interfaces found"));
+            return Err(anyhow::Error::new(NoMulticastInterfacesError));
         }
 
         let init_result = task::spawn_blocking(move || {
@@ -434,9 +494,10 @@ impl DiscoveryService {
             }
 
             if send_sockets.is_empty() {
-                return Err(
-                    last_error.unwrap_or_else(|| anyhow!("No valid multicast interfaces found"))
-                );
+                return Err(wrap_multicast_init_failure(
+                    used_unspecified_fallback,
+                    last_error,
+                ));
             }
 
             Ok((listen_socket, send_sockets))
@@ -515,7 +576,7 @@ impl DiscoveryService {
 
         if sockets.is_empty() {
             return Err(
-                last_error.unwrap_or_else(|| anyhow!("No valid multicast interfaces found"))
+                last_error.unwrap_or_else(|| anyhow::Error::new(NoMulticastInterfacesError))
             );
         }
 
@@ -1268,5 +1329,50 @@ mod endpoint_tests {
         assert!(!is_virtual_bridge_interface("wlan0"));
         assert!(!is_virtual_bridge_interface("enp4s0"));
         assert!(!is_virtual_bridge_interface("tailscale0"));
+    }
+
+    #[test]
+    fn resolve_multicast_interfaces_falls_back_only_when_enabled() {
+        let empty_no_fallback = resolve_multicast_interfaces(Vec::new(), false);
+        assert!(empty_no_fallback.is_empty());
+
+        let empty_with_fallback = resolve_multicast_interfaces(Vec::new(), true);
+        assert_eq!(
+            empty_with_fallback,
+            vec![("unspecified".to_owned(), Ipv4Addr::UNSPECIFIED)]
+        );
+
+        let discovered = vec![("wlan0".to_owned(), Ipv4Addr::new(192, 168, 1, 10))];
+        let preserved = resolve_multicast_interfaces(discovered.clone(), true);
+        assert_eq!(preserved, discovered);
+    }
+
+    #[test]
+    fn is_no_multicast_interface_error_matches_typed_and_wrapped_errors() {
+        let direct = anyhow::Error::new(NoMulticastInterfacesError);
+        assert!(is_no_multicast_interface_error(&direct));
+
+        let wrapped = direct.context("while starting listener");
+        assert!(is_no_multicast_interface_error(&wrapped));
+
+        let other = anyhow!("Address already in use");
+        assert!(!is_no_multicast_interface_error(&other));
+    }
+
+    #[test]
+    fn wrap_multicast_init_failure_preserves_offline_classification_on_fallback() {
+        let os_error = std::io::Error::from_raw_os_error(19);
+        let fallback_error = wrap_multicast_init_failure(true, Some(anyhow::Error::from(os_error)));
+        assert!(is_no_multicast_interface_error(&fallback_error));
+        assert!(format!("{fallback_error:#}").contains("os error 19"));
+
+        let os_error = std::io::Error::from_raw_os_error(19);
+        let non_fallback_error =
+            wrap_multicast_init_failure(false, Some(anyhow::Error::from(os_error)));
+        assert!(!is_no_multicast_interface_error(&non_fallback_error));
+        assert!(format!("{non_fallback_error:#}").contains("os error 19"));
+
+        let missing_error = wrap_multicast_init_failure(false, None);
+        assert!(is_no_multicast_interface_error(&missing_error));
     }
 }
