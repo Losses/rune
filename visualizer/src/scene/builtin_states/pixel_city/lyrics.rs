@@ -523,6 +523,19 @@ fn is_whole(line: &LyricLine) -> bool {
     line.words.windows(2).all(|w| w[0].start == w[1].start)
 }
 
+/// The words of `line` that have a letter among those that are shown.
+fn shown_words(line: &LyricLine) -> impl Iterator<Item = &LyricWord> {
+    let mut left = LINE_LETTERS;
+    line.words.iter().take(LINE_LETTERS).filter(move |word| {
+        let shown = word.text.chars().take(left);
+        let (letters, blanks) = shown.fold((0, 0), |(letters, blanks), c| {
+            (letters + 1, blanks + usize::from(c.is_whitespace()))
+        });
+        left -= letters;
+        letters > blanks
+    })
+}
+
 /// Seconds a font pixel takes at most in the lines that have no times of their words: a line
 /// before a break is over long before the next one begins, which the others tell.
 fn pace_of<'a>(lines: impl Iterator<Item = (&'a LyricLine, f32)>) -> f32 {
@@ -854,14 +867,14 @@ fn set_lines(song: &SongLyrics, fit: Fit) -> Vec<Line> {
     // for ever.
     let held_until = |n: usize, line: &LyricLine| {
         let next = sung.get(n + 1).map_or(f32::MAX, |l| l.start);
-        let last = line.words.last().filter(|_| !is_whole(line))?;
+        let last = shown_words(line).last().filter(|_| !is_whole(line))?;
         let says = last.end < next - 0.01 && last.end - last.start <= 2.0 * LONGEST;
         says.then_some(last.end)
     };
     // One with times of its own words is lit for as long as they are sung.
     let end_of = |n: usize, line: &LyricLine| {
-        let words: &[LyricWord] = if is_whole(line) { &[] } else { &line.words };
-        let starts = words.iter().skip(1).map(|w| w.start);
+        let words = shown_words(line).filter(|_| !is_whole(line));
+        let starts = words.skip(1).map(|w| w.start);
         let longest = starts.fold(line.start, f32::max) + LONGEST;
         last_of(n, line).min(held_until(n, line).map_or(longest, |t| longest.max(t)))
     };
@@ -2496,7 +2509,7 @@ mod tests {
             ["I see", "the 夜空", "and my stars"]
         );
         // `风` would be gone before it is read.
-        assert_eq!(shown("风 蓝天大海", 3).len(), 2);
+        assert_eq!(shown("风 蓝天大海", 3), ["风 蓝", "天大海"]);
         assert_eq!(shown("오늘도 나는 너를", 6), ["오늘도", "나는 너를"]);
     }
 
@@ -2540,6 +2553,23 @@ mod tests {
         assert!(lines[lines.len() - 2].end < 13.0);
         let words = [(1.0, 3.0, "I "), (3.0, 6000.0, "wonderful")];
         assert!(end(vec![worded(1.0, 6000.0, &words)]) < 13.0);
+    }
+
+    #[test]
+    fn words_that_are_not_shown_do_not_keep_a_line() {
+        let long = "あ".repeat(LINE_LETTERS);
+        let end = |last: (f32, f32, &str), long: &str| {
+            let words = [(1.0, 2.0, "君と "), (2.0, 4.0, long), last];
+            let lines = set(vec![worded(1.0, 30.0, &words)]);
+            lines.last().unwrap().end
+        };
+        for long in ["夜空", &long] {
+            let without = end((4.0, 4.0, ""), long);
+            assert!(without <= 2.0 + LONGEST);
+            assert_eq!(end((20.0, 30.0, " "), long), without);
+        }
+        assert_eq!(end((20.0, 30.0, "星"), &long), 2.0 + LONGEST);
+        assert_eq!(end((20.0, 30.0, "星"), "夜空"), 30.0);
     }
 
     #[test]
