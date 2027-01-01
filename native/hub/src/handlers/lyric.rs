@@ -194,6 +194,31 @@ impl ParamsExtractor for SetOnlineLyricsRequest {
     }
 }
 
+async fn clear_online_lyrics_cache_and_notify(
+    node: &NodeContext,
+) -> Result<(bool, lrclib::OnlineLyricsCacheStats)> {
+    let before_enabled = node.online_lyrics.allowed();
+    let clear_result = node.online_lyrics.clear_cache().await;
+    let stats = match &clear_result {
+        Ok(stats) => *stats,
+        Err(_) => node.online_lyrics.cache_stats().await,
+    };
+    let enabled = node.online_lyrics.allowed();
+    if enabled != before_enabled {
+        node.item_capabilities_changed();
+    }
+    node.gui_broadcaster
+        .broadcast(&OnlineLyricsSettingsUpdated {
+            enabled,
+            cached_tracks: stats.cached_tracks,
+            cache_entries: stats.cache_entries,
+            cache_size_bytes: stats.cache_size_bytes,
+            cache_generation: node.online_lyrics.cache_generation(),
+        });
+    let stats = clear_result?;
+    Ok((enabled, stats))
+}
+
 impl Signal for SetOnlineLyricsRequest {
     type Params = Arc<NodeContext>;
     type Response = SetOnlineLyricsResponse;
@@ -212,20 +237,7 @@ impl Signal for SetOnlineLyricsRequest {
         }
         let _guard = node.online_lyrics_update.lock().await;
         if request.clear_cache {
-            let clear_result = node.online_lyrics.clear_cache().await;
-            let stats = match &clear_result {
-                Ok(stats) => *stats,
-                Err(_) => node.online_lyrics.cache_stats().await,
-            };
-            node.gui_broadcaster
-                .broadcast(&OnlineLyricsSettingsUpdated {
-                    enabled: node.online_lyrics.allowed(),
-                    cached_tracks: stats.cached_tracks,
-                    cache_entries: stats.cache_entries,
-                    cache_size_bytes: stats.cache_size_bytes,
-                    cache_generation: node.online_lyrics.cache_generation(),
-                });
-            clear_result?;
+            clear_online_lyrics_cache_and_notify(&node).await?;
         }
         let enabled = request.enabled;
         node.online_lyrics.persist_allowed(enabled).await?;
@@ -263,25 +275,7 @@ impl Signal for ClearOnlineLyricsCacheRequest {
         _: &Self,
     ) -> Result<Option<Self::Response>> {
         let _guard = node.online_lyrics_update.lock().await;
-        let before_enabled = node.online_lyrics.allowed();
-        let clear_result = node.online_lyrics.clear_cache().await;
-        let stats = match &clear_result {
-            Ok(stats) => *stats,
-            Err(_) => node.online_lyrics.cache_stats().await,
-        };
-        let enabled = node.online_lyrics.allowed();
-        if enabled != before_enabled {
-            node.item_capabilities_changed();
-        }
-        node.gui_broadcaster
-            .broadcast(&OnlineLyricsSettingsUpdated {
-                enabled,
-                cached_tracks: stats.cached_tracks,
-                cache_entries: stats.cache_entries,
-                cache_size_bytes: stats.cache_size_bytes,
-                cache_generation: node.online_lyrics.cache_generation(),
-            });
-        let stats = clear_result?;
+        let (enabled, stats) = clear_online_lyrics_cache_and_notify(&node).await?;
         Ok(Some(ClearOnlineLyricsCacheResponse {
             enabled,
             cached_tracks: stats.cached_tracks,
