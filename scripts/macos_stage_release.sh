@@ -20,7 +20,7 @@ ditto assets/visualizer "$textures"
 cp "$font/fusion-pixel-12px-ja.bin" "$font/OFL.txt" "$textures/"
 
 # Fail before signing if a cached or misconfigured CargoKit build still embeds
-# either resource. Use the actual payloads, not a size threshold or symbol names.
+# any staged payload. License text may also appear in the app's credits.
 python3 - "$RUNE_MACOS_RESOURCES_DIR" <<'PY'
 import mmap
 import sys
@@ -29,10 +29,21 @@ from pathlib import Path
 resources = Path(sys.argv[1])
 binary = resources.parent / "Frameworks/rinf.framework/rinf"
 with binary.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
-    for name in ("ipadic/dict.words", "visualizer/neon_street/glyphs.png", "visualizer/fusion-pixel-12px-ja.bin"):
-        data = (resources / name).read_bytes()
-        if not data or image.find(data) >= 0:
-            sys.exit(f"Expected a non-empty, external-only resource: {name}")
+    for folder in (resources / "ipadic", resources / "visualizer"):
+        payloads = [
+            path
+            for path in folder.rglob("*")
+            if path.is_file()
+            and path.name not in {"NOTICE.txt", "OFL.txt"}
+            and not path.match("LICENSE-*.txt")
+            and not path.match("OFL-*.txt")
+        ]
+        if not payloads:
+            sys.exit(f"No staged resources in {folder}")
+        for path in sorted(payloads):
+            data = path.read_bytes()
+            if not data or image.find(data) >= 0:
+                sys.exit(f"Expected a non-empty, external-only resource: {path.relative_to(resources)}")
 PY
 
 ./scripts/macos_4_prepare_symbols.sh

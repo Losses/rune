@@ -24,6 +24,7 @@ lindera = { version = "=7.4.3", default-features = false, features = ["embed-ipa
 # Keep IPADIC out of Lindera itself so the app can omit all references to its rlib.
 # Its build script still populates the cache for scripts/macos_ipadic.sh.
 [target.'cfg(target_os = "macos")'.dependencies]
+anyhow = "1.0.98"
 lindera = { version = "=7.4.3", default-features = false }
 lindera-ipadic = { version = "=7.4.3", features = ["embed-ipadic"] }
 

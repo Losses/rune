@@ -13,17 +13,19 @@ fn load_dictionary() -> lindera::LinderaResult<lindera::dictionary::Dictionary> 
 
 /// Resolve the dictionary at runtime so the app can be moved after signing.
 #[cfg(macos_shared_ipadic)]
-fn load_dictionary() -> Result<lindera::dictionary::Dictionary, Box<dyn std::error::Error>> {
+fn load_dictionary() -> anyhow::Result<lindera::dictionary::Dictionary> {
     use std::env::current_exe;
 
-    let exe = current_exe()?;
+    use anyhow::Context;
+
+    let exe = current_exe().context("could not locate the app executable")?;
     let contents = exe
         .ancestors()
         .nth(2)
-        .ok_or("missing app Contents directory")?;
-    Ok(lindera::dictionary::load_fs_dictionary(
-        &contents.join("Resources/ipadic"),
-    )?)
+        .context("missing app Contents directory")?;
+    let path = contents.join("Resources/ipadic");
+    lindera::dictionary::load_fs_dictionary(&path)
+        .with_context(|| format!("could not load IPADIC from {}", path.display()))
 }
 
 /// Which detail of a word says what kind of name it is, and the value a surname has there.
