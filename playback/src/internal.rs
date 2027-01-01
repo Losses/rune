@@ -3687,8 +3687,14 @@ impl PlayerInternal {
             return Ok(SeekOutcome::CannotApply);
         }
         info!("Seeking to position: {seconds} s");
-        let position =
-            adjusted_sink_position(sink, self.active_buffer_health.as_ref(), None, false);
+        // Guard against a sub-5ms underrun after try_seek before rodio's periodic_access
+        // advances controls.position past the seek target.
+        let position = adjusted_sink_position(
+            sink,
+            self.active_buffer_health.as_ref(),
+            Some(position),
+            true,
+        );
         self.last_reported_position.set(Some(position));
         self.listen.rebase(position, playing, Instant::now());
         if emit_state {
@@ -12301,10 +12307,93 @@ mod playback_state_tests {
         assert_eq!(advance(Duration::from_secs(155)), Duration::from_secs(150));
         assert_eq!(last_reported.get(), Some(Duration::from_secs(150)));
 
-        // Without last_reported (e.g. post-seek / post-load), subtracts cumulative underrun duration.
+        // Without last_reported (e.g. post-load), subtracts cumulative underrun duration.
         let post_seek =
             adjusted_position(Some(&health), || Duration::from_millis(500), None, false);
         assert_eq!(post_seek, Duration::from_millis(350));
+    }
+
+    #[test]
+    fn adjusted_position_does_not_dip_below_seek_target_on_underrun() {
+        use rodio::source::SeekError;
+        use std::num::NonZero;
+        use std::sync::{Condvar, Mutex, PoisonError};
+
+        struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for GateGuard {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.0;
+                let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                *open = true;
+                cv.notify_all();
+            }
+        }
+
+        struct BlockedSource {
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Iterator for BlockedSource {
+            type Item = f32;
+            fn next(&mut self) -> Option<Self::Item> {
+                let (lock, cv) = &*self.gate;
+                let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*open {
+                    open = cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+                }
+                None
+            }
+        }
+        impl Source for BlockedSource {
+            fn current_span_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> rodio::ChannelCount {
+                NonZero::new(2).expect("non-zero")
+            }
+            fn sample_rate(&self) -> rodio::SampleRate {
+                NonZero::new(1_000).expect("non-zero")
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                Some(Duration::from_secs(30))
+            }
+            fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut src = crate::buffered_source::BufferedDecoderSource::with_capacity(
+            BlockedSource {
+                gate: Arc::clone(&gate),
+            },
+            4,
+        );
+        // Drop the guard before `src` so the decoder thread can exit on drop.
+        let _guard = GateGuard(Arc::clone(&gate));
+        let health = src.health();
+
+        // Emit 4 silence samples (2 ms at 2,000 samples/sec), simulating an underrun right after
+        // try_seek before rodio's 5 ms periodic_access refreshes controls.position.
+        for _ in 0..4 {
+            assert_eq!(src.next(), Some(0.0));
+        }
+        assert!(!health.is_buffering());
+        let seek_target = Duration::from_secs(2);
+
+        // Passing Some(seek_target) with monotonic = true keeps the reported position from
+        // dipping below the seek target even when underrun > 0 and raw == seek_target.
+        let clamped = adjusted_position(Some(&health), || seek_target, Some(seek_target), true);
+        assert_eq!(clamped, seek_target);
+
+        // Once the sink advances past seek_target + underrun, normal subtraction resumes.
+        let underrun = health.underrun_duration();
+        let advanced = adjusted_position(
+            Some(&health),
+            || seek_target + underrun + Duration::from_millis(8),
+            Some(seek_target),
+            true,
+        );
+        assert_eq!(advanced, seek_target + Duration::from_millis(8));
     }
 
     #[tokio::test]
