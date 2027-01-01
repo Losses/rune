@@ -17,7 +17,7 @@ use crate::curves::{TONAL_ANGLES, TONAL_RADII};
 use crate::front::{CFPS, CHOP, EPS, EPS32, NO_PITCH, SR};
 use crate::loudness::{FLOOR_LUFS, LRA_HIGH_PERCENTILE, LRA_LOW_PERCENTILE, LRA_RELATIVE_GATE_LU};
 use crate::ndimage::{gaussian_filter1d, maximum_filter1d, uniform_filter1d};
-use crate::np::{mean, percentile, std};
+use crate::np::{mean, percentile_in_place, std};
 
 /// The profile of a major key and of a minor one, probe-tone ratings per semitone above the
 /// tonic: Krumhansl and Kessler 1982, as printed in Krumhansl 1990, table 2.1 (not a tuned value).
@@ -56,7 +56,9 @@ pub fn percentile_norm(x: &[f64], lo_q: f64, hi_q: f64) -> Vec<f64> {
     if x.is_empty() {
         return Vec::new();
     }
-    let (lo, hi) = (percentile(x, lo_q), percentile(x, hi_q));
+    let mut buf = x.to_vec();
+    let lo = percentile_in_place(&mut buf, lo_q);
+    let hi = percentile_in_place(&mut buf, hi_q);
     if hi <= lo + EPS {
         return vec![0.0; x.len()];
     }
@@ -291,24 +293,19 @@ pub(crate) fn tonal_centroid_hcdf_with(
     // A frame under the absolute gate of BS.1770-5 (-70 LUFS, read off the K-weighted mean square
     // before it is made a loudness, which floors it) has no sound to have a centroid of.
     let silent = crate::loudness::silent_power();
-    let zeta: Vec<[f64; 6]> = chroma
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            if k_power.get(i).is_some_and(|&p| p < silent) {
-                [0.0; 6]
-            } else {
-                tonal_centroid_with(c, empty_below)
-            }
-        })
-        .collect();
+    let mut dims: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::with_capacity(n));
+    for (i, c) in chroma.iter().enumerate() {
+        let zeta = if k_power.get(i).is_some_and(|&p| p < silent) {
+            [0.0; 6]
+        } else {
+            tonal_centroid_with(c, empty_below)
+        };
+        for d in 0..6 {
+            dims[d].push(zeta[d]);
+        }
+    }
     let sigma = HCDF_SIGMA_FRAMES * HCDF_FRAME_S * CFPS;
-    let smooth: Vec<Vec<f64>> = (0..6)
-        .map(|d| {
-            let dim: Vec<f64> = zeta.iter().map(|z| z[d]).collect();
-            gaussian_smooth(&dim, sigma)
-        })
-        .collect();
+    let smooth: [Vec<f64>; 6] = std::array::from_fn(|d| gaussian_smooth(&dims[d], sigma));
     let hop = CHOP as f64 / SR as f64;
     (0..n)
         .map(|i| {
@@ -425,16 +422,27 @@ pub fn ks_key_estimate(chroma: &[[f64; 12]], dominant_pitch: &[u8]) -> KeyEstima
         return KeyEstimate::none();
     }
     let mean_chroma = sum.map(|s| s / frames as f64);
-    let mut scores: Vec<(f64, u8, bool)> = Vec::with_capacity(24);
+    let mut best: Option<(f64, u8, bool)> = None;
+    let mut second: Option<f64> = None;
     for tonic in 0..12usize {
         for (profile, minor) in [(&KRUMHANSL_MAJOR, false), (&KRUMHANSL_MINOR, true)] {
             let rotated: [f64; 12] = std::array::from_fn(|pc| profile[(pc + 12 - tonic) % 12]);
-            scores.push((pearson(&mean_chroma, &rotated), tonic as u8, minor));
+            let score = pearson(&mean_chroma, &rotated);
+            if best.is_none_or(|b| score.total_cmp(&b.0).is_gt()) {
+                if let Some(prev) = best {
+                    second = Some(prev.0);
+                }
+                best = Some((score, tonic as u8, minor));
+            } else if second.is_none_or(|s| score.total_cmp(&s).is_gt()) {
+                second = Some(score);
+            }
         }
     }
-    scores.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let ((best, tonic, is_minor), second) = (scores[0], scores[1].0);
-    let confidence = (best.max(0.0) * ((best - second).max(0.0) / best.max(EPS))).clamp(0.0, 1.0);
+    let (best_score, tonic, is_minor) = best.unwrap_or((0.0, 0, false));
+    let second_score = second.unwrap_or(best_score);
+    let confidence = (best_score.max(0.0)
+        * ((best_score - second_score).max(0.0) / best_score.max(EPS)))
+    .clamp(0.0, 1.0);
     KeyEstimate {
         tonic,
         is_minor,
@@ -448,17 +456,24 @@ pub fn ks_key_estimate(chroma: &[[f64; 12]], dominant_pitch: &[u8]) -> KeyEstima
 /// the relative gate (the lowest loudness the gate keeps, in LUFS) and the kept frames. `None`
 /// where no frame is above the absolute gate.
 pub fn ebu_gated(st_lufs: &[f64], relative_gate_lu: f64) -> Option<(f64, Vec<f64>)> {
-    let above: Vec<f64> = st_lufs
-        .iter()
-        .copied()
-        .filter(|&l| l > FLOOR_LUFS)
-        .collect();
-    if above.is_empty() {
+    let mut power_sum = 0.0;
+    let mut count = 0usize;
+    for &l in st_lufs {
+        if l > FLOOR_LUFS {
+            power_sum += 10f64.powf(l / 10.0);
+            count += 1;
+        }
+    }
+    if count == 0 {
         return None;
     }
-    let power = above.iter().map(|l| 10f64.powf(l / 10.0)).sum::<f64>() / above.len() as f64;
+    let power = power_sum / count as f64;
     let gate = 10.0 * power.log10() - relative_gate_lu;
-    let kept: Vec<f64> = above.into_iter().filter(|&l| l >= gate).collect();
+    let kept: Vec<f64> = st_lufs
+        .iter()
+        .copied()
+        .filter(|&l| l > FLOOR_LUFS && l >= gate)
+        .collect();
     Some((gate, kept))
 }
 
@@ -467,14 +482,13 @@ pub fn ebu_gated(st_lufs: &[f64], relative_gate_lu: f64) -> Option<(f64, Vec<f64
 /// `LRA_RELATIVE_GATE_LU` below their power mean. The range is the 95th minus the 10th. Where no
 /// frame is above the gate there is no loudness to range over: `(0.0, [FLOOR_LUFS; 3])`.
 pub fn ebu_lra_and_percentiles(st_lufs: &[f64]) -> (f64, [f64; 3]) {
-    let Some((_, kept)) = ebu_gated(st_lufs, -LRA_RELATIVE_GATE_LU) else {
+    let Some((_, mut kept)) = ebu_gated(st_lufs, -LRA_RELATIVE_GATE_LU) else {
         return (0.0, [FLOOR_LUFS; 3]);
     };
-    let (low, high) = (
-        percentile(&kept, LRA_LOW_PERCENTILE),
-        percentile(&kept, LRA_HIGH_PERCENTILE),
-    );
-    ((high - low).max(0.0), [low, percentile(&kept, 50.0), high])
+    let low = percentile_in_place(&mut kept, LRA_LOW_PERCENTILE);
+    let mid = percentile_in_place(&mut kept, 50.0);
+    let high = percentile_in_place(&mut kept, LRA_HIGH_PERCENTILE);
+    ((high - low).max(0.0), [low, mid, high])
 }
 
 #[cfg(test)]

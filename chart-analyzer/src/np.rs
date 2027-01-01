@@ -52,13 +52,27 @@ pub fn percentile(x: &[f64], q: f64) -> f64 {
     if x.is_empty() {
         return 0.0;
     }
-    let mut sorted = x.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let virtual_index = (sorted.len() - 1) as f64 * (q / 100.0);
+    let mut buf = x.to_vec();
+    percentile_in_place(&mut buf, q)
+}
+
+/// Computes `percentile` by partitioning `buf` in place (O(n) average under `f64::total_cmp`),
+/// producing the same bits as sorting the slice and reading the adjacent order statistics.
+pub(crate) fn percentile_in_place(buf: &mut [f64], q: f64) -> f64 {
+    if buf.is_empty() {
+        return 0.0;
+    }
+    let len = buf.len();
+    let virtual_index = (len - 1) as f64 * (q / 100.0);
     let previous = virtual_index.floor();
     let t = virtual_index - previous;
-    let a = sorted[previous as usize];
-    let b = sorted[(previous as usize + 1).min(sorted.len() - 1)];
+    let idx = previous as usize;
+    let (_, &mut a, right) = buf.select_nth_unstable_by(idx, f64::total_cmp);
+    let b = if idx + 1 < len {
+        right.iter().copied().min_by(f64::total_cmp).unwrap_or(a)
+    } else {
+        a
+    };
     let diff = b - a;
     if t >= 0.5 {
         b - diff * (1.0 - t)
@@ -73,13 +87,15 @@ pub fn median(x: &[f64]) -> f64 {
     if x.is_empty() {
         return 0.0;
     }
-    let mut sorted = x.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
+    let mut buf = x.to_vec();
+    let n = buf.len();
+    let mid = n / 2;
+    let (left, &mut upper, _) = buf.select_nth_unstable_by(mid, f64::total_cmp);
     if n % 2 == 1 {
-        sorted[n / 2]
+        upper
     } else {
-        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+        let lower = left.iter().copied().max_by(f64::total_cmp).unwrap_or(upper);
+        (lower + upper) / 2.0
     }
 }
 
@@ -256,13 +272,72 @@ mod tests {
         close(percentile(&x, 0.0), 1.0);
         close(percentile(&x, 100.0), 9.0);
         assert_eq!(percentile(&[], 50.0), 0.0);
+        assert_eq!(percentile(&[42.0], 50.0), 42.0);
+        assert_eq!(percentile(&[42.0], 0.0), 42.0);
+        assert_eq!(percentile(&[42.0], 100.0), 42.0);
     }
 
     #[test]
     fn median_and_std_match_numpy() {
         close(median(&[3.0, 1.0, 2.0]), 2.0);
         close(median(&[4.0, 1.0, 3.0, 2.0]), 2.5);
+        assert_eq!(median(&[]), 0.0);
+        assert_eq!(median(&[7.0]), 7.0);
+        assert_eq!(median(&[9.0, 1.0]), 5.0);
         close(std(&[1.0, 2.0, 3.0, 4.0]), 1.118033988749895);
+    }
+
+    #[test]
+    fn percentile_and_median_match_full_sort_bit_exact() {
+        let ref_percentile = |x: &[f64], q: f64| -> f64 {
+            if x.is_empty() {
+                return 0.0;
+            }
+            let mut sorted = x.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            let virtual_index = (sorted.len() - 1) as f64 * (q / 100.0);
+            let previous = virtual_index.floor();
+            let t = virtual_index - previous;
+            let a = sorted[previous as usize];
+            let b = sorted[(previous as usize + 1).min(sorted.len() - 1)];
+            let diff = b - a;
+            if t >= 0.5 {
+                b - diff * (1.0 - t)
+            } else {
+                a + diff * t
+            }
+        };
+        let ref_median = |x: &[f64]| -> f64 {
+            if x.is_empty() {
+                return 0.0;
+            }
+            let mut sorted = x.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            let n = sorted.len();
+            if n % 2 == 1 {
+                sorted[n / 2]
+            } else {
+                (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+            }
+        };
+        let cases: Vec<Vec<f64>> = vec![
+            vec![],
+            vec![-0.0],
+            vec![0.0, -0.0],
+            vec![f64::NAN, 1.0, -2.0, f64::INFINITY, f64::NEG_INFINITY],
+            vec![3.0; 17],
+            (0..100).map(|i| ((i * 73) % 100) as f64 * 0.1).collect(),
+            (0..101).map(|i| ((i * 37) % 101) as f64 * -0.25).collect(),
+        ];
+        for case in &cases {
+            assert_eq!(median(case).to_bits(), ref_median(case).to_bits());
+            let mut reusable = case.to_vec();
+            for q in [0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 95.0, 99.0, 100.0] {
+                let want = ref_percentile(case, q).to_bits();
+                assert_eq!(percentile(case, q).to_bits(), want);
+                assert_eq!(percentile_in_place(&mut reusable, q).to_bits(), want);
+            }
+        }
     }
 
     #[test]
