@@ -247,6 +247,26 @@ impl LiveLoudness {
         self.momentary < self.silent
     }
 
+    /// Reset all mutable state in place without reallocating buffers.
+    fn restart(&mut self, sample_rate: u32) {
+        self.filter = KWeighting::new(f64::from(sample_rate));
+        self.ring.fill(0.0);
+        self.ring_pos = 0;
+        self.ring_sum = 0.0;
+        self.filled = 0;
+        self.since_block = 0;
+        self.hop_sum = 0.0;
+        self.momentary = 0.0;
+        self.blocks = 0;
+        self.power_sum = 0.0;
+        self.histogram.fill(0);
+        self.min_bin = BINS;
+        self.max_bin = 0;
+        self.gate = FLOOR_LUFS;
+        self.p10 = FLOOR_LUFS;
+        self.integrated = 0.0;
+    }
+
     /// How much is heard: 0 under the absolute gate; from there up to the 10th percentile of the
     /// loudness above the relative gate, 0 to 1 (the loudness of `loud01` made on a chart's
     /// frames); until [`SHORT_TERM_S`] of blocks are above the gate, 1 over it.
@@ -273,6 +293,7 @@ pub struct BeatTracker {
     /// The samples of the hop being filled.
     hop: usize,
     /// Hops per second (`HOPS_PER_SECOND`).
+    #[cfg(test)]
     rate: f64,
 
     // Spectrum
@@ -293,6 +314,15 @@ pub struct BeatTracker {
     spectra_pos: usize,
     bins: [(usize, usize); 3],
     hops: u64,
+    /// Whether 100 Hz SuperFlux onset computation is active (`true` by default).
+    onsets_enabled: bool,
+    /// Hops processed since onsets were last started or reset.
+    onset_hops: u64,
+    /// Precomputed exponential smoothing/decay constants for `rate`.
+    short_alpha: f64,
+    flux_avg_alpha: f64,
+    onset_decay: f64,
+    peak_decay: f32,
 
     // Onsets
     flux_average: [f32; 3],
@@ -336,6 +366,7 @@ impl BeatTracker {
             edge_exact,
             edge_samples,
             hop: edge_samples,
+            #[cfg(test)]
             rate,
             spectrum: fft.make_output_vec(),
             scratch: fft.make_scratch_vec(),
@@ -350,6 +381,12 @@ impl BeatTracker {
             window,
             bins,
             hops: 0,
+            onsets_enabled: true,
+            onset_hops: 0,
+            short_alpha: 1.0 - (-1.0 / (ENERGY_SHORT_SECONDS * rate)).exp(),
+            flux_avg_alpha: 1.0 / (FLUX_AVERAGE_SECONDS * rate),
+            onset_decay: (-1.0 / (ONSET_DECAY_SECONDS * rate)).exp(),
+            peak_decay: (-1.0 / (PEAK_DECAY_SECONDS * rate)).exp() as f32,
             flux_average: [0.0; 3],
             recent: [[0.0; 8]; 3],
             peak: [MIN_PEAK; 3],
@@ -364,9 +401,36 @@ impl BeatTracker {
         self.sample_rate
     }
 
+    /// Enable or disable 100 Hz SuperFlux onset computation.
+    ///
+    /// When a trusted chart is active, `scene::inputs::music` takes band onsets from the chart
+    /// and only reads `energy` from this tracker, so skipping the per-hop FFT and SuperFlux
+    /// loop saves CPU without changing rendered output. Re-enabling clears stale onset state so
+    /// the fallback resumes cleanly.
+    pub fn set_onsets_enabled(&mut self, enabled: bool) {
+        if self.onsets_enabled == enabled {
+            return;
+        }
+        self.onsets_enabled = enabled;
+        if enabled {
+            for s in &mut self.spectra {
+                s.fill(0.0);
+            }
+            self.spectra_pos = 0;
+            self.onset_hops = 0;
+            self.flux_average = [0.0; 3];
+            self.recent = [[0.0; 8]; 3];
+            self.peak = [MIN_PEAK; 3];
+            self.onset = [0.0; 3];
+        } else {
+            self.onset = [0.0; 3];
+        }
+    }
+
     /// Feed interleaved samples.
     pub fn push(&mut self, interleaved: &[f32], channels: usize) {
         let channels = channels.max(1);
+        let ring_len = self.ring.len();
         let mut frames = interleaved.chunks_exact(channels);
         let mut mono = std::mem::take(&mut self.mono);
         loop {
@@ -375,7 +439,11 @@ impl BeatTracker {
             for frame in frames.by_ref().take(self.hop - self.pending) {
                 let m = frame.iter().sum::<f32>() / channels as f32;
                 self.ring[self.ring_pos] = m;
-                self.ring_pos = (self.ring_pos + 1) % self.ring.len();
+                let mut next = self.ring_pos + 1;
+                if next == ring_len {
+                    next = 0;
+                }
+                self.ring_pos = next;
                 mono.push(m);
             }
             if mono.is_empty() {
@@ -424,14 +492,17 @@ impl BeatTracker {
         self.hops += 1;
         // The exact discrete step of an exponential average of time constant tau over a hop of
         // `1 / rate` seconds: `1 - exp(-dt / tau)`.
-        let short = 1.0 - (-1.0 / (ENERGY_SHORT_SECONDS * self.rate)).exp();
-        self.power_short += (power - self.power_short) * short;
+        self.power_short += (power - self.power_short) * self.short_alpha;
 
+        if !self.onsets_enabled {
+            return;
+        }
+        self.onset_hops += 1;
         let flux = self.flux();
         // The plain mean of everything so far until there is enough for the running average.
-        let average = (1.0 / (FLUX_AVERAGE_SECONDS * self.rate)).max(1.0 / self.hops as f64) as f32;
-        let onset_decay = (-1.0 / (ONSET_DECAY_SECONDS * self.rate)).exp();
-        let peak_decay = (-1.0 / (PEAK_DECAY_SECONDS * self.rate)).exp() as f32;
+        let average = self.flux_avg_alpha.max(1.0 / self.onset_hops as f64) as f32;
+        let onset_decay = self.onset_decay;
+        let peak_decay = self.peak_decay;
         for (b, flux) in flux.into_iter().enumerate() {
             self.flux_average[b] += (flux - self.flux_average[b]) * average;
             // Under the absolute gate there is no onset to find; over it the flux is read against
@@ -460,8 +531,20 @@ impl BeatTracker {
     /// SuperFlux of each band: the average positive change per bin.
     fn flux(&mut self) -> [f32; 3] {
         let size = self.ring.len();
-        for (i, (out, w)) in self.frame.iter_mut().zip(&self.window).enumerate() {
-            *out = self.ring[(self.ring_pos + i) % size] * w;
+        let split = size - self.ring_pos;
+        for ((out, &x), &w) in self.frame[..split]
+            .iter_mut()
+            .zip(&self.ring[self.ring_pos..])
+            .zip(&self.window[..split])
+        {
+            *out = x * w;
+        }
+        for ((out, &x), &w) in self.frame[split..]
+            .iter_mut()
+            .zip(&self.ring[..self.ring_pos])
+            .zip(&self.window[split..])
+        {
+            *out = x * w;
         }
         if self
             .fft
@@ -478,7 +561,7 @@ impl BeatTracker {
         for (y, x) in self.spectra[now].iter_mut().zip(&self.spectrum) {
             *y = (1.0 + COMPRESSION * x.norm() * scale).ln();
         }
-        if self.hops <= FLUX_LAG as u64 {
+        if self.onset_hops <= FLUX_LAG as u64 {
             return [0.0; 3];
         }
         let (current, previous) = (&self.spectra[now], &self.spectra[before]);
@@ -502,7 +585,29 @@ impl BeatTracker {
     /// song); without it the integrated loudness and the band averages of the last song would
     /// still weigh on the new song's energy and onsets.
     pub fn restart(&mut self) {
-        *self = Self::new(self.sample_rate);
+        self.edge_exact = self.hop_exact;
+        self.edge_samples = self.edge_exact.round() as usize;
+        self.hop = self.edge_samples;
+        self.ring.fill(0.0);
+        self.ring_pos = 0;
+        self.pending = 0;
+        self.mono.clear();
+        self.frame.fill(0.0);
+        self.spectrum.fill(Complex::new(0.0, 0.0));
+        self.scratch.fill(Complex::new(0.0, 0.0));
+        for s in &mut self.spectra {
+            s.fill(0.0);
+        }
+        self.spectra_pos = 0;
+        self.hops = 0;
+        self.onsets_enabled = true;
+        self.onset_hops = 0;
+        self.flux_average = [0.0; 3];
+        self.recent = [[0.0; 8]; 3];
+        self.peak = [MIN_PEAK; 3];
+        self.onset = [0.0; 3];
+        self.power_short = 0.0;
+        self.loud.restart(self.sample_rate);
     }
 }
 
@@ -884,5 +989,63 @@ mod tests {
             );
             assert_eq!(tracker.rate, HOPS_PER_SECOND);
         }
+    }
+
+    #[test]
+    fn restart_reuses_buffers_and_resets_onsets_enabled() {
+        let (samples, _) = drums(4.0, |_| 120.0, true);
+        let mut tracker = BeatTracker::new(RATE);
+        let ring_ptr = tracker.ring.as_ptr();
+        let frame_ptr = tracker.frame.as_ptr();
+        let spectrum_ptr = tracker.spectrum.as_ptr();
+        let scratch_ptr = tracker.scratch.as_ptr();
+        let loud_ring_ptr = tracker.loud.ring.as_ptr();
+        let hist_ptr = tracker.loud.histogram.as_ptr();
+
+        tracker.set_onsets_enabled(false);
+        tracker.push(&samples[..RATE as usize], 1);
+        tracker.restart();
+
+        assert_eq!(tracker.ring.as_ptr(), ring_ptr);
+        assert_eq!(tracker.frame.as_ptr(), frame_ptr);
+        assert_eq!(tracker.spectrum.as_ptr(), spectrum_ptr);
+        assert_eq!(tracker.scratch.as_ptr(), scratch_ptr);
+        assert_eq!(tracker.loud.ring.as_ptr(), loud_ring_ptr);
+        assert_eq!(tracker.loud.histogram.as_ptr(), hist_ptr);
+        assert!(tracker.onsets_enabled);
+
+        const SIZES: [usize; 3] = [735, 1_100, 17];
+        let fresh = feed(&mut BeatTracker::new(RATE), &samples, &SIZES);
+        assert_eq!(feed(&mut tracker, &samples, &SIZES), fresh);
+    }
+
+    #[test]
+    fn disabling_onsets_preserves_energy_and_audible_and_resumes_cleanly() {
+        let (samples, _) = drums(10.0, |_| 128.0, true);
+        let mut full = BeatTracker::new(RATE);
+        let mut skipped = BeatTracker::new(RATE);
+        skipped.set_onsets_enabled(false);
+
+        for chunk in samples.chunks(CHUNK) {
+            full.push(chunk, 1);
+            skipped.push(chunk, 1);
+            let a = full.rhythm();
+            let b = skipped.rhythm();
+            assert_eq!(a.energy.to_bits(), b.energy.to_bits());
+            assert_eq!(a.audible.to_bits(), b.audible.to_bits());
+            assert_eq!([b.kick, b.snare, b.hat], [0.0, 0.0, 0.0]);
+        }
+
+        // Switching back to live mode resets stale onset state and detects hits again.
+        skipped.set_onsets_enabled(true);
+        assert_eq!(skipped.onset_hops, 0);
+        let mut saw_kick = false;
+        for chunk in samples.chunks(CHUNK) {
+            skipped.push(chunk, 1);
+            if skipped.rhythm().kick > 0.3 {
+                saw_kick = true;
+            }
+        }
+        assert!(saw_kick, "onsets must resume after re-enabling");
     }
 }

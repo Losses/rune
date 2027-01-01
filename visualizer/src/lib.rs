@@ -1649,6 +1649,7 @@ fn run(
         let time = (started.elapsed() - frozen).as_secs_f64();
 
         let chart = bind::forced_chart(engine.lab().level, chart);
+        tracker.set_onsets_enabled(chart.is_none());
         let rhythm = chart::trusted_rhythm(tracker.rhythm(), chart.as_ref());
         engine.set_rhythm(&rhythm);
         engine.set_chart(chart.as_ref());
