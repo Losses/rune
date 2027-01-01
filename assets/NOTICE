@@ -98,3 +98,23 @@ from the generic hand mesh of WebXR Input Profiles
 (@webxr-input-profiles/assets 1.0.20), Copyright (c) 2019 Amazon, which is
 licensed under the MIT License.
 The full licence text is in `assets/licenses/webxr-input-profiles-LICENSE.txt`.
+
+
+8. Third-Party Pixel Font
+------------------------------------------------------------
+Two visualizer scenes draw text with glyphs of Fusion Pixel Font
+(https://github.com/TakWolf/fusion-pixel-font), Copyright (c) 2022 TakWolf,
+packed into the program:
+
+  - City Craft: the 12px font, for lyrics
+    (`visualizer/src/scene/builtin_states/pixel_city/font/`)
+  - Endless Subway: the 8px font, for small signs
+    (`visualizer/src/scene/builtin_states/endless_subway/glyphs.rs`)
+
+They are NOT covered by the Rune Asset License, Version 1.0. They are
+licensed under the SIL Open Font License, Version 1.1. Fusion Pixel Font
+takes glyphs from other fonts: for its 12px size from Ark Pixel Font,
+Cubic 11 and Galmuri, which have the same licence, and for the Japanese of
+its 8px size from Misaki, which has permissive terms of its own.
+The notices and the full licence text are in
+`assets/licenses/fusion-pixel-font-OFL.txt`.
