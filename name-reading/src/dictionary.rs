@@ -1,8 +1,30 @@
-//! Japanese words and their readings, from the IPADIC dictionary built into Lindera.
+//! Japanese words and their readings, from the IPADIC dictionary.
 
 use std::{borrow::Cow, sync::OnceLock};
 
-use lindera::{dictionary::load_dictionary, mode::Mode, segmenter::Segmenter};
+use lindera::{mode::Mode, segmenter::Segmenter};
+#[cfg(all(target_os = "macos", not(macos_shared_ipadic)))]
+use lindera_ipadic::embedded::load as load_dictionary;
+
+#[cfg(not(target_os = "macos"))]
+fn load_dictionary() -> lindera::LinderaResult<lindera::dictionary::Dictionary> {
+    lindera::dictionary::load_dictionary("embedded://ipadic")
+}
+
+/// Resolve the dictionary at runtime so the app can be moved after signing.
+#[cfg(macos_shared_ipadic)]
+fn load_dictionary() -> Result<lindera::dictionary::Dictionary, Box<dyn std::error::Error>> {
+    use std::env::current_exe;
+
+    let exe = current_exe()?;
+    let contents = exe
+        .ancestors()
+        .nth(2)
+        .ok_or("missing app Contents directory")?;
+    Ok(lindera::dictionary::load_fs_dictionary(
+        &contents.join("Resources/ipadic"),
+    )?)
+}
 
 /// Which detail of a word says what kind of name it is, and the value a surname has there.
 const NAME_KIND: usize = 3;
@@ -48,7 +70,7 @@ pub(crate) fn words(name: &str) -> Vec<Word> {
 fn segmenter() -> Option<&'static Segmenter> {
     static SEGMENTER: OnceLock<Option<Segmenter>> = OnceLock::new();
     SEGMENTER
-        .get_or_init(|| match load_dictionary("embedded://ipadic") {
+        .get_or_init(|| match load_dictionary() {
             Ok(dictionary) => Some(Segmenter::new(Mode::Normal, dictionary, None)),
             Err(error) => {
                 log::error!("Could not load the Japanese dictionary: {error}");

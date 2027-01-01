@@ -4684,6 +4684,7 @@ dependencies = [
  "deunicode",
  "encoding_rs",
  "lindera",
+ "lindera-ipadic",
  "log",
  "unicode-normalization",
 ]

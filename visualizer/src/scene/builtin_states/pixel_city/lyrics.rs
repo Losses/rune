@@ -75,8 +75,6 @@ const DUSK: f32 = 0.88;
 
 // ---- The font ----
 
-/// Fusion Pixel Font 12px, packed by `font/pack.py`.
-static FONT: &[u8] = include_bytes!("font/fusion-pixel-12px-ja.bin");
 const ENTRY: usize = 12;
 
 #[derive(Clone, Copy)]
@@ -90,27 +88,33 @@ struct Glyph {
     bits: &'static [u8],
 }
 
-fn font_u32(at: usize) -> usize {
-    u32::from_le_bytes([FONT[at], FONT[at + 1], FONT[at + 2], FONT[at + 3]]) as usize
+fn font_u32(font: &[u8], at: usize) -> Option<usize> {
+    let bytes = font.get(at..at + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes) as usize)
 }
 
 fn glyph(c: char) -> Option<Glyph> {
-    let count = font_u32(0);
+    glyph_in(crate::assets::pixel_font()?, c)
+}
+
+fn glyph_in(font: &'static [u8], c: char) -> Option<Glyph> {
+    let count = font_u32(font, 0)?;
     let (mut lo, mut hi) = (0, count);
     while lo < hi {
         let mid = (lo + hi) / 2;
-        if font_u32(4 + mid * ENTRY) < c as usize {
+        if font_u32(font, 4 + mid * ENTRY)? < c as usize {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
     let at = 4 + lo * ENTRY;
-    if lo == count || font_u32(at) != c as usize {
+    if lo == count || font_u32(font, at)? != c as usize {
         return None;
     }
-    let bits = 4 + count * ENTRY + font_u32(at + 4);
-    let [advance, width, height, place] = [8, 9, 10, 11].map(|n| i32::from(FONT[at + n]));
+    let bits = 4 + count * ENTRY + font_u32(font, at + 4)?;
+    let metrics: [u8; 4] = font.get(at + 8..at + 12)?.try_into().ok()?;
+    let [advance, width, height, place] = metrics.map(i32::from);
     let bytes = (width as usize).div_ceil(8) * height as usize;
     Some(Glyph {
         advance,
@@ -118,7 +122,7 @@ fn glyph(c: char) -> Option<Glyph> {
         height,
         left: place >> 4,
         low: place & 15,
-        bits: &FONT[bits..bits + bytes],
+        bits: font.get(bits..bits + bytes)?,
     })
 }
 
@@ -1933,6 +1937,15 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_bundled_font_omits_the_glyph() {
+        let font = crate::assets::pixel_font().unwrap();
+        let entries = 4 + font_u32(font, 0).unwrap() * ENTRY;
+        for end in [0, 3, 4, entries] {
+            assert!(glyph_in(&font[..end], 'A').is_none());
+        }
+    }
+
+    #[test]
     fn the_font_covers_the_scripts_of_most_lyrics() {
         let accents = "ÀÉÎÕÜÇçĘęŚŞİĞŘẾỘ가힣ЁжΩ";
         for c in "眠れない夜ヰ世界情緒这难aZé!"
@@ -1948,8 +1961,10 @@ mod tests {
             assert_ne!(pixels(a), pixels(b), "{a} {b}");
         }
         // Every glyph lies in the bytes of the font, and within the font's height.
-        for n in 0..font_u32(0) {
-            let c = char::from_u32(font_u32(4 + n * ENTRY) as u32).unwrap();
+        let font = crate::assets::pixel_font().unwrap();
+        for n in 0..font_u32(font, 0).unwrap() {
+            let code = font_u32(font, 4 + n * ENTRY).unwrap();
+            let c = char::from_u32(code as u32).unwrap();
             let g = glyph(c).unwrap();
             assert!(
                 g.pixels().all(|(x, y)| x >= 0 && (0..EM).contains(&y)),

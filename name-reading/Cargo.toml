@@ -13,11 +13,19 @@ path = "src/lib.rs"
 [dependencies]
 deunicode = "1.6.0"
 encoding_rs = "0.8"
-# The build script downloads the dictionary this exact version pins by SHA-256. The offline
-# Nix build serves the same file (see `nix/packages/rune.nix`), so change both together.
-lindera = { version = "=7.4.3", default-features = false, features = ["embed-ipadic"] }
 log = "0.4.22"
 unicode-normalization = "0.1"
+
+# The build script downloads the dictionary this exact version pins by SHA-256. Update
+# nix/packages/rune.nix and scripts/macos_ipadic.sh when changing the version.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+lindera = { version = "=7.4.3", default-features = false, features = ["embed-ipadic"] }
+
+# Keep IPADIC out of Lindera itself so the app can omit all references to its rlib.
+# Its build script still populates the cache for scripts/macos_ipadic.sh.
+[target.'cfg(target_os = "macos")'.dependencies]
+lindera = { version = "=7.4.3", default-features = false }
+lindera-ipadic = { version = "=7.4.3", features = ["embed-ipadic"] }
 
 [lints]
 workspace = true

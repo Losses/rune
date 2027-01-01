@@ -31,6 +31,13 @@ fn files(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(rune_macos_shared_resources)");
+    println!("cargo:rerun-if-env-changed=RUNE_MACOS_RESOURCES_DIR");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && env::var_os("RUNE_MACOS_RESOURCES_DIR").is_some()
+    {
+        println!("cargo:rustc-cfg=rune_macos_shared_resources");
+    }
     println!("cargo:rerun-if-changed=scenes");
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("scenes");
     let mut folders: Vec<_> = fs::read_dir(&root)
