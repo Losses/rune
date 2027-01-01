@@ -97,10 +97,10 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${{ matrix.target }}" == "server" ]]; then
-            nix build --max-jobs 1 --cores 2 .#rune-server -o result-rune-server
+            nix build --max-jobs 1 --cores 2 .#rune-server -o result-rune-server || { nix log .#rune-server 2>&1 | tail -n 150; exit 1; }
             nix build --max-jobs 1 --cores 2 .#rune-client -o result-rune-client
           else
-            nix build --max-jobs 1 --cores 2 .#rune -o result-rune
+            nix build --max-jobs 1 --cores 2 .#rune -o result-rune || { nix log .#rune 2>&1 | tail -n 150; exit 1; }
           fi
 
       - name: Push runtime closures and pin revisions

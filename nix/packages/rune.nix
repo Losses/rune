@@ -196,7 +196,8 @@ flutter.buildFlutterApplication {
   ];
 
   preBuild = ''
-    export NIX_RUNE_PKG_CONFIG_PATH="$PKG_CONFIG_PATH"
+    export PATH="${pkgConfigShim}/bin:$PATH"
+    export NIX_RUNE_PKG_CONFIG_PATH="''${PKG_CONFIG_PATH_FOR_TARGET:-}''${PKG_CONFIG_PATH:+''${PKG_CONFIG_PATH_FOR_TARGET:+:}$PKG_CONFIG_PATH}"
   '';
 
   buildInputs = [
