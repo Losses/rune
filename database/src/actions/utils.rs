@@ -228,6 +228,31 @@ macro_rules! parallel_media_files_processing {
         $fsio:expr,
         $process_fn:expr,
         $result_handler:expr
+    ) => {
+        $crate::parallel_media_files_processing!(
+            $main_db,
+            $batch_size,
+            $progress_callback,
+            $cancel_token,
+            $cursor_query,
+            $lib_path,
+            $fsio,
+            $process_fn,
+            (),
+            |db, file, analysis_result, _ctx| $result_handler(db, file, analysis_result)
+        )
+    };
+    (
+        $main_db:expr,
+        $batch_size:expr,
+        $progress_callback:expr,
+        $cancel_token:expr,
+        $cursor_query:expr,
+        $lib_path:expr,
+        $fsio:expr,
+        $process_fn:expr,
+        $handler_ctx:expr,
+        $result_handler:expr
     ) => {{
         use async_channel;
         use log::{error, info, warn};
@@ -247,6 +272,7 @@ macro_rules! parallel_media_files_processing {
         // SQLite has one writer. Queue writes before acquiring pool connections
         // so analysis workers cannot occupy the entire pool waiting for a lock.
         let result_lock = Arc::new(Mutex::new(()));
+        let handler_ctx = $handler_ctx;
 
         let processor_cancel_token = match $cancel_token.as_ref() {
             Some(token) => token.child_token(),
@@ -328,6 +354,8 @@ macro_rules! parallel_media_files_processing {
         let max_decode_concurrency =
             ($batch_size).min($crate::actions::utils::background_compute_concurrency());
         let semaphore = Arc::new(Semaphore::new(max_decode_concurrency));
+        let max_writer_queue = max_decode_concurrency.saturating_mul(2).max(2);
+        let writer_queue_semaphore = Arc::new(Semaphore::new(max_writer_queue));
         let consumer = {
             let processed_count = Arc::clone(&processed_count);
             let progress_callback = Arc::clone(&$progress_callback);
@@ -363,6 +391,8 @@ macro_rules! parallel_media_files_processing {
                             let processed_count = Arc::clone(&processed_count);
                             let progress_callback = Arc::clone(&progress_callback);
                             let result_lock = Arc::clone(&result_lock);
+                            let writer_queue_semaphore = Arc::clone(&writer_queue_semaphore);
+                            let handler_ctx = handler_ctx.clone();
                             let task_error = Arc::clone(&task_error);
                             let processor_cancel_token = consumer_cancel_token.clone();
                             let process_cancel_token = processor_cancel_token.clone();
@@ -385,14 +415,45 @@ macro_rules! parallel_media_files_processing {
                                 })
                                 .await;
 
+                                // Bound the number of decoded outputs waiting on the
+                                // SQLite writer lock before releasing the decode permit
+                                // so CPU decoding overlaps with writes without unbounded memory.
+                                let writer_permit = match writer_queue_semaphore
+                                    .acquire_owned()
+                                    .await
+                                {
+                                    Ok(permit) => Some(permit),
+                                    Err(e) => {
+                                        error!("Failed to acquire writer queue semaphore: {e:?}");
+                                        None
+                                    }
+                                };
+
+                                // Release the CPU/decode slot before waiting on the
+                                // SQLite writer lock so the next track can decode
+                                // while this track persists its results.
+                                drop(permit);
+
                                 let handler_result = match analysis_result
                                     .with_context(|| "Failed to spawn analysis task")
                                 {
                                     Ok(analysis_result) => {
                                         let _writer = result_lock.lock().await;
-                                        $result_handler(&main_db, file, analysis_result).await
+                                        let result = $result_handler(
+                                            &main_db,
+                                            file,
+                                            analysis_result,
+                                            handler_ctx,
+                                        )
+                                        .await;
+                                        drop(_writer);
+                                        drop(writer_permit);
+                                        result
                                     }
-                                    Err(e) => ParallelMediaFilesResult::FileFailed(e),
+                                    Err(e) => {
+                                        drop(writer_permit);
+                                        ParallelMediaFilesResult::FileFailed(e)
+                                    }
                                 };
 
                                 match handler_result {
@@ -413,8 +474,6 @@ macro_rules! parallel_media_files_processing {
                                 let mut count = processed_count.lock().await;
                                 *count += 1;
                                 progress_callback(*count, total_tasks);
-
-                                drop(permit);
                             });
                         }
                         None => {

@@ -22,12 +22,15 @@ use uuid::Uuid;
 use crate::actions::file::run_with_captured_content;
 use crate::actions::semantic_tone::{
     SinglePassAnalysisOutput, analyze_audio_and_default_semantic_tone_single_pass,
-    upsert_semantic_tone_prediction,
+    invalidate_semantic_tone_knn_cache, upsert_semantic_tone_prediction_in_txn,
 };
 use crate::actions::utils::{ParallelMediaFilesResult as BatchResult, begin_immediate};
 use crate::entities::{media_analysis, media_files};
 use crate::parallel_media_files_processing;
 use crate::sync::model::BlobRef;
+
+/// Number of analyzed tracks committed in a single SQLite write transaction.
+pub(crate) const ANALYSIS_COMMIT_BATCH_SIZE: usize = 32;
 
 pub fn empty_progress_callback(_processed: usize, _total: usize) {}
 
@@ -95,7 +98,13 @@ where
         .filter(media_files::Column::Id.not_in_subquery(current_analysis));
 
     let lib_path = Arc::new(lib_path.to_path_buf());
-    parallel_media_files_processing!(
+    let pending: Arc<
+        std::sync::Mutex<Vec<(media_files::Model, BlobRef, SinglePassAnalysisOutput)>>,
+    > = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+        ANALYSIS_COMMIT_BATCH_SIZE.min(batch_size.max(1)),
+    )));
+    let pending_for_handler = Arc::clone(&pending);
+    let processed: Result<usize> = parallel_media_files_processing!(
         main_db,
         batch_size,
         progress_callback,
@@ -106,15 +115,32 @@ where
         move |fsio, file, lib_path, cancel_token| {
             analysis_file(fsio, file, lib_path, cancel_token)
         },
+        pending_for_handler,
         |db,
          file: media_files::Model,
-         analysis_result: Result<Option<(BlobRef, SinglePassAnalysisOutput)>>| async move {
+         analysis_result: Result<Option<(BlobRef, SinglePassAnalysisOutput)>>,
+         pending: Arc<
+            std::sync::Mutex<Vec<(media_files::Model, BlobRef, SinglePassAnalysisOutput)>>,
+        >| async move {
             match analysis_result {
                 Ok(analysis_result) => {
                     if let Some((source, output)) = analysis_result {
-                        match insert_analysis_result(db, &file, source, output).await {
-                            Ok(()) => BatchResult::Processed,
-                            Err(error) => BatchResult::TaskFailed(error),
+                        let flush_batch = {
+                            let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.push((file, source, output));
+                            if guard.len() >= ANALYSIS_COMMIT_BATCH_SIZE {
+                                Some(std::mem::take(&mut *guard))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(batch) = flush_batch {
+                            match insert_analysis_result_batch(db, batch).await {
+                                Ok(()) => BatchResult::Processed,
+                                Err(error) => BatchResult::TaskFailed(error),
+                            }
+                        } else {
+                            BatchResult::Processed
                         }
                     } else {
                         BatchResult::Processed
@@ -123,7 +149,24 @@ where
                 Err(error) => BatchResult::FileFailed(error),
             }
         }
-    )
+    );
+    let remaining = {
+        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if !remaining.is_empty() {
+        match (
+            insert_analysis_result_batch(main_db, remaining).await,
+            &processed,
+        ) {
+            (Ok(()), _) => {}
+            (Err(flush_err), Ok(_)) => return Err(flush_err),
+            (Err(flush_err), Err(_)) => {
+                log::error!("Failed to flush remaining analysis batch after error: {flush_err:#}");
+            }
+        }
+    }
+    processed
 }
 
 /// The content identity a file must still have for its analysis to be stored.
@@ -193,36 +236,26 @@ fn analysis_file(
     Ok(analysis_result.map(|output| (source, output)))
 }
 
-/// Insert the normalized analysis result (and single-pass full Semantic Tone prediction,
-/// if available) into the database.
-///
-/// # Arguments
-/// * `main_db` - A reference to the database connection.
-/// * `observed` - The file row the analysis was started from.
-/// * `computed_source` - The verified content identity captured during analysis.
-/// * `output` - The single-pass normalized acoustic analysis and optional Semantic Tone prediction.
-async fn insert_analysis_result(
-    main_db: &DatabaseConnection,
+/// Persist one verified analysis result inside an active `BEGIN IMMEDIATE` write
+/// transaction. Returns `true` when a semantic tone row was written so the caller
+/// can invalidate the KNN cache strictly after the outer transaction commits.
+async fn insert_analysis_result_on(
+    txn: &sea_orm::DatabaseTransaction,
     observed: &media_files::Model,
-    computed_source: BlobRef,
-    output: SinglePassAnalysisOutput,
-) -> Result<()> {
-    let result = output.normalized;
-    let semantic_tone = output.semantic_tone;
-    // Only the small replacement is transactional; decoding and DSP happen beforehand.
-    // Acquire the SQLite writer reservation up front so a concurrent writer causes
-    // busy_timeout waiting instead of an immediate SQLITE_BUSY snapshot upgrade error.
-    let txn = begin_immediate(main_db).await?;
+    computed_source: &BlobRef,
+    output: &SinglePassAnalysisOutput,
+) -> Result<bool> {
+    let result = &output.normalized;
+    let semantic_tone = &output.semantic_tone;
     let current = media_files::Entity::find_by_id(observed.id)
-        .one(&txn)
+        .one(txn)
         .await?;
     let Some(current) = current else {
         info!(
             "Discarding analysis for file {} because the file disappeared",
             observed.id
         );
-        txn.rollback().await?;
-        return Ok(());
+        return Ok(false);
     };
     if current.source_uuid != observed.source_uuid
         || current.last_modified != observed.last_modified
@@ -234,8 +267,7 @@ async fn insert_analysis_result(
             "Discarding analysis for file {} because its source changed during analysis",
             observed.id
         );
-        txn.rollback().await?;
-        return Ok(());
+        return Ok(false);
     }
     let (source_hash, source_size) = match (current.content_hash.clone(), current.content_size) {
         (Some(hash), Some(size)) => (hash, size),
@@ -249,17 +281,16 @@ async fn insert_analysis_result(
                 )
                 .col_expr(media_files::Column::ContentSize, Expr::value(Some(size)))
                 .filter(media_files::Column::Id.eq(current.id))
-                .exec(&txn)
+                .exec(txn)
                 .await?;
-            (computed_source.digest, size)
+            (computed_source.digest.clone(), size)
         }
         _ => {
             info!(
                 "Discarding analysis for file {} because it has no verified content identity",
                 observed.id
             );
-            txn.rollback().await?;
-            return Ok(());
+            return Ok(false);
         }
     };
 
@@ -314,14 +345,15 @@ async fn insert_analysis_result(
     media_analysis::Entity::delete_many()
         .filter(media_analysis::Column::FileId.eq(current.id))
         .filter(media_analysis::Column::AnalysisVersion.lte(analysis::CURRENT_ANALYSIS_VERSION))
-        .exec(&txn)
+        .exec(txn)
         .await?;
     media_analysis::Entity::insert(new_analysis)
-        .exec(&txn)
+        .exec(txn)
         .await?;
+    let mut wrote_semantic_tone = false;
     if let Some((model_sha256, prediction)) = &semantic_tone {
-        upsert_semantic_tone_prediction(
-            &txn,
+        wrote_semantic_tone = upsert_semantic_tone_prediction_in_txn(
+            txn,
             current.id,
             &source_hash,
             source_size,
@@ -331,8 +363,99 @@ async fn insert_analysis_result(
         )
         .await?;
     }
-    txn.commit().await?;
+    Ok(wrote_semantic_tone)
+}
 
+/// Insert a batch of normalized analysis results (and optional Semantic Tone predictions)
+/// in a single `BEGIN IMMEDIATE` SQLite transaction, invalidating the KNN cache strictly
+/// after commit when at least one Semantic Tone row was written.
+///
+/// If the batched transaction fails and contains more than one item, rolls back and
+/// retries each item in its own `BEGIN IMMEDIATE` transaction so valid tracks are not
+/// lost due to a single failing item.
+pub(crate) async fn insert_analysis_result_batch(
+    main_db: &DatabaseConnection,
+    items: Vec<(media_files::Model, BlobRef, SinglePassAnalysisOutput)>,
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let batch_res: Result<bool> = async {
+        let txn = begin_immediate(main_db).await?;
+        let mut wrote_semantic_tone = false;
+        for (observed, computed_source, output) in &items {
+            wrote_semantic_tone |=
+                insert_analysis_result_on(&txn, observed, computed_source, output).await?;
+        }
+        txn.commit().await?;
+        Ok(wrote_semantic_tone)
+    }
+    .await;
+
+    match batch_res {
+        Ok(wrote_semantic_tone) => {
+            if wrote_semantic_tone {
+                invalidate_semantic_tone_knn_cache();
+            }
+            Ok(())
+        }
+        Err(batch_err) if items.len() > 1 => {
+            let mut first_err = None;
+            let mut wrote_any_semantic_tone = false;
+            for (observed, computed_source, output) in &items {
+                let item_res: Result<bool> = async {
+                    let txn = begin_immediate(main_db).await?;
+                    let wrote =
+                        insert_analysis_result_on(&txn, observed, computed_source, output).await?;
+                    txn.commit().await?;
+                    Ok(wrote)
+                }
+                .await;
+                match item_res {
+                    Ok(wrote) => {
+                        wrote_any_semantic_tone |= wrote;
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if wrote_any_semantic_tone {
+                invalidate_semantic_tone_knn_cache();
+            }
+            Err(first_err.unwrap_or(batch_err))
+        }
+        Err(batch_err) => Err(batch_err),
+    }
+}
+
+/// Insert the normalized analysis result (and single-pass full Semantic Tone prediction,
+/// if available) into the database.
+///
+/// # Arguments
+/// * `main_db` - A reference to the database connection.
+/// * `observed` - The file row the analysis was started from.
+/// * `computed_source` - The verified content identity captured during analysis.
+/// * `output` - The single-pass normalized acoustic analysis and optional Semantic Tone prediction.
+#[cfg(test)]
+async fn insert_analysis_result(
+    main_db: &DatabaseConnection,
+    observed: &media_files::Model,
+    computed_source: BlobRef,
+    output: SinglePassAnalysisOutput,
+) -> Result<()> {
+    // Only the small replacement is transactional; decoding and DSP happen beforehand.
+    // Acquire the SQLite writer reservation up front so a concurrent writer causes
+    // busy_timeout waiting instead of an immediate SQLITE_BUSY snapshot upgrade error.
+    let txn = begin_immediate(main_db).await?;
+    let wrote_semantic_tone =
+        insert_analysis_result_on(&txn, observed, &computed_source, &output).await?;
+    txn.commit().await?;
+    if wrote_semantic_tone {
+        invalidate_semantic_tone_knn_cache();
+    }
     Ok(())
 }
 

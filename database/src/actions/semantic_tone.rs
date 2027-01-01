@@ -1129,6 +1129,7 @@ async fn upsert_semantic_tone_row_inner(
     extraction_mode: ExtractionMode,
     prediction: &SemanticToneFilePrediction,
     skip_if_full_exists: bool,
+    verified_track_uuid: Option<&str>,
 ) -> Result<bool> {
     use media_analysis_semantic_tone::Column as C;
 
@@ -1139,40 +1140,41 @@ async fn upsert_semantic_tone_row_inner(
     let tags_json = serde_json::to_string(&prediction.tags)?;
     let updated_at = Utc::now().to_rfc3339();
 
-    // Conditional upsert: only write if `media_files` still holds the exact
-    // (content_hash, content_size) verified for this run, preventing a stale run
-    // from overwriting a newer scan's analysis row.
-    let file_matches = Query::select()
-        .expr(Expr::val(1))
-        .from(media_files::Entity)
-        .and_where(media_files::Column::Id.eq(file_id))
-        .and_where(media_files::Column::ContentHash.eq(content_hash))
-        .and_where(media_files::Column::ContentSize.eq(content_size))
-        .to_owned();
-
     let mut source_row = Query::select();
-    source_row
-        .exprs([
-            Expr::val(file_id),
-            Expr::val(CURRENT_ANALYSIS_VERSION),
-            Expr::val(content_hash.to_owned()),
-            Expr::val(content_size),
-            Expr::val(source_uuid.to_owned()),
-            Expr::val(model_sha256.to_owned()),
-            Expr::val(vocab_version.to_owned()),
-            Expr::val(extraction_mode.as_str()),
-            Expr::val(prediction.bpm),
-            Expr::val(prediction.bpm_confidence),
-            Expr::val(prediction.feel_hz),
-            Expr::val(prediction.key_id),
-            Expr::val(tones_json),
-            Expr::val(channels_json),
-            Expr::val(tags_json),
-            Expr::val(prediction.embedding.len() as i32),
-            Expr::val(emb_blob),
-            Expr::val(updated_at),
-        ])
-        .and_where(Expr::exists(file_matches));
+    source_row.exprs([
+        Expr::val(file_id),
+        Expr::val(CURRENT_ANALYSIS_VERSION),
+        Expr::val(content_hash.to_owned()),
+        Expr::val(content_size),
+        Expr::val(source_uuid.to_owned()),
+        Expr::val(model_sha256.to_owned()),
+        Expr::val(vocab_version.to_owned()),
+        Expr::val(extraction_mode.as_str()),
+        Expr::val(prediction.bpm),
+        Expr::val(prediction.bpm_confidence),
+        Expr::val(prediction.feel_hz),
+        Expr::val(prediction.key_id),
+        Expr::val(tones_json),
+        Expr::val(channels_json),
+        Expr::val(tags_json),
+        Expr::val(prediction.embedding.len() as i32),
+        Expr::val(emb_blob),
+        Expr::val(updated_at),
+    ]);
+
+    if verified_track_uuid.is_none() {
+        // Conditional upsert: only write if `media_files` still holds the exact
+        // (content_hash, content_size) verified for this run, preventing a stale run
+        // from overwriting a newer scan's analysis row.
+        let file_matches = Query::select()
+            .expr(Expr::val(1))
+            .from(media_files::Entity)
+            .and_where(media_files::Column::Id.eq(file_id))
+            .and_where(media_files::Column::ContentHash.eq(content_hash))
+            .and_where(media_files::Column::ContentSize.eq(content_size))
+            .to_owned();
+        source_row.and_where(Expr::exists(file_matches));
+    }
 
     if skip_if_full_exists {
         let full_exists = Query::select()
@@ -1251,17 +1253,24 @@ async fn upsert_semantic_tone_row_inner(
         // A rescan can reassign the file's UUID without changing its bytes.
         // Keep the analysis provenance (including the preview prefix) above,
         // but bind the map to the catalog identity in this write transaction.
-        let track_uuid: String = media_files::Entity::find_by_id(file_id)
-            .select_only()
-            .column(media_files::Column::SourceUuid)
-            .into_tuple()
-            .one(db)
-            .await?
-            .context("Missing media file after accepting a tone prediction")?;
+        let owned_track_uuid;
+        let track_uuid = match verified_track_uuid {
+            Some(uuid) => uuid,
+            None => {
+                owned_track_uuid = media_files::Entity::find_by_id(file_id)
+                    .select_only()
+                    .column(media_files::Column::SourceUuid)
+                    .into_tuple::<String>()
+                    .one(db)
+                    .await?
+                    .context("Missing media file after accepting a tone prediction")?;
+                &owned_track_uuid
+            }
+        };
         project_tone(
             db,
             file_id,
-            &track_uuid,
+            track_uuid,
             &prediction.tones,
             &prediction.channels,
             &prediction.tags,
@@ -1282,6 +1291,7 @@ async fn upsert_semantic_tone_prediction_on(
     vocab_version: &str,
     extraction_mode: ExtractionMode,
     prediction: &SemanticToneFilePrediction,
+    verified_track_uuid: Option<&str>,
 ) -> Result<bool> {
     let clean_uuid = non_preview_source_uuid(source_uuid);
     let wrote = upsert_semantic_tone_row_inner(
@@ -1295,6 +1305,7 @@ async fn upsert_semantic_tone_prediction_on(
         extraction_mode,
         prediction,
         false,
+        verified_track_uuid.map(non_preview_source_uuid),
     )
     .await?;
     if wrote {
@@ -1307,6 +1318,37 @@ async fn upsert_semantic_tone_prediction_on(
             .await?;
     }
     Ok(wrote)
+}
+
+/// Upsert a full Semantic Tone prediction inside an existing write transaction where the
+/// caller has already verified `media_files` for `file_id`.
+///
+/// Unlike [`upsert_semantic_tone_prediction`], this does not open a nested `SAVEPOINT`,
+/// skips the redundant `media_files` existence and `source_uuid` lookups, and leaves
+/// [`invalidate_semantic_tone_knn_cache`] to the caller once the outer transaction commits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upsert_semantic_tone_prediction_in_txn(
+    db: &sea_orm::DatabaseTransaction,
+    file_id: i32,
+    content_hash: &str,
+    content_size: i64,
+    source_uuid: &str,
+    model_sha256: &str,
+    prediction: &SemanticToneFilePrediction,
+) -> Result<bool> {
+    upsert_semantic_tone_prediction_on(
+        db,
+        file_id,
+        content_hash,
+        content_size,
+        source_uuid,
+        model_sha256,
+        default_vocab_fingerprint(),
+        ExtractionMode::Full285d,
+        prediction,
+        Some(source_uuid),
+    )
+    .await
 }
 
 /// Conditionally upsert a full Semantic Tone prediction honoring Migration 38 content-identity
@@ -1362,6 +1404,7 @@ pub async fn upsert_semantic_tone_prediction_with(
         vocab_version,
         extraction_mode,
         prediction,
+        None,
     )
     .await?;
     txn.commit().await?;
@@ -1394,6 +1437,7 @@ async fn upsert_semantic_tone_preview_on(
         ExtractionMode::Fallback61d,
         prediction,
         true,
+        None,
     )
     .await
 }
@@ -1920,6 +1964,7 @@ pub async fn analyze_library_semantic_tone(
                             vocab_version,
                             mode,
                             &pred,
+                            None,
                         )
                         .await?
                         {
@@ -1954,6 +1999,7 @@ pub async fn analyze_library_semantic_tone(
                 vocab_version,
                 mode,
                 &pred,
+                None,
             )
             .await?
             {
