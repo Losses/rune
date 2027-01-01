@@ -57,6 +57,28 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.35" date="2027-01-01">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Streamline the add library flow with a remote folder picker.</li>
+          <li>Improve contrast across tile palettes.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Prevent top-left and bottom-left UI flicker when returning from a Cosmos hero view.</li>
+          <li>Refine Cosmos camera persistence, sibling transitions, and hero return animations.</li>
+          <li>Prevent WebDAV startup timeout popups when restoring paused remote tracks.</li>
+          <li>Prevent playback position from dipping below the seek target during brief underruns.</li>
+          <li>Keep lyrics inside the City Craft visualizer frame and readable by @ChestnutLUO in https://github.com/Losses/rune/pull/1123.</li>
+          <li>Connect the Close Window and Settings menu shortcuts on macOS by @xiaoyv404 in https://github.com/Losses/rune/pull/1120.</li>
+          <li>Fix an idle CPU spin during image prewarming.</li>
+          <li>Fix entrance animations stalling on large pages.</li>
+          <li>Restore original scrolling behavior.</li>
+          <li>Ship the Fusion Pixel Font license with the app by @ChestnutLUO in https://github.com/Losses/rune/pull/1122.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.34" date="2026-12-31">
       <description>
         <p>Features</p>
