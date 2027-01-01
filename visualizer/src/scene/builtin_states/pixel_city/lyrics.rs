@@ -438,7 +438,7 @@ fn pace_of<'a>(lines: impl Iterator<Item = (&'a LyricLine, f32)>) -> f32 {
         .filter(|(line, end)| is_whole(line) && *end > line.start)
         .filter_map(|(line, end)| {
             let wide = width(&timed(line, end, f32::MAX)?);
-            (wide > 0).then(|| (end - line.start) / wide as f32)
+            (wide > 0).then_some((end - line.start) / wide as f32)
         })
         .collect();
     if paces.len() < ENOUGH {
