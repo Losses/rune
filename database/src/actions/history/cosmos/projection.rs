@@ -3,7 +3,11 @@
 //! This pipeline uses only the scores also available to mixes and stations. It
 //! needs neither a second audio decode nor a CLAP/SAE model. Its concept vector
 //! is versioned separately, so a different projector's weights never mix in.
-use std::{collections::HashMap, f32::consts::TAU, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    f32::consts::{PI, TAU},
+    sync::LazyLock,
+};
 
 use anyhow::Result;
 use futures::TryStreamExt;
@@ -31,12 +35,12 @@ pub static LOCAL_COSMOS_PIPELINE: LazyLock<ActiveCosmosPipeline> =
     LazyLock::new(|| ActiveCosmosPipeline {
         pipeline_sha256: compute_pipeline_sha256(
             &format!("semantic-tone-{}", semantic_tone::CURRENT_ANALYSIS_VERSION),
-            "rune-tone-lenses-v1",
+            "rune-tone-lenses-v2",
             "",
             "rune-traits-8-v1",
             "rune-worlds-6-v1",
         ),
-        projection_version: 1,
+        projection_version: 2,
         taxonomy_version: 1,
     });
 
@@ -116,30 +120,81 @@ fn project(
         ),
         ("eclectic", tag("genre:experimental").max(0.35)),
     ];
-    let (world, &(slug, confidence)) = worlds
+    let (_world, &(slug, confidence)) = worlds
         .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
         .expect("six sound worlds");
-    // A world anchors each semantic cluster. The tone differences preserve
-    // variation inside the cluster. The other three lenses are continuous.
-    let angle = TAU * world as f32 / worlds.len() as f32;
-    let radial = 0.35 + 0.35 * confidence;
+    // Softmax-blend all six world anchors continuously so tracks transition
+    // smoothly across world boundaries instead of hard-snapping into discrete
+    // columns, while preserving the sector order used by the client labels.
+    const SEMANTIC_SOFTMAX_TEMP: f32 = 0.14;
+    let mut blend_x = 0.0_f32;
+    let mut blend_z = 0.0_f32;
+    let mut weight_sum = 0.0_f32;
+    for (idx, &(_, value)) in worlds.iter().enumerate() {
+        let weight = ((value - confidence) / SEMANTIC_SOFTMAX_TEMP).exp();
+        let angle = TAU * idx as f32 / worlds.len() as f32;
+        blend_x += weight * angle.cos();
+        blend_z += weight * angle.sin();
+        weight_sum += weight;
+    }
+    let inv_weight = if weight_sum > 0.0 {
+        1.0 / weight_sum
+    } else {
+        0.0
+    };
+    let radial = 0.45 + 0.50 * confidence;
     let semantic = [
-        angle.cos() * radial + (valence - 0.5) * 0.55,
-        (energy + dance - 1.) * 0.6,
-        angle.sin() * radial + (instrumental - 0.5) * 0.55,
+        (blend_x * inv_weight * radial + (valence - 0.5) * 0.38).clamp(-1.0, 1.0),
+        ((energy + arousal - 1.0) * 0.75 + (dance - 0.5) * 0.30).clamp(-1.0, 1.0),
+        (blend_z * inv_weight * radial + (ambient - 0.25) * 0.30 + (dance - 0.5) * 0.22)
+            .clamp(-1.0, 1.0),
     ];
     let instruments = [
         0.7 * (synth - piano) + 0.3 * (1. - 2. * acoustic),
         0.7 * (strings - tag("instrument:guitar")) + 0.3 * (2. * instrumental - 1.),
         0.6 * (tag("instrument:drums") - tag("instrument:vocals")) + 0.4 * (2. * dance - 1.),
     ];
-    let mood = [2. * valence - 1., 2. * arousal - 1., 2. * energy - 1.];
+    // Match client mood axis labels: +x Bright / -x Melancholic,
+    // +y High energy / -y Calm, +z Acoustic / -z Electronic.
+    let mood = [
+        (2.0 * valence - 1.0).clamp(-1.0, 1.0),
+        (energy + arousal - 1.0).clamp(-1.0, 1.0),
+        (acoustic - electronic).clamp(-1.0, 1.0),
+    ];
+    // Align with the five concentric rings rendered on y = 0 in the client
+    // (Morning 0.24, Daytime 0.43, Evening 0.62, Night 0.81, Midnight 0.96).
+    const TIME_RADII: [f32; 5] = [0.24, 0.43, 0.62, 0.81, 0.96];
+    const TIME_ANGLES: [f32; 5] = [0.35, 1.45, 2.55, 3.75, 5.15];
+    let time_weights = [
+        station("morning"),
+        station("daytime"),
+        station("evening"),
+        station("night"),
+        station("midnight"),
+    ];
+    let mut r_num = 0.0_f32;
+    let mut cos_sum = 0.0_f32;
+    let mut sin_sum = 0.0_f32;
+    let mut p_sum = 0.0_f32;
+    for i in 0..5 {
+        let p = time_weights[i] * time_weights[i];
+        r_num += p * TIME_RADII[i];
+        cos_sum += p * TIME_ANGLES[i].cos();
+        sin_sum += p * TIME_ANGLES[i].sin();
+        p_sum += p;
+    }
+    let (time_r, base_theta) = if p_sum > 1e-6 {
+        (r_num / p_sum, sin_sum.atan2(cos_sum))
+    } else {
+        (TIME_RADII[2], 0.0)
+    };
+    let theta = base_theta + (valence - 0.5) * TAU * 0.75 + (acoustic - electronic) * PI * 0.5;
     let time = [
-        station("morning") - station("evening"),
-        station("daytime") - station("night"),
-        station("midnight") - station("daytime") + (arousal - 0.5) * 0.35,
+        (time_r * theta.cos()).clamp(-1.0, 1.0),
+        ((energy + arousal - 1.0) * 0.30).clamp(-0.30, 0.30),
+        (time_r * theta.sin()).clamp(-1.0, 1.0),
     ];
     Some(UpsertCosmosCoordsInput {
         file_id,
@@ -422,4 +477,186 @@ async fn ensure_projections(db: &DatabaseConnection, files: Option<SelectStateme
         tx.commit().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scores(pairs: &[(&str, f64)]) -> Scores {
+        pairs.iter().map(|&(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    fn lens(point: &UpsertCosmosCoordsInput, lens_id: u8) -> [f32; 3] {
+        point
+            .coords
+            .iter()
+            .find(|(id, _)| *id == lens_id)
+            .map(|(_, xyz)| *xyz)
+            .expect("lens coordinates")
+    }
+
+    #[test]
+    fn pipeline_version_and_digest_invalidate_v1_cache() {
+        let v1_digest = compute_pipeline_sha256(
+            &format!("semantic-tone-{}", semantic_tone::CURRENT_ANALYSIS_VERSION),
+            "rune-tone-lenses-v1",
+            "",
+            "rune-traits-8-v1",
+            "rune-worlds-6-v1",
+        );
+        assert_eq!(LOCAL_COSMOS_PIPELINE.projection_version, 2);
+        assert_ne!(LOCAL_COSMOS_PIPELINE.pipeline_sha256, v1_digest);
+    }
+
+    #[test]
+    fn projections_are_finite_and_bounded_even_with_non_finite_inputs() {
+        let tones = scores(&[
+            ("energy", f64::NAN),
+            ("valence", f64::INFINITY),
+            ("arousal", f64::NEG_INFINITY),
+            ("danceability", 1.5),
+            ("instrumentalness", -0.5),
+            ("acousticness", 0.9),
+        ]);
+        let channels = scores(&[("morning", 0.8), ("night", f64::NAN)]);
+        let tags = scores(&[("genre:electronic", f64::INFINITY)]);
+        let point = project(1, "uuid-1", &tones, &channels, &tags).expect("projected point");
+        for &(lens_id, coords) in &point.coords {
+            for value in coords {
+                assert!(
+                    value.is_finite(),
+                    "lens {lens_id} produced non-finite {value}"
+                );
+                assert!(
+                    (-1.0..=1.0).contains(&value),
+                    "lens {lens_id} coordinate {value} out of [-1, 1]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mood_z_axis_matches_acoustic_electronic_polarity_and_breaks_collinearity() {
+        let base_tones = scores(&[
+            ("energy", 0.72),
+            ("arousal", 0.71),
+            ("valence", 0.55),
+            ("acousticness", 0.92),
+        ]);
+        let acoustic_point = project(
+            1,
+            "uuid-acoustic",
+            &base_tones,
+            &Scores::new(),
+            &scores(&[("genre:electronic", 0.05)]),
+        )
+        .expect("acoustic point");
+        let acoustic_mood = lens(&acoustic_point, 2);
+        assert!(
+            acoustic_mood[2] > 0.5,
+            "expected +z for acoustic, got {}",
+            acoustic_mood[2]
+        );
+
+        let electronic_tones = scores(&[
+            ("energy", 0.72),
+            ("arousal", 0.71),
+            ("valence", 0.55),
+            ("acousticness", 0.08),
+        ]);
+        let electronic_point = project(
+            2,
+            "uuid-electronic",
+            &electronic_tones,
+            &Scores::new(),
+            &scores(&[("genre:electronic", 0.92)]),
+        )
+        .expect("electronic point");
+        let electronic_mood = lens(&electronic_point, 2);
+        assert!(
+            electronic_mood[2] < -0.5,
+            "expected -z for electronic, got {}",
+            electronic_mood[2]
+        );
+        // Same energy/arousal/valence must still separate strongly along Z.
+        assert_eq!(acoustic_mood[0], electronic_mood[0]);
+        assert_eq!(acoustic_mood[1], electronic_mood[1]);
+        assert!((acoustic_mood[2] - electronic_mood[2]).abs() > 1.5);
+    }
+
+    #[test]
+    fn time_projection_follows_concentric_ring_radii_near_xz_plane() {
+        let base_tones = scores(&[
+            ("energy", 0.65),
+            ("arousal", 0.60),
+            ("valence", 0.50),
+            ("acousticness", 0.40),
+        ]);
+        let stations = [
+            ("morning", 0.24_f32),
+            ("daytime", 0.43_f32),
+            ("evening", 0.62_f32),
+            ("night", 0.81_f32),
+            ("midnight", 0.96_f32),
+        ];
+        let mut prev_r = 0.0_f32;
+        for (station, expected_r) in stations {
+            let point = project(
+                1,
+                "uuid-time",
+                &base_tones,
+                &scores(&[(station, 1.0)]),
+                &Scores::new(),
+            )
+            .expect("time point");
+            let time = lens(&point, 3);
+            let r = (time[0] * time[0] + time[2] * time[2]).sqrt();
+            assert!(
+                (r - expected_r).abs() < 1e-4,
+                "{station} radius {r} did not match {expected_r}"
+            );
+            assert!(r > prev_r, "ring radii must increase monotonically");
+            assert!(
+                time[1].abs() <= 0.30,
+                "time elevation {} drifted too far from y = 0 ring plane",
+                time[1]
+            );
+            prev_r = r;
+        }
+        // Empty station scores fall back to the middle ring (0.62).
+        let empty = project(2, "uuid-empty", &base_tones, &Scores::new(), &Scores::new())
+            .expect("empty time point");
+        let empty_time = lens(&empty, 3);
+        let empty_r = (empty_time[0] * empty_time[0] + empty_time[2] * empty_time[2]).sqrt();
+        assert!((empty_r - 0.62).abs() < 1e-4);
+    }
+
+    #[test]
+    fn semantic_projection_blends_smoothly_across_world_boundaries() {
+        let base_tones = |acousticness: f64| {
+            scores(&[
+                ("energy", 0.50),
+                ("arousal", 0.50),
+                ("valence", 0.50),
+                ("danceability", 0.50),
+                ("instrumentalness", 0.30),
+                ("acousticness", acousticness),
+            ])
+        };
+        let tags = scores(&[("genre:electronic", 0.70)]);
+        let just_below = project(1, "uuid-a", &base_tones(0.695), &Scores::new(), &tags)
+            .expect("below boundary");
+        let just_above = project(2, "uuid-b", &base_tones(0.705), &Scores::new(), &tags)
+            .expect("above boundary");
+        assert_eq!(just_below.sector_id, "electronic");
+        assert_eq!(just_above.sector_id, "acoustic");
+        let a = lens(&just_below, 0);
+        let b = lens(&just_above, 0);
+        let dist = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        assert!(
+            dist < 0.08,
+            "expected smooth boundary crossing, got jump {dist} ({a:?} -> {b:?})"
+        );
+    }
 }
