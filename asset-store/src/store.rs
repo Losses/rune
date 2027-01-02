@@ -31,6 +31,7 @@ use crate::transport::{
 
 const INDEX_FILENAME: &str = "index.json";
 const STORE_LOCK_FILENAME: &str = ".store.lock";
+const INDEX_LOCK_FILENAME: &str = ".index.lock";
 const CACHE_DIRNAME: &str = "cache";
 const MANIFEST_CACHE_FILENAME: &str = "manifest.json";
 const BLOBS_DIRNAME: &str = "blobs";
@@ -2479,8 +2480,9 @@ fn commit_index_locked(
     index: &Mutex<StoreIndex>,
     installed: &InstalledAsset,
 ) -> Result<Option<InstalledAsset>, AssetStoreError> {
+    let _index_lock = acquire_index_exclusive_lock(root_dir)?;
     let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut candidate = guard.clone();
+    let mut candidate = reload_index_for_write(root_dir)?;
     let prev = candidate
         .assets
         .insert(installed.id.clone(), installed.clone());
@@ -2757,14 +2759,18 @@ fn remove_asset_locked(
     deactivator: Option<&AssetDeactivator>,
 ) -> Result<bool, AssetStoreError> {
     let existing = {
-        let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = guard.assets.get(id).cloned();
+        let _index_lock = acquire_index_exclusive_lock(root_dir)?;
+        let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+        let persisted = reload_index_for_write(root_dir)?;
+        let entry = persisted.assets.get(id).cloned();
         if entry.is_some() {
             // Confirm `index.json` is atomically replaceable before mutating runtime state or
-            // deleting files, without removing `id` from disk yet so a failed or partial
-            // directory deletion never needs a rollback write to keep ownership across restarts.
-            save_index(root_dir, &guard)?;
+            // deleting files, saving the freshly reloaded index without removing `id` yet so a
+            // failed or partial directory deletion keeps ownership and never overwrites concurrent
+            // cross-store records.
+            save_index(root_dir, &persisted)?;
         }
+        *guard = persisted;
         entry
     };
 
@@ -2786,12 +2792,23 @@ fn remove_asset_locked(
             let _ = fs::remove_dir(&asset_blob_dir);
         }
 
-        // Remove and persist ONLY this asset's entry while holding the shared index lock so
-        // concurrent installs of other asset IDs are never overwritten by a stale snapshot.
+        // Reload persisted `index.json` under the exclusive index lock and remove ONLY this
+        // asset's entry (if still pointing to the deleted path) so concurrent installs of other
+        // asset IDs or newer versions across store instances are never overwritten.
+        let _index_lock = acquire_index_exclusive_lock(root_dir)?;
         let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut candidate = guard.clone();
-        let removed_entry = candidate.assets.remove(id);
-        save_index(root_dir, &candidate)?;
+        let mut candidate = reload_index_for_write(root_dir)?;
+        let matches_removed = candidate.assets.get(id).is_some_and(|current| {
+            current.dir_rel_path == asset.dir_rel_path
+                && current.external_path == asset.external_path
+        });
+        let removed_entry = if matches_removed {
+            let entry = candidate.assets.remove(id);
+            save_index(root_dir, &candidate)?;
+            entry
+        } else {
+            None
+        };
         *guard = candidate;
         removed_entry
     } else {
@@ -2869,17 +2886,17 @@ impl Drop for StoreFileLock {
     }
 }
 
-fn open_store_lock_file(root_dir: &Path) -> io::Result<File> {
+fn open_lock_file(root_dir: &Path, filename: &str) -> io::Result<File> {
     fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(root_dir.join(STORE_LOCK_FILENAME))
+        .open(root_dir.join(filename))
 }
 
 fn try_acquire_store_exclusive_lock(root_dir: &Path) -> Option<StoreFileLock> {
-    let file = match open_store_lock_file(root_dir) {
+    let file = match open_lock_file(root_dir, STORE_LOCK_FILENAME) {
         Ok(file) => file,
         Err(err) => {
             eprintln!(
@@ -2903,9 +2920,29 @@ fn try_acquire_store_exclusive_lock(root_dir: &Path) -> Option<StoreFileLock> {
 }
 
 fn acquire_store_shared_lock(root_dir: &Path) -> Result<StoreFileLock, AssetStoreError> {
-    let file = open_store_lock_file(root_dir)?;
+    let file = open_lock_file(root_dir, STORE_LOCK_FILENAME)?;
     file.lock_shared()?;
     Ok(StoreFileLock(file))
+}
+
+fn acquire_index_exclusive_lock(root_dir: &Path) -> Result<StoreFileLock, AssetStoreError> {
+    let file = open_lock_file(root_dir, INDEX_LOCK_FILENAME)?;
+    file.lock()?;
+    Ok(StoreFileLock(file))
+}
+
+fn reload_index_for_write(root_dir: &Path) -> Result<StoreIndex, AssetStoreError> {
+    let path = root_dir.join(INDEX_FILENAME);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(StoreIndex::default());
+        }
+        Err(err) => return Err(AssetStoreError::Io(err)),
+    };
+    serde_json::from_slice::<StoreIndex>(&bytes).map_err(|err| AssetStoreError::InvalidManifest {
+        reason: format!("corrupt store index at {}: {err}", path.display()),
+    })
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {

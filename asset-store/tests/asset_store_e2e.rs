@@ -3477,3 +3477,73 @@ async fn materialized_dir_inside_managed_blobs_is_rejected_and_indexed_external_
     );
     assert!(reopened.installed_asset("ext-pack").is_some());
 }
+
+#[tokio::test]
+async fn two_stores_on_same_root_preserve_each_others_records_across_install_and_remove() {
+    let bytes_x = b"store-a-asset-x".to_vec();
+    let bytes_y = b"store-b-asset-y".to_vec();
+    let bytes_z = b"store-a-asset-z".to_vec();
+    let bx = bytes_x.clone();
+    let by = bytes_y.clone();
+    let bz = bytes_z.clone();
+    let router = Router::new()
+        .route("/x.bin", get(move || async move { bx }))
+        .route("/y.bin", get(move || async move { by }))
+        .route("/z.bin", get(move || async move { bz }));
+    let (base, server) = start_server(router).await;
+    let dir = TempDir::new().expect("dir");
+
+    // Both stores open the same root before either writes, so each starts with an empty snapshot.
+    let store_a = AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("a");
+    let store_b = AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("b");
+
+    let mut entry_x = sample_file_entry(base.join("x.bin").expect("u").as_str(), &bytes_x);
+    entry_x.id = "asset-x".to_owned();
+    let mut entry_y = sample_file_entry(base.join("y.bin").expect("u").as_str(), &bytes_y);
+    entry_y.id = "asset-y".to_owned();
+    let mut entry_z = sample_file_entry(base.join("z.bin").expect("u").as_str(), &bytes_z);
+    entry_z.id = "asset-z".to_owned();
+
+    let inst_x = store_a
+        .ensure_entry(&entry_x, None)
+        .await
+        .expect("install x");
+    let inst_y = store_b
+        .ensure_entry(&entry_y, None)
+        .await
+        .expect("install y");
+
+    // Reopening acquires the exclusive sweep lock and loads index.json; both records and dirs
+    // must survive.
+    let reopened =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("reopen 1");
+    assert!(reopened.installed_asset("asset-x").is_some());
+    assert!(reopened.installed_asset("asset-y").is_some());
+    assert!(inst_x.dir_path().is_dir());
+    assert!(inst_y.dir_path().is_dir());
+
+    // Now store_a installs asset-z, and store_b (whose in-memory snapshot lacks asset-z) removes
+    // asset-y; both preflight and final removal saves must reload index.json and preserve asset-x
+    // and asset-z.
+    let inst_z = store_a
+        .ensure_entry(&entry_z, None)
+        .await
+        .expect("install z");
+    assert!(
+        store_b
+            .remove_asset_async("asset-y")
+            .await
+            .expect("remove y")
+    );
+
+    let reopened_after_rm =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("reopen 2");
+    assert!(reopened_after_rm.installed_asset("asset-x").is_some());
+    assert!(reopened_after_rm.installed_asset("asset-z").is_some());
+    assert!(reopened_after_rm.installed_asset("asset-y").is_none());
+    assert!(inst_x.dir_path().is_dir());
+    assert!(inst_z.dir_path().is_dir());
+    assert!(!inst_y.dir_path().exists());
+
+    server.abort();
+}
