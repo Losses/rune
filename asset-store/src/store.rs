@@ -2691,47 +2691,54 @@ fn remove_asset_locked(
     id: &str,
     deactivator: Option<&AssetDeactivator>,
 ) -> Result<bool, AssetStoreError> {
-    let (original_index, candidate, removed) = {
-        let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+    // Mutate and persist only this asset's entry while holding `index` so concurrent installs
+    // of other asset IDs cannot be overwritten by a stale whole-index snapshot.
+    let removed = {
+        let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
         if !guard.assets.contains_key(id) {
-            (None, None, None)
+            None
         } else {
-            let orig = guard.clone();
-            let mut cand = guard.clone();
-            let rem = cand.assets.remove(id);
-            (Some(orig), Some(cand), rem)
+            let mut candidate = guard.clone();
+            let removed_asset = candidate.assets.remove(id);
+            save_index(root_dir, &candidate)?;
+            *guard = candidate;
+            removed_asset
         }
     };
 
-    if let (Some(original), Some(cand), Some(asset)) = (original_index, candidate, &removed) {
-        // Persist candidate index first so a read-only store root fails before touching memory or
-        // files on disk.
-        save_index(root_dir, &cand)?;
-
-        if asset.external_path.is_none() && !asset.dir_rel_path.is_empty() {
-            let target_dir = root_dir.join(&asset.dir_rel_path);
-            if target_dir.exists() {
-                // Deactivate before removing files so OS/mmap handles are released first.
-                if let Some(deactivate) = deactivator {
-                    deactivate();
-                }
-                // Delete ONLY this asset's immutable directory, never the whole blobs/<id> tree.
-                if let Err(err) = fs::remove_dir_all(&target_dir) {
-                    // Roll back persisted index so ownership metadata and disk accounting remain
-                    // intact for a future retry once the filesystem error clears.
-                    let _ = save_index(root_dir, &original);
-                    return Err(AssetStoreError::Io(err));
-                }
+    let mut deactivated = false;
+    if let Some(asset) = &removed
+        && asset.external_path.is_none()
+        && !asset.dir_rel_path.is_empty()
+    {
+        let target_dir = root_dir.join(&asset.dir_rel_path);
+        if target_dir.exists() {
+            // Deactivate before removing files so OS/mmap handles are released first.
+            if let Some(deactivate) = deactivator {
+                deactivate();
+                deactivated = true;
             }
-            let asset_blob_dir = root_dir.join(BLOBS_DIRNAME).join(id);
-            let _ = fs::remove_dir(&asset_blob_dir);
+            // Delete ONLY this asset's immutable directory, never the whole blobs/<id> tree.
+            if let Err(err) = fs::remove_dir_all(&target_dir) {
+                // Roll back ONLY this asset's record into the current index so concurrent
+                // commits for other asset IDs are preserved while ownership metadata remains
+                // available for retry once the filesystem error clears.
+                let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut rollback = guard.clone();
+                rollback.assets.insert(id.to_owned(), asset.clone());
+                if save_index(root_dir, &rollback).is_ok() {
+                    *guard = rollback;
+                } else {
+                    guard.assets.insert(id.to_owned(), asset.clone());
+                }
+                return Err(AssetStoreError::Io(err));
+            }
         }
-
-        // Commit in-memory index only after both index persistence and directory removal succeed.
-        *index.lock().unwrap_or_else(PoisonError::into_inner) = cand;
+        let asset_blob_dir = root_dir.join(BLOBS_DIRNAME).join(id);
+        let _ = fs::remove_dir(&asset_blob_dir);
     }
 
-    if let Some(deactivate) = deactivator {
+    if !deactivated && let Some(deactivate) = deactivator {
         deactivate();
     }
 
@@ -2770,7 +2777,8 @@ async fn verify_and_activate_installed_match(
             && validate_fn(&installed.dir_path(), &entry).is_err()
         {
             // Installed copy on disk is damaged: evict it so the caller downloads a clean copy.
-            let _ = remove_asset_locked(&root_dir, &index, &entry.id, None);
+            // Propagate eviction errors rather than looping forever against a non-deletable path.
+            remove_asset_locked(&root_dir, &index, &entry.id, None)?;
             return Ok(None);
         }
         if let Some(activate_fn) = activator

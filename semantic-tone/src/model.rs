@@ -116,7 +116,9 @@ pub fn reload_default_model() -> Result<Arc<SemanticToneStudentModel>, ModelErro
     }
 }
 
-fn validate_default_model_dim(model: &SemanticToneStudentModel) -> Result<(), ModelError> {
+const DEFAULT_TONE_COUNT: usize = 6;
+
+fn validate_default_model_contract(model: &SemanticToneStudentModel) -> Result<(), ModelError> {
     if model.input_dim != crate::SEMANTIC_TONE_V2_FEATURE_DIM {
         return Err(ModelError::InvalidHeader(format!(
             "Default semantic-tone asset requires {}-D input, got {}-D",
@@ -124,16 +126,51 @@ fn validate_default_model_dim(model: &SemanticToneStudentModel) -> Result<(), Mo
             model.input_dim
         )));
     }
+    let vocab = crate::default_vocab();
+    let expected_channels = crate::SEMANTIC_TONE_CHANNELS.len();
+    if model.tone_b.len() != DEFAULT_TONE_COUNT {
+        return Err(ModelError::ShapeMismatch(format!(
+            "Default semantic-tone asset requires {DEFAULT_TONE_COUNT} tone outputs, got {}",
+            model.tone_b.len()
+        )));
+    }
+    if model.channel_b.len() != expected_channels {
+        return Err(ModelError::ShapeMismatch(format!(
+            "Default semantic-tone asset requires {expected_channels} channel outputs, got {}",
+            model.channel_b.len()
+        )));
+    }
+    if model.mtg_b.len() != vocab.moods.len() {
+        return Err(ModelError::ShapeMismatch(format!(
+            "Default semantic-tone asset requires {} mood tag outputs, got {}",
+            vocab.moods.len(),
+            model.mtg_b.len()
+        )));
+    }
+    if model.genre_b.len() != vocab.genres.len() {
+        return Err(ModelError::ShapeMismatch(format!(
+            "Default semantic-tone asset requires {} genre outputs, got {}",
+            vocab.genres.len(),
+            model.genre_b.len()
+        )));
+    }
+    if model.inst_b.len() != vocab.instruments.len() {
+        return Err(ModelError::ShapeMismatch(format!(
+            "Default semantic-tone asset requires {} instrument outputs, got {}",
+            vocab.instruments.len(),
+            model.inst_b.len()
+        )));
+    }
     Ok(())
 }
 
-/// Validate that `dir` contains a loadable 285-D `semantic_tone_285d_fp16.bin` model without
-/// mutating global state.
+/// Validate that `dir` contains a loadable 285-D `semantic_tone_285d_fp16.bin` model matching the
+/// default tone/channel/tag head contract without mutating global state.
 pub fn validate_model_dir(dir: &Path) -> Result<(), String> {
     let model_path = dir.join(DEFAULT_MODEL_FILENAME);
     let model = SemanticToneStudentModel::load_from_file(&model_path, true)
         .map_err(|err| err.to_string())?;
-    validate_default_model_dim(&model).map_err(|err| err.to_string())
+    validate_default_model_contract(&model).map_err(|err| err.to_string())
 }
 
 /// Return the currently cached [`ModelSource`] without triggering any filesystem I/O.
@@ -250,7 +287,7 @@ fn load_best_model(
         let model_path = dir.join(DEFAULT_MODEL_FILENAME);
         if model_path.is_file() {
             match SemanticToneStudentModel::load_from_file(&model_path, true)
-                .and_then(|model| validate_default_model_dim(&model).map(|()| model))
+                .and_then(|model| validate_default_model_contract(&model).map(|()| model))
             {
                 Ok(model) => {
                     return Ok((Arc::new(model), ModelSource::External(dir.to_path_buf())));
@@ -275,7 +312,7 @@ fn load_best_model(
         let model_path = dir.join(DEFAULT_MODEL_FILENAME);
         if model_path.is_file() {
             match SemanticToneStudentModel::load_from_file(&model_path, true)
-                .and_then(|model| validate_default_model_dim(&model).map(|()| model))
+                .and_then(|model| validate_default_model_contract(&model).map(|()| model))
             {
                 Ok(model) => {
                     return Ok((Arc::new(model), ModelSource::Bundled(dir)));
@@ -290,7 +327,7 @@ fn load_best_model(
     // Tier 3: compile-time embedded weights (gracefully handles unmaterialized LFS pointers).
     if embedded_enabled {
         match load_embedded_model(DEFAULT_MODEL_BYTES, DEFAULT_MODEL_SHA256)
-            .and_then(|model| validate_default_model_dim(&model).map(|()| model))
+            .and_then(|model| validate_default_model_contract(&model).map(|()| model))
         {
             Ok(model) => return Ok((Arc::new(model), ModelSource::Embedded)),
             Err(err) => last_err = Some(err),
@@ -1084,6 +1121,17 @@ mod tests {
     }
 
     fn build_synthetic_rnst0001(input_dim: usize) -> Vec<u8> {
+        build_synthetic_rnst0001_with_heads(input_dim, 6, 13, 59, 64, 32)
+    }
+
+    fn build_synthetic_rnst0001_with_heads(
+        input_dim: usize,
+        tones: usize,
+        channels: usize,
+        moods: usize,
+        genres: usize,
+        instruments: usize,
+    ) -> Vec<u8> {
         let h1 = 4usize;
         let h2 = 4usize;
         let emb = 4usize;
@@ -1100,17 +1148,29 @@ mod tests {
             ("fc2.bias", vec![h2], zeros(h2)),
             ("ln2.weight", vec![h2], ones(h2)),
             ("ln2.bias", vec![h2], zeros(h2)),
-            ("tone_head.weight", vec![6, h2], zeros(6 * h2)),
-            ("tone_head.bias", vec![6], zeros(6)),
-            ("channel_head.weight", vec![13, h2], zeros(13 * h2)),
-            ("channel_head.bias", vec![13], zeros(13)),
-            ("channel_temperatures", vec![13], ones(13)),
-            ("mtg_tag_head.weight", vec![59, h2], zeros(59 * h2)),
-            ("mtg_tag_head.bias", vec![59], zeros(59)),
-            ("genre_head.weight", vec![64, h2], zeros(64 * h2)),
-            ("genre_head.bias", vec![64], zeros(64)),
-            ("instrument_head.weight", vec![32, h2], zeros(32 * h2)),
-            ("instrument_head.bias", vec![32], zeros(32)),
+            ("tone_head.weight", vec![tones, h2], zeros(tones * h2)),
+            ("tone_head.bias", vec![tones], zeros(tones)),
+            (
+                "channel_head.weight",
+                vec![channels, h2],
+                zeros(channels * h2),
+            ),
+            ("channel_head.bias", vec![channels], zeros(channels)),
+            ("channel_temperatures", vec![channels], ones(channels)),
+            ("mtg_tag_head.weight", vec![moods, h2], zeros(moods * h2)),
+            ("mtg_tag_head.bias", vec![moods], zeros(moods)),
+            ("genre_head.weight", vec![genres, h2], zeros(genres * h2)),
+            ("genre_head.bias", vec![genres], zeros(genres)),
+            (
+                "instrument_head.weight",
+                vec![instruments, h2],
+                zeros(instruments * h2),
+            ),
+            (
+                "instrument_head.bias",
+                vec![instruments],
+                zeros(instruments),
+            ),
             ("embedding_head.weight", vec![emb, h2], zeros(emb * h2)),
             ("embedding_head.bias", vec![emb], ones(emb)),
         ];
@@ -1215,6 +1275,52 @@ mod tests {
             .expect("generic custom load succeeds");
             assert_eq!(custom.input_dim, bad_dim);
             // Default 285-D validator and tier loader reject non-285-D artifacts.
+            assert!(validate_model_dir(&bad_dir).is_err());
+            set_external_model_dir(Some(bad_dir.clone()));
+            assert!(reload_default_model().is_err());
+            let _ = fs::remove_dir_all(&bad_dir);
+        }
+
+        // Default validator and tier loader also reject mismatched output head counts (e.g., 1
+        // channel or wrong tag count) while the custom-model API continues to accept them.
+        for (label, bad_bytes) in [
+            (
+                "channels1",
+                build_synthetic_rnst0001_with_heads(285, 6, 1, 59, 64, 32),
+            ),
+            (
+                "tones3",
+                build_synthetic_rnst0001_with_heads(285, 3, 13, 59, 64, 32),
+            ),
+            (
+                "moods10",
+                build_synthetic_rnst0001_with_heads(285, 6, 13, 10, 64, 32),
+            ),
+        ] {
+            let bad_dir = env::temp_dir().join(format!(
+                "rune-semantic-tone-bad-heads-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&bad_dir).expect("mkdir bad_heads");
+            let bad_sha = sha256_hex(&bad_bytes);
+            fs::write(bad_dir.join(DEFAULT_MODEL_FILENAME), &bad_bytes).expect("write bad heads");
+            fs::write(
+                bad_dir.join("semantic_tone_285d_fp16.meta.json"),
+                format!("{{\"sha256\":\"{bad_sha}\"}}"),
+            )
+            .expect("write bad heads meta");
+            assert!(
+                SemanticToneStudentModel::load_from_file(
+                    bad_dir.join(DEFAULT_MODEL_FILENAME),
+                    true
+                )
+                .is_ok(),
+                "custom-model API must keep accepting variable output heads ({label})"
+            );
             assert!(validate_model_dir(&bad_dir).is_err());
             set_external_model_dir(Some(bad_dir.clone()));
             assert!(reload_default_model().is_err());

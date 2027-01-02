@@ -543,14 +543,13 @@ pub fn build_asset_status_entry_for_mode(
         });
     let needs_activation = installed.is_some() && active_source != AssetActiveSource::External;
     let can_download = !is_active
+        && source_mode != AssetManifestSourceMode::Disabled
         && !embedded_matches_manifest
         && (update_available
             || needs_activation
             || (installed.is_none()
                 && (available_in_manifest
-                    || (source_mode != AssetManifestSourceMode::Disabled
-                        && active_source == AssetActiveSource::None
-                        && asset_id == ASSET_ID_IPADIC))));
+                    || (active_source == AssetActiveSource::None && asset_id == ASSET_ID_IPADIC))));
 
     AssetStatusEntry {
         id: asset_id.to_owned(),
@@ -1377,6 +1376,56 @@ pub(crate) mod tests {
             );
             assert!(diff_entry.can_download);
         }
+
+        // An installed-but-inactive asset offers reactivation only when downloads are enabled,
+        // never when source_mode is Disabled (where ensure_asset_with_hooks cannot run).
+        let inactive_dir = TempDir::new().expect("inactive dir");
+        let fake_blob_dir = inactive_dir.path().join("blobs/ipadic/test-v1");
+        fs::create_dir_all(&fake_blob_dir).expect("mkdir blob");
+        fs::write(fake_blob_dir.join("metadata.json"), b"{}").expect("write meta");
+        fs::write(
+            inactive_dir.path().join("index.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "assets": {
+                    "ipadic": {
+                        "id": "ipadic",
+                        "version": "1",
+                        "format_version": 1,
+                        "format": "tar_gz",
+                        "sha256": "a".repeat(64),
+                        "size_bytes": 100,
+                        "disk_size_bytes": 100,
+                        "required_files": ["metadata.json"],
+                        "dir_rel_path": "blobs/ipadic/test-v1"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write index");
+        let inactive_store =
+            AssetStore::new(AssetStoreConfig::new(inactive_dir.path().to_path_buf()))
+                .expect("reopen inactive store");
+        assert!(inactive_store.installed_asset(ASSET_ID_IPADIC).is_some());
+        deactivate_asset(ASSET_ID_IPADIC);
+        let fresh_tracker = AssetProgressTracker::default();
+        let enabled_inactive = build_asset_status_entry_for_mode(
+            ASSET_ID_IPADIC,
+            &inactive_store,
+            None,
+            &fresh_tracker,
+            AssetManifestSourceMode::DefaultSource,
+        );
+        assert!(enabled_inactive.can_download);
+        let disabled_inactive = build_asset_status_entry_for_mode(
+            ASSET_ID_IPADIC,
+            &inactive_store,
+            None,
+            &fresh_tracker,
+            AssetManifestSourceMode::Disabled,
+        );
+        assert!(!disabled_inactive.can_download);
     }
 
     #[tokio::test]

@@ -1786,6 +1786,8 @@ impl NodeContext {
             }
             .into());
         }
+        let dict_gen_before =
+            (asset_id == ASSET_ID_IPADIC).then(name_reading::dictionary_generation);
         let id_owned = asset_id.to_owned();
         let token_for_deactivate = Arc::clone(&self.token);
         let deactivator: asset_store::AssetDeactivator = Arc::new(move || {
@@ -1793,14 +1795,27 @@ impl NodeContext {
                 asset_runtime::deactivate_asset(&id_owned);
             }
         });
-        let removed = self
+        let result = self
             .asset_store
             .remove_asset_async_with_hook(asset_id, Some(deactivator))
-            .await?;
-        if removed && asset_id == ASSET_ID_IPADIC && !self.token.is_cancelled() {
-            self.refresh_open_local_library_readings().await;
+            .await;
+        match result {
+            Ok(removed) => {
+                if removed && asset_id == ASSET_ID_IPADIC && !self.token.is_cancelled() {
+                    self.refresh_open_local_library_readings().await;
+                }
+                Ok(removed)
+            }
+            Err(err) => {
+                if dict_gen_before
+                    .is_some_and(|before| name_reading::dictionary_generation() != before)
+                    && !self.token.is_cancelled()
+                {
+                    self.refresh_open_local_library_readings().await;
+                }
+                Err(err.into())
+            }
         }
-        Ok(removed)
     }
 
     async fn refresh_open_local_library_readings(&self) {

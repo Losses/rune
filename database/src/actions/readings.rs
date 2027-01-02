@@ -510,13 +510,12 @@ async fn save(
 mod tests {
     use super::*;
 
-    static READING_CACHE_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    static READING_CACHE_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+        LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     #[test]
     fn a_name_alone_gives_its_letter() {
-        let _lock = READING_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _lock = READING_CACHE_TEST_LOCK.blocking_lock();
         for (name, letter) in [
             ("宇多田ヒカル", "U"),
             ("椎名林檎", "S"),
@@ -532,9 +531,7 @@ mod tests {
 
     #[test]
     fn clear_reading_cache_removes_cached_entries() {
-        let _lock = READING_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _lock = READING_CACHE_TEST_LOCK.blocking_lock();
         let _ = name_reading_key("宇多田ヒカル");
         assert!(
             !READING_KEYS
@@ -555,6 +552,8 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_readings_discards_torn_batch_and_retries_deterministically() -> Result<()> {
+        use crate::entities::portable_artists;
+        use crate::test_fixtures::fixtures::memory_database;
         use migration::catalog_identity::{self, ParentKind};
         use name_reading::{
             DictionarySource, active_dictionary_source, build_test_dictionary_dir,
@@ -571,25 +570,21 @@ mod tests {
             }
         }
 
-        let _lock = READING_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _lock = READING_CACHE_TEST_LOCK.lock().await;
         let _guard = ExternalDictGuard;
         set_external_dictionary_dir(None);
 
-        let db = crate::test_fixtures::fixtures::memory_database(Uuid::new_v4()).await?;
+        let db = memory_database(Uuid::new_v4()).await?;
         let artist_name = "椎名";
         let id = catalog_identity::parent(ParentKind::Artist, artist_name);
-        crate::entities::portable_artists::Entity::insert(
-            crate::entities::portable_artists::ActiveModel {
-                source_uuid: Set(id.to_string()),
-                name: Set(artist_name.to_owned()),
-                group: Set(generate_group_name(artist_name)),
-                ..Default::default()
-            },
-        )
+        portable_artists::Entity::insert(portable_artists::ActiveModel {
+            source_uuid: Set(id.to_string()),
+            name: Set(artist_name.to_owned()),
+            group: Set(generate_group_name(artist_name)),
+            ..Default::default()
+        })
         .on_conflict(
-            OnConflict::column(crate::entities::portable_artists::Column::SourceUuid)
+            OnConflict::column(portable_artists::Column::SourceUuid)
                 .do_nothing()
                 .to_owned(),
         )

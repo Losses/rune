@@ -2999,3 +2999,135 @@ async fn remove_asset_preserves_index_when_directory_deletion_fails() {
     assert!(!target_dir.exists());
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_install_during_removal_and_rollback_preserves_other_asset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let payload_a = b"asset-a-payload".to_vec();
+    let payload_b = b"asset-b-payload".to_vec();
+    let payload_c = b"asset-c-payload".to_vec();
+    let pa = payload_a.clone();
+    let pb = payload_b.clone();
+    let pc = payload_c.clone();
+    let router = Router::new()
+        .route("/a.bin", get(move || async move { pa }))
+        .route("/b.bin", get(move || async move { pb }))
+        .route("/c.bin", get(move || async move { pc }));
+    let (base, server) = start_server(router).await;
+    let dir = TempDir::new().expect("dir");
+    let store =
+        Arc::new(AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("store"));
+
+    let mut entry_a = sample_file_entry(base.join("a.bin").expect("u").as_str(), &payload_a);
+    entry_a.id = "asset-a".to_owned();
+    let mut entry_b = sample_file_entry(base.join("b.bin").expect("u").as_str(), &payload_b);
+    entry_b.id = "asset-b".to_owned();
+    let mut entry_c = sample_file_entry(base.join("c.bin").expect("u").as_str(), &payload_c);
+    entry_c.id = "asset-c".to_owned();
+
+    // Case 1: B commits while A is inside its deactivator (between index update and dir deletion).
+    store.ensure_entry(&entry_a, None).await.expect("install a");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let e_c = Arc::clone(&entered);
+    let r_c = Arc::clone(&release);
+    let rt = tokio::runtime::Handle::current();
+    let deactivator: asset_store::AssetDeactivator = Arc::new(move || {
+        e_c.notify_one();
+        rt.block_on(r_c.notified());
+    });
+    let s_rm = Arc::clone(&store);
+    let rm_task = tokio::spawn(async move {
+        s_rm.remove_asset_async_with_hook("asset-a", Some(deactivator))
+            .await
+    });
+    entered.notified().await;
+    store.ensure_entry(&entry_b, None).await.expect("install b");
+    release.notify_one();
+    assert!(rm_task.await.expect("join").expect("remove a"));
+    assert!(store.installed_asset("asset-a").is_none());
+    assert!(store.installed_asset("asset-b").is_some());
+    let reopened =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("reopen 1");
+    assert!(reopened.installed_asset("asset-a").is_none());
+    assert!(reopened.installed_asset("asset-b").is_some());
+
+    // Case 2: C commits while A's removal fails on remove_dir_all -> rollback restores ONLY A,
+    // preserving both B and C in memory and on disk.
+    let installed_a2 = store
+        .ensure_entry(&entry_a, None)
+        .await
+        .expect("reinstall a");
+    let a2_dir = installed_a2.dir_path();
+    std::fs::set_permissions(&a2_dir, std::fs::Permissions::from_mode(0o555)).expect("chmod 555");
+
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    let release2 = Arc::new(tokio::sync::Notify::new());
+    let e_c2 = Arc::clone(&entered2);
+    let r_c2 = Arc::clone(&release2);
+    let rt2 = tokio::runtime::Handle::current();
+    let deactivator2: asset_store::AssetDeactivator = Arc::new(move || {
+        e_c2.notify_one();
+        rt2.block_on(r_c2.notified());
+    });
+    let s_rm2 = Arc::clone(&store);
+    let rm_task2 = tokio::spawn(async move {
+        s_rm2
+            .remove_asset_async_with_hook("asset-a", Some(deactivator2))
+            .await
+    });
+    entered2.notified().await;
+    store.ensure_entry(&entry_c, None).await.expect("install c");
+    release2.notify_one();
+    let rm_res = rm_task2.await.expect("join");
+    std::fs::set_permissions(&a2_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    assert!(rm_res.is_err());
+
+    assert!(store.installed_asset("asset-a").is_some());
+    assert!(store.installed_asset("asset-b").is_some());
+    assert!(store.installed_asset("asset-c").is_some());
+    let reopened2 =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("reopen 2");
+    assert!(reopened2.installed_asset("asset-a").is_some());
+    assert!(reopened2.installed_asset("asset-b").is_some());
+    assert!(reopened2.installed_asset("asset-c").is_some());
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn damaged_copy_eviction_failure_propagates_instead_of_looping() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let payload = b"non-deletable-damaged-payload".to_vec();
+    let p_c = payload.clone();
+    let router = Router::new().route("/evictfail.bin", get(move || async move { p_c }));
+    let (base, server) = start_server(router).await;
+    let dir = TempDir::new().expect("dir");
+    let store = AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("store");
+    let entry = sample_file_entry(base.join("evictfail.bin").expect("u").as_str(), &payload);
+    let installed = store.ensure_entry(&entry, None).await.expect("install");
+
+    let target_dir = installed.dir_path();
+    std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 555");
+
+    let hooks = asset_store::InstallHooks {
+        validator: Some(Arc::new(|_, _| Err("damaged".to_owned()))),
+        activator: None,
+        rollback: None,
+    };
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        store.ensure_entry_with_hooks(&entry, None, hooks),
+    )
+    .await
+    .expect("must not spin in revalidation loop");
+
+    std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 755");
+    assert!(matches!(res, Err(AssetStoreError::Io(_))));
+    server.abort();
+}

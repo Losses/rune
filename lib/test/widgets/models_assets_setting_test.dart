@@ -202,6 +202,11 @@ class _FakeAssetsApi implements AssetsApi {
   @override
   Future<RemoveAssetResponse> removeAsset(String assetId) async {
     removeCalls.add(assetId);
+    if (nextError != null) {
+      final err = nextError!;
+      nextError = null;
+      throw err;
+    }
     final idx = assets.indexWhere((a) => a.id == assetId);
     final current = assets[idx];
     final updated = AssetStatusEntry(
@@ -1150,6 +1155,76 @@ void main() {
       await tester.pump();
       expect(find.text('Cancel'), findsOneWidget);
       expect(find.textContaining('40%'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'failed remove reloads asset status so deactivated asset exposes Download recovery',
+    (tester) async {
+      final installedActive = _entry(
+        'ipadic',
+        source: AssetActiveSource.external,
+        installed: true,
+        installedVersion: 'ipadic-7.4.3',
+        installedSize: 10400751,
+        installedDiskSize: 47528959,
+        inManifest: true,
+        manifestVersion: 'ipadic-7.4.3',
+        manifestSize: 10400751,
+        canDownload: false,
+      );
+      final api = _FakeAssetsApi(
+        assets: [
+          installedActive,
+          _entry(
+            'semantic-tone-285d',
+            source: AssetActiveSource.embedded,
+            canDownload: false,
+          ),
+        ],
+        hasManifest: true,
+        totalExternalBytes: 47528959,
+      );
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        _wrapSystemApp(
+          captureKey: GlobalKey(),
+          brightness: Brightness.dark,
+          children: [ModelsAssetsSetting(api: api)],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Remove'), findsOneWidget);
+      expect(find.text('Download'), findsNothing);
+
+      // Simulate removal deactivating the dictionary before failing on directory deletion:
+      // backend now reports installedExternally=true, activeSource=none, canDownload=true.
+      api.assets[0] = _entry(
+        'ipadic',
+        source: AssetActiveSource.none,
+        installed: true,
+        installedVersion: 'ipadic-7.4.3',
+        installedSize: 10400751,
+        installedDiskSize: 47528959,
+        inManifest: true,
+        manifestVersion: 'ipadic-7.4.3',
+        manifestSize: 10400751,
+        canDownload: true,
+      );
+      api.nextError = StateError('permission denied');
+
+      await tester.tap(find.text('Remove'));
+      await tester.pumpAndSettle();
+      // Confirm in the modal dialog.
+      await tester.tap(find.text('Remove').last);
+      await tester.pumpAndSettle();
+
+      // Dismiss the error dialog; refreshed row must now expose Download for recovery.
+      expect(find.textContaining('permission denied'), findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      expect(find.text('Download'), findsOneWidget);
     },
   );
 }

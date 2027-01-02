@@ -227,6 +227,8 @@ class _ModelsAssetsSettingState extends State<ModelsAssetsSetting> {
       await _loadAssets(showError: false);
     } on Object catch (error) {
       if (!mounted) return;
+      await _loadAssets(showError: false);
+      if (!mounted) return;
       await _showFailure(error);
     }
   }
@@ -251,6 +253,8 @@ class _ModelsAssetsSettingState extends State<ModelsAssetsSetting> {
       });
       unawaited(_loadAssets(showError: false));
     } on Object catch (error) {
+      if (!mounted) return;
+      await _loadAssets(showError: false);
       if (!mounted) return;
       await _showFailure(error);
     }
