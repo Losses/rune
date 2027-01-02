@@ -110,6 +110,21 @@ pub fn decode_with_raw_and_resampled(
     )
 }
 
+/// Like [`decode_with_raw_and_resampled`], decoding directly from an in-memory buffer so callers
+/// that already read and hashed the file do not reopen or re-read it from disk.
+pub fn decode_bytes_with_raw_and_resampled(
+    bytes: Vec<u8>,
+    extension: Option<&str>,
+    cancel: &AtomicBool,
+    raw_sink: &mut dyn FnMut(u32, &[f32]),
+    sink: &mut dyn FnMut(&[f32]),
+) -> Result<()> {
+    let len = bytes.len() as u64;
+    let source =
+        fsio_media_source::ReadSeekSource::with_len(std::io::Cursor::new(bytes), Some(len));
+    decode_source_with_raw_and_resampled(Box::new(source), extension, cancel, raw_sink, sink)
+}
+
 /// [`decode_with`] of audio that is no file at a path, such as the whole of a streamed track:
 /// `source` read from its start, `extension` the file name extension its format goes by (a hint
 /// for the probe, which also reads the content).

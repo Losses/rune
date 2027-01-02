@@ -19,9 +19,9 @@ use tokio_util::sync::CancellationToken;
 
 use uuid::Uuid;
 
-use crate::actions::file::run_with_captured_content;
+use crate::actions::file::run_with_captured_content_bytes;
 use crate::actions::semantic_tone::{
-    SinglePassAnalysisOutput, analyze_audio_and_default_semantic_tone_single_pass,
+    SinglePassAnalysisOutput, analyze_audio_and_default_semantic_tone_single_pass_with_bytes,
     current_default_semantic_tone_subquery, invalidate_semantic_tone_knn_cache,
     upsert_semantic_tone_prediction_in_txn,
 };
@@ -297,10 +297,11 @@ fn analysis_file(
     // content the row describes, or capture the identity once when a remote
     // scan deferred full-file hashing.
     let Some((source, analysis_result)) =
-        run_with_captured_content(fsio, &file_path, expected.as_ref(), || {
-            analyze_audio_and_default_semantic_tone_single_pass(
+        run_with_captured_content_bytes(fsio, &file_path, expected.as_ref(), |bytes| {
+            analyze_audio_and_default_semantic_tone_single_pass_with_bytes(
                 fsio,
                 &file_path,
+                bytes,
                 1024, // Example window size
                 512,  // Example overlap size
                 cancel_token,

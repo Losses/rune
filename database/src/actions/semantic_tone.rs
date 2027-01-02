@@ -32,7 +32,7 @@ use semantic_tone::{
 use tokio_util::sync::CancellationToken;
 
 use crate::actions::analysis::{AggregatedAnalysisResult, current_analysis_condition};
-use crate::actions::file::run_with_verified_content;
+use crate::actions::file::run_with_verified_content_bytes;
 use crate::actions::history::cosmos::project_tone;
 use crate::actions::utils::{
     ParallelMediaFilesResult as BatchResult, background_compute_concurrency, begin_immediate,
@@ -491,6 +491,29 @@ pub fn extract_semantic_tone_v4_features_single_pass(
     clip_duration_sec: Option<f64>,
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<ExtractedSemanticToneV4Features>> {
+    extract_semantic_tone_v4_features_single_pass_with_bytes(
+        fsio,
+        audio_path,
+        None,
+        window_size,
+        overlap_size,
+        clip_start_sec,
+        clip_duration_sec,
+        cancel_token,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_semantic_tone_v4_features_single_pass_with_bytes(
+    fsio: &FsIo,
+    audio_path: &Path,
+    bytes: Option<Vec<u8>>,
+    window_size: usize,
+    overlap_size: usize,
+    clip_start_sec: Option<f64>,
+    clip_duration_sec: Option<f64>,
+    cancel_token: Option<CancellationToken>,
+) -> Result<Option<ExtractedSemanticToneV4Features>> {
     if let Some(start) = clip_start_sec {
         ensure!(
             start.is_finite() && start >= 0.0,
@@ -524,63 +547,75 @@ pub fn extract_semantic_tone_v4_features_single_pass(
     let resampled_done = AtomicBool::new(false);
     let early_stop = AtomicBool::new(false);
 
-    let decode_res = decode::decode_with_raw_and_resampled(
-        fsio,
-        audio_path,
-        &cancel_flag,
-        &mut |sr, raw_mono| {
-            if cancel_token
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            {
-                cancel_flag.store(true, Ordering::Relaxed);
-                return;
-            }
-            if !slicing {
-                streaming_analyzer.push_mono_samples(sr, raw_mono);
-            } else {
-                let (slice, done) =
-                    slice_pcm_chunk(raw_mono, &mut raw_pos, sr as f64, start_sec, end_sec);
-                if !slice.is_empty() {
-                    streaming_analyzer.push_mono_samples(sr, slice);
-                }
-                if done {
-                    raw_done.store(true, Ordering::Relaxed);
-                    if resampled_done.load(Ordering::Relaxed) {
-                        early_stop.store(true, Ordering::Relaxed);
-                        cancel_flag.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
-        },
-        &mut |samples_22k| {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return;
-            }
-            let slice = if !slicing {
-                samples_22k
-            } else {
-                let (s, done) = slice_pcm_chunk(
-                    samples_22k,
-                    &mut resampled_pos,
-                    front::SR as f64,
-                    start_sec,
-                    end_sec,
-                );
-                if done {
-                    resampled_done.store(true, Ordering::Relaxed);
-                    if raw_done.load(Ordering::Relaxed) {
-                        early_stop.store(true, Ordering::Relaxed);
-                        cancel_flag.store(true, Ordering::Relaxed);
-                    }
-                }
-                s
-            };
+    let raw_sink = &mut |sr: u32, raw_mono: &[f32]| {
+        if cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            cancel_flag.store(true, Ordering::Relaxed);
+            return;
+        }
+        if !slicing {
+            streaming_analyzer.push_mono_samples(sr, raw_mono);
+        } else {
+            let (slice, done) =
+                slice_pcm_chunk(raw_mono, &mut raw_pos, sr as f64, start_sec, end_sec);
             if !slice.is_empty() {
-                stream_285.push(slice);
+                streaming_analyzer.push_mono_samples(sr, slice);
             }
-        },
-    );
+            if done {
+                raw_done.store(true, Ordering::Relaxed);
+                if resampled_done.load(Ordering::Relaxed) {
+                    early_stop.store(true, Ordering::Relaxed);
+                    cancel_flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    };
+    let resampled_sink = &mut |samples_22k: &[f32]| {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return;
+        }
+        let slice = if !slicing {
+            samples_22k
+        } else {
+            let (s, done) = slice_pcm_chunk(
+                samples_22k,
+                &mut resampled_pos,
+                front::SR as f64,
+                start_sec,
+                end_sec,
+            );
+            if done {
+                resampled_done.store(true, Ordering::Relaxed);
+                if raw_done.load(Ordering::Relaxed) {
+                    early_stop.store(true, Ordering::Relaxed);
+                    cancel_flag.store(true, Ordering::Relaxed);
+                }
+            }
+            s
+        };
+        if !slice.is_empty() {
+            stream_285.push(slice);
+        }
+    };
+    let decode_res = if let Some(buf) = bytes {
+        decode::decode_bytes_with_raw_and_resampled(
+            buf,
+            audio_path.extension().and_then(|e| e.to_str()),
+            &cancel_flag,
+            raw_sink,
+            resampled_sink,
+        )
+    } else {
+        decode::decode_with_raw_and_resampled(
+            fsio,
+            audio_path,
+            &cancel_flag,
+            raw_sink,
+            resampled_sink,
+        )
+    };
     if let Err(err) = decode_res {
         let user_cancelled = cancel_token
             .as_ref()
@@ -638,6 +673,29 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
     vocab: &SemanticToneVocab,
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<SinglePassAnalysisOutput>> {
+    analyze_audio_and_semantic_tone_single_pass_with_bytes(
+        fsio,
+        audio_path,
+        None,
+        window_size,
+        overlap_size,
+        model,
+        vocab,
+        cancel_token,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_audio_and_semantic_tone_single_pass_with_bytes(
+    fsio: &FsIo,
+    audio_path: &Path,
+    bytes: Option<Vec<u8>>,
+    window_size: usize,
+    overlap_size: usize,
+    model: Option<&SemanticToneStudentModel>,
+    vocab: &SemanticToneVocab,
+    cancel_token: Option<CancellationToken>,
+) -> Result<Option<SinglePassAnalysisOutput>> {
     let Some(model) = model else {
         let path_str = audio_path
             .to_str()
@@ -653,9 +711,10 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
     };
 
     if model.input_dim != SEMANTIC_TONE_FEATURE_DIM {
-        let Some(extracted) = extract_semantic_tone_v4_features_single_pass(
+        let Some(extracted) = extract_semantic_tone_v4_features_single_pass_with_bytes(
             fsio,
             audio_path,
+            bytes,
             window_size,
             overlap_size,
             None,
@@ -695,27 +754,39 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
         StreamingAnalyzer::new(window_size, overlap_size, cancel_token.clone())?;
     let mut extractor = compat_v1::Extractor::new();
 
-    let decode_res = decode::decode_with_raw_and_resampled(
-        fsio,
-        audio_path,
-        &cancel_flag,
-        &mut |sr, raw_mono| {
-            if cancel_token
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            {
-                cancel_flag.store(true, Ordering::Relaxed);
-                return;
-            }
-            streaming_analyzer.push_mono_samples(sr, raw_mono);
-        },
-        &mut |samples_22k| {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return;
-            }
-            extractor.push(samples_22k);
-        },
-    );
+    let raw_sink = &mut |sr: u32, raw_mono: &[f32]| {
+        if cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            cancel_flag.store(true, Ordering::Relaxed);
+            return;
+        }
+        streaming_analyzer.push_mono_samples(sr, raw_mono);
+    };
+    let resampled_sink = &mut |samples_22k: &[f32]| {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return;
+        }
+        extractor.push(samples_22k);
+    };
+    let decode_res = if let Some(buf) = bytes {
+        decode::decode_bytes_with_raw_and_resampled(
+            buf,
+            audio_path.extension().and_then(|e| e.to_str()),
+            &cancel_flag,
+            raw_sink,
+            resampled_sink,
+        )
+    } else {
+        decode::decode_with_raw_and_resampled(
+            fsio,
+            audio_path,
+            &cancel_flag,
+            raw_sink,
+            resampled_sink,
+        )
+    };
     if let Err(err) = decode_res {
         if err.downcast_ref::<decode::Cancelled>().is_some()
             || cancel_token
@@ -770,9 +841,28 @@ pub fn analyze_audio_and_default_semantic_tone_single_pass(
     overlap_size: usize,
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<SinglePassAnalysisOutput>> {
-    analyze_audio_and_semantic_tone_single_pass(
+    analyze_audio_and_default_semantic_tone_single_pass_with_bytes(
         fsio,
         audio_path,
+        None,
+        window_size,
+        overlap_size,
+        cancel_token,
+    )
+}
+
+pub(crate) fn analyze_audio_and_default_semantic_tone_single_pass_with_bytes(
+    fsio: &FsIo,
+    audio_path: &Path,
+    bytes: Option<Vec<u8>>,
+    window_size: usize,
+    overlap_size: usize,
+    cancel_token: Option<CancellationToken>,
+) -> Result<Option<SinglePassAnalysisOutput>> {
+    analyze_audio_and_semantic_tone_single_pass_with_bytes(
+        fsio,
+        audio_path,
+        bytes,
         window_size,
         overlap_size,
         resolve_default_model(),
@@ -1816,17 +1906,19 @@ where
                 size: size as u64,
             };
             let file_path = resolve_file_path(lib_path, &file.directory, &file.file_name);
-            let Some(out) = run_with_verified_content(fsio, &file_path, &expected, || {
-                analyze_audio_and_semantic_tone_single_pass(
-                    fsio,
-                    &file_path,
-                    1024,
-                    512,
-                    Some(model),
-                    default_vocab(),
-                    cancel_token,
-                )
-            })?
+            let Some(out) =
+                run_with_verified_content_bytes(fsio, &file_path, &expected, |bytes| {
+                    analyze_audio_and_semantic_tone_single_pass_with_bytes(
+                        fsio,
+                        &file_path,
+                        bytes,
+                        1024,
+                        512,
+                        Some(model),
+                        default_vocab(),
+                        cancel_token,
+                    )
+                })?
             else {
                 return Ok(None);
             };

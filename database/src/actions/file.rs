@@ -18,7 +18,8 @@ pub use content::{
     remote_content_ids, validate_digest, validate_extension,
 };
 pub(crate) use content::{
-    canonical_download_path, run_with_captured_content, run_with_verified_content,
+    canonical_download_path, run_with_captured_content_bytes, run_with_verified_content,
+    run_with_verified_content_bytes,
 };
 pub use integrity::{ManagedAudioVerifier, VerificationStep};
 

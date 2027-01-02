@@ -114,6 +114,108 @@ pub(crate) fn run_with_verified_content<T>(
         .map(|result| result.map(|(_, output)| output))
 }
 
+/// Maximum audio file size buffered in memory for single-read hash + decode (64 MiB).
+/// Larger files fall back to streaming BLAKE3 verification followed by path-based decoding.
+pub(crate) const MAX_SINGLE_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Compute the full BLAKE3 digest of `path` in a single read pass. When `size_hint`
+/// is present and does not exceed `max_bytes`, also retains the exact file bytes in
+/// memory for callers that immediately decode the file. If the file grows past
+/// `max_bytes` or memory reservation fails, drops the buffer immediately and finishes
+/// streaming the full digest without failing.
+pub(crate) fn read_and_hash_file_bounded(
+    fsio: &FsIo,
+    path: &Path,
+    max_bytes: u64,
+    size_hint: Option<u64>,
+) -> Result<(BlobRef, Option<Vec<u8>>)> {
+    let mut input = fsio.open(path, OpenMode::Read)?;
+    let mut hasher = Hasher::new();
+    let mut size = 0u64;
+    let mut chunk = [0u8; 64 * 1024];
+
+    let mut buffer = size_hint
+        .filter(|&hint| hint <= max_bytes)
+        .and_then(|hint| usize::try_from(hint).ok())
+        .and_then(|cap| {
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(cap).ok().map(|()| vec)
+        });
+
+    loop {
+        let n = input.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        size = size.checked_add(n as u64).context("blob size overflow")?;
+        ensure!(size <= MAX_BLOB_BYTES, "blob too large");
+        let slice = &chunk[..n];
+        hasher.update(slice);
+
+        if let Some(vec) = buffer.as_mut() {
+            if size <= max_bytes && vec.try_reserve(slice.len()).is_ok() {
+                vec.extend_from_slice(slice);
+            } else {
+                // Drop the partial buffer immediately to release memory and keep hashing.
+                buffer = None;
+            }
+        }
+    }
+
+    Ok((
+        BlobRef {
+            digest: hasher.finalize().to_hex().to_string(),
+            size,
+        },
+        buffer,
+    ))
+}
+
+/// Execute `work` only while `path` matches `expected`, passing the verified file bytes
+/// when the file fits within [`MAX_SINGLE_READ_BYTES`].
+pub(crate) fn run_with_verified_content_bytes<T>(
+    fsio: &FsIo,
+    path: &Path,
+    expected: &BlobRef,
+    work: impl FnOnce(Option<Vec<u8>>) -> Result<T>,
+) -> Result<Option<T>> {
+    run_with_captured_content_bytes(fsio, path, Some(expected), work)
+        .map(|result| result.map(|(_, output)| output))
+}
+
+/// Execute `work` and capture the file's verified content identity.
+///
+/// For files whose pre-work snapshot reports a size at or below
+/// [`MAX_SINGLE_READ_BYTES`], reads and BLAKE3-hashes the entire file in a single pass
+/// and passes the exact bytes to `work(Some(bytes))` so downstream decoders do not
+/// reopen or re-read the file. Larger files or backends without snapshot metadata fall
+/// back cleanly to streaming `hash_file` and `work(None)`.
+pub(crate) fn run_with_captured_content_bytes<T>(
+    fsio: &FsIo,
+    path: &Path,
+    expected: Option<&BlobRef>,
+    work: impl FnOnce(Option<Vec<u8>>) -> Result<T>,
+) -> Result<Option<(BlobRef, T)>> {
+    let before = file_version_snapshot(fsio, path);
+    let (computed, bytes) = match before {
+        Some((size, _)) if size <= MAX_SINGLE_READ_BYTES => {
+            read_and_hash_file_bounded(fsio, path, MAX_SINGLE_READ_BYTES, Some(size))?
+        }
+        _ => (hash_file(fsio, path)?, None),
+    };
+    if let Some(expected) = expected
+        && computed != *expected
+    {
+        return Ok(None);
+    }
+    let output = work(bytes)?;
+    let unchanged = before.is_some() && file_version_snapshot(fsio, path) == before;
+    if !unchanged && hash_file(fsio, path)? != computed {
+        return Ok(None);
+    }
+    Ok(Some((computed, output)))
+}
+
 /// Execute `work` and capture the file's verified content identity.
 ///
 /// When `expected` is provided, returns `Ok(None)` if the file does not match
@@ -569,6 +671,80 @@ mod tests {
             std::fs::write(&path, b"different-audio-bytes-after-start")?;
             Ok(7usize)
         })?;
+        assert_eq!(mid_flight_modified, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_and_hash_file_bounded_covers_fast_path_and_fallbacks() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let path = temp_dir.path().join("bounded.bin");
+        // Larger than one 64 KiB read chunk so mid-read cap overflow is exercised.
+        let payload: Vec<u8> = (0..(150 * 1024usize)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload)?;
+        let fsio = FsIo::new();
+        let expected = hash_file(&fsio, &path)?;
+
+        // Fast path: size fits within cap -> exact digest and exact bytes returned.
+        let (blob, bytes) =
+            read_and_hash_file_bounded(&fsio, &path, 256 * 1024, Some(payload.len() as u64))?;
+        assert_eq!(blob, expected);
+        assert_eq!(bytes.as_deref(), Some(payload.as_slice()));
+
+        // Fallback: size hint exceeds cap -> no buffer allocated, exact digest returned.
+        let (blob, bytes) =
+            read_and_hash_file_bounded(&fsio, &path, 64 * 1024, Some(payload.len() as u64))?;
+        assert_eq!(blob, expected);
+        assert!(bytes.is_none());
+
+        // Fallback: file grows past cap mid-read -> buffer dropped, exact digest returned.
+        let (blob, bytes) = read_and_hash_file_bounded(&fsio, &path, 100 * 1024, Some(1024))?;
+        assert_eq!(blob, expected);
+        assert!(bytes.is_none());
+
+        // Fallback: unknown size hint -> streaming digest only.
+        let (blob, bytes) = read_and_hash_file_bounded(&fsio, &path, 256 * 1024, None)?;
+        assert_eq!(blob, expected);
+        assert!(bytes.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn run_with_verified_content_bytes_passes_exact_bytes_and_guards_drift() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let path = temp_dir.path().join("verified_bytes.bin");
+        let payload = b"single-read-blake3-payload-with-trailing-bytes".to_vec();
+        std::fs::write(&path, &payload)?;
+        let fsio = FsIo::new();
+        let expected = hash_file(&fsio, &path)?;
+
+        let unchanged = run_with_verified_content_bytes(&fsio, &path, &expected, |bytes| {
+            assert_eq!(bytes.as_deref(), Some(payload.as_slice()));
+            Ok(bytes.map(|b| b.len()))
+        })?;
+        assert_eq!(unchanged, Some(Some(payload.len())));
+
+        let wrong_expected = BlobRef {
+            digest: "0".repeat(64),
+            size: expected.size,
+        };
+        let mut ran = false;
+        let pre_mismatch =
+            run_with_verified_content_bytes(&fsio, &path, &wrong_expected, |_bytes| {
+                ran = true;
+                Ok(1usize)
+            })?;
+        assert_eq!(pre_mismatch, None);
+        assert!(!ran);
+
+        let mid_flight_modified =
+            run_with_verified_content_bytes(&fsio, &path, &expected, |bytes| {
+                assert_eq!(bytes.as_deref(), Some(payload.as_slice()));
+                std::fs::write(&path, b"mutated-during-decode-with-different-length")?;
+                Ok(2usize)
+            })?;
         assert_eq!(mid_flight_modified, None);
 
         Ok(())
