@@ -34,7 +34,9 @@ use tokio_util::sync::CancellationToken;
 use crate::actions::analysis::{AggregatedAnalysisResult, current_analysis_condition};
 use crate::actions::file::run_with_verified_content;
 use crate::actions::history::cosmos::project_tone;
-use crate::actions::utils::ParallelMediaFilesResult as BatchResult;
+use crate::actions::utils::{
+    ParallelMediaFilesResult as BatchResult, background_compute_concurrency, begin_immediate,
+};
 use crate::connection::MainDbConnection;
 use crate::entities::{media_analysis, media_analysis_semantic_tone, media_files};
 use crate::parallel_media_files_processing;
@@ -1717,6 +1719,35 @@ fn resolve_file_path(lib_path: &Path, directory: &str, file_name: &str) -> PathB
     lib_path.join(directory).join(file_name)
 }
 
+fn semantic_tone_subquery_for_model(
+    model: &SemanticToneStudentModel,
+) -> sea_orm::sea_query::SelectStatement {
+    media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_full_semantic_tone_condition())
+        .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(model.sha256.as_str()))
+        // The same "done" as `list_files_pending_semantic_tone`: the vocabulary and the
+        // extraction that the default model is run with here.
+        .filter(media_analysis_semantic_tone::Column::VocabVersion.eq(default_vocab_fingerprint()))
+        .filter(
+            media_analysis_semantic_tone::Column::ExtractionMode
+                .is_in([ExtractionMode::FULL_285D, ExtractionMode::CUSTOM_187D]),
+        )
+        .select_only()
+        .column(media_analysis_semantic_tone::Column::FileId)
+        .into_query()
+}
+
+/// Subquery selecting `file_id`s that already hold a current full Semantic Tone row
+/// produced by the embedded default model and default vocabulary.
+pub(crate) fn current_default_semantic_tone_subquery() -> Option<sea_orm::sea_query::SelectStatement>
+{
+    resolve_default_model().map(semantic_tone_subquery_for_model)
+}
+
 /// Analyze pending local library tracks into full `285-D` Semantic Tone rows using the
 /// embedded default model in a single-pass pipeline (GUI upgrade/pending path).
 ///
@@ -1739,23 +1770,7 @@ where
         return Ok(0);
     };
     let progress_callback = Arc::new(progress_callback);
-    let current_for_model = media_analysis_semantic_tone::Entity::find()
-        .join(
-            JoinType::InnerJoin,
-            media_analysis_semantic_tone::Relation::MediaFiles.def(),
-        )
-        .filter(current_full_semantic_tone_condition())
-        .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(model.sha256.as_str()))
-        // The same "done" as `list_files_pending_semantic_tone`: the vocabulary and the extraction
-        // that the default model is run with here.
-        .filter(media_analysis_semantic_tone::Column::VocabVersion.eq(default_vocab_fingerprint()))
-        .filter(
-            media_analysis_semantic_tone::Column::ExtractionMode
-                .is_in([ExtractionMode::FULL_285D, ExtractionMode::CUSTOM_187D]),
-        )
-        .select_only()
-        .column(media_analysis_semantic_tone::Column::FileId)
-        .into_query();
+    let current_for_model = semantic_tone_subquery_for_model(model);
 
     let current_analysis = media_analysis::Entity::find()
         .join(
@@ -1881,9 +1896,89 @@ pub async fn analyze_library_semantic_tone(
         Failed,
     }
 
+    type PendingSemanticToneWrite = (i32, String, i64, String, SemanticToneFilePrediction);
+    type SemanticToneTaskOutput = (i32, String, i64, String, FileAnalyzeOutcome);
+
     const TXN_BATCH_SIZE: usize = 64;
-    let mut pending_writes: Vec<(i32, String, i64, String, SemanticToneFilePrediction)> =
-        Vec::with_capacity(TXN_BATCH_SIZE);
+    let mut pending_writes: Vec<PendingSemanticToneWrite> = Vec::with_capacity(TXN_BATCH_SIZE);
+
+    async fn flush_semantic_tone_batch(
+        main_db: &MainDbConnection,
+        pending_writes: &mut Vec<PendingSemanticToneWrite>,
+        model_sha256: &str,
+        vocab_version: &str,
+        mode: ExtractionMode,
+        analyzed: &mut usize,
+        skipped: &mut usize,
+    ) -> Result<()> {
+        if pending_writes.is_empty() {
+            return Ok(());
+        }
+        let txn = begin_immediate(main_db).await?;
+        let mut batch_wrote = false;
+        for (file_id, hash, size, source_uuid, pred) in pending_writes.drain(..) {
+            if upsert_semantic_tone_prediction_on(
+                &txn,
+                file_id,
+                &hash,
+                size,
+                &source_uuid,
+                model_sha256,
+                vocab_version,
+                mode,
+                &pred,
+                None,
+            )
+            .await?
+            {
+                *analyzed += 1;
+                batch_wrote = true;
+            } else {
+                *skipped += 1;
+            }
+        }
+        txn.commit().await?;
+        if batch_wrote {
+            invalidate_semantic_tone_knn_cache();
+        }
+        Ok(())
+    }
+
+    let max_concurrency = background_compute_concurrency();
+    let mut active_tasks: tokio::task::JoinSet<SemanticToneTaskOutput> =
+        tokio::task::JoinSet::new();
+
+    macro_rules! handle_completed_task {
+        ($join_result:expr) => {{
+            let (file_id, content_hash, content_size, source_uuid, outcome) =
+                $join_result.context("Semantic tone worker task failed")?;
+            match outcome {
+                FileAnalyzeOutcome::Ready(prediction) => {
+                    pending_writes.push((
+                        file_id,
+                        content_hash,
+                        content_size,
+                        source_uuid,
+                        prediction,
+                    ));
+                    if pending_writes.len() >= TXN_BATCH_SIZE {
+                        flush_semantic_tone_batch(
+                            main_db,
+                            &mut pending_writes,
+                            &model.sha256,
+                            vocab_version,
+                            mode,
+                            &mut analyzed,
+                            &mut skipped,
+                        )
+                        .await?;
+                    }
+                }
+                FileAnalyzeOutcome::Skipped => skipped += 1,
+                FileAnalyzeOutcome::Failed => failed += 1,
+            }
+        }};
+    }
 
     for file in files {
         let (Some(content_hash), Some(content_size)) = (file.content_hash, file.content_size)
@@ -1896,6 +1991,12 @@ pub async fn analyze_library_semantic_tone(
             continue;
         }
 
+        while active_tasks.len() >= max_concurrency {
+            if let Some(res) = active_tasks.join_next().await {
+                handle_completed_task!(res);
+            }
+        }
+
         let rel_dir = file.directory.trim_start_matches(['/', '\\']);
         let full_path = if rel_dir.is_empty() {
             lib_path.join(&file.file_name)
@@ -1903,117 +2004,62 @@ pub async fn analyze_library_semantic_tone(
             lib_path.join(rel_dir).join(&file.file_name)
         };
 
+        let file_id = file.id;
+        let source_uuid = file.source_uuid;
         let fsio_cloned = fsio.clone();
         let model_arc = Arc::clone(&model);
         let vocab_arc = Arc::clone(&vocab);
-        let outcome = tokio::task::spawn_blocking(move || {
-            if !full_path.is_file() {
-                return FileAnalyzeOutcome::Skipped;
-            }
-            let Ok(meta_before) = fs::metadata(&full_path) else {
-                return FileAnalyzeOutcome::Skipped;
-            };
-            if meta_before.len() as i64 != content_size {
-                return FileAnalyzeOutcome::Skipped;
-            }
-
-            match analyze_file_semantic_tone_with_vocab(
-                &fsio_cloned,
-                &full_path,
-                &model_arc,
-                &vocab_arc,
-            ) {
-                Ok(prediction) => {
-                    // Verify the local file size & modified time did not change during analysis.
-                    let Ok(meta_after) = fs::metadata(&full_path) else {
-                        return FileAnalyzeOutcome::Skipped;
-                    };
-                    if meta_after.len() as i64 != content_size
-                        || meta_after.modified().ok() != meta_before.modified().ok()
-                    {
-                        return FileAnalyzeOutcome::Skipped;
-                    }
-                    FileAnalyzeOutcome::Ready(prediction)
+        active_tasks.spawn_blocking(move || {
+            let outcome = (|| {
+                if !full_path.is_file() {
+                    return FileAnalyzeOutcome::Skipped;
                 }
-                Err(_) => FileAnalyzeOutcome::Failed,
-            }
-        })
-        .await
-        .context("Semantic Tone analysis worker panicked")?;
+                let Ok(meta_before) = fs::metadata(&full_path) else {
+                    return FileAnalyzeOutcome::Skipped;
+                };
+                if meta_before.len() as i64 != content_size {
+                    return FileAnalyzeOutcome::Skipped;
+                }
 
-        match outcome {
-            FileAnalyzeOutcome::Ready(prediction) => {
-                pending_writes.push((
-                    file.id,
-                    content_hash,
-                    content_size,
-                    file.source_uuid,
-                    prediction,
-                ));
-                if pending_writes.len() >= TXN_BATCH_SIZE {
-                    let txn = main_db.begin().await?;
-                    let mut batch_wrote = false;
-                    for (file_id, hash, size, source_uuid, pred) in pending_writes.drain(..) {
-                        if upsert_semantic_tone_prediction_on(
-                            &txn,
-                            file_id,
-                            &hash,
-                            size,
-                            &source_uuid,
-                            &model.sha256,
-                            vocab_version,
-                            mode,
-                            &pred,
-                            None,
-                        )
-                        .await?
+                match analyze_file_semantic_tone_with_vocab(
+                    &fsio_cloned,
+                    &full_path,
+                    &model_arc,
+                    &vocab_arc,
+                ) {
+                    Ok(prediction) => {
+                        // Verify the local file size & modified time did not change during analysis.
+                        let Ok(meta_after) = fs::metadata(&full_path) else {
+                            return FileAnalyzeOutcome::Skipped;
+                        };
+                        if meta_after.len() as i64 != content_size
+                            || meta_after.modified().ok() != meta_before.modified().ok()
                         {
-                            analyzed += 1;
-                            batch_wrote = true;
-                        } else {
-                            skipped += 1;
+                            return FileAnalyzeOutcome::Skipped;
                         }
+                        FileAnalyzeOutcome::Ready(prediction)
                     }
-                    txn.commit().await?;
-                    if batch_wrote {
-                        invalidate_semantic_tone_knn_cache();
-                    }
+                    Err(_) => FileAnalyzeOutcome::Failed,
                 }
-            }
-            FileAnalyzeOutcome::Skipped => skipped += 1,
-            FileAnalyzeOutcome::Failed => failed += 1,
-        }
+            })();
+            (file_id, content_hash, content_size, source_uuid, outcome)
+        });
     }
 
-    if !pending_writes.is_empty() {
-        let txn = main_db.begin().await?;
-        let mut batch_wrote = false;
-        for (file_id, hash, size, source_uuid, pred) in pending_writes.drain(..) {
-            if upsert_semantic_tone_prediction_on(
-                &txn,
-                file_id,
-                &hash,
-                size,
-                &source_uuid,
-                &model.sha256,
-                vocab_version,
-                mode,
-                &pred,
-                None,
-            )
-            .await?
-            {
-                analyzed += 1;
-                batch_wrote = true;
-            } else {
-                skipped += 1;
-            }
-        }
-        txn.commit().await?;
-        if batch_wrote {
-            invalidate_semantic_tone_knn_cache();
-        }
+    while let Some(res) = active_tasks.join_next().await {
+        handle_completed_task!(res);
     }
+
+    flush_semantic_tone_batch(
+        main_db,
+        &mut pending_writes,
+        &model.sha256,
+        vocab_version,
+        mode,
+        &mut analyzed,
+        &mut skipped,
+    )
+    .await?;
 
     Ok(SemanticToneAnalyzeSummary {
         analyzed,

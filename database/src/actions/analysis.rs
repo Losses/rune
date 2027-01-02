@@ -22,7 +22,8 @@ use uuid::Uuid;
 use crate::actions::file::run_with_captured_content;
 use crate::actions::semantic_tone::{
     SinglePassAnalysisOutput, analyze_audio_and_default_semantic_tone_single_pass,
-    invalidate_semantic_tone_knn_cache, upsert_semantic_tone_prediction_in_txn,
+    current_default_semantic_tone_subquery, invalidate_semantic_tone_knn_cache,
+    upsert_semantic_tone_prediction_in_txn,
 };
 use crate::actions::utils::{ParallelMediaFilesResult as BatchResult, begin_immediate};
 use crate::entities::{media_analysis, media_files};
@@ -79,10 +80,6 @@ pub async fn analysis_audio_library<F>(
 where
     F: Fn(usize, usize) + Send + Sync + 'static,
 {
-    let progress_callback = Arc::new(progress_callback);
-
-    info!("Starting audio library analysis with batch size: {batch_size}");
-
     let current_analysis = media_analysis::Entity::find()
         .join(
             JoinType::InnerJoin,
@@ -96,6 +93,90 @@ where
     let cursor_query = media_files::Entity::find()
         .filter(media_files::Column::LocalAvailable.eq(true))
         .filter(media_files::Column::Id.not_in_subquery(current_analysis));
+
+    run_analysis_audio_library(
+        fsio,
+        main_db,
+        lib_path,
+        batch_size,
+        progress_callback,
+        cancel_token,
+        cursor_query,
+    )
+    .await
+}
+
+/// Analyze local library files that either lack a current acoustic `media_analysis` row
+/// or have verified content identity but lack a current default-model Semantic Tone row.
+///
+/// Using the union predicate `(L \ A) ∪ ((L ∩ H) \ S)` avoids a redundant second table
+/// scan and second `COUNT(*)` pass when Stage 1 single-pass analysis already writes both
+/// rows in the same transaction.
+pub async fn analysis_audio_library_with_semantic_tone<F>(
+    fsio: Arc<FsIo>,
+    main_db: &DatabaseConnection,
+    lib_path: &Path,
+    batch_size: usize,
+    progress_callback: F,
+    cancel_token: Option<CancellationToken>,
+) -> Result<usize>
+where
+    F: Fn(usize, usize) + Send + Sync + 'static,
+{
+    let current_analysis = media_analysis::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis::Relation::MediaFiles.def(),
+        )
+        .filter(current_analysis_condition())
+        .select_only()
+        .column(media_analysis::Column::FileId)
+        .into_query();
+
+    let pending_condition = match current_default_semantic_tone_subquery() {
+        Some(current_for_model) => Condition::any()
+            .add(media_files::Column::Id.not_in_subquery(current_analysis))
+            .add(
+                Condition::all()
+                    .add(media_files::Column::ContentHash.is_not_null())
+                    .add(media_files::Column::ContentSize.is_not_null())
+                    .add(media_files::Column::ContentSize.gte(0))
+                    .add(media_files::Column::Id.not_in_subquery(current_for_model)),
+            ),
+        None => Condition::all().add(media_files::Column::Id.not_in_subquery(current_analysis)),
+    };
+
+    let cursor_query = media_files::Entity::find()
+        .filter(media_files::Column::LocalAvailable.eq(true))
+        .filter(pending_condition);
+
+    run_analysis_audio_library(
+        fsio,
+        main_db,
+        lib_path,
+        batch_size,
+        progress_callback,
+        cancel_token,
+        cursor_query,
+    )
+    .await
+}
+
+async fn run_analysis_audio_library<F>(
+    fsio: Arc<FsIo>,
+    main_db: &DatabaseConnection,
+    lib_path: &Path,
+    batch_size: usize,
+    progress_callback: F,
+    cancel_token: Option<CancellationToken>,
+    cursor_query: sea_orm::Select<media_files::Entity>,
+) -> Result<usize>
+where
+    F: Fn(usize, usize) + Send + Sync + 'static,
+{
+    let progress_callback = Arc::new(progress_callback);
+
+    info!("Starting audio library analysis with batch size: {batch_size}");
 
     let lib_path = Arc::new(lib_path.to_path_buf());
     let pending: Arc<
