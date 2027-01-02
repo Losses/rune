@@ -200,11 +200,8 @@ pub(crate) fn subsonic_lyrics_to_lines(lyrics: SubsonicLyrics) -> Vec<LyricConte
             match cue_line.and_then(|cue_line| cue_sections(cue_line, end_time)) {
                 Some(sections) => LyricContentLine {
                     start_time,
-                    // A line that ends where the next begins is not over before its words are.
-                    end_time: match line.end {
-                        Some(_) => end_time,
-                        None => sections.iter().fold(end_time, |end, s| end.max(s.end_time)),
-                    },
+                    // A line is not over before its words are.
+                    end_time: sections.iter().fold(end_time, |end, s| end.max(s.end_time)),
                     sections,
                 },
                 None => whole_line(start_time, end_time, line.value.clone()),
@@ -5009,7 +5006,8 @@ mod tests {
             (lines[0].end_time, lines[0].sections[1].end_time)
         };
         assert_eq!(ends(None), (2300, 2300));
-        assert_eq!(ends(Some(2000)), (2000, 2300));
+        assert_eq!(ends(Some(2000)), (2300, 2300));
+        assert_eq!(ends(Some(2500)), (2500, 2300));
     }
 
     #[test]

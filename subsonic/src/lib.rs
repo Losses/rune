@@ -1303,6 +1303,7 @@ pub struct SubsonicCueLine {
     pub index: usize,
     /// The text that the cues point into.
     pub value: String,
+    /// When its last word is over, in milliseconds, if the server knows that exactly.
     pub end: Option<u32>,
     pub cues: Vec<SubsonicCue>,
 }
@@ -1336,7 +1337,10 @@ impl<'de> Deserialize<'de> for SubsonicCueLine {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubsonicCue {
+    /// When it is sung, in milliseconds.
     pub start: u32,
+    /// When it is over, in milliseconds. Without it, it lasts until the next one or the end of its
+    /// line.
     #[serde(default, deserialize_with = "optional_time")]
     pub end: Option<u32>,
     pub value: String,
