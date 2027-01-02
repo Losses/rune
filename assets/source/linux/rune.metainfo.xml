@@ -57,6 +57,28 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.36" date="2027-01-01">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Cache online lyrics locally and add an option to clear them by @XMLHexagram in https://github.com/Losses/rune/pull/1126.</li>
+          <li>Reduce macOS universal release download size by @xiaoyv404 in https://github.com/Losses/rune/pull/1124.</li>
+          <li>Speed up audio analysis and visualizer chart generation.</li>
+          <li>Reduce CPU usage during idle playback and paused visualizers.</li>
+          <li>Speed up Linux font lookup and reduce unnecessary UI rebuilds.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Preserve word-level lyric timings from LRCLIB and Subsonic by @ChestnutLUO in https://github.com/Losses/rune/pull/1128.</li>
+          <li>Break long City Craft visualizer lyric lines between phrases by @ChestnutLUO in https://github.com/Losses/rune/pull/1125.</li>
+          <li>Fix Cosmos projection layouts across semantic, mood, and time-of-day views.</li>
+          <li>Exclude unanalyzed tracks from Cosmos journeys and keep monthly lens views in sync.</li>
+          <li>Hide the Cosmos right sidebar during hero return animations to stop exit twitching.</li>
+          <li>Fix device discovery on Android networks when multicast interfaces are unavailable.</li>
+          <li>Preserve visualizer redraw wakeups when paused.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.35" date="2027-01-01">
       <description>
         <p>Features</p>
