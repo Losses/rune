@@ -252,23 +252,43 @@ fn half_window() -> usize {
     half_of(SHORT_TERM_S)
 }
 
-/// The loudness (LUFS) at each coarse frame over the window of `2 * half + 1` frames centred on
-/// it, the part of the window outside the song left out; floored at [`FLOOR_LUFS`].
-fn windowed(k_power: &[f64], half: usize) -> Vec<f64> {
-    let n = k_power.len();
-    let mut prefix = Vec::with_capacity(n + 1);
+/// Cumulative sum of `k_power`, length `k_power.len() + 1` starting with `0.0`.
+fn prefix_sum(k_power: &[f64]) -> Vec<f64> {
+    let mut prefix = Vec::with_capacity(k_power.len() + 1);
     let mut acc = 0.0;
     prefix.push(acc);
     for &p in k_power {
         acc += p;
         prefix.push(acc);
     }
+    prefix
+}
+
+/// The loudness (LUFS) at each coarse frame over the window of `2 * half + 1` frames centred on
+/// it using a precomputed `prefix` sum from [`prefix_sum`].
+fn windowed_from_prefix(prefix: &[f64], half: usize) -> Vec<f64> {
+    let n = prefix.len().saturating_sub(1);
     (0..n)
         .map(|i| {
             let (lo, hi) = (i.saturating_sub(half), (i + half + 1).min(n));
             lufs((prefix[hi] - prefix[lo]) / (hi - lo) as f64)
         })
         .collect()
+}
+
+/// The loudness (LUFS) at each coarse frame over the window of `2 * half + 1` frames centred on
+/// it, the part of the window outside the song left out; floored at [`FLOOR_LUFS`].
+fn windowed(k_power: &[f64], half: usize) -> Vec<f64> {
+    let prefix = prefix_sum(k_power);
+    windowed_from_prefix(&prefix, half)
+}
+
+/// Compute both [`short_term`] and [`momentary`] loudness curves sharing a single prefix sum.
+pub fn short_term_and_momentary(k_power: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let prefix = prefix_sum(k_power);
+    let st = windowed_from_prefix(&prefix, half_window());
+    let mo = windowed_from_prefix(&prefix, half_of(MOMENTARY_S));
+    (st, mo)
 }
 
 /// The short-term loudness (LUFS) at each coarse frame, from the frames' K-weighted mean squares:
@@ -298,13 +318,16 @@ pub struct SongLoudness {
     pub silent_spans: Vec<[f64; 2]>,
 }
 
-/// The song's loudness from the K-weighted mean squares of its coarse frames: `range_db` is how far
-/// under the gated mean the gate lies (20 LU, Tech 3342).
-pub fn song_loudness(k_power: &[f64], range_db: f64) -> SongLoudness {
+/// The song's loudness from precomputed `st` ([`short_term`]) and `momentary` ([`momentary`])
+/// curves: `range_db` is how far under the gated mean the gate lies (20 LU, Tech 3342).
+pub fn song_loudness_from_curves(
+    k_power: &[f64],
+    st: &[f64],
+    momentary: &[f64],
+    range_db: f64,
+) -> SongLoudness {
     let n = k_power.len();
-    let momentary = momentary(k_power);
-    let st = short_term(k_power);
-    let Some((relative, _)) = crate::operators::ebu_gated(&st, range_db) else {
+    let Some((relative, _)) = crate::operators::ebu_gated(st, range_db) else {
         return SongLoudness {
             gate: FLOOR_LUFS,
             voiced: vec![false; n],
@@ -324,6 +347,13 @@ pub fn song_loudness(k_power: &[f64], range_db: f64) -> SongLoudness {
             .collect(),
         silent_spans: silent_spans(k_power, gate),
     }
+}
+
+/// The song's loudness from the K-weighted mean squares of its coarse frames: `range_db` is how far
+/// under the gated mean the gate lies (20 LU, Tech 3342).
+pub fn song_loudness(k_power: &[f64], range_db: f64) -> SongLoudness {
+    let (st, mo) = short_term_and_momentary(k_power);
+    song_loudness_from_curves(k_power, &st, &mo, range_db)
 }
 
 /// The 10th percentile (Tech 3342's low percentile) of `curve` over the frames that are `voiced`;
@@ -747,5 +777,20 @@ mod tests {
         assert!((lu[0] - lu[1] - 10.0).abs() < 0.2, "{lu:?}");
         assert!((lu[0] - (-23.0 - loudness.gate)).abs() < 0.2);
         assert_eq!(lu[2], 0.0);
+    }
+
+    #[test]
+    fn shared_prefix_matches_separate_loudness_calls_bit_for_bit() {
+        let k = frames(&[(15.0, ms(-20.0)), (10.0, ms(-38.0)), (5.0, 0.0)]);
+        let (st, mo) = short_term_and_momentary(&k);
+        assert_eq!(st, short_term(&k));
+        assert_eq!(mo, momentary(&k));
+        assert_eq!(
+            song_loudness_from_curves(&k, &st, &mo, 20.0),
+            song_loudness(&k, 20.0)
+        );
+        let (empty_st, empty_mo) = short_term_and_momentary(&[]);
+        assert!(empty_st.is_empty());
+        assert!(empty_mo.is_empty());
     }
 }

@@ -170,18 +170,37 @@ pub fn gaussian_kernel(sigma: f64) -> Vec<f64> {
     w
 }
 
+/// `scipy.ndimage.gaussian_filter1d(x, sigma)` using a precomputed `kernel` and reusable `buf`
+/// scratch buffer, writing the result into `out`.
+pub fn gaussian_filter1d_with_kernel(
+    x: &[f64],
+    kernel: &[f64],
+    buf: &mut Vec<f64>,
+    out: &mut Vec<f64>,
+) {
+    out.clear();
+    if x.is_empty() || kernel.is_empty() {
+        return;
+    }
+    let r = kernel.len() / 2;
+    pad_reflect(x, r, r, buf);
+    out.reserve(x.len());
+    out.extend(
+        buf.windows(kernel.len())
+            .map(|window| window.iter().zip(kernel).map(|(a, w)| a * w).sum::<f64>()),
+    );
+}
+
 /// `scipy.ndimage.gaussian_filter1d(x, sigma)`. Empty for an empty `x`.
 pub fn gaussian_filter1d(x: &[f64], sigma: f64) -> Vec<f64> {
     if x.is_empty() {
         return Vec::new();
     }
     let kernel = gaussian_kernel(sigma);
-    let r = kernel.len() / 2;
     let mut buf = Vec::new();
-    pad_reflect(x, r, r, &mut buf);
-    buf.windows(kernel.len())
-        .map(|window| window.iter().zip(&kernel).map(|(a, w)| a * w).sum())
-        .collect()
+    let mut out = Vec::new();
+    gaussian_filter1d_with_kernel(x, &kernel, &mut buf, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -420,5 +439,17 @@ mod tests {
         assert_eq!(gaussian_kernel(10.0227272727).len(), 81);
         // An empty signal has nothing to reflect.
         assert!(gaussian_filter1d(&[], 1.0).is_empty());
+    }
+
+    #[test]
+    fn gaussian_filter1d_with_kernel_matches_gaussian_filter1d_bit_for_bit() {
+        let k = gaussian_kernel(2.5);
+        let mut buf = Vec::new();
+        let mut out = vec![0.0; X.len()];
+        gaussian_filter1d_with_kernel(&X, &k, &mut buf, &mut out);
+        assert_eq!(out, gaussian_filter1d(&X, 2.5));
+        let mut empty_out = Vec::new();
+        gaussian_filter1d_with_kernel(&[], &k, &mut buf, &mut empty_out);
+        assert!(empty_out.is_empty());
     }
 }

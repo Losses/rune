@@ -174,6 +174,10 @@ pub struct Rhythm {
     pub loud01: Vec<f64>,
     /// The song's loudness: its gate, the frames above it and the silent spans.
     pub loudness: SongLoudness,
+    /// Precomputed short-term loudness curve (LUFS) reused by swell, LRA and gating.
+    pub short_term: Vec<f64>,
+    /// Precomputed momentary loudness curve (LUFS) reused by section loudness and gating.
+    pub momentary: Vec<f64>,
     pub ctimes: Vec<f64>,
     pub meter: Meter,
     pub beats: Vec<Beat>,
@@ -194,13 +198,6 @@ fn loudness01(loud: &[f64], params: &Params) -> Vec<f64> {
     loud.iter()
         .map(|&l| f64::from(((l as f32 - floor) / range).clamp(0.0, 1.0)))
         .collect()
-}
-
-/// The song's K-weighted loudness: the EBU Tech 3342 relative gate (and at least the absolute one),
-/// which frames are over it and the silent spans. What is sound is what this says, not what the
-/// chart's `loud01` (the older percentile curve) reads over 0.
-fn song_loudness(k_power: &[f64]) -> SongLoudness {
-    crate::loudness::song_loudness(k_power, -crate::loudness::LRA_RELATIVE_GATE_LU)
 }
 
 /// The sound of each coarse frame as 1 or 0, for the readers of "is there sound here".
@@ -467,7 +464,13 @@ pub fn rhythm_with_prior(
             fused_drum_weight(m_song, sem, params),
         )
     };
-    let loudness = song_loudness(&f.k_power[..nc]);
+    let (short_term, momentary) = crate::loudness::short_term_and_momentary(&f.k_power[..nc]);
+    let loudness = crate::loudness::song_loudness_from_curves(
+        &f.k_power[..nc],
+        &short_term,
+        &momentary,
+        -crate::loudness::LRA_RELATIVE_GATE_LU,
+    );
     let odf = onset_strength_with(f, nf, params);
     let ctimes: Vec<f64> = (0..nc).map(|i| i as f64 / CFPS).collect();
     let mut r = Rhythm {
@@ -494,6 +497,8 @@ pub fn rhythm_with_prior(
         beats_t: vec![],
         loud01: loudness01(&f.loud[..nc], params),
         loudness,
+        short_term,
+        momentary,
         ctimes,
         meter: Meter {
             beats_per_bar: 4,
@@ -905,7 +910,6 @@ fn back_impl(
         .iter()
         .map(|&t| interp(t, &r.fcenters, &r.feels))
         .collect();
-    let short_term = crate::loudness::short_term(&f.k_power[..nc]);
     chart.curves = Curves {
         hop: round_to(CHOP as f64 / SR as f64, 6),
         loudness: r3(&r.loud01),
@@ -923,7 +927,7 @@ fn back_impl(
             nc,
             duration,
         )),
-        swell: r3(&crate::loudness::swell(&short_term)),
+        swell: r3(&crate::loudness::swell(&r.short_term)),
         drum_weight: r3(&crate::drum::weight_curve(
             f,
             nf,
@@ -935,11 +939,11 @@ fn back_impl(
             params,
         )),
     };
-    chart.lra = round_to(crate::loudness::loudness_range(&short_term), 2);
+    chart.lra = round_to(crate::loudness::loudness_range(&r.short_term), 2);
     let spans: Vec<[f64; 2]> = chart.sections.iter().map(|s| [s.start, s.end]).collect();
     chart.section_loudness_lu = crate::loudness::section_loudness_lu(
         &f.k_power[..nc],
-        &crate::loudness::momentary(&f.k_power[..nc]),
+        &r.momentary,
         &r.ctimes,
         &spans,
         r.loudness.gate,

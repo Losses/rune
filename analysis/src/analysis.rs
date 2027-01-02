@@ -15,7 +15,7 @@ use crate::{
 struct FeatureFilterBanks {
     chroma_filter_bank: Vec<Vec<f32>>,
     bark_scale: Vec<f32>,
-    mel_filter_bank: Vec<Vec<f32>>,
+    mel_filter_bank: Vec<SparseFilter>,
 }
 
 fn cached_filter_banks(window_size: usize) -> Arc<FeatureFilterBanks> {
@@ -40,7 +40,7 @@ fn cached_filter_banks(window_size: usize) -> Arc<FeatureFilterBanks> {
             440.0, // A440
         ),
         bark_scale: create_bark_scale(window_size / 2, sr, window_size),
-        mel_filter_bank: create_mel_filter_bank(13, sr, window_size),
+        mel_filter_bank: create_sparse_mel_filter_bank(13, sr, window_size),
     });
     let mut guard = cache
         .write()
@@ -113,37 +113,43 @@ fn build_analysis_result(
     window_size: usize,
     overlap_size: usize,
 ) -> Result<AnalysisResult> {
-    let amp_spectrum = amp_spectrum(&audio_desc.spectrum, window_size);
+    let half = window_size / 2;
+    anyhow::ensure!(
+        audio_desc.spectrum.len() >= half,
+        "spectrum length {} shorter than window half {}",
+        audio_desc.spectrum.len(),
+        half
+    );
+    let amp_spectrum = &audio_desc.spectrum[..half];
 
     // Calculate spectral features
-    let spectral_centroid = spectral_centroid(&amp_spectrum);
-    let spectral_flatness = spectral_flatness(&amp_spectrum);
-    let spectral_flux = spectral_flux_from_zero(&amp_spectrum, window_size);
+    let spectral_centroid = spectral_centroid(amp_spectrum);
+    let spectral_flatness = spectral_flatness(amp_spectrum);
+    let spectral_flux = spectral_flux_from_zero(amp_spectrum, window_size);
     let spectral_slope = spectral_slope(
-        &amp_spectrum,
+        amp_spectrum,
         crate::ANALYSIS_SAMPLE_RATE as f32,
         window_size,
     );
-    let spectral_rolloff = spectral_rolloff(&amp_spectrum, crate::ANALYSIS_SAMPLE_RATE as f32);
+    let spectral_rolloff = spectral_rolloff(amp_spectrum, crate::ANALYSIS_SAMPLE_RATE as f32);
     let (spectral_spread, spectral_skewness, spectral_kurtosis) =
-        spectral_shape_moments(&amp_spectrum);
+        spectral_shape_moments(amp_spectrum);
 
     let banks = cached_filter_banks(window_size);
-    let chromagram: [f32; 12] = chroma(&amp_spectrum, &banks.chroma_filter_bank)
-        .try_into()
-        .expect("Expected a Vec of length 12");
+    let mut chromagram = [0.0f32; 12];
+    chroma_into(amp_spectrum, &banks.chroma_filter_bank, &mut chromagram);
 
-    let loudness = loudness(&amp_spectrum, &banks.bark_scale, None)?;
+    let loudness = loudness(amp_spectrum, &banks.bark_scale, None)?;
     let perceptual_spread = perceptual_spread_from_loudness(&loudness)?;
     let perceptual_sharpness = perceptual_sharpness_from_loudness(&loudness)?;
     let perceptual_loudness: [f32; 24] = loudness
         .specific
         .try_into()
-        .expect("Expected a Vec of length 24");
+        .map_err(|v: Vec<f32>| anyhow::anyhow!("Expected 24 Bark bands, got {}", v.len()))?;
 
-    let mfcc: [f32; 13] = mfcc(&amp_spectrum, &banks.mel_filter_bank, 13, window_size)?
+    let mfcc: [f32; 13] = mfcc_sparse(amp_spectrum, &banks.mel_filter_bank, 13, window_size)?
         .try_into()
-        .expect("Expected a Vec of length 13");
+        .map_err(|v: Vec<f32>| anyhow::anyhow!("Expected 13 MFCC coefficients, got {}", v.len()))?;
 
     // Create and return the analysis result
     let result = AnalysisResult {
@@ -290,14 +296,8 @@ pub fn normalize_analysis_result(result: &AnalysisResult) -> NormalizedAnalysisR
     let normalized_spectral_skewness = result.spectral_skewness / max_spectral_skewness;
     let normalized_spectral_kurtosis = result.spectral_kurtosis / max_spectral_kurtosis;
 
-    // Normalize chromagram
-    let normalized_chroma: [f32; 12] = result
-        .chromagram
-        .iter()
-        .map(|&x| x / max_chroma)
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("Expected a Vec of length 12");
+    // Normalize chromagram without heap allocation
+    let normalized_chroma: [f32; 12] = result.chromagram.map(|x| x / max_chroma);
 
     // Create and return the normalized analysis result
     NormalizedAnalysisResult {

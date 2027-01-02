@@ -27,7 +27,7 @@ rubato = "0.16.1"
 serde = { version = "1.0.219", features = ["derive"] }
 # The same decoders the player has: all of Symphonia's, with its AAC and Opus ones swapped for
 # FDK-AAC and libopus by `fsio_media_source::get_codecs`.
-symphonia = { version = "0.5.4", features = ["all-codecs", "all-formats"] }
+symphonia = { version = "0.5.4", features = ["all-codecs", "all-formats", "opt-simd"] }
 
 [dev-dependencies]
 serde_json = { version = "1.0.140", features = ["float_roundtrip"] }

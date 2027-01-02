@@ -276,12 +276,12 @@ mod tests {
 
         assert_eq!(source.seek(SeekFrom::Start(0)).unwrap(), 0);
         assert_eq!(source.inner.seeks, 0);
-        assert_eq!(source.seek(SeekFrom::Current(0)).unwrap(), 0);
+        assert_eq!(source.stream_position().unwrap(), 0);
 
         let mut single = [0u8; 1];
         source.read_exact(&mut single).unwrap();
         assert_eq!(single[0], b'O');
-        assert_eq!(source.seek(SeekFrom::Current(0)).unwrap(), 1);
+        assert_eq!(source.stream_position().unwrap(), 1);
 
         assert_eq!(source.seek(SeekFrom::Current(3)).unwrap(), 4);
         let mut tail = vec![0u8; 6];
