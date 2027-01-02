@@ -2,7 +2,7 @@ mod candidates;
 mod source;
 
 use crate::actions::file::run_with_verified_content;
-use crate::actions::utils::background_compute_concurrency;
+use crate::actions::utils::{background_compute_concurrency, background_compute_semaphore};
 use crate::sync::model::{BlobRef, MAX_PORTABLE_FINGERPRINT_BYTES};
 use migration::catalog_identity;
 pub use source::{
@@ -430,7 +430,9 @@ where
         }
     }
     let token = cancel_token.cloned();
+    let permit = background_compute_semaphore().acquire().await.ok();
     let groups = task::spawn_blocking(move || {
+        let _permit = permit;
         let cancelled = || token.as_ref().is_some_and(CancellationToken::is_cancelled);
         candidates::duplicate_groups(
             &fingerprints,

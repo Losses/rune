@@ -253,6 +253,33 @@ pub fn analyze_audio(
     )?))
 }
 
+/// Analyze an in-memory audio buffer without reopening the file on disk.
+pub fn analyze_audio_from_bytes(
+    bytes: Vec<u8>,
+    extension: Option<&str>,
+    window_size: usize,
+    overlap_size: usize,
+    cancel_token: Option<CancellationToken>,
+) -> Result<Option<AnalysisResult>> {
+    anyhow::ensure!(
+        window_size >= 2 && window_size.is_multiple_of(2) && overlap_size < window_size,
+        "Invalid analysis window/overlap"
+    );
+    let mut analyzer = Analyzer::new(window_size, overlap_size, cancel_token);
+
+    let audio_desc = measure_time!("Analyzer", analyzer.process_bytes(bytes, extension))?;
+
+    let Some(audio_desc) = audio_desc else {
+        return Ok(None);
+    };
+
+    Ok(Some(build_analysis_result(
+        audio_desc,
+        window_size,
+        overlap_size,
+    )?))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct NormalizedAnalysisResult {
     pub stat: AudioStat,

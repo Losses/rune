@@ -22,7 +22,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use ::database::actions::{
-    analysis::analysis_audio_library_with_semantic_tone,
+    analysis::analysis_audio_library_with_semantic_tone_report,
     cover_art::scan_cover_arts,
     fingerprint::{compare_fingerprints, compute_file_fingerprints, mark_duplicate_files},
     metadata::scan_audio_library_with_reconcile_callback,
@@ -483,7 +483,6 @@ impl Signal for EmptyLibraryCleanupRequest {
             .await;
             drop(settings);
             if matches!(result, Ok(true)) {
-                library.recommend_db.replace(Vec::new());
                 if let Err(error) =
                     sync_recommendation(&library.main_db, &library.recommend_db).await
                 {
@@ -613,7 +612,7 @@ impl Signal for AnalyzeAudioLibraryRequest {
                         }
                     }
                 };
-                let total = analysis_audio_library_with_semantic_tone(
+                let report = analysis_audio_library_with_semantic_tone_report(
                     Arc::clone(&library.fsio),
                     &library.main_db,
                     Path::new(&analysis_path),
@@ -626,7 +625,7 @@ impl Signal for AnalyzeAudioLibraryRequest {
                     log::error!("Audio library analysis failed: {error:#}");
                     AnalysisFailure::AnalysisFailed
                 })?;
-                if !token.is_cancelled() {
+                if !token.is_cancelled() && report.persisted > 0 {
                     sync_recommendation(&library.main_db, &library.recommend_db)
                         .await
                         .map_err(|error| {
@@ -634,7 +633,7 @@ impl Signal for AnalyzeAudioLibraryRequest {
                             AnalysisFailure::RecommendationSyncFailed
                         })?;
                 }
-                Ok(total as i32)
+                Ok(report.processed as i32)
             })
             .await;
             let result = match joined {

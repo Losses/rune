@@ -1,4 +1,5 @@
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use deunicode::deunicode;
@@ -7,6 +8,41 @@ use sea_orm::{
     DatabaseConnection, DatabaseTransaction, EntityTrait, SqliteTransactionMode,
     TransactionOptions, TransactionTrait,
 };
+use tokio_util::sync::CancellationToken;
+
+/// Soft per-file timeout applied to background audio analysis so pathological
+/// files cannot hold a worker slot indefinitely.
+pub(crate) const PER_FILE_ANALYSIS_SOFT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// RAII guard that cancels a child token after `timeout` elapses and aborts the
+/// timer task immediately when the guard is dropped.
+pub(crate) struct SoftTimeoutGuard {
+    _handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SoftTimeoutGuard {
+    fn drop(&mut self) {
+        self._handle.abort();
+    }
+}
+
+/// Create a child cancellation token that fires if either `parent` is cancelled
+/// or `timeout` elapses.
+pub(crate) fn with_soft_timeout(
+    parent: Option<&CancellationToken>,
+    timeout: Duration,
+) -> (CancellationToken, SoftTimeoutGuard) {
+    let child = match parent {
+        Some(token) => token.child_token(),
+        None => CancellationToken::new(),
+    };
+    let timer_token = child.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+        timer_token.cancel();
+    });
+    (child, SoftTimeoutGuard { _handle: handle })
+}
 
 /// Open a write transaction using `BEGIN IMMEDIATE` on SQLite so the writer
 /// reservation is acquired before any snapshot read. This lets SQLite honor
@@ -33,6 +69,50 @@ pub(crate) fn background_compute_concurrency() -> usize {
     }
 }
 
+/// Shared concurrency semaphore governing background CPU/decode workers.
+///
+/// Top-level async callers (`parallel_media_files!`, `run_analysis_audio_library`,
+/// `semantic_tone`, [`run_background_compute`], and `fingerprint`) must acquire a
+/// permit before dispatching `spawn_blocking` or Rayon `background_compute_pool()`
+/// work so combined background CPU usage never exceeds
+/// [`background_compute_concurrency`]. Do not acquire a permit inside a task that
+/// already holds one, or it will deadlock.
+pub(crate) fn background_compute_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(background_compute_concurrency()))
+}
+
+/// Lower the current worker thread priority so background audio analysis yields
+/// CPU time to UI and real-time audio threads.
+pub(crate) fn set_low_thread_priority() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        const PRIO_PROCESS: i32 = 0;
+        // Best-effort nice adjustment on Linux/Android background threads.
+        let _ = unsafe { setpriority(PRIO_PROCESS, 0, 10) };
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        const QOS_CLASS_BACKGROUND: u32 = 0x09;
+        let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) };
+    }
+    #[cfg(target_os = "windows")]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadPriority(h_thread: *mut core::ffi::c_void, n_priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+}
+
 /// Shared bounded Rayon pool for background CPU-heavy tasks (semantic tone
 /// backfill, fingerprint candidate matching).
 pub(crate) fn background_compute_pool() -> &'static rayon::ThreadPool {
@@ -42,9 +122,28 @@ pub(crate) fn background_compute_pool() -> &'static rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|idx| format!("rune-bg-compute-{idx}"))
+            .start_handler(|_| set_low_thread_priority())
             .build()
             .expect("failed to build background compute rayon thread pool")
     })
+}
+
+/// Acquire a [`background_compute_semaphore`] permit and execute `f` on the
+/// dedicated low-priority [`background_compute_pool`] inside `spawn_blocking`.
+///
+/// Must only be called from top-level async tasks that do not already hold a
+/// permit from [`background_compute_semaphore`].
+pub(crate) async fn run_background_compute<F, R>(f: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let permit = background_compute_semaphore().acquire().await.ok();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        background_compute_pool().install(f)
+    })
+    .await
 }
 
 pub trait DatabaseExecutor: Send + Sync {}
@@ -353,7 +452,8 @@ macro_rules! parallel_media_files_processing {
         let consumer_cancel_token = processor_cancel_token.clone();
         let max_decode_concurrency =
             ($batch_size).min($crate::actions::utils::background_compute_concurrency());
-        let semaphore = Arc::new(Semaphore::new(max_decode_concurrency));
+        let global_semaphore = $crate::actions::utils::background_compute_semaphore();
+        let local_semaphore = Arc::new(Semaphore::new(max_decode_concurrency));
         let max_writer_queue = max_decode_concurrency.saturating_mul(2).max(2);
         let writer_queue_semaphore = Arc::new(Semaphore::new(max_writer_queue));
         let consumer = {
@@ -372,16 +472,25 @@ macro_rules! parallel_media_files_processing {
                             }
 
                             let main_db = $main_db.clone();
-                            let semaphore = semaphore.clone();
-                            let permit = match semaphore.acquire_owned().await {
+                            let local_semaphore = local_semaphore.clone();
+                            let local_permit = match local_semaphore.acquire_owned().await {
                                 Ok(permit) => permit,
                                 Err(e) => {
-                                    error!("Failed to acquire semaphore: {e:?}");
+                                    error!("Failed to acquire local semaphore: {e:?}");
+                                    continue;
+                                }
+                            };
+                            let permit = match global_semaphore.acquire().await {
+                                Ok(permit) => permit,
+                                Err(e) => {
+                                    drop(local_permit);
+                                    error!("Failed to acquire global semaphore: {e:?}");
                                     continue;
                                 }
                             };
                             if consumer_cancel_token.is_cancelled() {
                                 drop(permit);
+                                drop(local_permit);
                                 info!("Cancellation requested before starting file work.");
                                 break;
                             }
@@ -395,7 +504,11 @@ macro_rules! parallel_media_files_processing {
                             let handler_ctx = handler_ctx.clone();
                             let task_error = Arc::clone(&task_error);
                             let processor_cancel_token = consumer_cancel_token.clone();
-                            let process_cancel_token = processor_cancel_token.clone();
+                            let (process_cancel_token, timeout_guard) =
+                                $crate::actions::utils::with_soft_timeout(
+                                    Some(&processor_cancel_token),
+                                    $crate::actions::utils::PER_FILE_ANALYSIS_SOFT_TIMEOUT,
+                                );
                             let file_clone = file.clone();
                             while let Some(result) = active_tasks.try_join_next() {
                                 if let Err(e) = result {
@@ -414,6 +527,7 @@ macro_rules! parallel_media_files_processing {
                                     // Pass the cloned token
                                 })
                                 .await;
+                                drop(timeout_guard);
 
                                 // Bound the number of decoded outputs waiting on the
                                 // SQLite writer lock before releasing the decode permit
@@ -434,11 +548,12 @@ macro_rules! parallel_media_files_processing {
                                 // track can decode while this track persists its results.
                                 // When concurrency is 1, hold the slot through the write
                                 // so a write failure stops queued files immediately.
-                                let permit = if max_decode_concurrency > 1 {
+                                let permits = if max_decode_concurrency > 1 {
                                     drop(permit);
+                                    drop(local_permit);
                                     None
                                 } else {
-                                    Some(permit)
+                                    Some((permit, local_permit))
                                 };
 
                                 let handler_result = match analysis_result
@@ -481,7 +596,7 @@ macro_rules! parallel_media_files_processing {
                                 let mut count = processed_count.lock().await;
                                 *count += 1;
                                 progress_callback(*count, total_tasks);
-                                drop(permit);
+                                drop(permits);
                             });
                         }
                         None => {

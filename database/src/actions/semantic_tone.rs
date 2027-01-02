@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 use analysis::analysis::{
-    NormalizedAnalysisResult, StreamingAnalyzer, analyze_audio, normalize_analysis_result,
+    NormalizedAnalysisResult, StreamingAnalyzer, analyze_audio, analyze_audio_from_bytes,
+    normalize_analysis_result,
 };
 use anyhow::{Context, Result, ensure};
 use chart_analyzer::{PriorValue, SemanticPrior, compat_v1, decode, front};
@@ -35,7 +36,9 @@ use crate::actions::analysis::{AggregatedAnalysisResult, current_analysis_condit
 use crate::actions::file::run_with_verified_content_bytes;
 use crate::actions::history::cosmos::project_tone;
 use crate::actions::utils::{
-    ParallelMediaFilesResult as BatchResult, background_compute_concurrency, begin_immediate,
+    PER_FILE_ANALYSIS_SOFT_TIMEOUT, ParallelMediaFilesResult as BatchResult,
+    background_compute_concurrency, background_compute_semaphore, begin_immediate,
+    run_background_compute, with_soft_timeout,
 };
 use crate::connection::MainDbConnection;
 use crate::entities::{media_analysis, media_analysis_semantic_tone, media_files};
@@ -697,11 +700,16 @@ pub(crate) fn analyze_audio_and_semantic_tone_single_pass_with_bytes(
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<SinglePassAnalysisOutput>> {
     let Some(model) = model else {
-        let path_str = audio_path
-            .to_str()
-            .context("Audio path is not valid UTF-8")?;
-        let Some(raw_res) = analyze_audio(fsio, path_str, window_size, overlap_size, cancel_token)?
-        else {
+        let raw_opt = if let Some(buf) = bytes {
+            let ext = audio_path.extension().and_then(|e| e.to_str());
+            analyze_audio_from_bytes(buf, ext, window_size, overlap_size, cancel_token)?
+        } else {
+            let path_str = audio_path
+                .to_str()
+                .context("Audio path is not valid UTF-8")?;
+            analyze_audio(fsio, path_str, window_size, overlap_size, cancel_token)?
+        };
+        let Some(raw_res) = raw_opt else {
             return Ok(None);
         };
         return Ok(Some(SinglePassAnalysisOutput {
@@ -1714,19 +1722,16 @@ where
             continue;
         }
 
-        let predictions = tokio::task::spawn_blocking(move || {
-            use crate::actions::utils::background_compute_pool;
-            background_compute_pool().install(|| {
-                work_items
-                    .into_par_iter()
-                    .map(
-                        |(file_id, content_hash, content_size, source_uuid, rune_61)| {
-                            let pred = predict_semantic_tone_from_rune_61(&rune_61, model, vocab)?;
-                            Ok((file_id, content_hash, content_size, source_uuid, pred))
-                        },
-                    )
-                    .collect::<Result<Vec<_>>>()
-            })
+        let predictions = run_background_compute(move || {
+            work_items
+                .into_par_iter()
+                .map(
+                    |(file_id, content_hash, content_size, source_uuid, rune_61)| {
+                        let pred = predict_semantic_tone_from_rune_61(&rune_61, model, vocab)?;
+                        Ok((file_id, content_hash, content_size, source_uuid, pred))
+                    },
+                )
+                .collect::<Result<Vec<_>>>()
         })
         .await
         .context("Semantic Tone backfill worker panicked")??;
@@ -1843,6 +1848,48 @@ pub(crate) fn current_default_semantic_tone_subquery() -> Option<sea_orm::sea_qu
 ///
 /// Tracks that already have a full (non-preview) V4 row for the default model and current
 /// `(content_hash, content_size)` are skipped (including legitimate `bpm == 0.0` tracks).
+/// Number of pending Semantic Tone predictions persisted per `BEGIN IMMEDIATE` transaction.
+pub(crate) const SEMANTIC_TONE_COMMIT_BATCH_SIZE: usize = 32;
+
+/// Persist a batch of Semantic Tone predictions in a single `BEGIN IMMEDIATE`
+/// transaction, invalidating the KNN cache once strictly after commit when at
+/// least one row was written. Returns the number of rows written.
+pub(crate) async fn upsert_semantic_tone_prediction_batch(
+    main_db: &DatabaseConnection,
+    model_sha256: &str,
+    items: Vec<(media_files::Model, SemanticToneFilePrediction)>,
+) -> Result<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let txn = begin_immediate(main_db).await?;
+    let mut written = 0usize;
+    for (file, prediction) in &items {
+        let (Some(content_hash), Some(content_size)) = (&file.content_hash, file.content_size)
+        else {
+            continue;
+        };
+        if upsert_semantic_tone_prediction_in_txn(
+            &txn,
+            file.id,
+            content_hash,
+            content_size,
+            &file.source_uuid,
+            model_sha256,
+            prediction,
+        )
+        .await?
+        {
+            written += 1;
+        }
+    }
+    txn.commit().await?;
+    if written > 0 {
+        invalidate_semantic_tone_knn_cache();
+    }
+    Ok(written)
+}
+
 /// Tracks with stale `< V4` rows or `61-D` preview rows are upgraded in place and stale
 /// `< V4` rows are deleted atomically in the same transaction.
 pub async fn analyze_pending_library_semantic_tone<F>(
@@ -1882,7 +1929,12 @@ where
 
     let lib_path = Arc::new(lib_path.to_path_buf());
     let model_sha: &'static str = model.sha256.as_str();
-    parallel_media_files_processing!(
+    type PendingToneBatch = Arc<Mutex<Vec<(media_files::Model, SemanticToneFilePrediction)>>>;
+    let pending: PendingToneBatch = Arc::new(Mutex::new(Vec::with_capacity(
+        SEMANTIC_TONE_COMMIT_BATCH_SIZE,
+    )));
+    let pending_for_handler = Arc::clone(&pending);
+    let processed: Result<usize> = parallel_media_files_processing!(
         main_db,
         batch_size,
         progress_callback,
@@ -1906,8 +1958,12 @@ where
                 size: size as u64,
             };
             let file_path = resolve_file_path(lib_path, &file.directory, &file.file_name);
-            let Some(out) =
-                run_with_verified_content_bytes(fsio, &file_path, &expected, |bytes| {
+            let Some(out) = run_with_verified_content_bytes(
+                fsio,
+                &file_path,
+                &expected,
+                cancel_token.as_ref(),
+                |bytes| {
                     analyze_audio_and_semantic_tone_single_pass_with_bytes(
                         fsio,
                         &file_path,
@@ -1916,44 +1972,64 @@ where
                         512,
                         Some(model),
                         default_vocab(),
-                        cancel_token,
+                        cancel_token.clone(),
                     )
-                })?
+                },
+            )?
             else {
                 return Ok(None);
             };
             Ok(out.and_then(|o| o.semantic_tone.map(|(_, pred)| pred)))
         },
+        pending_for_handler,
         |db,
          file: media_files::Model,
-         prediction_result: Result<Option<SemanticToneFilePrediction>>| async move {
+         prediction_result: Result<Option<SemanticToneFilePrediction>>,
+         pending: PendingToneBatch| async move {
             match prediction_result {
                 Ok(Some(prediction)) => {
-                    let (Some(content_hash), Some(content_size)) =
-                        (&file.content_hash, file.content_size)
-                    else {
-                        return BatchResult::Processed;
+                    let flush_batch = {
+                        let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.push((file, prediction));
+                        if guard.len() >= SEMANTIC_TONE_COMMIT_BATCH_SIZE {
+                            Some(std::mem::take(&mut *guard))
+                        } else {
+                            None
+                        }
                     };
-                    match upsert_semantic_tone_prediction(
-                        db,
-                        file.id,
-                        content_hash,
-                        content_size,
-                        &file.source_uuid,
-                        model_sha,
-                        &prediction,
-                    )
-                    .await
-                    {
-                        Ok(_) => BatchResult::Processed,
-                        Err(error) => BatchResult::TaskFailed(error),
+                    if let Some(batch) = flush_batch {
+                        match upsert_semantic_tone_prediction_batch(db, model_sha, batch).await {
+                            Ok(_) => BatchResult::Processed,
+                            Err(error) => BatchResult::TaskFailed(error),
+                        }
+                    } else {
+                        BatchResult::Processed
                     }
                 }
                 Ok(None) => BatchResult::Processed,
                 Err(error) => BatchResult::FileFailed(error),
             }
         }
-    )
+    );
+    let remaining = {
+        let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    };
+    if !remaining.is_empty() {
+        match (
+            upsert_semantic_tone_prediction_batch(main_db, model_sha, remaining).await,
+            &processed,
+        ) {
+            (Ok(_), _) => {}
+            (Err(flush_err), Ok(_)) => return Err(flush_err),
+            (Err(flush_err), Err(_)) => {
+                log::error!(
+                    "Failed to flush remaining semantic tone batch after error: {flush_err:#}"
+                );
+            }
+        }
+    }
+    processed
 }
 
 /// Analyze verified local files in `main_db` that lack a current Semantic Tone row from the
@@ -1964,6 +2040,18 @@ pub async fn analyze_library_semantic_tone(
     main_db: &MainDbConnection,
     lib_path: &Path,
     model_path: &Path,
+) -> Result<SemanticToneAnalyzeSummary> {
+    analyze_library_semantic_tone_cancellable(fsio, main_db, lib_path, model_path, None).await
+}
+
+/// Cancellable variant of [`analyze_library_semantic_tone`] that uses verified
+/// single-read content capture and respects the shared background concurrency limit.
+pub async fn analyze_library_semantic_tone_cancellable(
+    fsio: &FsIo,
+    main_db: &MainDbConnection,
+    lib_path: &Path,
+    model_path: &Path,
+    cancel_token: Option<CancellationToken>,
 ) -> Result<SemanticToneAnalyzeSummary> {
     let model = Arc::new(
         SemanticToneStudentModel::load_from_file(model_path, true)
@@ -2036,6 +2124,7 @@ pub async fn analyze_library_semantic_tone(
         Ok(())
     }
 
+    let global_semaphore = background_compute_semaphore();
     let max_concurrency = background_compute_concurrency();
     let mut active_tasks: tokio::task::JoinSet<SemanticToneTaskOutput> =
         tokio::task::JoinSet::new();
@@ -2072,70 +2161,100 @@ pub async fn analyze_library_semantic_tone(
         }};
     }
 
-    for file in files {
-        let (Some(content_hash), Some(content_size)) = (file.content_hash, file.content_size)
-        else {
-            skipped += 1;
-            continue;
-        };
-        if content_hash.trim().is_empty() || content_size < 0 || file.file_name.trim().is_empty() {
-            skipped += 1;
-            continue;
+    for chunk in files.chunks(TXN_BATCH_SIZE) {
+        if cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            break;
         }
-
-        while active_tasks.len() >= max_concurrency {
-            if let Some(res) = active_tasks.join_next().await {
-                handle_completed_task!(res);
+        for file in chunk {
+            if cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                break;
             }
-        }
+            let (Some(content_hash), Some(content_size)) =
+                (file.content_hash.clone(), file.content_size)
+            else {
+                skipped += 1;
+                continue;
+            };
+            if content_hash.trim().is_empty()
+                || content_size < 0
+                || file.file_name.trim().is_empty()
+            {
+                skipped += 1;
+                continue;
+            }
 
-        let rel_dir = file.directory.trim_start_matches(['/', '\\']);
-        let full_path = if rel_dir.is_empty() {
-            lib_path.join(&file.file_name)
-        } else {
-            lib_path.join(rel_dir).join(&file.file_name)
-        };
-
-        let file_id = file.id;
-        let source_uuid = file.source_uuid;
-        let fsio_cloned = fsio.clone();
-        let model_arc = Arc::clone(&model);
-        let vocab_arc = Arc::clone(&vocab);
-        active_tasks.spawn_blocking(move || {
-            let outcome = (|| {
-                if !full_path.is_file() {
-                    return FileAnalyzeOutcome::Skipped;
+            while active_tasks.len() >= max_concurrency {
+                if let Some(res) = active_tasks.join_next().await {
+                    handle_completed_task!(res);
                 }
-                let Ok(meta_before) = fs::metadata(&full_path) else {
-                    return FileAnalyzeOutcome::Skipped;
-                };
-                if meta_before.len() as i64 != content_size {
-                    return FileAnalyzeOutcome::Skipped;
-                }
+            }
 
-                match analyze_file_semantic_tone_with_vocab(
+            let Ok(permit) = global_semaphore.acquire().await else {
+                break;
+            };
+            if cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                drop(permit);
+                break;
+            }
+
+            let rel_dir = file.directory.trim_start_matches(['/', '\\']);
+            let full_path = if rel_dir.is_empty() {
+                lib_path.join(&file.file_name)
+            } else {
+                lib_path.join(rel_dir).join(&file.file_name)
+            };
+
+            let file_id = file.id;
+            let source_uuid = file.source_uuid.clone();
+            let fsio_cloned = fsio.clone();
+            let model_arc = Arc::clone(&model);
+            let vocab_arc = Arc::clone(&vocab);
+            let expected = BlobRef {
+                digest: content_hash.clone(),
+                size: content_size as u64,
+            };
+            let (task_cancel, timeout_guard) =
+                with_soft_timeout(cancel_token.as_ref(), PER_FILE_ANALYSIS_SOFT_TIMEOUT);
+            active_tasks.spawn_blocking(move || {
+                let outcome = match run_with_verified_content_bytes(
                     &fsio_cloned,
                     &full_path,
-                    &model_arc,
-                    &vocab_arc,
+                    &expected,
+                    Some(&task_cancel),
+                    |bytes| {
+                        analyze_audio_and_semantic_tone_single_pass_with_bytes(
+                            &fsio_cloned,
+                            &full_path,
+                            bytes,
+                            1024,
+                            512,
+                            Some(&model_arc),
+                            &vocab_arc,
+                            Some(task_cancel.clone()),
+                        )
+                    },
                 ) {
-                    Ok(prediction) => {
-                        // Verify the local file size & modified time did not change during analysis.
-                        let Ok(meta_after) = fs::metadata(&full_path) else {
-                            return FileAnalyzeOutcome::Skipped;
-                        };
-                        if meta_after.len() as i64 != content_size
-                            || meta_after.modified().ok() != meta_before.modified().ok()
-                        {
-                            return FileAnalyzeOutcome::Skipped;
-                        }
-                        FileAnalyzeOutcome::Ready(prediction)
-                    }
+                    Ok(Some(Some(out))) => match out.semantic_tone {
+                        Some((_, prediction)) => FileAnalyzeOutcome::Ready(prediction),
+                        None => FileAnalyzeOutcome::Skipped,
+                    },
+                    Ok(Some(None)) | Ok(None) => FileAnalyzeOutcome::Skipped,
                     Err(_) => FileAnalyzeOutcome::Failed,
-                }
-            })();
-            (file_id, content_hash, content_size, source_uuid, outcome)
-        });
+                };
+                drop(timeout_guard);
+                drop(permit);
+                (file_id, content_hash, content_size, source_uuid, outcome)
+            });
+        }
     }
 
     while let Some(res) = active_tasks.join_next().await {

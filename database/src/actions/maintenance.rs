@@ -26,7 +26,7 @@ use crate::actions::resolved_metadata::encode_provenance;
 use crate::actions::resolved_metadata::lifecycle::{BrowseKind, allocate_handle};
 use crate::actions::resolved_metadata::synced::TAG_LIMIT;
 use crate::actions::search::{catalog_doc_count, replace_catalog_terms};
-use crate::actions::utils::background_compute_pool;
+use crate::actions::utils::run_background_compute;
 use crate::entities::music_metadata::{album_summaries, browse_handles};
 use crate::entities::{media_cover_art, media_files, search_index, source_tags};
 use crate::sync::SeaOrmSyncStore;
@@ -136,29 +136,27 @@ async fn normalize_oversized_covers(
         // over the shared background compute pool so peak decoded-image
         // memory stays bounded. A row whose bytes do not decode is skipped,
         // not fatal to the whole run.
-        let prepared = tokio::task::spawn_blocking(move || {
-            background_compute_pool().install(|| {
-                rows.into_par_iter()
-                    .filter_map(|mut row| {
-                        let original_len = row.binary.len();
-                        let binary = std::mem::take(&mut row.binary);
-                        match normalize_cover_art_bytes(binary) {
-                            Ok(bytes) if bytes.len() < original_len => {
-                                // Resizing to 1024px does not meaningfully move
-                                // the dominant color; keep the stored one.
-                                let primary_color =
-                                    row.primary_color.or_else(|| get_primary_color(&bytes));
-                                Some((row, bytes, primary_color))
-                            }
-                            Ok(_) => None,
-                            Err(error) => {
-                                log::warn!("Skipping cover art row {}: {error:#}", row.id);
-                                None
-                            }
+        let prepared = run_background_compute(move || {
+            rows.into_par_iter()
+                .filter_map(|mut row| {
+                    let original_len = row.binary.len();
+                    let binary = std::mem::take(&mut row.binary);
+                    match normalize_cover_art_bytes(binary) {
+                        Ok(bytes) if bytes.len() < original_len => {
+                            // Resizing to 1024px does not meaningfully move
+                            // the dominant color; keep the stored one.
+                            let primary_color =
+                                row.primary_color.or_else(|| get_primary_color(&bytes));
+                            Some((row, bytes, primary_color))
                         }
-                    })
-                    .collect::<Vec<_>>()
-            })
+                        Ok(_) => None,
+                        Err(error) => {
+                            log::warn!("Skipping cover art row {}: {error:#}", row.id);
+                            None
+                        }
+                    }
+                })
+                .collect::<Vec<_>>()
         })
         .await
         .context("cover art normalization task failed")?;

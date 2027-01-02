@@ -126,7 +126,24 @@ impl Analyzer {
     }
 
     pub fn process(&mut self, fsio: &FsIo, file_path: &str) -> Result<Option<AudioDescription>> {
-        let mut format = get_format(fsio, file_path)?;
+        let format = get_format(fsio, file_path)?;
+        self.process_format(format)
+    }
+
+    /// Analyze an in-memory audio buffer without reopening or re-reading the file.
+    pub fn process_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        extension: Option<&str>,
+    ) -> Result<Option<AudioDescription>> {
+        let format = get_format_from_bytes(bytes, extension)?;
+        self.process_format(format)
+    }
+
+    fn process_format(
+        &mut self,
+        mut format: Box<dyn FormatReader>,
+    ) -> Result<Option<AudioDescription>> {
         let track = format
             .tracks()
             .iter()
