@@ -8,6 +8,7 @@ import '../../widgets/navigation_bar/page_content_frame.dart';
 
 import 'widgets/deduplicate_threshold_setting.dart';
 import 'widgets/language_setting.dart';
+import 'widgets/models_assets_setting.dart';
 import 'widgets/performance_level_setting.dart';
 import 'widgets/closing_window_behavior_setting.dart';
 
@@ -36,6 +37,7 @@ class _SettingsAnalysisState extends State<SettingsAnalysis> {
                 DeduplicateThresholdSetting(),
               ],
             ),
+            const ModelsAssetsSetting(),
           ],
         ),
       ),

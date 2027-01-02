@@ -14,6 +14,7 @@ mod apple_music_held;
 mod apple_music_import;
 mod apple_music_sync;
 mod apple_music_translate;
+pub mod asset_runtime;
 mod character;
 #[macro_use]
 mod macros;
@@ -192,6 +193,7 @@ async fn main() {
 
     start_standalone_request_receivers();
     tokio::spawn(handlers::gpu::receive_gpu_benchmark_requests());
+    tokio::spawn(handlers::assets::receive_asset_requests(node::node_slot()));
     tokio::spawn(session::hosted::receive_hosted_player_events(
         node::node_slot(),
     ));

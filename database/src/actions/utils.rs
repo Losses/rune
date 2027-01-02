@@ -338,7 +338,34 @@ macro_rules! parallel_media_files_processing {
             $fsio,
             $process_fn,
             (),
-            |db, file, analysis_result, _ctx| $result_handler(db, file, analysis_result)
+            |db, file, analysis_result, _ctx| $result_handler(db, file, analysis_result),
+            clone = []
+        )
+    };
+    (
+        $main_db:expr,
+        $batch_size:expr,
+        $progress_callback:expr,
+        $cancel_token:expr,
+        $cursor_query:expr,
+        $lib_path:expr,
+        $fsio:expr,
+        $process_fn:expr,
+        $result_handler:expr,
+        clone = [$($cap:ident),* $(,)?]
+    ) => {
+        $crate::parallel_media_files_processing!(
+            $main_db,
+            $batch_size,
+            $progress_callback,
+            $cancel_token,
+            $cursor_query,
+            $lib_path,
+            $fsio,
+            $process_fn,
+            (),
+            |db, file, analysis_result, _ctx| $result_handler(db, file, analysis_result),
+            clone = [$($cap),*]
         )
     };
     (
@@ -352,6 +379,33 @@ macro_rules! parallel_media_files_processing {
         $process_fn:expr,
         $handler_ctx:expr,
         $result_handler:expr
+    ) => {
+        $crate::parallel_media_files_processing!(
+            $main_db,
+            $batch_size,
+            $progress_callback,
+            $cancel_token,
+            $cursor_query,
+            $lib_path,
+            $fsio,
+            $process_fn,
+            $handler_ctx,
+            $result_handler,
+            clone = []
+        )
+    };
+    (
+        $main_db:expr,
+        $batch_size:expr,
+        $progress_callback:expr,
+        $cancel_token:expr,
+        $cursor_query:expr,
+        $lib_path:expr,
+        $fsio:expr,
+        $process_fn:expr,
+        $handler_ctx:expr,
+        $result_handler:expr,
+        clone = [$($cap:ident),* $(,)?]
     ) => {{
         use async_channel;
         use log::{error, info, warn};
@@ -497,6 +551,7 @@ macro_rules! parallel_media_files_processing {
 
                             let lib_path = Arc::clone(&$lib_path);
                             let fsio = $fsio.clone();
+                            $(let $cap = Arc::clone(&$cap);)*
                             let processed_count = Arc::clone(&processed_count);
                             let progress_callback = Arc::clone(&progress_callback);
                             let result_lock = Arc::clone(&result_lock);

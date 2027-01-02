@@ -1,7 +1,10 @@
 //! What real names are read as. The two lists were measured when the rules were designed.
 
-use name_reading::{Evidence, Language, read_name};
+#[cfg(feature = "embed-ipadic")]
+use name_reading::Language;
+use name_reading::{Evidence, read_name};
 
+#[cfg(feature = "embed-ipadic")]
 const JAPANESE: &[&str] = &[
     "米津玄師",
     "椎名林檎",
@@ -35,6 +38,7 @@ const JAPANESE: &[&str] = &[
     "女王蜂",
 ];
 
+#[cfg(feature = "embed-ipadic")]
 const CHINESE: &[&str] = &[
     "周杰伦",
     "周杰倫",
@@ -87,6 +91,7 @@ fn sort_tags(tags: &[&str]) -> Evidence {
     }
 }
 
+#[cfg(feature = "embed-ipadic")]
 fn language_tag(tag: &str) -> Evidence {
     Evidence {
         languages: vec![tag.to_owned()],
@@ -94,6 +99,7 @@ fn language_tag(tag: &str) -> Evidence {
     }
 }
 
+#[cfg(feature = "embed-ipadic")]
 fn song_titles(titles: usize, kana_titles: usize) -> Evidence {
     Evidence {
         titles,
@@ -103,6 +109,7 @@ fn song_titles(titles: usize, kana_titles: usize) -> Evidence {
 }
 
 /// The names of the list that are read as Japanese with nothing but the name to go by.
+#[cfg(feature = "embed-ipadic")]
 fn read_as_japanese(names: &[&str]) -> Vec<String> {
     names
         .iter()
@@ -111,6 +118,7 @@ fn read_as_japanese(names: &[&str]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "embed-ipadic")]
 #[test]
 fn the_goal_table_holds() {
     for (name, group) in [
@@ -127,6 +135,7 @@ fn the_goal_table_holds() {
     }
 }
 
+#[cfg(feature = "embed-ipadic")]
 #[test]
 fn names_alone_decide_as_measured() {
     let japanese = read_as_japanese(JAPANESE);
@@ -135,6 +144,7 @@ fn names_alone_decide_as_measured() {
     assert_eq!(read_as_japanese(CHINESE), ["中島愛樂團"]);
 }
 
+#[cfg(feature = "embed-ipadic")]
 #[test]
 fn old_form_kanji_stay_japanese() {
     assert_eq!(letter("髙橋優"), "T");
@@ -155,6 +165,7 @@ fn an_undecided_name_stays_in_pinyin() {
     assert_eq!(letter("星野源"), "X");
 }
 
+#[cfg(feature = "embed-ipadic")]
 #[test]
 fn song_titles_settle_an_undecided_name() {
     assert_eq!(read_name("星野源", &song_titles(10, 2)).group, "H");
@@ -165,6 +176,7 @@ fn song_titles_settle_an_undecided_name() {
     assert_eq!(read_name("星野源", &song_titles(0, 0)).group, "X");
 }
 
+#[cfg(feature = "embed-ipadic")]
 #[test]
 fn language_tags_settle_an_undecided_name() {
     for tag in ["jpn", "ja", "Japanese", "Jpan"] {
@@ -185,6 +197,7 @@ fn language_tags_settle_an_undecided_name() {
     );
 }
 
+#[cfg(feature = "embed-ipadic")]
 #[test]
 fn an_album_follows_its_artist() {
     let by = |artist| Evidence {
@@ -221,6 +234,7 @@ fn the_most_common_sort_tag_wins_and_then_the_first() {
     assert_eq!(read_name("椎名林檎", &sort_tags(&["B", "A"])).group, "A");
 }
 
+#[cfg(feature = "embed-ipadic")]
 #[test]
 fn a_sort_tag_that_is_no_reading_is_ignored() {
     for useless in ["", "  ", "--", "椎名林檎"] {

@@ -14,6 +14,7 @@ import 'widgets/settings/force_zune_settings.dart';
 import 'widgets/settings/fs_self_test_settings.dart';
 import 'widgets/settings/library_cover_wallpaper_settings.dart';
 import 'widgets/settings/mild_spectrum_settings.dart';
+import 'widgets/settings/offline_data_source_settings.dart';
 import 'widgets/settings/roaming_artist_spacing_settings.dart';
 import 'widgets/settings/tray_icon_color_mode_settings.dart';
 import 'widgets/settings/visualizer_diagnostics_settings.dart';
@@ -62,6 +63,7 @@ class SettingsLaboratory extends StatelessWidget {
               children: const [
                 DatabaseMaintenanceSettings(),
                 FsSelfTestSettings(),
+                OfflineDataSourceSettings(),
               ],
             ),
           ],

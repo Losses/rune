@@ -2,31 +2,26 @@
 name = "name-reading"
 version = "0.1.0"
 edition = "2024"
-publish = false
-description = "How the name of an artist or album is read, for the letter it is listed under."
 license = "MPL-2.0"
 
 [lib]
 name = "name_reading"
 path = "src/lib.rs"
 
+[features]
+default = []
+embed-ipadic = ["lindera/embed-ipadic"]
+test-support = []
+
 [dependencies]
 deunicode = "1.6.0"
 encoding_rs = "0.8"
+# When the optional `embed-ipadic` feature is enabled, Lindera's build script downloads the
+# dictionary this exact version pins by SHA-256. The offline Nix build (`nix/packages/rune-server.nix`)
+# and `scripts/assets/build_asset_pack.sh` serve the same file, so change all three together.
+lindera = { version = "=7.4.3", default-features = false }
 log = "0.4.22"
 unicode-normalization = "0.1"
-
-# The build script downloads the dictionary this exact version pins by SHA-256. Update
-# nix/packages/rune.nix and scripts/macos_ipadic.sh when changing the version.
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-lindera = { version = "=7.4.3", default-features = false, features = ["embed-ipadic"] }
-
-# Keep IPADIC out of Lindera itself so the app can omit all references to its rlib.
-# Its build script still populates the cache for scripts/macos_ipadic.sh.
-[target.'cfg(target_os = "macos")'.dependencies]
-anyhow = "1.0.98"
-lindera = { version = "=7.4.3", default-features = false }
-lindera-ipadic = { version = "=7.4.3", features = ["embed-ipadic"] }
 
 [lints]
 workspace = true

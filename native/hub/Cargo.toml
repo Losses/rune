@@ -22,6 +22,7 @@ path = "src/server/client/main.rs"
 
 [features]
 sync-crash-probe = ["database/sync-crash-probe"]
+embed-ipadic = ["name-reading/embed-ipadic"]
 
 [dependencies]
 rinf = "8.11.0"
@@ -31,6 +32,8 @@ lyric = { path = "../../lyric" }
 database = { path = "../../database" }
 generative_art = { path = "../../generative-art" }
 semantic-tone = { path = "../../semantic-tone" }
+asset-store = { path = "../../asset-store" }
+name-reading = { path = "../../name-reading" }
 png = "0.17.14"
 sync = { path = "../../sync" }
 sync-orm = { path = "../../sync-orm" }
@@ -135,6 +138,7 @@ md5 = "0.7.0"
 apple-music = { path = "../../apple-music", features = ["test-fixtures"] }
 database = { path = "../../database", features = ["test-fixtures"] }
 fsio = { path = "../../fsio", features = ["test-fixtures"] }
+name-reading = { path = "../../name-reading", features = ["embed-ipadic"] }
 playback = { path = "../../playback", features = ["test-output"] }
 tokio = { version = "1.44.2", features = ["test-util"] }
 hyper = "1.6.0"

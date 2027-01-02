@@ -1,0 +1,101 @@
+name: Publish Rune Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v2027.01)"
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag and checkout ref
+        id: tag
+        env:
+          API_URL: ${{ github.api_url }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            value="$INPUT_TAG"
+          else
+            value="$REF_NAME"
+          fi
+          if [[ ! "$value" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Error: invalid release tag '$value'" >&2
+            exit 1
+          fi
+          exact_ref="refs/tags/${value}"
+          body_file="$(mktemp)"
+          trap 'rm -f "$body_file"' EXIT
+          http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${API_URL}/repos/${REPO}/git/ref/tags/${value}")"
+          if [[ "$http_code" == "200" ]]; then
+            if jq -e --arg ref "$exact_ref" 'type == "object" and .ref == $ref' "$body_file" >/dev/null; then
+              checkout_ref="$exact_ref"
+              tag_exists="true"
+            elif jq -e --arg ref "$exact_ref" 'type == "array" and (map(.ref) | index($ref) == null)' "$body_file" >/dev/null; then
+              checkout_ref="${GITHUB_SHA}"
+              tag_exists="false"
+            else
+              echo "Error: unexpected tag lookup response for '$exact_ref'" >&2
+              cat "$body_file" >&2
+              exit 1
+            fi
+          elif [[ "$http_code" == "404" ]]; then
+            checkout_ref="${GITHUB_SHA}"
+            tag_exists="false"
+          else
+            echo "Error: GitHub API tag lookup failed with HTTP $http_code" >&2
+            cat "$body_file" >&2
+            exit 1
+          fi
+          printf 'value=%s\n' "$value" >> "$GITHUB_OUTPUT"
+          printf 'checkout_ref=%s\n' "$checkout_ref" >> "$GITHUB_OUTPUT"
+          printf 'tag_exists=%s\n' "$tag_exists" >> "$GITHUB_OUTPUT"
+
+      - name: Check out release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.checkout_ref }}
+
+      - name: Build deterministic asset pack
+        run: |
+          chmod +x scripts/assets/build_asset_pack.sh
+          scripts/assets/build_asset_pack.sh --out dist/assets
+
+      - name: Verify generated files
+        run: |
+          ls -lh dist/assets
+          cat dist/assets/manifest.json
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.value }}
+          TAG_EXISTS: ${{ steps.tag.outputs.tag_exists }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Error: release '$TAG' already exists; publish a new tag instead of overwriting assets in place." >&2
+            exit 1
+          fi
+          if [[ "$TAG_EXISTS" == "true" ]]; then
+            gh release create "$TAG" dist/assets/* --title "$TAG" --generate-notes --latest
+          else
+            gh release create "$TAG" dist/assets/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest
+          fi

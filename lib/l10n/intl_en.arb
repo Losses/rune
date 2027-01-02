@@ -4872,5 +4872,213 @@
   "deduplicationWorkerFailed": "The deduplication task stopped unexpectedly. Try again.",
   "@deduplicationWorkerFailed": {
     "description": "Error message shown in a dialog when the background deduplication worker fails."
+  },
+  "offlineData": "Offline data",
+  "@offlineData": {
+    "description": "Settings group heading for user-facing offline data items."
+  },
+  "offlineDataSource": "Offline data source",
+  "@offlineDataSource": {
+    "description": "Laboratory setting title for the offline data catalog URL."
+  },
+  "offlineDataConfigureSource": "Configure",
+  "@offlineDataConfigureSource": {
+    "description": "Button label to open the offline data source dialog."
+  },
+  "offlineDataDialogTitle": "Offline data source",
+  "@offlineDataDialogTitle": {
+    "description": "Title of the offline data source configuration dialog."
+  },
+  "offlineDataDialogSubtitle": "Enter an HTTPS catalog URL for optional offline data, use the default catalog, or disable downloads.",
+  "@offlineDataDialogSubtitle": {
+    "description": "Body text inside the offline data source configuration dialog."
+  },
+  "offlineDataDialogPlaceholder": "https://example.com/assets/manifest.json",
+  "@offlineDataDialogPlaceholder": {
+    "description": "Placeholder URL in the offline data source text box."
+  },
+  "offlineDataCheckUpdates": "Check for updates",
+  "@offlineDataCheckUpdates": {
+    "description": "Button to check for new or updated offline data."
+  },
+  "offlineDataBuiltIn": "Built-in.",
+  "@offlineDataBuiltIn": {
+    "description": "Status subtitle when an item uses its built-in copy."
+  },
+  "offlineDataDownloaded": "Downloaded.",
+  "@offlineDataDownloaded": {
+    "description": "Status subtitle when an item is downloaded without known size."
+  },
+  "offlineDataNotDownloadedSize": "Not downloaded · {size}.",
+  "@offlineDataNotDownloadedSize": {
+    "description": "Status subtitle when an item is available to download with known size.",
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "offlineDataUpdateAvailableSize": "Update available · {size}.",
+  "@offlineDataUpdateAvailableSize": {
+    "description": "Status subtitle when an update is available with known size.",
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "offlineDataConnecting": "Connecting…",
+  "@offlineDataConnecting": {
+    "description": "Progress subtitle while connecting to download offline data."
+  },
+  "offlineDataDownloading": "Downloading · {percent}% ({downloaded} / {total})",
+  "@offlineDataDownloading": {
+    "description": "Progress subtitle showing download percentage and byte counts.",
+    "placeholders": {
+      "percent": {
+        "type": "int"
+      },
+      "downloaded": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "offlineDataDownloadingUnknown": "Downloading · {downloaded}",
+  "@offlineDataDownloadingUnknown": {
+    "description": "Progress subtitle showing downloaded bytes when total size is unknown.",
+    "placeholders": {
+      "downloaded": {
+        "type": "String"
+      }
+    }
+  },
+  "offlineDataVerifying": "Verifying…",
+  "@offlineDataVerifying": {
+    "description": "Progress subtitle while verifying downloaded offline data."
+  },
+  "offlineDataInstalling": "Installing…",
+  "@offlineDataInstalling": {
+    "description": "Progress subtitle while installing downloaded offline data."
+  },
+  "offlineDataDownloadFailed": "Download failed.",
+  "@offlineDataDownloadFailed": {
+    "description": "Short user-facing subtitle and dialog body when a download fails."
+  },
+  "offlineDataDownload": "Download",
+  "@offlineDataDownload": {
+    "description": "Button to download an offline data item."
+  },
+  "offlineDataRetry": "Retry",
+  "@offlineDataRetry": {
+    "description": "Button to retry a failed offline data download."
+  },
+  "offlineDataUpdate": "Update",
+  "@offlineDataUpdate": {
+    "description": "Button to update a downloaded offline data item."
+  },
+  "offlineDataDetails": "Details",
+  "@offlineDataDetails": {
+    "description": "Button to view technical details of a failed download."
+  },
+  "offlineDataRemove": "Remove",
+  "@offlineDataRemove": {
+    "description": "Button to remove downloaded offline data."
+  },
+  "offlineDataRemoveTitle": "Remove offline data?",
+  "@offlineDataRemoveTitle": {
+    "description": "Confirmation dialog title when removing downloaded offline data."
+  },
+  "offlineDataRemoveMessage": "Remove the downloaded copy of {name} to free space? Rune will fall back to the built-in version if available.",
+  "@offlineDataRemoveMessage": {
+    "description": "Confirmation dialog body when removing downloaded offline data.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "offlineDataJapaneseTitle": "Japanese reading",
+  "@offlineDataJapaneseTitle": {
+    "description": "User-facing name for Japanese reading offline data."
+  },
+  "offlineDataJapaneseSubtitle": "Sorts and searches Japanese titles by pronunciation.",
+  "@offlineDataJapaneseSubtitle": {
+    "description": "Short user-facing description for Japanese reading offline data."
+  },
+  "offlineDataAudioTitle": "Audio analysis",
+  "@offlineDataAudioTitle": {
+    "description": "User-facing name for audio analysis offline data."
+  },
+  "offlineDataAudioSubtitle": "Analyzes mood and tone for mixes and recommendations.",
+  "@offlineDataAudioSubtitle": {
+    "description": "Short user-facing description for audio analysis offline data."
+  },
+  "offlineDataMoodConceptsTitle": "Mood concepts",
+  "@offlineDataMoodConceptsTitle": {
+    "description": "User-facing name for optional mood concepts offline data."
+  },
+  "offlineDataMoodConceptsSubtitle": "Adds finer mood labels for smart mixes.",
+  "@offlineDataMoodConceptsSubtitle": {
+    "description": "Short user-facing description for optional mood concepts offline data."
+  },
+  "offlineDataTextSearchTitle": "Text search index",
+  "@offlineDataTextSearchTitle": {
+    "description": "User-facing name for optional text search index offline data."
+  },
+  "offlineDataTextSearchSubtitle": "Matches natural-language descriptions to tracks.",
+  "@offlineDataTextSearchSubtitle": {
+    "description": "Short user-facing description for optional text search index offline data."
+  },
+  "offlineDataOptionalSubtitle": "Optional downloadable data.",
+  "@offlineDataOptionalSubtitle": {
+    "description": "Fallback description for optional downloadable offline data."
+  },
+  "offlineDataSourceBuiltInDefault": "Default (Losses/rune-assets)",
+  "@offlineDataSourceBuiltInDefault": {
+    "description": "Subtitle shown when the built-in GitHub Releases catalog is selected."
+  },
+  "offlineDataSourceDisabled": "Offline only",
+  "@offlineDataSourceDisabled": {
+    "description": "Subtitle shown when remote offline data downloads are disabled."
+  },
+  "offlineDataUseDefault": "Use default",
+  "@offlineDataUseDefault": {
+    "description": "Button to reset the offline data source to the built-in default catalog."
+  },
+  "offlineDataDisable": "Disable",
+  "@offlineDataDisable": {
+    "description": "Button to disable remote offline data downloads."
+  },
+  "offlineDataItemSubtitle": "{description} {status}",
+  "@offlineDataItemSubtitle": {
+    "description": "Combines an offline data item's short description with its current status.",
+    "placeholders": {
+      "description": {
+        "type": "String"
+      },
+      "status": {
+        "type": "String"
+      }
+    }
+  },
+  "offlineDataReadyToDownload": "Download to enable offline support.",
+  "@offlineDataReadyToDownload": {
+    "description": "Status shown when an item is ready to be downloaded on demand before catalog metadata is fetched."
+  },
+  "offlineDataDisabledHint": "Offline downloads are disabled.",
+  "@offlineDataDisabledHint": {
+    "description": "Status shown when an item is not downloaded and remote downloads are disabled."
+  },
+  "offlineDataDownloadedOnDisk": "Downloaded · {size} on disk.",
+  "@offlineDataDownloadedOnDisk": {
+    "description": "Status shown when an item is downloaded externally with its real uncompressed disk size.",
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
   }
 }

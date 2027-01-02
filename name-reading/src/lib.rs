@@ -12,6 +12,14 @@ use std::collections::BTreeMap;
 
 use deunicode::deunicode;
 
+#[cfg(feature = "test-support")]
+pub use dictionary::build_test_dictionary_dir;
+pub use dictionary::{
+    DictionarySource, active_dictionary_source, current_rules_version,
+    current_rules_version_and_generation, dictionary_available, dictionary_generation,
+    loaded_dictionary_source, probe_dictionary_source, reload_dictionary,
+    set_external_dictionary_dir, validate_dictionary_dir,
+};
 pub use kana::contains_kana;
 pub use language::{Language, contains_kanji};
 
@@ -134,8 +142,10 @@ mod tests {
         assert_eq!(reading_of("Zhou Jie Lun", None).sort_key, "zhou jie lun");
     }
 
+    #[cfg(feature = "embed-ipadic")]
     #[test]
     fn words_are_kept_apart() {
+        let _guard = dictionary::tests::StateGuard::acquire();
         let key = |name| read_name(name, &Evidence::default()).sort_key;
         assert_eq!(key("宇多田ヒカル"), "utada hikaru");
         assert_eq!(key("東京事変"), "toukyou jihen");

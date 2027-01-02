@@ -244,7 +244,7 @@ jobs:
             unset PKG_CONFIG_PATH
             export PKG_CONFIG_LIBDIR="/usr/lib/riscv64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
           fi
-          cargo build --release --target "$RUST_TARGET" -p hub --bin rune-server --bin rune-client
+          cargo build --release --target "$RUST_TARGET" -p hub --bin rune-server --bin rune-client --features embed-ipadic
 
       - name: Package server archive and prepare Docker binaries
         env:
@@ -389,7 +389,7 @@ jobs:
         env:
           RUST_TARGET: ${{ matrix.rust_target }}
         run: |
-          cargo build --release --target $env:RUST_TARGET -p hub --bin rune-server --bin rune-client
+          cargo build --release --target $env:RUST_TARGET -p hub --bin rune-server --bin rune-client --features embed-ipadic
 
       - name: Package server archive
         shell: pwsh
@@ -498,8 +498,8 @@ jobs:
       - name: Build rune-server and rune-client (x86_64 and arm64)
         run: |
           set -euo pipefail
-          cargo build --release --target x86_64-apple-darwin -p hub --bin rune-server --bin rune-client
-          cargo build --release --target aarch64-apple-darwin -p hub --bin rune-server --bin rune-client
+          cargo build --release --target x86_64-apple-darwin -p hub --bin rune-server --bin rune-client --features embed-ipadic
+          cargo build --release --target aarch64-apple-darwin -p hub --bin rune-server --bin rune-client --features embed-ipadic
 
       - name: Combine universal binaries with lipo
         run: |

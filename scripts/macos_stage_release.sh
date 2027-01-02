@@ -6,13 +6,10 @@ build_script=${1:?Usage: ./scripts/macos_stage_release.sh <build-script>}
 cd "$(dirname "$0")/.."
 
 export RUNE_MACOS_RESOURCES_DIR="$PWD/temp_macos/Rune.app/Contents/Resources"
-export LINDERA_BUILD_DICTIONARY_CACHE_DIR="${LINDERA_BUILD_DICTIONARY_CACHE_DIR:-$PWD/build/lindera-cache}"
 # Flutter forwards FLUTTER_XCODE_* as build settings to the CargoKit script phase.
 export FLUTTER_XCODE_RUNE_MACOS_RESOURCES_DIR="$RUNE_MACOS_RESOURCES_DIR"
-export FLUTTER_XCODE_LINDERA_BUILD_DICTIONARY_CACHE_DIR="$LINDERA_BUILD_DICTIONARY_CACHE_DIR"
 "$build_script"
 ./scripts/macos_3_prepare_before_sign.sh
-./scripts/macos_ipadic.sh
 
 # Preserve the relative paths used by the visualizer and include attribution.
 font=visualizer/src/scene/builtin_states/pixel_city/font
@@ -30,7 +27,7 @@ from pathlib import Path
 resources = Path(sys.argv[1])
 binary = resources.parent / "Frameworks/rinf.framework/rinf"
 with binary.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
-    for folder in (resources / "ipadic", resources / "visualizer"):
+    for folder in (resources / "visualizer",):
         payloads = [
             path
             for path in folder.rglob("*")

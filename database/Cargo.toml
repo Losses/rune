@@ -82,6 +82,7 @@ image = "0.25.2"
 database = { path = ".", features = ["test-fixtures"] }
 fsio = { path = "../fsio", features = ["test-fixtures"] }
 migration = { path = "../migration", features = ["test-fixtures"] }
+name-reading = { path = "../name-reading", features = ["embed-ipadic", "test-support"] }
 
 [lints]
 workspace = true

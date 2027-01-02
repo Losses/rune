@@ -1,0 +1,34 @@
+[package]
+name = "asset-store"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Cross-platform lazy asset and model downloader with resumable transfers, safe extraction, content-addressed storage, and single-flight deduplication."
+license = "MPL-2.0"
+
+[lib]
+name = "asset_store"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = "0.1.83"
+flate2 = "1"
+futures-util = "0.3.31"
+hex = "0.4"
+reqwest = { version = "0.12.18", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.10.8"
+tar = "0.4"
+tempfile = "3.20.0"
+thiserror = "2.0.3"
+tokio = { version = "1.44.2", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7.11"
+url = "2.5.4"
+
+[dev-dependencies]
+axum = "0.8.1"
+tokio = { version = "1.44.2", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
