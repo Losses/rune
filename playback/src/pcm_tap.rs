@@ -118,10 +118,14 @@ fn try_lock_recovering<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     }
 }
 
-pub struct PcmTap {
+struct ProducerState {
+    producer: Option<Producer<f32>>,
     /// The marks of the current ring: every ring has marks of its own, so a consumer of an old
     /// ring can never move the reading place of the new one.
-    marks: Mutex<Arc<PcmMarks>>,
+    marks: Arc<PcmMarks>,
+}
+
+pub struct PcmTap {
     next_source: AtomicU64,
     enabled: AtomicBool,
     capacity: usize,
@@ -129,7 +133,7 @@ pub struct PcmTap {
     sample_rate: Arc<AtomicU32>,
     /// Generation counter - increments on each ring replacement
     generation: Arc<AtomicU64>,
-    producer: Mutex<Option<Producer<f32>>>,
+    producer: Mutex<ProducerState>,
     consumer: Mutex<Option<Consumer<f32>>>,
 }
 
@@ -140,14 +144,16 @@ impl PcmTap {
 
     pub fn with_capacity(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
-            marks: Mutex::new(Arc::new(PcmMarks::new())),
             next_source: AtomicU64::new(1),
             enabled: AtomicBool::new(false),
             capacity,
             channels: Arc::new(AtomicU32::new(0)),
             sample_rate: Arc::new(AtomicU32::new(0)),
             generation: Arc::new(AtomicU64::new(1)),
-            producer: Mutex::new(None),
+            producer: Mutex::new(ProducerState {
+                producer: None,
+                marks: Arc::new(PcmMarks::new()),
+            }),
             consumer: Mutex::new(None),
         })
     }
@@ -167,28 +173,33 @@ impl PcmTap {
 
     /// Where each track starts in the ring (see [`PcmMarks`]).
     pub fn marks(&self) -> Arc<PcmMarks> {
-        Arc::clone(&self.marks.lock().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(
+            &self
+                .producer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .marks,
+        )
     }
 
     /// [`Self::take_consumer`], with the marks of the same ring.
     ///
     /// Allocates the ring (and starts its marks) lazily on the first checkout, as
-    /// [`Self::take_consumer`] does. Lock order: consumer, producer, marks.
+    /// [`Self::take_consumer`] does. Lock order: consumer, producer.
     pub fn take_consumer_with_marks(&self) -> Option<(Consumer<f32>, Arc<PcmMarks>)> {
         // The ring is replaced under this lock, so the marks are those of this consumer's ring.
         let mut consumer_guard = self.consumer.lock().ok()?;
-        if let Some(consumer) = consumer_guard.take() {
-            let marks = self.marks();
-            return Some((consumer, marks));
-        }
         let mut producer_guard = self.producer.lock().ok()?;
-        if producer_guard.is_some() {
+        if let Some(consumer) = consumer_guard.take() {
+            return Some((consumer, Arc::clone(&producer_guard.marks)));
+        }
+        if producer_guard.producer.is_some() {
             return None;
         }
         let (new_producer, new_consumer) = RingBuffer::new(self.capacity);
-        *producer_guard = Some(new_producer);
         let fresh = Arc::new(PcmMarks::new());
-        *self.marks.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&fresh);
+        producer_guard.producer = Some(new_producer);
+        producer_guard.marks = Arc::clone(&fresh);
         Some((new_consumer, fresh))
     }
 
@@ -216,11 +227,10 @@ impl PcmTap {
             if !self.is_enabled() {
                 let mut producer_guard =
                     self.producer.lock().unwrap_or_else(PoisonError::into_inner);
-                *producer_guard = None;
+                producer_guard.producer = None;
                 *consumer_guard = None;
                 // The ring is gone: its marks mean nothing to the next one.
-                *self.marks.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Arc::new(PcmMarks::new());
+                producer_guard.marks = Arc::new(PcmMarks::new());
                 drop(consumer);
                 return;
             }
@@ -245,10 +255,9 @@ impl PcmTap {
         // Lock consumer first as it's less likely to be held during audio playback.
         let mut consumer_guard = self.consumer.lock().unwrap_or_else(PoisonError::into_inner);
         let mut producer_guard = self.producer.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut marks_guard = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
 
-        if producer_guard.is_none() && consumer_guard.is_none() {
-            *marks_guard = Arc::new(PcmMarks::new());
+        if producer_guard.producer.is_none() && consumer_guard.is_none() {
+            producer_guard.marks = Arc::new(PcmMarks::new());
             self.generation.fetch_add(1, Ordering::AcqRel);
             return;
         }
@@ -256,10 +265,10 @@ impl PcmTap {
         let (new_producer, new_consumer) = RingBuffer::new(self.capacity);
 
         // Both locks acquired - replace atomically
-        let old_producer = producer_guard.replace(new_producer);
+        let old_producer = producer_guard.producer.replace(new_producer);
         let old_consumer = consumer_guard.replace(new_consumer);
         // The new ring starts at 0: the old marks mean nothing to it.
-        *marks_guard = Arc::new(PcmMarks::new());
+        producer_guard.marks = Arc::new(PcmMarks::new());
         drop(old_producer);
         drop(old_consumer);
 
@@ -340,7 +349,8 @@ impl PcmTap {
     /// cannot take them all (a partial batch would split a frame and shift the channels).
     fn push(&self, samples: &[f32], source_generation: u64, source_id: u64) {
         if let Some(mut producer_guard) = try_lock_recovering(&self.producer)
-            && let Some(producer) = producer_guard.as_mut()
+            && let state = &mut *producer_guard
+            && let Some(producer) = state.producer.as_mut()
             && let Ok(mut chunk) = producer.write_chunk_uninit(samples.len())
         {
             // Check generation while holding the producer lock to prevent stale writes.
@@ -352,10 +362,7 @@ impl PcmTap {
             }
             // The mark goes in before the samples, so a consumer never pops samples whose
             // source it cannot find.
-            let Some(marks) = try_lock_recovering(&self.marks) else {
-                return;
-            };
-            if !marks.note(source_id, samples.len()) {
+            if !state.marks.note(source_id, samples.len()) {
                 return;
             }
             let (first, second) = chunk.as_mut_slices();
@@ -1248,6 +1255,7 @@ mod tests {
             tap.producer
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .producer
                 .is_none(),
             "ring buffer must not be allocated until a consumer is taken"
         );
@@ -1265,6 +1273,7 @@ mod tests {
             tap.producer
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .producer
                 .is_none(),
             "format change while unallocated must not allocate the ring buffer"
         );
@@ -1276,6 +1285,7 @@ mod tests {
             tap.producer
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .producer
                 .is_some()
         );
 
@@ -1285,6 +1295,7 @@ mod tests {
             tap.producer
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .producer
                 .is_some()
         );
         assert!(
@@ -1302,6 +1313,7 @@ mod tests {
             tap.producer
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .producer
                 .is_none(),
             "producer must be dropped when restoring a disabled consumer"
         );
@@ -1596,17 +1608,14 @@ mod tests {
         let tap = PcmTap::new();
         tap.set_enabled(true);
         let mut consumer = tap.take_consumer().unwrap();
-        // Poison the tap's own locks the way a panicking audio thread would.
-        for _ in 0..2 {
-            let tap = Arc::clone(&tap);
-            let _ = std::thread::spawn(move || {
-                let _producer = tap.producer.lock().unwrap();
-                let _marks = tap.marks.lock().unwrap();
-                panic!("poison the locks");
-            })
-            .join();
-        }
-        assert!(tap.producer.is_poisoned() && tap.marks.is_poisoned());
+        // Poison the tap's merged producer+marks lock the way a panicking audio thread would.
+        let poisoned_tap = Arc::clone(&tap);
+        let _ = std::thread::spawn(move || {
+            let _producer = poisoned_tap.producer.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(tap.producer.is_poisoned());
         let played: Vec<f32> = tap.wrap(buffer(2, 48_000, &[1000_i16; 16])).collect();
         assert_eq!(played.len(), 16);
         let mut taken = 0;
@@ -1629,5 +1638,37 @@ mod tests {
         tap.restore_consumer(consumer);
         let (_consumer, again) = tap.take_consumer_with_marks().unwrap();
         assert!(Arc::ptr_eq(&after, &again));
+    }
+
+    #[test]
+    fn merged_producer_and_marks_preserve_ordering_across_sources_and_recreate() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let (mut consumer, marks) = tap.take_consumer_with_marks().unwrap();
+
+        let s1: Vec<f32> = tap.wrap(source(vec![100; 1500])).collect();
+        let s2: Vec<f32> = tap.wrap(source(vec![200; 2500])).collect();
+        let mut got = take_all(&mut consumer);
+        assert_eq!(got.len(), s1.len() + s2.len());
+        assert_eq!(&got[..s1.len()], &s1[..]);
+        assert_eq!(&got[s1.len()..], &s2[..]);
+
+        let mut starts = Vec::new();
+        marks.consume(got.len(), &mut starts);
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0].0, 0);
+        assert_eq!(starts[1].0, s1.len());
+        assert_ne!(starts[0].1, starts[1].1);
+
+        // Recreate via format change: consumer is abandoned and new marks start at 0.
+        let s3: Vec<f32> = tap.wrap(buffer(1, 44_100, &[300; 600])).collect();
+        assert!(consumer.is_abandoned());
+        let (mut consumer2, marks2) = tap.take_consumer_with_marks().unwrap();
+        assert!(!Arc::ptr_eq(&marks, &marks2));
+        got = take_all(&mut consumer2);
+        assert_eq!(got, s3);
+        marks2.consume(got.len(), &mut starts);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].0, 0);
     }
 }

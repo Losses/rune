@@ -40,10 +40,10 @@ const DEFAULT_SAMPLE_RATE: u32 = 44_100;
 const SAMPLE_INTERVAL_MS: u64 = 12;
 /// Peak magnitude threshold below which a frame is treated as exact silence.
 const SILENCE_EPSILON: f32 = 1e-6;
-/// Cadence at which the persistent worker drains the PCM ring while enabled (~62.5 Hz).
+/// Default cadence at which the persistent worker drains the PCM ring while enabled (~62.5 Hz).
 const FFT_TICK_INTERVAL: Duration = Duration::from_millis(16);
-/// Safety-net wakeup interval while enabled with no incoming PCM (e.g., stopped or paused).
-const FFT_IDLE_WAIT: Duration = Duration::from_secs(2);
+/// Maximum number of recycled spectrum buffers retained for steady-state zero-alloc emission.
+const SPECTRUM_BUFFER_POOL_CAP: usize = 8;
 
 /// Interleaved samples staged per lock-free ring chunk (~5.3 ms at 48 kHz stereo).
 const CHUNK_SAMPLES: usize = 512;
@@ -687,6 +687,8 @@ pub struct SpectrumFrame {
 struct WorkerControl {
     playback_active: AtomicBool,
     shutdown: AtomicBool,
+    tick_interval_ns: AtomicU64,
+    buffer_pool: Mutex<Vec<Vec<f32>>>,
     #[cfg(test)]
     paused: AtomicBool,
     #[cfg(test)]
@@ -697,6 +699,35 @@ struct WorkerControl {
     emitted_frames: AtomicU64,
     #[cfg(test)]
     completed_ticks: AtomicU64,
+}
+
+impl WorkerControl {
+    fn take_buffer(&self, fft_size: usize) -> Vec<f32> {
+        let mut pool = self
+            .buffer_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut buf) = pool.pop() {
+            buf.resize(fft_size, 0.0);
+            buf
+        } else {
+            Vec::with_capacity(fft_size)
+        }
+    }
+
+    fn recycle_buffer(&self, mut buf: Vec<f32>) {
+        if buf.capacity() < SPECTRUM_BANDS || buf.capacity() > SPECTRUM_BANDS * 2 {
+            return;
+        }
+        let mut pool = self
+            .buffer_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < SPECTRUM_BUFFER_POOL_CAP {
+            buf.clear();
+            pool.push(buf);
+        }
+    }
 }
 
 type SubscriberCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -720,6 +751,8 @@ impl RealTimeFFT {
         let control = Arc::new(WorkerControl {
             playback_active: AtomicBool::new(true),
             shutdown: AtomicBool::new(false),
+            tick_interval_ns: AtomicU64::new(FFT_TICK_INTERVAL.as_nanos() as u64),
+            buffer_pool: Mutex::new(Vec::with_capacity(SPECTRUM_BUFFER_POOL_CAP)),
             #[cfg(test)]
             paused: AtomicBool::new(false),
             #[cfg(test)]
@@ -799,13 +832,34 @@ impl RealTimeFFT {
         Ok(())
     }
 
-    /// Marks whether audio playback is currently active so the worker parks indefinitely while
-    /// paused or stopped instead of waking on [`FFT_IDLE_WAIT`].
+    /// Marks whether audio playback is currently active and wakes the worker on transitions.
     pub fn set_playback_active(&self, active: bool) {
         let prev = self.control.playback_active.swap(active, Ordering::AcqRel);
         if prev != active && self.tap.is_enabled() {
             self.tap.unpark_worker();
         }
+    }
+
+    /// Synchronizes the worker analysis cadence to the consumer's target FPS / device tier
+    /// (for example 30 fps on T0/T1 instead of the default 62.5 Hz).
+    #[allow(dead_code)]
+    pub fn set_target_fps(&self, fps: u32) {
+        let fps = fps.clamp(1, 240);
+        let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        let next_ns = interval.as_nanos() as u64;
+        let prev_ns = self
+            .control
+            .tick_interval_ns
+            .swap(next_ns, Ordering::AcqRel);
+        if prev_ns != next_ns && self.tap.is_enabled() {
+            self.tap.unpark_worker();
+        }
+    }
+
+    /// Returns a consumed spectrum buffer to the worker's recycle pool so subsequent frames
+    /// reuse its heap allocation without allocating a fresh 2 KiB vector.
+    pub fn recycle_buffer(&self, buf: Vec<f32>) {
+        self.control.recycle_buffer(buf);
     }
 
     /// Returns whether realtime FFT capture is currently enabled.
@@ -1011,9 +1065,11 @@ fn run_worker(
                 && has_subscribers()
             {
                 last_frame_was_silent = is_silent;
+                let values =
+                    std::mem::replace(&mut spectrum_buf, control.take_buffer(analyzer.fft_size));
                 fft_result_tx.send(SpectrumFrame {
                     epoch: active_epoch,
-                    values: std::mem::take(&mut spectrum_buf),
+                    values,
                 });
                 #[cfg(test)]
                 control.emitted_frames.fetch_add(1, Ordering::SeqCst);
@@ -1025,7 +1081,9 @@ fn run_worker(
 
         if tap.is_enabled() && !control.shutdown.load(Ordering::Acquire) {
             if ingested {
-                thread::park_timeout(FFT_TICK_INTERVAL);
+                let tick_interval =
+                    Duration::from_nanos(control.tick_interval_ns.load(Ordering::Acquire));
+                thread::park_timeout(tick_interval);
             } else {
                 tap.worker_idle.store(true, Ordering::SeqCst);
                 // `store(..., SeqCst)` pairs with `wake_if_idle`'s `SeqCst` fence so
@@ -1036,11 +1094,10 @@ fn run_worker(
                     || control.shutdown.load(Ordering::Acquire)
                 {
                     tap.worker_idle.store(false, Ordering::SeqCst);
-                } else if !control.playback_active.load(Ordering::Acquire) {
-                    thread::park();
-                    tap.worker_idle.store(false, Ordering::SeqCst);
                 } else {
-                    thread::park_timeout(FFT_IDLE_WAIT);
+                    // Unconditionally park until a wakeup (new samples, config/tier change,
+                    // reset, subscribe, or shutdown) unparks this thread.
+                    thread::park();
                     tap.worker_idle.store(false, Ordering::SeqCst);
                 }
             }
@@ -1958,5 +2015,130 @@ mod tests {
             );
         }
         assert!(overall_max_diff < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn buffer_pool_reuses_allocation_across_frames_without_realloc() {
+        let fft = RealTimeFFT::new();
+        let receiver = fft.subscribe();
+        fft.set_enabled(true).unwrap();
+
+        // Warm pool with one preallocated buffer and verify steady-state pointer reuse.
+        let seeded = vec![0.0_f32; SPECTRUM_BANDS];
+        let seeded_ptr = seeded.as_ptr();
+        fft.recycle_buffer(seeded);
+
+        let mut seen_ptrs = std::collections::HashSet::new();
+        let pcm = sine_interleaved(440.0, 48_000, 2, 4_096, 0.8);
+
+        for _ in 0..6 {
+            fft.hold_worker();
+            let _: Vec<f32> = fft
+                .wrap_source(pcm_source(2, 48_000, pcm.clone()))
+                .collect();
+            fft.release_worker();
+            let frame = wait_for_active_flame(&receiver).await;
+            seen_ptrs.insert(frame.values.as_ptr());
+            fft.recycle_buffer(frame.values);
+            fft.wait_until_idle().await;
+        }
+        assert!(
+            seen_ptrs.contains(&seeded_ptr),
+            "worker should take recycled buffer from pool"
+        );
+        assert_eq!(
+            seen_ptrs.len(),
+            2,
+            "worker should ping-pong between initial spectrum_buf and pooled buffer with zero new heap allocations; saw {:?}",
+            seen_ptrs
+        );
+
+        // Verify pool cap is enforced.
+        for _ in 0..(SPECTRUM_BUFFER_POOL_CAP + 4) {
+            fft.recycle_buffer(Vec::with_capacity(SPECTRUM_BANDS));
+        }
+        let pool_len = fft
+            .control
+            .buffer_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert_eq!(pool_len, SPECTRUM_BUFFER_POOL_CAP);
+
+        // Undersized and oversized buffers are rejected cleanly.
+        fft.control
+            .buffer_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        fft.recycle_buffer(Vec::with_capacity(16));
+        fft.recycle_buffer(Vec::with_capacity(SPECTRUM_BANDS * 2 + 1));
+        let pool_len_after = fft
+            .control
+            .buffer_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert_eq!(pool_len_after, 0);
+    }
+
+    #[test]
+    fn target_fps_sync_updates_interval_and_clamps_bounds() {
+        let fft = RealTimeFFT::new();
+        assert_eq!(
+            Duration::from_nanos(fft.control.tick_interval_ns.load(Ordering::Acquire)),
+            FFT_TICK_INTERVAL
+        );
+
+        fft.set_target_fps(30);
+        let at_30 = Duration::from_nanos(fft.control.tick_interval_ns.load(Ordering::Acquire));
+        assert!(
+            (at_30.as_secs_f64() - (1.0 / 30.0)).abs() < 1e-6,
+            "expected ~33.33 ms at 30 fps, got {at_30:?}"
+        );
+
+        fft.set_target_fps(0);
+        let at_min = Duration::from_nanos(fft.control.tick_interval_ns.load(Ordering::Acquire));
+        assert!((at_min.as_secs_f64() - 1.0).abs() < 1e-6);
+
+        fft.set_target_fps(500);
+        let at_max = Duration::from_nanos(fft.control.tick_interval_ns.load(Ordering::Acquire));
+        assert!((at_max.as_secs_f64() - (1.0 / 240.0)).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn unconditional_idle_park_wakes_on_samples_tier_reset_and_drop() {
+        let fft = RealTimeFFT::new();
+        let receiver = fft.subscribe();
+        fft.set_playback_active(true);
+        fft.set_enabled(true).unwrap();
+
+        // Worker must park unconditionally when enabled with active playback and empty ring.
+        fft.wait_until_idle().await;
+        let ticks_before = fft.completed_ticks();
+
+        // Changing target FPS wakes the parked worker promptly.
+        fft.set_target_fps(30);
+        fft.wait_for_ticks(ticks_before + 1).await;
+        fft.wait_until_idle().await;
+
+        // Reset wakes the parked worker promptly.
+        let ticks_before_reset = fft.completed_ticks();
+        fft.reset();
+        fft.wait_for_ticks(ticks_before_reset + 1).await;
+        fft.wait_until_idle().await;
+
+        // New PCM samples wake the parked worker and emit a valid spectrum.
+        let pcm = sine_interleaved(440.0, 48_000, 2, 4_096, 0.8);
+        let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, pcm)).collect();
+        let _ = wait_for_active_flame(&receiver).await;
+        fft.wait_until_idle().await;
+
+        // Dropping while parked unconditionally must unpark and join cleanly without hanging.
+        tokio_time::timeout(DEADLINE, async {
+            drop(fft);
+        })
+        .await
+        .expect("drop hung waiting for unconditionally parked FFT worker");
     }
 }

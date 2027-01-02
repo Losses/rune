@@ -2284,10 +2284,12 @@ impl PlayerInternal {
                     self.complete_current(Ok(()));
                 },
                 Ok(fft_frame) = fft_receiver.recv() => {
-                    if self.realtime_fft.is_current_epoch(fft_frame.epoch)
-                        && let Err(e) = self.event_sender.send(PlayerEvent::RealtimeFFT(fft_frame.values))
-                    {
-                        error!("Failed to send FFT data: {e:?}");
+                    if self.realtime_fft.is_current_epoch(fft_frame.epoch) {
+                        if let Err(e) = self.event_sender.send(PlayerEvent::RealtimeFFT(fft_frame.values)) {
+                            error!("Failed to send FFT data: {e:?}");
+                        }
+                    } else {
+                        self.realtime_fft.recycle_buffer(fft_frame.values);
                     }
                 },
                 _ = progress_interval.tick(), if polling => {
