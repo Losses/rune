@@ -216,9 +216,11 @@ async fn a_read_error_while_decoding_stores_no_fingerprint() -> Result<()> {
         );
     }
 
-    // The hash reads before the failure succeed, and so would the ones after it:
-    // on master they run, and the partial fingerprint is stored.
-    let fault = OneFailingRead::new(45_000);
+    // `compute_file_fingerprints` reads and BLAKE3-hashes files up to `MAX_SINGLE_READ_BYTES`
+    // in one straight-through pass and decodes those bytes via a `Cursor`, so the stream is
+    // never sought. Fail on any read reaching byte 45000 so the I/O error hits that single-pass
+    // read and verifies no fingerprint or journal record is stored.
+    let fault = OneFailingRead::on_any_read(45_000);
     let processed = compute_file_fingerprints(
         Arc::new(fault.fs()),
         &db,
@@ -230,7 +232,7 @@ async fn a_read_error_while_decoding_stores_no_fingerprint() -> Result<()> {
     )
     .await?;
 
-    assert!(fault.failed(), "the decoder never reached the failing read");
+    assert!(fault.failed(), "the reader never reached the failing read");
     assert_eq!(processed, 1);
     if let Some(row) = media_file_fingerprint::Entity::find().one(&db).await? {
         panic!(

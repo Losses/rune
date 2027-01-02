@@ -36,6 +36,9 @@ const FEEL_TOP_HZ: f32 = 11_025.0;
 const FEEL_RATE: f32 = chart_analyzer::front::FPS as f32;
 const FEEL_FFT: usize = 1024;
 
+/// Periodic recalibration interval for `FeelMeter::span_total` to bound floating-point drift.
+const FEEL_SPAN_RECALIBRATE_EVERY: u32 = 1024;
+
 /// How fast the music sounds, as the chart analyzer measures it (`feel` in the prototype): the
 /// log-frequency centroid of the modulation spectrum (0.5 to 12 Hz) of the spectrum's positive
 /// change over the last 8 s. About 3 Hz for a ballad, 5 for pop, 7 for drum and bass. The song's
@@ -46,6 +49,9 @@ struct FeelMeter {
     log_mags: Vec<f32>,
     /// (seconds since the frame before, change) per frame, oldest first.
     change: VecDeque<(f32, f32)>,
+    /// Running sum of `dt` values in `change`, maintained in O(1) with periodic recalibration.
+    span_total: f64,
+    span_ops: u32,
     since: f32,
     fft: Arc<dyn RealToComplex<f32>>,
     input: Vec<f32>,
@@ -70,6 +76,8 @@ impl FeelMeter {
             last: Vec::new(),
             log_mags: Vec::new(),
             change: VecDeque::new(),
+            span_total: 0.0,
+            span_ops: 0,
             since: 0.0,
             fft,
             input,
@@ -87,6 +95,8 @@ impl FeelMeter {
     /// A new song: forget the old one.
     fn restart(&mut self) {
         self.change.clear();
+        self.span_total = 0.0;
+        self.span_ops = 0;
         self.since = 0.0;
         self.now = 0.0;
         self.song = 0.0;
@@ -99,6 +109,7 @@ impl FeelMeter {
         self.log_mags.clear();
         self.log_mags
             .extend(magnitudes.map(|m| (1.0 + 1000.0 * m).ln()));
+        let safe_dt = if dt.is_finite() { dt.max(1e-4) } else { 1e-4 };
         if self.last.len() == self.log_mags.len() {
             let change: f32 = self
                 .log_mags
@@ -106,14 +117,25 @@ impl FeelMeter {
                 .zip(&self.last)
                 .map(|(a, b)| (a - b).max(0.0))
                 .sum();
-            self.change.push_back((dt.max(1e-4), change));
+            self.change.push_back((safe_dt, change));
+            self.span_total += f64::from(safe_dt);
+            self.span_ops = self.span_ops.wrapping_add(1);
         }
         std::mem::swap(&mut self.last, &mut self.log_mags);
-        let mut span: f32 = self.change.iter().map(|(dt, _)| dt).sum();
-        while span > FEEL_WINDOW && self.change.len() > 1 {
-            span -= self.change.pop_front().map_or(0.0, |(dt, _)| dt);
+        if !self.span_total.is_finite()
+            || self.span_total < 0.0
+            || (self.span_ops > 0 && self.span_ops.is_multiple_of(FEEL_SPAN_RECALIBRATE_EVERY))
+        {
+            self.span_total = self.change.iter().map(|(d, _)| f64::from(*d)).sum();
         }
-        self.since += dt;
+        let window = f64::from(FEEL_WINDOW);
+        while self.span_total > window && self.change.len() > 1 {
+            if let Some((old_dt, _)) = self.change.pop_front() {
+                self.span_total -= f64::from(old_dt);
+            }
+        }
+        let span = self.span_total.max(0.0) as f32;
+        self.since += safe_dt;
         if self.since >= FEEL_EVERY && span >= 0.5 * FEEL_WINDOW {
             self.since = 0.0;
             self.measure(span);
@@ -165,8 +187,14 @@ impl FeelMeter {
             self.fft
                 .process_with_scratch(&mut self.input, &mut self.output, &mut self.fft_scratch);
         let hz_per_bin = FEEL_RATE / FEEL_FFT as f32;
+        let min_bin = (0.5 / hz_per_bin).floor() as usize;
+        let max_bin = ((12.0 / hz_per_bin).ceil() as usize + 1).min(self.output.len());
         let (mut weighted, mut total) = (0.0f32, 0.0f32);
-        for (k, c) in self.output.iter().enumerate() {
+        for (offset, c) in self.output[min_bin.min(max_bin)..max_bin]
+            .iter()
+            .enumerate()
+        {
+            let k = min_bin + offset;
             let f = k as f32 * hz_per_bin;
             if (0.5..=12.0).contains(&f) {
                 let p = c.norm_sqr();
@@ -230,6 +258,15 @@ pub struct Analyzer {
     average: [f32; 3],
     feel: FeelMeter,
     feed_spectrum: Option<Vec<f32>>,
+    /// Set when new PCM frames arrive via `push` so pure `feed_spectrum` frames can skip the
+    /// 2048-point FFT, `ln()` loop, and spectrum shift when no new PCM is present.
+    pcm_dirty: bool,
+    /// Set when `set_feed_spectrum` supplies a new feed row.
+    feed_dirty: bool,
+    #[cfg(test)]
+    fft_runs: u64,
+    #[cfg(test)]
+    spectrum_shifts: u64,
 }
 
 impl Analyzer {
@@ -261,6 +298,12 @@ impl Analyzer {
             average: [0.0; 3],
             feel: FeelMeter::new(),
             feed_spectrum: None,
+            pcm_dirty: false,
+            feed_dirty: false,
+            #[cfg(test)]
+            fft_runs: 0,
+            #[cfg(test)]
+            spectrum_shifts: 0,
         }
     }
 
@@ -281,6 +324,7 @@ impl Analyzer {
         self.sample_rate = sample_rate;
         self.bands = build_spectrum_bands(sample_rate, self.power.len());
         self.recent.clear();
+        self.pcm_dirty = false;
     }
 
     /// A new song began (or the song went back): its perceived speed is measured afresh.
@@ -297,6 +341,7 @@ impl Analyzer {
                 self.recent.pop_front();
             }
             self.recent.push_back([left, right]);
+            self.pcm_dirty = true;
         }
     }
 
@@ -314,84 +359,109 @@ impl Analyzer {
                 })
                 .collect(),
         );
+        self.feed_dirty = true;
     }
 
     pub fn clear_feed_spectrum(&mut self) {
         self.feed_spectrum = None;
+        self.feed_dirty = false;
     }
 
     /// One frame `dt` seconds after the last: a new spectrum row, the waveform and the levels.
     pub fn update(&mut self, dt: f32) -> Levels {
-        let pad = FFT_SIZE - self.recent.len();
-        for (i, x) in self.input.iter_mut().enumerate() {
-            let s = if i < pad {
-                0.0
-            } else {
-                let [l, r] = self.recent[i - pad];
-                0.5 * (l + r)
-            };
-            *x = s * self.window[i];
-        }
-        let _ =
-            self.fft
-                .process_with_scratch(&mut self.input, &mut self.output, &mut self.fft_scratch);
-        // Power per bin, scaled so a full-scale sine is about 0 dB.
-        let norm = 4.0 / (FFT_SIZE as f32 * FFT_SIZE as f32 * 0.25);
-        for (p, c) in self.power.iter_mut().zip(&self.output) {
-            *p = c.norm_sqr() * norm;
-        }
         let hz_per_bin = self.sample_rate / FFT_SIZE as f32;
-        let top = ((FEEL_TOP_HZ / hz_per_bin) as usize).min(self.output.len());
-        // Magnitudes on the chart analyzer's scale: a full-scale sine is about 1.
-        let scale = 4.0 / FFT_SIZE as f32;
-        self.feel
-            .push(self.output[..top].iter().map(|c| c.norm() * scale), dt);
+        let has_feed = self.feed_spectrum.as_ref().is_some_and(|f| !f.is_empty());
+        let skip_pcm_dsp = has_feed && !self.pcm_dirty;
 
-        self.spectrum
-            .copy_within(0..SPECTRUM_WIDTH * (SPECTRUM_ROWS - 1), SPECTRUM_WIDTH);
-        if let Some(feed) = &self.feed_spectrum
-            && !feed.is_empty()
-        {
-            for (index, value) in self.spectrum[..SPECTRUM_WIDTH].iter_mut().enumerate() {
-                let at = index as f32 * (feed.len().saturating_sub(1)) as f32
-                    / SPECTRUM_WIDTH.saturating_sub(1) as f32;
-                let lower = at.floor() as usize;
-                let upper = (lower + 1).min(feed.len() - 1);
-                *value = feed[lower] + (feed[upper] - feed[lower]) * at.fract();
-            }
-        } else {
-            let mut row = [0.0f32; SPECTRUM_WIDTH];
-            let mut frame_peak = f32::MIN;
-            let power = &self.power;
-            for (value, band) in row.iter_mut().zip(&self.bands) {
-                let p = match *band {
-                    SpectrumBand::Range { start, end } => {
-                        power[start..end].iter().sum::<f32>() / (end - start) as f32
-                    }
-                    SpectrumBand::Interp { index, frac } => {
-                        power[index] * (1.0 - frac) + power[index + 1] * frac
-                    }
+        if !skip_pcm_dsp {
+            let pad = FFT_SIZE - self.recent.len();
+            for (i, x) in self.input.iter_mut().enumerate() {
+                let s = if i < pad {
+                    0.0
+                } else {
+                    let [l, r] = self.recent[i - pad];
+                    0.5 * (l + r)
                 };
-                let db = 10.0 * (p + 1e-12).log10();
-                frame_peak = frame_peak.max(db);
-                *value = db;
+                *x = s * self.window[i];
             }
-            self.peak_db = frame_peak.max(self.peak_db - PEAK_FALL_DB * dt).max(-60.0);
-            let floor = self.peak_db - RANGE_DB;
-            for (cell, db) in self.spectrum[..SPECTRUM_WIDTH].iter_mut().zip(row) {
-                *cell = ((db - floor) / RANGE_DB).clamp(0.0, 1.0);
+            let _ = self.fft.process_with_scratch(
+                &mut self.input,
+                &mut self.output,
+                &mut self.fft_scratch,
+            );
+            #[cfg(test)]
+            {
+                self.fft_runs += 1;
+            }
+            // Power per bin, scaled so a full-scale sine is about 0 dB.
+            let norm = 4.0 / (FFT_SIZE as f32 * FFT_SIZE as f32 * 0.25);
+            for (p, c) in self.power.iter_mut().zip(&self.output) {
+                *p = c.norm_sqr() * norm;
+            }
+            let top = ((FEEL_TOP_HZ / hz_per_bin) as usize).min(self.output.len());
+            // Magnitudes on the chart analyzer's scale: a full-scale sine is about 1.
+            let scale = 4.0 / FFT_SIZE as f32;
+            self.feel
+                .push(self.output[..top].iter().map(|c| c.norm() * scale), dt);
+        }
+
+        let shift_spectrum = !skip_pcm_dsp || self.feed_dirty;
+        if shift_spectrum {
+            self.spectrum
+                .copy_within(0..SPECTRUM_WIDTH * (SPECTRUM_ROWS - 1), SPECTRUM_WIDTH);
+            #[cfg(test)]
+            {
+                self.spectrum_shifts += 1;
+            }
+            if let Some(feed) = &self.feed_spectrum
+                && !feed.is_empty()
+            {
+                for (index, value) in self.spectrum[..SPECTRUM_WIDTH].iter_mut().enumerate() {
+                    let at = index as f32 * (feed.len().saturating_sub(1)) as f32
+                        / SPECTRUM_WIDTH.saturating_sub(1) as f32;
+                    let lower = at.floor() as usize;
+                    let upper = (lower + 1).min(feed.len() - 1);
+                    *value = feed[lower] + (feed[upper] - feed[lower]) * at.fract();
+                }
+            } else {
+                let mut row = [0.0f32; SPECTRUM_WIDTH];
+                let mut frame_peak = f32::MIN;
+                let power = &self.power;
+                for (value, band) in row.iter_mut().zip(&self.bands) {
+                    let p = match *band {
+                        SpectrumBand::Range { start, end } => {
+                            power[start..end].iter().sum::<f32>() / (end - start) as f32
+                        }
+                        SpectrumBand::Interp { index, frac } => {
+                            power[index] * (1.0 - frac) + power[index + 1] * frac
+                        }
+                    };
+                    let db = 10.0 * (p + 1e-12).log10();
+                    frame_peak = frame_peak.max(db);
+                    *value = db;
+                }
+                self.peak_db = frame_peak.max(self.peak_db - PEAK_FALL_DB * dt).max(-60.0);
+                let floor = self.peak_db - RANGE_DB;
+                for (cell, db) in self.spectrum[..SPECTRUM_WIDTH].iter_mut().zip(row) {
+                    *cell = ((db - floor) / RANGE_DB).clamp(0.0, 1.0);
+                }
             }
         }
 
-        let start = self.recent.len().saturating_sub(WAVEFORM_WIDTH);
-        let pad = WAVEFORM_WIDTH - (self.recent.len() - start);
-        for (i, w) in self.waveform.iter_mut().enumerate() {
-            *w = if i < pad {
-                [0.0; 2]
-            } else {
-                self.recent[start + i - pad]
-            };
+        if !skip_pcm_dsp {
+            let start = self.recent.len().saturating_sub(WAVEFORM_WIDTH);
+            let pad = WAVEFORM_WIDTH - (self.recent.len() - start);
+            for (i, w) in self.waveform.iter_mut().enumerate() {
+                *w = if i < pad {
+                    [0.0; 2]
+                } else {
+                    self.recent[start + i - pad]
+                };
+            }
         }
+
+        self.pcm_dirty = false;
+        self.feed_dirty = false;
 
         let mut levels = [0.0f32; 3];
         for (band, (lo, hi)) in BANDS.iter().enumerate() {
@@ -773,5 +843,120 @@ mod tests {
         let before_levels = a.update(dt);
         assert!(before_levels.bass >= 0.0 && before_levels.mids >= 0.0);
         assert!(a.spectrum[0] < 0.01 && a.spectrum[SPECTRUM_WIDTH - 1] > 0.99);
+    }
+
+    #[test]
+    fn pure_feed_spectrum_skips_fft_feel_and_spectrum_shift_when_pcm_clean() {
+        let mut a = Analyzer::new(48_000);
+        a.set_feed_spectrum(&[0.0, 0.5, 1.0]);
+        for _ in 0..60 {
+            let _ = a.update(1.0 / 60.0);
+        }
+        assert_eq!(
+            a.fft_runs, 0,
+            "pure feed_spectrum frames without PCM must skip the 2048-pt FFT"
+        );
+        assert_eq!(
+            a.spectrum_shifts, 1,
+            "repeated unchanged feed_spectrum frames must skip 127 KiB copy_within"
+        );
+
+        // New feed row shifts once and still skips the 2048-pt FFT.
+        a.set_feed_spectrum(&[1.0, 0.5, 0.0]);
+        let _ = a.update(1.0 / 60.0);
+        assert_eq!(a.fft_runs, 0);
+        assert_eq!(a.spectrum_shifts, 2);
+        assert!(a.spectrum[0] > 0.99 && a.spectrum[SPECTRUM_WIDTH - 1] < 0.01);
+
+        // Pushing real PCM marks pcm_dirty and runs the FFT once.
+        a.push(&sine(440.0, 48_000.0, 1024), 2);
+        let _ = a.update(1.0 / 60.0);
+        assert_eq!(a.fft_runs, 1);
+        assert_eq!(a.spectrum_shifts, 3);
+    }
+
+    #[test]
+    fn feel_meter_running_span_and_clamped_measure_match_reference() {
+        let mut meter = FeelMeter::new();
+        let mut seed = 0x1234_5678u32;
+        let bins = 128usize;
+
+        let mut weight_at_502 = 0.0_f32;
+        for step in 0..2_500usize {
+            let dt = if step == 500 {
+                f32::NAN
+            } else if step == 501 {
+                -0.1
+            } else {
+                1.0 / 60.0 + (step % 5) as f32 * 0.001
+            };
+            let phase = step as f32 * 0.23;
+            let mags = (0..bins).map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let noise = (seed as f32 / u32::MAX as f32) * 0.05;
+                ((phase + i as f32 * 0.1).sin() * 0.5 + 0.5) * 0.2 + noise
+            });
+            meter.push(mags, dt);
+            let ref_span: f64 = meter.change.iter().map(|(d, _)| f64::from(*d)).sum();
+            assert!(
+                (meter.span_total - ref_span).abs() < 1e-6,
+                "step {step}: span_total={} ref_span={ref_span}",
+                meter.span_total
+            );
+            assert!(meter.span_total.is_finite() && meter.span_total >= 0.0);
+            assert!(
+                meter.since.is_finite() && meter.since >= 0.0,
+                "step {step}: since poisoned: {}",
+                meter.since
+            );
+            if step == 502 {
+                weight_at_502 = meter.weight;
+            }
+        }
+        assert!(
+            meter.weight > weight_at_502,
+            "measure() must continue running after NaN/negative dt (weight {} -> {})",
+            weight_at_502,
+            meter.weight
+        );
+
+        // Verify clamped 0.5..=12.0 Hz bin loop matches full-slice loop bit-for-bit.
+        let hz_per_bin = FEEL_RATE / FEEL_FFT as f32;
+        let (mut full_w, mut full_t) = (0.0f32, 0.0f32);
+        for (k, c) in meter.output.iter().enumerate() {
+            let f = k as f32 * hz_per_bin;
+            if (0.5..=12.0).contains(&f) {
+                let p = c.norm_sqr();
+                full_w += p * f.ln();
+                full_t += p;
+            }
+        }
+        let min_bin = (0.5 / hz_per_bin).floor() as usize;
+        let max_bin = ((12.0 / hz_per_bin).ceil() as usize + 1).min(meter.output.len());
+        let (mut clamp_w, mut clamp_t) = (0.0f32, 0.0f32);
+        for (offset, c) in meter.output[min_bin.min(max_bin)..max_bin]
+            .iter()
+            .enumerate()
+        {
+            let k = min_bin + offset;
+            let f = k as f32 * hz_per_bin;
+            if (0.5..=12.0).contains(&f) {
+                let p = c.norm_sqr();
+                clamp_w += p * f.ln();
+                clamp_t += p;
+            }
+        }
+        assert_eq!(clamp_w.to_bits(), full_w.to_bits());
+        assert_eq!(clamp_t.to_bits(), full_t.to_bits());
+        assert!(
+            max_bin - min_bin < meter.output.len() / 3,
+            "clamped range {}..{} should skip >2/3 of {} bins",
+            min_bin,
+            max_bin,
+            meter.output.len()
+        );
+        assert!(meter.now > 0.0 && meter.song > 0.0);
     }
 }
