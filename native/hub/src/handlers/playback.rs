@@ -841,25 +841,43 @@ impl Signal for MovePlaylistItemRequest {
 }
 
 impl ParamsExtractor for SetRealtimeFFTEnabledRequest {
-    type Params = (Arc<Mutex<dyn Playable>>,);
+    type Params = (Arc<NodeContext>, Arc<Mutex<dyn Playable>>);
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (Arc::clone(&all_params.player),)
+        (Arc::clone(&all_params.node), Arc::clone(&all_params.player))
     }
 }
 
 impl Signal for SetRealtimeFFTEnabledRequest {
-    type Params = (Arc<Mutex<dyn Playable>>,);
+    type Params = (Arc<NodeContext>, Arc<Mutex<dyn Playable>>);
     type Response = ();
 
     async fn handle(
         &self,
-        (player,): Self::Params,
+        (node, player): Self::Params,
         _session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
         let enabled = dart_signal.enabled;
-        apply_player_command(&player, PlayerCommand::SetRealtimeFFTEnabled(enabled)).await?;
+        let local_session = node
+            .session()
+            .ok()
+            .filter(|session| Arc::ptr_eq(&session.player, &player));
+        let _fft_toggle_guard = match &local_session {
+            Some(session) => Some(session.lock_realtime_fft_toggle().await),
+            None => None,
+        };
+        if enabled && let Some(session) = &local_session {
+            session.set_realtime_fft_enabled(true).await;
+        }
+        let result =
+            apply_player_command(&player, PlayerCommand::SetRealtimeFFTEnabled(enabled)).await;
+        if (!enabled || result.is_err())
+            && let Some(session) = &local_session
+        {
+            session.set_realtime_fft_enabled(false).await;
+        }
+        result?;
         Ok(Some(()))
     }
 }

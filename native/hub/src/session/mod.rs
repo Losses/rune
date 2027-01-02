@@ -108,6 +108,66 @@ pub(crate) struct HandoffLoadParams {
 /// Builds the player a session plays through from the real one.
 pub(crate) type PlayerWrap = Box<dyn FnOnce(Player) -> Arc<Mutex<dyn Playable>> + Send>;
 
+struct FftSubscriptionRequest {
+    enabled: bool,
+    ack: oneshot::Sender<()>,
+}
+
+struct FftForwarder {
+    slot: Arc<StdMutex<Option<Vec<f32>>>>,
+    notify: Arc<Notify>,
+    cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for FftForwarder {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl FftForwarder {
+    fn spawn(broadcaster: Arc<dyn Broadcaster>, parent_cancel: &CancellationToken) -> Self {
+        let slot = Arc::new(StdMutex::new(None::<Vec<f32>>));
+        let notify = Arc::new(Notify::new());
+        let cancel = parent_cancel.child_token();
+        let task_slot = Arc::clone(&slot);
+        let task_notify = Arc::clone(&notify);
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let _ = task_cancel
+                .run_until_cancelled(async {
+                    loop {
+                        task_notify.notified().await;
+                        let value = task_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(value) = value
+                            && !value.is_empty()
+                        {
+                            broadcaster.broadcast(&RealtimeFFT { value });
+                        }
+                    }
+                })
+                .await;
+        });
+        Self {
+            slot,
+            notify,
+            cancel,
+            task: Some(task),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take()
+            && let Err(error) = task.await
+            && error.is_panic()
+        {
+            log::warn!("Realtime FFT forwarder task panicked: {error}");
+        }
+    }
+}
+
 pub struct PlayerSession {
     pub player: Arc<Mutex<dyn Playable>>,
     pub scrobbler: Arc<Mutex<dyn ScrobblingServiceManager>>,
@@ -121,6 +181,10 @@ pub struct PlayerSession {
     attached_controllers: StdMutex<Vec<ControllerEntry>>,
     /// Asks the event loop to show this session in the UI again.
     show_requests: mpsc::Sender<ShowRequest>,
+    /// Lazily subscribes/unsubscribes `player.subscribe_realtime_fft()` only while enabled.
+    fft_subscription_requests: mpsc::Sender<FftSubscriptionRequest>,
+    /// Serializes enable/disable transitions across session subscription and player FFT state.
+    fft_toggle_lock: tokio::sync::Mutex<()>,
     /// Wakes the event loop to name the current track again.
     rename_items: Arc<Notify>,
     /// Wakes the event loop to name the current track and the queue again.
@@ -1011,6 +1075,7 @@ impl PlayerSession {
             None
         };
         let (show_requests, show_receiver) = mpsc::channel(32);
+        let (fft_subscription_requests, fft_subscription_receiver) = mpsc::channel(16);
         let session = Arc::new(Self {
             player,
             scrobbler: Arc::new(Mutex::new(ScrobblingManager::new(
@@ -1026,6 +1091,8 @@ impl PlayerSession {
             persistence_writes: Arc::new(AtomicUsize::new(0)),
             attached_controllers: StdMutex::new(Vec::new()),
             show_requests,
+            fft_subscription_requests,
+            fft_toggle_lock: tokio::sync::Mutex::new(()),
             rename_items: Arc::new(Notify::new()),
             rename_queue: Arc::new(Notify::new()),
             item_capabilities_changed: Arc::new(Notify::new()),
@@ -1033,7 +1100,9 @@ impl PlayerSession {
             stream_feed_chart: Arc::default(),
             recording_policy: Arc::new(AtomicU8::new(RECORDING_POLICY_NORMAL)),
         });
-        session.start_events(node, show_receiver).await;
+        session
+            .start_events(node, show_receiver, fft_subscription_receiver)
+            .await;
         // The restored queue is the queue the persisted revision describes: restore is no
         // edit and bumps nothing, but it must carry the revision edits continue from.
         session.player.lock().await.restore_tagged(
@@ -1102,10 +1171,36 @@ impl PlayerSession {
             .set_hosted_capture(hosted::captured_host(enabled), false);
     }
 
+    /// Serializes concurrent `set_realtime_fft_enabled` and player FFT command transitions.
+    pub async fn lock_realtime_fft_toggle(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.fft_toggle_lock.lock().await
+    }
+
+    /// Activates or tears down the session's `subscribe_realtime_fft()` receiver and forwarder
+    /// task so `PlayerInternal`'s subscriber check stays `false` when realtime FFT is unused.
+    ///
+    /// Callers must not hold `self.player.lock()` while awaiting this method, because the event
+    /// loop acquires `self.player.lock()` before acknowledging an enable request.
+    pub async fn set_realtime_fft_enabled(&self, enabled: bool) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .fft_subscription_requests
+            .send(FftSubscriptionRequest {
+                enabled,
+                ack: ack_tx,
+            })
+            .await
+            .is_ok()
+        {
+            let _ = ack_rx.await;
+        }
+    }
+
     async fn start_events(
         &self,
         node: &Arc<NodeContext>,
         mut show_requests: mpsc::Receiver<ShowRequest>,
+        mut fft_subscription_requests: mpsc::Receiver<FftSubscriptionRequest>,
     ) {
         let player = self.player.lock().await;
         // The one stream keeps statuses and completions in the order the player produced them,
@@ -1113,7 +1208,6 @@ impl PlayerSession {
         // completion that still plays out after a status belongs to its occurrence.
         let playback_events = player.subscribe_playback_events();
         let playlist = player.subscribe_playlist();
-        let fft = player.subscribe_realtime_fft();
         let crash = player.subscribe_crash();
         let logs = player.subscribe_log();
         let can_capture_hosted = player.can_capture_hosted();
@@ -1186,31 +1280,10 @@ impl PlayerSession {
         let stream_audios = self.player.lock().await.stream_audios();
         let stream_feed_chart = Arc::clone(&self.stream_feed_chart);
         let recording_policy = Arc::clone(&self.recording_policy);
-        let fft_slot = Arc::new(StdMutex::new(None::<Vec<f32>>));
-        let fft_notify = Arc::new(Notify::new());
-        let fft_task_slot = Arc::clone(&fft_slot);
-        let fft_task_notify = Arc::clone(&fft_notify);
         let fft_broadcaster = broadcaster.clone();
-        let fft_cancel = cancel.clone();
-        let fft_task = tokio::spawn(async move {
-            let _ = fft_cancel
-                .run_until_cancelled(async {
-                    loop {
-                        fft_task_notify.notified().await;
-                        let value = fft_task_slot
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take();
-                        if let Some(value) = value
-                            && !value.is_empty()
-                        {
-                            fft_broadcaster.broadcast(&RealtimeFFT { value });
-                        }
-                    }
-                })
-                .await;
-        });
         let event_task = tokio::spawn(async move {
+            let mut fft_rx: Option<playback::SimpleReceiver<Vec<f32>>> = None;
+            let mut fft_forwarder: Option<FftForwarder> = None;
             let mut item_state = ItemEventState {
                 late_covers: Some(late_cover_tx),
                 late_names: Some(rename_items.clone()),
@@ -1238,9 +1311,30 @@ impl PlayerSession {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
+                        drop(fft_rx);
+                        if let Some(forwarder) = fft_forwarder.take() {
+                            forwarder.shutdown().await;
+                        }
                         if let Some(manager) = &controls { let _ = manager.lock().await.controls.detach(); }
                         return;
                     },
+                    Some(request) = fft_subscription_requests.recv() => {
+                        if request.enabled {
+                            if fft_rx.is_none() {
+                                fft_rx = Some(player.lock().await.subscribe_realtime_fft());
+                                fft_forwarder = Some(FftForwarder::spawn(
+                                    fft_broadcaster.clone(),
+                                    &cancel,
+                                ));
+                            }
+                        } else {
+                            fft_rx = None;
+                            if let Some(forwarder) = fft_forwarder.take() {
+                                forwarder.shutdown().await;
+                            }
+                        }
+                        let _ = request.ack.send(());
+                    }
                     Some(show) = show_requests.recv() => {
                         shows.push(show);
                         barrier = Some(player.lock().await.status_after_pending());
@@ -1355,10 +1449,28 @@ impl PlayerSession {
                             handle_playlist_event(&node, playlist, broadcaster.as_ref(), &session_id).await;
                         }
                     }
-                    Ok(value) = fft.recv() => {
-                        if !value.is_empty() {
-                            *fft_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
-                            fft_notify.notify_one();
+                    res = async {
+                        match fft_rx.as_ref() {
+                            Some(receiver) => receiver.recv().await,
+                            None => pending().await,
+                        }
+                    }, if fft_rx.is_some() => {
+                        match res {
+                            Ok(value) => {
+                                if !value.is_empty()
+                                    && let Some(forwarder) = fft_forwarder.as_ref()
+                                {
+                                    *forwarder.slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(value);
+                                    forwarder.notify.notify_one();
+                                }
+                            }
+                            Err(_) => {
+                                fft_rx = None;
+                                if let Some(forwarder) = fft_forwarder.take() {
+                                    forwarder.shutdown().await;
+                                }
+                            }
                         }
                     }
                     Ok(detail) = crash.recv() => broadcaster.broadcast(&CrashResponse { detail }),
@@ -1461,7 +1573,6 @@ impl PlayerSession {
         });
         self.tasks.lock().await.extend([
             event_task,
-            fft_task,
             persistence_task,
             now_playing_task,
             revoke_task,
@@ -4324,5 +4435,183 @@ mod status_dedup_tests {
             true,
         ));
         assert!(!last_emitted.as_ref().unwrap().buffering);
+    }
+}
+
+#[cfg(test)]
+mod lazy_fft_tests {
+    use super::*;
+    use crate::RinfRustSignal;
+    use simple_channel::{SimpleChannel, SimpleReceiver};
+
+    struct CapturingBroadcaster {
+        frames: StdMutex<Vec<Vec<f32>>>,
+        notified: Arc<Notify>,
+    }
+
+    impl Broadcaster for CapturingBroadcaster {
+        fn broadcast(&self, message: &dyn RinfRustSignal) {
+            if let Some(fft) = message.as_any().downcast_ref::<RealtimeFFT>() {
+                self.frames
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(fft.value.clone());
+                self.notified.notify_one();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fft_subscription_is_lazy_idempotent_and_lossless() -> Result<()> {
+        let (fft_tx, _): (simple_channel::SimpleSender<Vec<f32>>, _) = SimpleChannel::channel(16);
+        let subscribe_calls = Arc::new(AtomicUsize::new(0));
+        let (req_tx, mut req_rx) = mpsc::channel::<FftSubscriptionRequest>(16);
+        let cancel = CancellationToken::new();
+        let notified = Arc::new(Notify::new());
+        let broadcaster = Arc::new(CapturingBroadcaster {
+            frames: StdMutex::new(Vec::new()),
+            notified: Arc::clone(&notified),
+        });
+
+        let task_tx = fft_tx.clone();
+        let task_calls = Arc::clone(&subscribe_calls);
+        let task_cancel = cancel.clone();
+        let task_broadcaster: Arc<dyn Broadcaster> = broadcaster.clone();
+        let loop_task = tokio::spawn(async move {
+            let mut fft_rx: Option<SimpleReceiver<Vec<f32>>> = None;
+            let mut fft_forwarder: Option<FftForwarder> = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => {
+                        drop(fft_rx);
+                        if let Some(forwarder) = fft_forwarder.take() {
+                            forwarder.shutdown().await;
+                        }
+                        return;
+                    }
+                    Some(request) = req_rx.recv() => {
+                        if request.enabled {
+                            if fft_rx.is_none() {
+                                task_calls.fetch_add(1, Ordering::SeqCst);
+                                fft_rx = Some(task_tx.subscribe());
+                                fft_forwarder = Some(FftForwarder::spawn(
+                                    Arc::clone(&task_broadcaster),
+                                    &task_cancel,
+                                ));
+                            }
+                        } else {
+                            fft_rx = None;
+                            if let Some(forwarder) = fft_forwarder.take() {
+                                forwarder.shutdown().await;
+                            }
+                        }
+                        let _ = request.ack.send(());
+                    }
+                    res = async {
+                        match fft_rx.as_ref() {
+                            Some(receiver) => receiver.recv().await,
+                            None => pending().await,
+                        }
+                    }, if fft_rx.is_some() => {
+                        if let Ok(value) = res
+                            && !value.is_empty()
+                            && let Some(forwarder) = fft_forwarder.as_ref()
+                        {
+                            *forwarder.slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(value);
+                            forwarder.notify.notify_one();
+                        }
+                    }
+                }
+            }
+        });
+
+        let send_toggle = |enabled: bool| {
+            let req_tx = req_tx.clone();
+            async move {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                req_tx
+                    .send(FftSubscriptionRequest {
+                        enabled,
+                        ack: ack_tx,
+                    })
+                    .await
+                    .context("send toggle failed")?;
+                ack_rx.await.context("ack failed")?;
+                Ok::<(), anyhow::Error>(())
+            }
+        };
+
+        // Initially unsubscribed: zero receivers and zero subscribe calls.
+        assert_eq!(subscribe_calls.load(Ordering::SeqCst), 0);
+        assert!(!fft_tx.has_receivers());
+
+        // Sending while unsubscribed does not deliver any frame.
+        fft_tx.send(vec![0.1, 0.2]);
+        tokio::task::yield_now().await;
+        assert!(
+            broadcaster
+                .frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+
+        // Enable subscribes once; repeated enable is idempotent.
+        send_toggle(true).await?;
+        send_toggle(true).await?;
+        assert_eq!(subscribe_calls.load(Ordering::SeqCst), 1);
+        assert!(fft_tx.has_receivers());
+
+        let expected_a = vec![0.25_f32, 0.5, 0.75, 1.0];
+        fft_tx.send(expected_a.clone());
+        timeout(Duration::from_secs(2), notified.notified()).await?;
+        assert_eq!(
+            broadcaster
+                .frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_slice(),
+            std::slice::from_ref(&expected_a)
+        );
+
+        // Disable immediately drops receiver so player subscriber check returns false.
+        send_toggle(false).await?;
+        send_toggle(false).await?;
+        assert!(!fft_tx.has_receivers());
+        fft_tx.send(vec![9.0, 9.0]);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            broadcaster
+                .frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+
+        // Re-enable re-subscribes and forwards exact frames again.
+        send_toggle(true).await?;
+        assert_eq!(subscribe_calls.load(Ordering::SeqCst), 2);
+        assert!(fft_tx.has_receivers());
+
+        let expected_b = vec![0.0_f32, 0.33, 0.66];
+        fft_tx.send(expected_b.clone());
+        timeout(Duration::from_secs(2), notified.notified()).await?;
+        assert_eq!(
+            broadcaster
+                .frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_slice(),
+            &[expected_a, expected_b]
+        );
+
+        // Session cancel cleans up active receiver and forwarder task.
+        cancel.cancel();
+        loop_task.await.context("loop task failed")?;
+        assert!(!fft_tx.has_receivers());
+        Ok(())
     }
 }
