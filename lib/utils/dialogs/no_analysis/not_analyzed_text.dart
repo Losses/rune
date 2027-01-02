@@ -8,23 +8,25 @@ import '../../../providers/library_manager.dart';
 class NotAnalyzedText extends StatelessWidget {
   final bool? collection;
 
-  const NotAnalyzedText({
-    super.key,
-    required this.collection,
-  });
+  const NotAnalyzedText({super.key, required this.collection});
 
   @override
   Widget build(BuildContext context) {
-    final libraryManager =
-        Provider.of<LibraryManagerProvider>(context, listen: true);
-    final libraryPath = Provider.of<LibraryOpenStateProvider>(context, listen: true);
+    final libraryPath = Provider.of<LibraryOpenStateProvider>(
+      context,
+      listen: true,
+    );
     final recordId = libraryPath.openRecord?.recordId ?? '';
 
-    final scanProgress = libraryManager.getScanTaskProgress(recordId);
-    final analyzeProgress = libraryManager.getAnalyzeTaskProgress(recordId);
-
-    final scanWorking = scanProgress?.status == TaskStatus.working;
-    final analyzeWorking = analyzeProgress?.status == TaskStatus.working;
+    final (
+      scanWorking,
+      analyzeWorking,
+    ) = context.select<LibraryManagerProvider, (bool, bool)>(
+      (manager) => (
+        manager.getScanTaskProgress(recordId)?.status == TaskStatus.working,
+        manager.getAnalyzeTaskProgress(recordId)?.status == TaskStatus.working,
+      ),
+    );
 
     String getMessage(bool isCollection) {
       final baseMessage = isCollection
