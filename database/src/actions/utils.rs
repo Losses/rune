@@ -430,9 +430,16 @@ macro_rules! parallel_media_files_processing {
                                 };
 
                                 // Release the CPU/decode slot before waiting on the
-                                // SQLite writer lock so the next track can decode
-                                // while this track persists its results.
-                                drop(permit);
+                                // SQLite writer lock when concurrency > 1 so the next
+                                // track can decode while this track persists its results.
+                                // When concurrency is 1, hold the slot through the write
+                                // so a write failure stops queued files immediately.
+                                let permit = if max_decode_concurrency > 1 {
+                                    drop(permit);
+                                    None
+                                } else {
+                                    Some(permit)
+                                };
 
                                 let handler_result = match analysis_result
                                     .with_context(|| "Failed to spawn analysis task")
@@ -474,6 +481,7 @@ macro_rules! parallel_media_files_processing {
                                 let mut count = processed_count.lock().await;
                                 *count += 1;
                                 progress_callback(*count, total_tasks);
+                                drop(permit);
                             });
                         }
                         None => {

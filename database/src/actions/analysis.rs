@@ -179,11 +179,10 @@ where
     info!("Starting audio library analysis with batch size: {batch_size}");
 
     let lib_path = Arc::new(lib_path.to_path_buf());
+    let commit_batch_size = ANALYSIS_COMMIT_BATCH_SIZE.min(batch_size.max(1));
     let pending: Arc<
         std::sync::Mutex<Vec<(media_files::Model, BlobRef, SinglePassAnalysisOutput)>>,
-    > = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
-        ANALYSIS_COMMIT_BATCH_SIZE.min(batch_size.max(1)),
-    )));
+    > = Arc::new(std::sync::Mutex::new(Vec::with_capacity(commit_batch_size)));
     let pending_for_handler = Arc::clone(&pending);
     let processed: Result<usize> = parallel_media_files_processing!(
         main_db,
@@ -209,7 +208,7 @@ where
                         let flush_batch = {
                             let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
                             guard.push((file, source, output));
-                            if guard.len() >= ANALYSIS_COMMIT_BATCH_SIZE {
+                            if guard.len() >= commit_batch_size {
                                 Some(std::mem::take(&mut *guard))
                             } else {
                                 None

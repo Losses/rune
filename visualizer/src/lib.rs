@@ -1483,7 +1483,10 @@ fn run(
         loop {
             match commands.try_recv() {
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
-                Ok(command) => apply(shared, library, &mut engine, &mut hidden, command),
+                Ok(command) => {
+                    apply(shared, library, &mut engine, &mut hidden, command);
+                    still_drawn = false;
+                }
                 Err(TryRecvError::Empty) => break,
             }
         }
@@ -1663,7 +1666,26 @@ fn run(
             shared.quality_bits.load(Ordering::Relaxed),
             shared.device_tier.load(Ordering::Relaxed),
         );
-        if paused && still_drawn && still_seen == seen && !(seen && engine.switching()) {
+        let needs_still_redraw =
+            if paused && still_drawn && still_seen == seen && seen && !engine.switching() {
+                let position = lock(&shared.playback).position;
+                let lyrics = lock(&shared.lyrics).clone();
+                let same_lyrics = match (&lyrics, &drawn_lyrics) {
+                    (Some(new), Some(drawn)) => Arc::ptr_eq(new, drawn),
+                    (new, drawn) => new.is_none() && drawn.is_none(),
+                };
+                !same_lyrics
+                    || drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
+                    || drawn_viewport != Some(viewport)
+            } else {
+                false
+            };
+        if paused
+            && still_drawn
+            && still_seen == seen
+            && !(seen && engine.switching())
+            && !needs_still_redraw
+        {
             let since = Instant::now();
             match commands.recv() {
                 Ok(Command::Stop) | Err(_) => return Ok(()),
@@ -1671,20 +1693,6 @@ fn run(
                     apply(shared, library, &mut engine, &mut hidden, command);
                     still_drawn = false;
                 }
-            }
-            let position = lock(&shared.playback).position;
-            // Their wake may have come while the last frame was drawn.
-            let lyrics = lock(&shared.lyrics).clone();
-            let same_lyrics = match (&lyrics, &drawn_lyrics) {
-                (Some(new), Some(drawn)) => Arc::ptr_eq(new, drawn),
-                (new, drawn) => new.is_none() && drawn.is_none(),
-            };
-            if seen
-                && (!same_lyrics
-                    || drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
-                    || drawn_viewport != Some(viewport))
-            {
-                still_drawn = false;
             }
             frozen += since.elapsed();
             deadline = Instant::now();
@@ -1789,7 +1797,10 @@ fn run(
         if deadline > now {
             match commands.recv_timeout(deadline - now) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                Ok(command) => apply(shared, library, &mut engine, &mut hidden, command),
+                Ok(command) => {
+                    apply(shared, library, &mut engine, &mut hidden, command);
+                    still_drawn = false;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         } else if now - deadline >= interval {
