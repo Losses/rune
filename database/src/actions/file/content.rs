@@ -10,12 +10,31 @@ use sea_orm::{
 use std::collections;
 use std::collections::HashSet;
 use std::path::Component;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
+    fmt,
     io::Read,
     path::{Path, PathBuf},
 };
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// Error returned when a streaming file read or BLAKE3 hash is cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileReadCancelled;
+
+impl fmt::Display for FileReadCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("file read cancelled")
+    }
+}
+
+impl std::error::Error for FileReadCancelled {}
+
+fn is_read_cancelled(cancel_token: Option<&CancellationToken>) -> bool {
+    cancel_token.is_some_and(CancellationToken::is_cancelled)
+}
 
 use crate::actions::resolved_metadata::queries::verified_audio;
 /// Maximum accepted audio object size (8 GiB).
@@ -68,11 +87,27 @@ pub fn validate_extension(extension: &str) -> Result<()> {
 
 /// Compute a full digest without loading the file into memory.
 pub fn hash_file(fsio: &FsIo, path: &Path) -> Result<BlobRef> {
+    hash_file_cancellable(fsio, path, None)
+}
+
+/// Compute a full digest without loading the file into memory, aborting promptly
+/// with [`FileReadCancelled`] when `cancel_token` is cancelled.
+pub fn hash_file_cancellable(
+    fsio: &FsIo,
+    path: &Path,
+    cancel_token: Option<&CancellationToken>,
+) -> Result<BlobRef> {
+    if is_read_cancelled(cancel_token) {
+        return Err(FileReadCancelled.into());
+    }
     let mut input = fsio.open(path, OpenMode::Read)?;
     let mut hasher = Hasher::new();
     let mut size = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        if is_read_cancelled(cancel_token) {
+            return Err(FileReadCancelled.into());
+        }
         let n = input.read(&mut buffer)?;
         if n == 0 {
             break;
@@ -104,6 +139,7 @@ pub(crate) fn file_version_snapshot(fsio: &FsIo, path: &Path) -> Option<(u64, u6
 /// full-file hash; otherwise falls back to re-hashing to confirm the bytes did
 /// not change mid-flight. Returns `Ok(None)` when pre- or post-verification
 /// fails.
+#[cfg(test)]
 pub(crate) fn run_with_verified_content<T>(
     fsio: &FsIo,
     path: &Path,
@@ -114,35 +150,162 @@ pub(crate) fn run_with_verified_content<T>(
         .map(|result| result.map(|(_, output)| output))
 }
 
-/// Maximum audio file size buffered in memory for single-read hash + decode (64 MiB).
-/// Larger files fall back to streaming BLAKE3 verification followed by path-based decoding.
+/// Maximum audio file size buffered in memory for single-read hash + decode.
+/// Tightened on mobile platforms to reduce concurrent OOM risk; larger files
+/// fall back to streaming BLAKE3 verification followed by path-based decoding.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) const MAX_SINGLE_READ_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) const MAX_SINGLE_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Shared process-wide memory budget for concurrent single-read audio buffers.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) const MAX_SHARED_SINGLE_READ_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) const MAX_SHARED_SINGLE_READ_BYTES: u64 = 256 * 1024 * 1024;
+
+static SHARED_SINGLE_READ_BYTES_USED: AtomicU64 = AtomicU64::new(0);
+
+/// Captured file bytes paired with the active [`ByteBudgetGuard`] reservation
+/// so `SHARED_SINGLE_READ_BYTES_USED` remains accounted for until decode completes.
+#[derive(Debug)]
+pub(crate) struct CapturedContentBytes {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) guard: ByteBudgetGuard,
+}
+
+/// RAII reservation against [`MAX_SHARED_SINGLE_READ_BYTES`].
+#[derive(Debug)]
+pub(crate) struct ByteBudgetGuard {
+    counter: &'static AtomicU64,
+    limit: u64,
+    bytes: u64,
+}
+
+impl ByteBudgetGuard {
+    fn try_reserve(bytes: u64) -> Option<Self> {
+        Self::try_reserve_from(
+            &SHARED_SINGLE_READ_BYTES_USED,
+            MAX_SHARED_SINGLE_READ_BYTES,
+            bytes,
+        )
+    }
+
+    fn try_reserve_from(counter: &'static AtomicU64, limit: u64, bytes: u64) -> Option<Self> {
+        if bytes == 0 {
+            return Some(Self {
+                counter,
+                limit,
+                bytes: 0,
+            });
+        }
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(bytes)?;
+            if next > limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Some(Self {
+                        counter,
+                        limit,
+                        bytes,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Reconcile the reserved byte count with the actual captured buffer length
+    /// if the file shrunk or grew after `size_hint` was sampled.
+    ///
+    /// Returns `false` if the buffer grew and the extra delta cannot fit within
+    /// the shared byte budget limit, leaving `self.bytes` unchanged so dropping
+    /// the guard releases the original reservation cleanly without overshooting.
+    fn reconcile(&mut self, actual_bytes: u64) -> bool {
+        if actual_bytes == self.bytes {
+            return true;
+        }
+        if actual_bytes < self.bytes {
+            self.counter
+                .fetch_sub(self.bytes - actual_bytes, Ordering::Release);
+            self.bytes = actual_bytes;
+            return true;
+        }
+        let delta = actual_bytes - self.bytes;
+        let mut current = self.counter.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(delta) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self.counter.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.bytes = actual_bytes;
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ByteBudgetGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::Release);
+        }
+    }
+}
 
 /// Compute the full BLAKE3 digest of `path` in a single read pass. When `size_hint`
 /// is present and does not exceed `max_bytes`, also retains the exact file bytes in
-/// memory for callers that immediately decode the file. If the file grows past
-/// `max_bytes` or memory reservation fails, drops the buffer immediately and finishes
-/// streaming the full digest without failing.
+/// memory along with its active [`ByteBudgetGuard`] reservation for callers that
+/// immediately decode the file. If the file grows past `max_bytes`, the shared byte
+/// budget is exhausted, or memory reservation fails, drops the buffer immediately
+/// and finishes streaming the full digest without failing.
+/// Aborts promptly with [`FileReadCancelled`] when `cancel_token` is cancelled.
 pub(crate) fn read_and_hash_file_bounded(
     fsio: &FsIo,
     path: &Path,
     max_bytes: u64,
     size_hint: Option<u64>,
-) -> Result<(BlobRef, Option<Vec<u8>>)> {
+    cancel_token: Option<&CancellationToken>,
+) -> Result<(BlobRef, Option<CapturedContentBytes>)> {
+    if is_read_cancelled(cancel_token) {
+        return Err(FileReadCancelled.into());
+    }
     let mut input = fsio.open(path, OpenMode::Read)?;
     let mut hasher = Hasher::new();
     let mut size = 0u64;
     let mut chunk = [0u8; 64 * 1024];
 
+    let mut budget_guard = None;
     let mut buffer = size_hint
         .filter(|&hint| hint <= max_bytes)
-        .and_then(|hint| usize::try_from(hint).ok())
-        .and_then(|cap| {
+        .and_then(|hint| {
+            let guard = ByteBudgetGuard::try_reserve(hint)?;
+            let cap = usize::try_from(hint).ok()?;
             let mut vec = Vec::new();
-            vec.try_reserve_exact(cap).ok().map(|()| vec)
+            vec.try_reserve_exact(cap).ok()?;
+            budget_guard = Some(guard);
+            Some(vec)
         });
 
     loop {
+        if is_read_cancelled(cancel_token) {
+            return Err(FileReadCancelled.into());
+        }
         let n = input.read(&mut chunk)?;
         if n == 0 {
             break;
@@ -158,28 +321,42 @@ pub(crate) fn read_and_hash_file_bounded(
             } else {
                 // Drop the partial buffer immediately to release memory and keep hashing.
                 buffer = None;
+                budget_guard = None;
             }
         }
     }
 
+    let captured = match (buffer, budget_guard) {
+        (Some(bytes), Some(mut guard)) => {
+            if guard.reconcile(bytes.len() as u64) {
+                Some(CapturedContentBytes { bytes, guard })
+            } else {
+                drop(bytes);
+                drop(guard);
+                None
+            }
+        }
+        _ => None,
+    };
     Ok((
         BlobRef {
             digest: hasher.finalize().to_hex().to_string(),
             size,
         },
-        buffer,
+        captured,
     ))
 }
 
 /// Execute `work` only while `path` matches `expected`, passing the verified file bytes
-/// when the file fits within [`MAX_SINGLE_READ_BYTES`].
+/// when the file fits within [`MAX_SINGLE_READ_BYTES`] and the shared byte budget.
 pub(crate) fn run_with_verified_content_bytes<T>(
     fsio: &FsIo,
     path: &Path,
     expected: &BlobRef,
+    cancel_token: Option<&CancellationToken>,
     work: impl FnOnce(Option<Vec<u8>>) -> Result<T>,
 ) -> Result<Option<T>> {
-    run_with_captured_content_bytes(fsio, path, Some(expected), work)
+    run_with_captured_content_bytes(fsio, path, Some(expected), cancel_token, work)
         .map(|result| result.map(|(_, output)| output))
 }
 
@@ -188,30 +365,55 @@ pub(crate) fn run_with_verified_content_bytes<T>(
 /// For files whose pre-work snapshot reports a size at or below
 /// [`MAX_SINGLE_READ_BYTES`], reads and BLAKE3-hashes the entire file in a single pass
 /// and passes the exact bytes to `work(Some(bytes))` so downstream decoders do not
-/// reopen or re-read the file. Larger files or backends without snapshot metadata fall
-/// back cleanly to streaming `hash_file` and `work(None)`.
+/// reopen or re-read the file. Larger files, exhausted byte budgets, or backends without
+/// snapshot metadata fall back cleanly to streaming `hash_file_cancellable` and `work(None)`.
+/// The [`ByteBudgetGuard`] reservation remains held for the entire duration of `work(bytes)`.
+/// Returns `Ok(None)` immediately when `cancel_token` is cancelled.
 pub(crate) fn run_with_captured_content_bytes<T>(
     fsio: &FsIo,
     path: &Path,
     expected: Option<&BlobRef>,
+    cancel_token: Option<&CancellationToken>,
     work: impl FnOnce(Option<Vec<u8>>) -> Result<T>,
 ) -> Result<Option<(BlobRef, T)>> {
+    if is_read_cancelled(cancel_token) {
+        return Ok(None);
+    }
     let before = file_version_snapshot(fsio, path);
-    let (computed, bytes) = match before {
+    let read_res = match before {
         Some((size, _)) if size <= MAX_SINGLE_READ_BYTES => {
-            read_and_hash_file_bounded(fsio, path, MAX_SINGLE_READ_BYTES, Some(size))?
+            read_and_hash_file_bounded(fsio, path, MAX_SINGLE_READ_BYTES, Some(size), cancel_token)
         }
-        _ => (hash_file(fsio, path)?, None),
+        _ => hash_file_cancellable(fsio, path, cancel_token).map(|blob| (blob, None)),
+    };
+    let (computed, captured) = match read_res {
+        Ok(pair) => pair,
+        Err(err) if err.downcast_ref::<FileReadCancelled>().is_some() => return Ok(None),
+        Err(err) => return Err(err),
     };
     if let Some(expected) = expected
         && computed != *expected
     {
         return Ok(None);
     }
-    let output = work(bytes)?;
-    let unchanged = before.is_some() && file_version_snapshot(fsio, path) == before;
-    if !unchanged && hash_file(fsio, path)? != computed {
+    if is_read_cancelled(cancel_token) {
         return Ok(None);
+    }
+    let output = {
+        let (bytes, _budget_guard) = match captured {
+            Some(captured) => (Some(captured.bytes), Some(captured.guard)),
+            None => (None, None),
+        };
+        work(bytes)?
+    };
+    let unchanged = before.is_some() && file_version_snapshot(fsio, path) == before;
+    if !unchanged {
+        match hash_file_cancellable(fsio, path, cancel_token) {
+            Ok(rehashed) if rehashed == computed => {}
+            Ok(_) => return Ok(None),
+            Err(err) if err.downcast_ref::<FileReadCancelled>().is_some() => return Ok(None),
+            Err(err) => return Err(err),
+        }
     }
     Ok(Some((computed, output)))
 }
@@ -223,6 +425,7 @@ pub(crate) fn run_with_captured_content_bytes<T>(
 /// remote scan deferred full-file hashing), computes the identity once before
 /// `work` and re-hashes afterwards only if the `(size, mtime)` snapshot changed
 /// or is unavailable.
+#[cfg(test)]
 pub(crate) fn run_with_captured_content<T>(
     fsio: &FsIo,
     path: &Path,
@@ -687,26 +890,31 @@ mod tests {
         let expected = hash_file(&fsio, &path)?;
 
         // Fast path: size fits within cap -> exact digest and exact bytes returned.
-        let (blob, bytes) =
-            read_and_hash_file_bounded(&fsio, &path, 256 * 1024, Some(payload.len() as u64))?;
+        let (blob, captured) =
+            read_and_hash_file_bounded(&fsio, &path, 256 * 1024, Some(payload.len() as u64), None)?;
         assert_eq!(blob, expected);
-        assert_eq!(bytes.as_deref(), Some(payload.as_slice()));
+        assert_eq!(
+            captured.as_ref().map(|c| c.bytes.as_slice()),
+            Some(payload.as_slice())
+        );
+        drop(captured);
 
         // Fallback: size hint exceeds cap -> no buffer allocated, exact digest returned.
-        let (blob, bytes) =
-            read_and_hash_file_bounded(&fsio, &path, 64 * 1024, Some(payload.len() as u64))?;
+        let (blob, captured) =
+            read_and_hash_file_bounded(&fsio, &path, 64 * 1024, Some(payload.len() as u64), None)?;
         assert_eq!(blob, expected);
-        assert!(bytes.is_none());
+        assert!(captured.is_none());
 
         // Fallback: file grows past cap mid-read -> buffer dropped, exact digest returned.
-        let (blob, bytes) = read_and_hash_file_bounded(&fsio, &path, 100 * 1024, Some(1024))?;
+        let (blob, captured) =
+            read_and_hash_file_bounded(&fsio, &path, 100 * 1024, Some(1024), None)?;
         assert_eq!(blob, expected);
-        assert!(bytes.is_none());
+        assert!(captured.is_none());
 
         // Fallback: unknown size hint -> streaming digest only.
-        let (blob, bytes) = read_and_hash_file_bounded(&fsio, &path, 256 * 1024, None)?;
+        let (blob, captured) = read_and_hash_file_bounded(&fsio, &path, 256 * 1024, None, None)?;
         assert_eq!(blob, expected);
-        assert!(bytes.is_none());
+        assert!(captured.is_none());
 
         Ok(())
     }
@@ -720,7 +928,7 @@ mod tests {
         let fsio = FsIo::new();
         let expected = hash_file(&fsio, &path)?;
 
-        let unchanged = run_with_verified_content_bytes(&fsio, &path, &expected, |bytes| {
+        let unchanged = run_with_verified_content_bytes(&fsio, &path, &expected, None, |bytes| {
             assert_eq!(bytes.as_deref(), Some(payload.as_slice()));
             Ok(bytes.map(|b| b.len()))
         })?;
@@ -732,7 +940,7 @@ mod tests {
         };
         let mut ran = false;
         let pre_mismatch =
-            run_with_verified_content_bytes(&fsio, &path, &wrong_expected, |_bytes| {
+            run_with_verified_content_bytes(&fsio, &path, &wrong_expected, None, |_bytes| {
                 ran = true;
                 Ok(1usize)
             })?;
@@ -740,7 +948,7 @@ mod tests {
         assert!(!ran);
 
         let mid_flight_modified =
-            run_with_verified_content_bytes(&fsio, &path, &expected, |bytes| {
+            run_with_verified_content_bytes(&fsio, &path, &expected, None, |bytes| {
                 assert_eq!(bytes.as_deref(), Some(payload.as_slice()));
                 std::fs::write(&path, b"mutated-during-decode-with-different-length")?;
                 Ok(2usize)
@@ -748,5 +956,125 @@ mod tests {
         assert_eq!(mid_flight_modified, None);
 
         Ok(())
+    }
+
+    #[test]
+    fn cancellation_token_aborts_hash_and_bounded_reads() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let path = temp_dir.path().join("cancel.bin");
+        let payload = vec![42u8; 128 * 1024];
+        std::fs::write(&path, &payload)?;
+        let fsio = FsIo::new();
+        let expected = hash_file(&fsio, &path)?;
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+
+        let hash_err = hash_file_cancellable(&fsio, &path, Some(&cancelled)).unwrap_err();
+        assert!(hash_err.downcast_ref::<FileReadCancelled>().is_some());
+
+        let bounded_err = read_and_hash_file_bounded(
+            &fsio,
+            &path,
+            256 * 1024,
+            Some(payload.len() as u64),
+            Some(&cancelled),
+        )
+        .unwrap_err();
+        assert!(bounded_err.downcast_ref::<FileReadCancelled>().is_some());
+
+        let mut work_ran = false;
+        let captured = run_with_captured_content_bytes(
+            &fsio,
+            &path,
+            Some(&expected),
+            Some(&cancelled),
+            |_| {
+                work_ran = true;
+                Ok(1usize)
+            },
+        )?;
+        assert_eq!(captured, None);
+        assert!(!work_ran);
+
+        Ok(())
+    }
+
+    #[test]
+    fn shared_byte_budget_enforces_limit_and_releases_on_drop() {
+        static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let first = ByteBudgetGuard::try_reserve_from(&TEST_COUNTER, 1024, 700);
+        assert!(first.is_some());
+        assert!(ByteBudgetGuard::try_reserve_from(&TEST_COUNTER, 1024, 400).is_none());
+        let second = ByteBudgetGuard::try_reserve_from(&TEST_COUNTER, 1024, 324);
+        assert!(second.is_some());
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 1024);
+        drop(first);
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 324);
+        assert!(ByteBudgetGuard::try_reserve_from(&TEST_COUNTER, 1024, 700).is_some());
+        drop(second);
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn shared_byte_budget_stays_reserved_during_work_callback_and_releases_after() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let path = temp_dir.path().join("budget_lifetime.bin");
+        let payload = vec![7u8; 64 * 1024];
+        std::fs::write(&path, &payload)?;
+        let fsio = FsIo::new();
+        let expected_len = payload.len() as u64;
+
+        let mut observed_during = 0u64;
+        let result = run_with_captured_content_bytes(&fsio, &path, None, None, |bytes| {
+            let received = bytes.expect("expected captured bytes");
+            assert_eq!(received.len() as u64, expected_len);
+            observed_during = SHARED_SINGLE_READ_BYTES_USED.load(Ordering::Acquire);
+            Ok(received.len())
+        })?;
+
+        assert_eq!(result.map(|(_, len)| len), Some(payload.len()));
+        assert!(
+            observed_during >= expected_len,
+            "expected shared byte budget >= {expected_len} during work callback, got {observed_during}"
+        );
+        assert_eq!(
+            SHARED_SINGLE_READ_BYTES_USED.load(Ordering::Acquire),
+            0,
+            "shared byte budget must return to 0 after work callback completes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn byte_budget_guard_reconcile_is_bounded_and_releases_cleanly() {
+        static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+        // Reserve 400 out of 1000.
+        let mut guard = ByteBudgetGuard::try_reserve_from(&TEST_COUNTER, 1000, 400)
+            .expect("initial reserve succeeds");
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 400);
+
+        // Shrinking releases excess immediately.
+        assert!(guard.reconcile(300));
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 300);
+
+        // Growing within limit reserves delta atomically.
+        assert!(guard.reconcile(600));
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 600);
+
+        // Another holder occupies 300 bytes -> 900/1000 used.
+        let other = ByteBudgetGuard::try_reserve_from(&TEST_COUNTER, 1000, 300)
+            .expect("other reserve succeeds");
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 900);
+
+        // Growing from 600 to 800 needs +200 (would be 1100 > 1000) -> rejected without overshoot.
+        assert!(!guard.reconcile(800));
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 900);
+
+        // Dropping releases the original 600-byte reservation cleanly without leaking.
+        drop(guard);
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 300);
+        drop(other);
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 0);
     }
 }

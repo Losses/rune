@@ -43,7 +43,7 @@ pub(super) use projection::ensure_played_projections;
 pub(crate) use projection::project_tone;
 
 /// Active semantic map pipeline coordinates filter matching `idx_msmc_pipeline`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ActiveCosmosPipeline {
     pub pipeline_sha256: String,
     pub projection_version: i32,
@@ -806,10 +806,51 @@ pub struct CosmosConceptEntry {
     pub normalized_concepts: Vec<f32>,
 }
 
-/// In-memory Cosmos index supporting interactive SAE concept steering.
+#[derive(Debug, Clone)]
+struct CosmosConceptMeta {
+    file_id: i32,
+    track_uuid: String,
+    sector_id: String,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CosmosHeapCandidate {
+    score: f32,
+    file_id: i32,
+    idx: usize,
+}
+
+impl PartialEq for CosmosHeapCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.total_cmp(&other.score).is_eq() && self.file_id == other.file_id
+    }
+}
+
+impl Eq for CosmosHeapCandidate {}
+
+impl PartialOrd for CosmosHeapCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+// Reversed order so std::collections::BinaryHeap acts as a min-heap over the top-K
+// highest scores (worst kept item at the root, ties broken by largest file_id evicted first).
+impl Ord for CosmosHeapCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.file_id.cmp(&other.file_id))
+    }
+}
+
+/// In-memory Cosmos index supporting interactive SAE concept steering,
+/// backed by a cache-contiguous flat `[n * dim]` `f32` buffer for SIMD dot scans.
 #[derive(Debug, Clone, Default)]
 pub struct CosmosMemoryIndex {
-    entries: Vec<CosmosConceptEntry>,
+    meta: Vec<CosmosConceptMeta>,
+    vectors: Vec<f32>,
     dim: usize,
 }
 
@@ -851,7 +892,6 @@ impl CosmosMemoryIndex {
             .all(db)
             .await?;
         let mut entries = Vec::with_capacity(rows.len());
-        let mut dim = 0_usize;
 
         for (file_id, track_uuid, sector_id, sae_concepts_blob) in rows {
             let Ok(concepts) = decode_sae_concepts_blob(&sae_concepts_blob) else {
@@ -860,9 +900,6 @@ impl CosmosMemoryIndex {
                 );
                 continue;
             };
-            if concepts.len() > dim {
-                dim = concepts.len();
-            }
             let normalized = l2_normalize(&concepts);
             entries.push(CosmosConceptEntry {
                 file_id,
@@ -872,37 +909,47 @@ impl CosmosMemoryIndex {
             });
         }
 
-        Ok(Self { entries, dim })
+        Ok(Self::from_entries(entries))
     }
 
-    /// Construct a steering index when only normalized vectors are available.
-    pub fn from_entries(mut entries: Vec<CosmosConceptEntry>) -> Self {
-        for entry in &mut entries {
-            for val in &mut entry.normalized_concepts {
-                if !val.is_finite() {
-                    *val = 0.0;
-                }
-            }
-        }
+    /// Construct a flat contiguous steering index from normalized concept entries.
+    pub fn from_entries(entries: Vec<CosmosConceptEntry>) -> Self {
         let dim = entries
             .iter()
             .map(|e| e.normalized_concepts.len())
             .max()
             .unwrap_or(0);
-        Self { entries, dim }
+        let mut meta = Vec::with_capacity(entries.len());
+        let mut vectors = Vec::with_capacity(entries.len().saturating_mul(dim));
+        for entry in entries {
+            meta.push(CosmosConceptMeta {
+                file_id: entry.file_id,
+                track_uuid: entry.track_uuid,
+                sector_id: entry.sector_id,
+            });
+            let start = vectors.len();
+            vectors.resize(start + dim, 0.0);
+            for (dst, &val) in vectors[start..start + dim]
+                .iter_mut()
+                .zip(entry.normalized_concepts.iter())
+            {
+                *dst = if val.is_finite() { val } else { 0.0 };
+            }
+        }
+        Self { meta, vectors, dim }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.meta.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.meta.is_empty()
     }
 
     /// Re-rank indexed tracks using `+1 / 0 / -1` concept weights via cosine similarity.
     pub fn steer(&self, weights: &[(usize, i8)], limit: usize) -> Vec<CosmosSteerResult> {
-        if self.entries.is_empty() || self.dim == 0 || limit == 0 {
+        if self.meta.is_empty() || self.dim == 0 || limit == 0 {
             return Vec::new();
         }
 
@@ -919,51 +966,47 @@ impl CosmosMemoryIndex {
             return Vec::new();
         }
 
-        let mut scored: Vec<(usize, f32)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(idx, entry)| {
-                let raw_score: f64 = entry
-                    .normalized_concepts
-                    .iter()
-                    .zip(&q_norm)
-                    .map(|(&a, &b)| {
-                        if a.is_finite() && b.is_finite() {
-                            f64::from(a) * f64::from(b)
-                        } else {
-                            0.0
-                        }
-                    })
-                    .sum();
-                let score = if raw_score.is_finite() {
-                    raw_score as f32
-                } else {
-                    0.0
-                };
-                (idx, score)
-            })
-            .collect();
-
-        let cmp = |a: &(usize, f32), b: &(usize, f32)| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| self.entries[a.0].file_id.cmp(&self.entries[b.0].file_id))
-        };
-        if limit < scored.len() {
-            scored.select_nth_unstable_by(limit, cmp);
-            scored.truncate(limit);
+        let kernels = semantic_tone::global_kernels();
+        let cap = limit.min(self.meta.len());
+        let mut heap = std::collections::BinaryHeap::with_capacity(cap);
+        for (idx, meta) in self.meta.iter().enumerate() {
+            let row = &self.vectors[idx * self.dim..(idx + 1) * self.dim];
+            let raw_score = kernels.dot_f32(row, &q_norm);
+            let score = if raw_score.is_finite() {
+                raw_score
+            } else {
+                0.0
+            };
+            let cand = CosmosHeapCandidate {
+                score,
+                file_id: meta.file_id,
+                idx,
+            };
+            if heap.len() < cap {
+                heap.push(cand);
+            } else if let Some(mut top) = heap.peek_mut()
+                && cand < *top
+            {
+                *top = cand;
+            }
         }
-        scored.sort_by(cmp);
 
-        scored
+        let mut ranked = heap.into_vec();
+        ranked.sort_unstable_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.file_id.cmp(&b.file_id))
+        });
+
+        ranked
             .into_iter()
-            .map(|(idx, score)| {
-                let entry = &self.entries[idx];
+            .map(|cand| {
+                let meta = &self.meta[cand.idx];
                 CosmosSteerResult {
-                    file_id: entry.file_id,
-                    track_uuid: entry.track_uuid.clone(),
-                    sector_id: entry.sector_id.clone(),
-                    score,
+                    file_id: meta.file_id,
+                    track_uuid: meta.track_uuid.clone(),
+                    sector_id: meta.sector_id.clone(),
+                    score: cand.score,
                 }
             })
             .collect()
@@ -1065,5 +1108,58 @@ mod tests {
 
         // Unknown sector_id hashes deterministically into 0..6.
         assert!(sector_id_to_u8("totally_unknown_sector") < 6);
+    }
+
+    #[test]
+    fn cosmos_flat_index_steer_matches_naive_dot_and_handles_limit_edges() {
+        let entries = vec![
+            CosmosConceptEntry {
+                file_id: 20,
+                track_uuid: "u20".into(),
+                sector_id: "electronic".into(),
+                normalized_concepts: vec![0.6, 0.8],
+            },
+            CosmosConceptEntry {
+                file_id: 5,
+                track_uuid: "u5".into(),
+                sector_id: "ambient".into(),
+                normalized_concepts: vec![0.6, 0.8, 0.0, 0.0],
+            },
+            CosmosConceptEntry {
+                file_id: 12,
+                track_uuid: "u12".into(),
+                sector_id: "rock".into(),
+                normalized_concepts: vec![0.0, 0.0, 1.0, 0.0],
+            },
+            CosmosConceptEntry {
+                file_id: 8,
+                track_uuid: "u8".into(),
+                sector_id: "jazz".into(),
+                normalized_concepts: vec![-0.8, 0.6, 0.0, 0.0],
+            },
+        ];
+        let idx = CosmosMemoryIndex::from_entries(entries);
+        assert_eq!(idx.dim, 4);
+        assert_eq!(idx.vectors.len(), 16);
+
+        // limit == 0 returns empty without underflow.
+        assert!(idx.steer(&[(0, 1), (1, 1)], 0).is_empty());
+
+        // Tie between file_id=5 and file_id=20 breaks strictly by ascending file_id.
+        let top1 = idx.steer(&[(0, 1), (1, 1)], 1);
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].file_id, 5);
+
+        let top2 = idx.steer(&[(0, 1), (1, 1)], 2);
+        assert_eq!(
+            top2.iter().map(|r| r.file_id).collect::<Vec<_>>(),
+            vec![5, 20]
+        );
+
+        let all = idx.steer(&[(0, 1), (1, 1)], 10);
+        assert_eq!(
+            all.iter().map(|r| r.file_id).collect::<Vec<_>>(),
+            vec![5, 20, 12, 8]
+        );
     }
 }

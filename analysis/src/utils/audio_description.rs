@@ -1,10 +1,9 @@
-use rustfft::num_complex::Complex;
 use std::fmt;
 pub struct AudioDescription {
     pub sample_rate: u32,
     pub duration: f64,
     pub total_samples: usize,
-    pub spectrum: Vec<Complex<f32>>,
+    pub spectrum: Vec<f32>,
     pub rms: f32,
     pub zcr: usize,
     pub energy: f32,

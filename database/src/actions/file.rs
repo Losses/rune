@@ -12,14 +12,14 @@ pub use access::{
     resolve_files_access, resolve_local_id,
 };
 pub(super) use content::index_cached_download;
+pub(crate) use content::{
+    FileReadCancelled, canonical_download_path, run_with_captured_content_bytes,
+    run_with_verified_content_bytes,
+};
 pub use content::{
     MANAGED_AUDIO_DIRECTORY, MAX_BLOB_BYTES, attach_download, blob_path, blob_path_for_track,
     cached_blob_path, catalog_track, hash_file, is_managed_directory, local_audio_path,
     remote_content_ids, validate_digest, validate_extension,
-};
-pub(crate) use content::{
-    canonical_download_path, run_with_captured_content_bytes, run_with_verified_content,
-    run_with_verified_content_bytes,
 };
 pub use integrity::{ManagedAudioVerifier, VerificationStep};
 

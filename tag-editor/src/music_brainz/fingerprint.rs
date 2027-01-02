@@ -106,6 +106,19 @@ pub fn calc_fingerprint(
     fingerprint_audio(reader, config)
 }
 
+/// Compute a Chromaprint fingerprint directly from in-memory audio bytes without
+/// reopening or re-reading the file from disk.
+pub fn calc_fingerprint_from_bytes(
+    bytes: Vec<u8>,
+    extension: Option<&str>,
+    config: &Configuration,
+) -> Result<(Vec<u32>, Duration)> {
+    let source = ::fsio_media_source::ReadSeekSource::new(std::io::Cursor::new(bytes));
+    let reader = AudioReader::from_source(Box::new(source), extension)
+        .context("initializing audio reader from bytes")?;
+    fingerprint_audio(reader, config)
+}
+
 fn fingerprint_audio(
     mut reader: AudioReader,
     config: &Configuration,
@@ -285,6 +298,16 @@ mod tests {
         assert_eq!(duration, full_duration);
         assert_eq!(duration, Duration::from_nanos(9_083_356_009));
         assert_eq!(fingerprint, full_fingerprint);
+        Ok(())
+    }
+
+    #[test]
+    fn calc_fingerprint_from_bytes_matches_path_decode() -> Result<()> {
+        let config = Configuration::default();
+        let bytes = fs::read(ASSET)?;
+        let from_bytes = calc_fingerprint_from_bytes(bytes, Some("ogg"), &config)?;
+        let from_path = calc_fingerprint(&FsIo::new(), ASSET, &config)?;
+        assert_eq!(from_bytes, from_path);
         Ok(())
     }
 

@@ -12,6 +12,7 @@ pub mod history_rollup_meta;
 pub mod history_sessions;
 pub mod log;
 pub mod media_analysis;
+pub mod media_analysis_failures;
 pub mod media_analysis_semantic_tone;
 pub mod media_cover_art;
 pub mod media_file_fingerprint;

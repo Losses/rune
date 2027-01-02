@@ -735,6 +735,7 @@ void main() {
 
         answers.last.complete(withCovers(['a.jpg', 'b.jpg']));
         await tester.pump();
+        await tester.pump();
         expect(calls, 2);
         expect(find.byType(ProgressRing), findsNWidgets(rings));
         expect(_covers(tester), ['a.jpg', 'b.jpg']);
@@ -795,10 +796,12 @@ void main() {
 
       pending[0].complete(withCovers(['a.jpg']));
       await tester.pump();
+      await tester.pump();
       expect(calls, 3);
       expect(_covers(tester), ['a.jpg']);
 
       pending[1].complete(withCovers(['a.jpg', 'b.jpg']));
+      await tester.pump();
       await tester.pump();
       expect(calls, 3);
       expect(_covers(tester), ['a.jpg', 'b.jpg']);

@@ -1222,18 +1222,95 @@ impl Signal for CosmosNodeDetailRequest {
 // ---------------------------------------------------------------------------
 
 const MAX_COSMOS_STEER_LIMIT: usize = 500;
+const MAX_COSMOS_INDEX_CACHE_ENTRIES: usize = 8;
 
-struct CachedCosmosIndex {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CosmosCacheKey {
     library_id: Uuid,
     pipeline: ActiveCosmosPipeline,
-    fingerprint: (u64, Option<i32>, Option<String>, u64),
-    index: Arc<CosmosMemoryIndex>,
 }
 
-fn cosmos_index_cache() -> &'static tokio::sync::RwLock<Option<CachedCosmosIndex>> {
-    static CACHE: std::sync::OnceLock<tokio::sync::RwLock<Option<CachedCosmosIndex>>> =
+struct CachedCosmosIndex {
+    fingerprint: (u64, Option<i32>, Option<String>, u64),
+    index: Arc<CosmosMemoryIndex>,
+    last_used: u64,
+}
+
+struct CosmosCacheState {
+    access_clock: u64,
+    entries: std::collections::HashMap<CosmosCacheKey, CachedCosmosIndex>,
+}
+
+fn cosmos_index_cache() -> &'static std::sync::Mutex<CosmosCacheState> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CosmosCacheState>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(CosmosCacheState {
+            access_clock: 0,
+            entries: std::collections::HashMap::new(),
+        })
+    })
+}
+
+fn cosmos_build_locks()
+-> &'static std::sync::Mutex<std::collections::HashMap<CosmosCacheKey, Arc<tokio::sync::Mutex<()>>>>
+{
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<CosmosCacheKey, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct CosmosBuildLockGuard {
+    key: CosmosCacheKey,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl CosmosBuildLockGuard {
+    fn acquire(key: &CosmosCacheKey) -> Self {
+        let mut locks = cosmos_build_locks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = locks
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        Self {
+            key: key.clone(),
+            lock: Some(lock),
+        }
+    }
+
+    async fn lock(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        match self.lock.as_ref() {
+            Some(mutex) => Some(mutex.lock().await),
+            None => None,
+        }
+    }
+}
+
+impl Drop for CosmosBuildLockGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            drop(lock);
+            let mut locks = cosmos_build_locks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = locks.get(&self.key)
+                && Arc::strong_count(existing) == 1
+            {
+                locks.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn cosmos_build_lock_contains(key: &CosmosCacheKey) -> bool {
+    let locks = cosmos_build_locks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks.contains_key(key)
 }
 
 fn cosmos_weights(weights: &[CosmosSteerWeight]) -> Result<Vec<(usize, i8)>> {
@@ -1254,25 +1331,66 @@ async fn get_or_load_cosmos_index(
     library: &LibraryHandle,
     pipeline: &ActiveCosmosPipeline,
 ) -> Result<Arc<CosmosMemoryIndex>> {
+    let key = CosmosCacheKey {
+        library_id: library.library_id,
+        pipeline: pipeline.clone(),
+    };
     let fingerprint = CosmosMemoryIndex::pipeline_fingerprint(&library.main_db, pipeline).await?;
     {
-        let guard = cosmos_index_cache().read().await;
-        if let Some(cached) = guard.as_ref()
-            && cached.library_id == library.library_id
-            && cached.pipeline == *pipeline
+        let mut state = cosmos_index_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.access_clock = state.access_clock.wrapping_add(1);
+        let now = state.access_clock;
+        if let Some(cached) = state.entries.get_mut(&key)
             && cached.fingerprint == fingerprint
         {
+            cached.last_used = now;
             return Ok(Arc::clone(&cached.index));
         }
     }
+
+    let build_lock = CosmosBuildLockGuard::acquire(&key);
+    let _guard = build_lock.lock().await;
+    let fingerprint = CosmosMemoryIndex::pipeline_fingerprint(&library.main_db, pipeline).await?;
+    {
+        let mut state = cosmos_index_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.access_clock = state.access_clock.wrapping_add(1);
+        let now = state.access_clock;
+        if let Some(cached) = state.entries.get_mut(&key)
+            && cached.fingerprint == fingerprint
+        {
+            cached.last_used = now;
+            return Ok(Arc::clone(&cached.index));
+        }
+    }
+
     let loaded = Arc::new(CosmosMemoryIndex::load(&library.main_db, pipeline).await?);
-    let mut guard = cosmos_index_cache().write().await;
-    *guard = Some(CachedCosmosIndex {
-        library_id: library.library_id,
-        pipeline: pipeline.clone(),
-        fingerprint,
-        index: Arc::clone(&loaded),
-    });
+    let mut state = cosmos_index_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.access_clock = state.access_clock.wrapping_add(1);
+    let now = state.access_clock;
+    if state.entries.len() >= MAX_COSMOS_INDEX_CACHE_ENTRIES
+        && !state.entries.contains_key(&key)
+        && let Some(lru_key) = state
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+    {
+        state.entries.remove(&lru_key);
+    }
+    state.entries.insert(
+        key,
+        CachedCosmosIndex {
+            fingerprint,
+            index: Arc::clone(&loaded),
+            last_used: now,
+        },
+    );
     Ok(loaded)
 }
 
@@ -2011,5 +2129,39 @@ mod tests {
         assert_eq!(finite_f32(f32::NAN), 0.0);
         assert_eq!(finite_f32(f32::INFINITY), 0.0);
         assert_eq!(finite_f32(0.75), 0.75);
+    }
+
+    #[tokio::test]
+    async fn cosmos_build_lock_guard_cleans_up_on_drop_and_cancel() {
+        let key = CosmosCacheKey {
+            library_id: uuid::Uuid::from_u128(999_001),
+            pipeline: ActiveCosmosPipeline {
+                pipeline_sha256: "sha-cancel".to_owned(),
+                projection_version: 1,
+                taxonomy_version: 1,
+            },
+        };
+        assert!(!cosmos_build_lock_contains(&key));
+
+        let holder = CosmosBuildLockGuard::acquire(&key);
+        let holder_mutex = holder.lock().await;
+        assert!(cosmos_build_lock_contains(&key));
+
+        let waiter_key = key.clone();
+        let timed = tokio::time::timeout(std::time::Duration::from_millis(10), async move {
+            let waiter = CosmosBuildLockGuard::acquire(&waiter_key);
+            let _waiter_guard = waiter.lock().await;
+        })
+        .await;
+        assert!(timed.is_err(), "waiter must block while holder owns lock");
+        // Waiter future was dropped on timeout; holder still owns the lock entry.
+        assert!(cosmos_build_lock_contains(&key));
+
+        drop(holder_mutex);
+        drop(holder);
+        assert!(
+            !cosmos_build_lock_contains(&key),
+            "dropping cancelled waiter and holder must prune lock map entry"
+        );
     }
 }

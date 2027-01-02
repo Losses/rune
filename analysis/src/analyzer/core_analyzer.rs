@@ -1,12 +1,11 @@
 use crate::utils::mixing::append_mixed;
 use std::io::ErrorKind;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use log::debug;
 
 use fsio_media_source::get_codecs;
 use rubato::{FftFixedInOut, Resampler};
-use rustfft::num_complex::Complex;
 use symphonia::core::{
     audio::{AudioBuffer, AudioBufferRef, Signal},
     codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions},
@@ -25,6 +24,19 @@ use crate::{
 };
 use std::iter;
 use std::mem;
+
+const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 16;
+const MAX_SAMPLE_MAGNITUDE: f32 = 1.0e12;
+
+fn validate_samples(samples: &[f32]) -> Result<()> {
+    if samples
+        .iter()
+        .any(|&s| !s.is_finite() || s.abs() > MAX_SAMPLE_MAGNITUDE)
+    {
+        bail!("audio contains an invalid sample amplitude");
+    }
+    Ok(())
+}
 
 macro_rules! check_cancellation {
     ($self:expr) => {
@@ -46,7 +58,7 @@ macro_rules! check_cancellation {
 pub struct Analyzer {
     pub window_size: usize,
     overlap_size: usize,
-    pub avg_spectrum: Vec<Complex<f32>>,
+    pub avg_spectrum: Vec<f32>,
     sample_buffer: Vec<f32>,
     sample_offset: usize,
     target_buffer: Vec<f32>,
@@ -62,9 +74,9 @@ pub struct Analyzer {
     total_samples: usize,
     sample_rate: u32,
     duration_in_seconds: f64,
-    pub total_rms: f32,
+    pub total_rms: f64,
     pub total_zcr: usize,
-    pub total_energy: f32,
+    pub total_energy: f64,
     pub actual_data_size: usize,
     pub resampler: Option<FftFixedInOut<f32>>,
     pub resampler_output_buffer: Vec<Vec<f32>>,
@@ -83,7 +95,7 @@ impl Analyzer {
         Analyzer {
             window_size,
             overlap_size,
-            avg_spectrum: vec![Complex::new(0.0, 0.0); window_size],
+            avg_spectrum: vec![0.0; window_size / 2 + 1],
             sample_buffer: Vec::with_capacity(window_size),
             sample_offset: 0,
             target_buffer: Vec::new(),
@@ -114,7 +126,24 @@ impl Analyzer {
     }
 
     pub fn process(&mut self, fsio: &FsIo, file_path: &str) -> Result<Option<AudioDescription>> {
-        let mut format = get_format(fsio, file_path)?;
+        let format = get_format(fsio, file_path)?;
+        self.process_format(format)
+    }
+
+    /// Analyze an in-memory audio buffer without reopening or re-reading the file.
+    pub fn process_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        extension: Option<&str>,
+    ) -> Result<Option<AudioDescription>> {
+        let format = get_format_from_bytes(bytes, extension)?;
+        self.process_format(format)
+    }
+
+    fn process_format(
+        &mut self,
+        mut format: Box<dyn FormatReader>,
+    ) -> Result<Option<AudioDescription>> {
         let track = format
             .tracks()
             .iter()
@@ -154,9 +183,9 @@ impl Analyzer {
             duration: self.duration_in_seconds,
             total_samples: self.total_samples,
             spectrum: mem::take(&mut self.avg_spectrum),
-            rms: self.total_rms / self.count as f32,
+            rms: (self.total_rms / self.count as f64) as f32,
             zcr: self.total_zcr / self.count,
-            energy: self.total_energy / self.count as f32,
+            energy: (self.total_energy / self.count as f64) as f32,
         }))
     }
 
@@ -174,6 +203,31 @@ impl Analyzer {
                 self.is_cancelled = true;
                 return;
             }
+        } else if sample_rate != self.sample_rate {
+            log::warn!(
+                "sample rate changed from {} Hz to {} Hz in mono stream",
+                self.sample_rate,
+                sample_rate
+            );
+            self.is_cancelled = true;
+            return;
+        }
+        if let Err(error) = validate_samples(mono) {
+            log::warn!("invalid mono samples: {error:#}");
+            self.is_cancelled = true;
+            return;
+        }
+        if self.resampler.is_none() {
+            self.total_samples += mono.len();
+            self.emitted_samples += mono.len();
+            let mut target = mem::take(&mut self.target_buffer);
+            target.extend_from_slice(mono);
+            if let Err(error) = self.drain_target_windows(&mut target) {
+                log::warn!("failed to analyze mono samples: {error:#}");
+                self.is_cancelled = true;
+            }
+            self.target_buffer = target;
+            return;
         }
         let mut samples = mem::take(&mut self.sample_buffer);
         samples.extend_from_slice(mono);
@@ -196,7 +250,7 @@ impl Analyzer {
             return None;
         }
         for value in self.avg_spectrum.iter_mut() {
-            *value = Complex::new((value.re / self.count as f32).sqrt(), 0.0);
+            *value = (*value / self.count as f32).sqrt();
         }
         let duration = self.total_samples as f64 / self.sample_rate as f64;
         Some(AudioDescription {
@@ -204,16 +258,17 @@ impl Analyzer {
             duration,
             total_samples: self.total_samples,
             spectrum: self.avg_spectrum,
-            rms: self.total_rms / self.count as f32,
+            rms: (self.total_rms / self.count as f64) as f32,
             zcr: self.total_zcr / self.count,
-            energy: self.total_energy / self.count as f32,
+            energy: (self.total_energy / self.count as f64) as f32,
         })
     }
 
-    fn process_audio_chunk(&mut self, chunk: &[f32], force: bool) {
-        let mut sub_analyzer = self.sub_analyzer.take().expect("sub_analyzer missing");
+    fn process_audio_chunk(&mut self, chunk: &[f32], force: bool) -> Result<()> {
+        let mut sub_analyzer = self.sub_analyzer.take().context("sub_analyzer missing")?;
         sub_analyzer.process_audio_chunk(self, chunk, force);
         self.sub_analyzer = Some(sub_analyzer);
+        Ok(())
     }
 
     fn process_audio_buffer<T>(&mut self, buf: &AudioBuffer<T>) -> Result<()>
@@ -221,9 +276,36 @@ impl Analyzer {
         T: Sample + IntoSample<f32>,
     {
         let frames = buf.frames();
+        if self.resampler.is_none() {
+            let mut target = mem::take(&mut self.target_buffer);
+            let start = target.len();
+            append_mixed(buf, &mut target);
+            validate_samples(&target[start..])?;
+            self.total_samples += frames;
+            self.emitted_samples += target.len() - start;
+            self.drain_target_windows(&mut target)?;
+            self.target_buffer = target;
+            return Ok(());
+        }
         let mut samples = mem::take(&mut self.sample_buffer);
+        let start = samples.len();
         append_mixed(buf, &mut samples);
+        validate_samples(&samples[start..])?;
         self.consume_mixed_samples(samples, frames)
+    }
+
+    fn drain_target_windows(&mut self, target: &mut Vec<f32>) -> Result<()> {
+        let mut consumed = self.target_offset;
+        while target.len() - consumed >= self.window_size {
+            check_cancellation!(
+                self,
+                self.process_audio_chunk(&target[consumed..consumed + self.window_size], false)?
+            );
+            consumed += self.window_size - self.overlap_size;
+        }
+        self.target_offset = consumed;
+        Self::compact_buffer(target, &mut self.target_offset);
+        Ok(())
     }
 
     fn compact_buffer(buf: &mut Vec<f32>, offset: &mut usize) {
@@ -251,7 +333,10 @@ impl Analyzer {
             while target.len() - consumed >= self.window_size {
                 check_cancellation!(
                     self,
-                    self.process_audio_chunk(&target[consumed..consumed + self.window_size], false)
+                    self.process_audio_chunk(
+                        &target[consumed..consumed + self.window_size],
+                        false
+                    )?
                 );
                 consumed += self.window_size - self.overlap_size;
             }
@@ -298,7 +383,7 @@ impl Analyzer {
         self.emitted_samples += keep;
         let mut consumed = self.target_offset;
         while target.len() - consumed >= self.window_size {
-            self.process_audio_chunk(&target[consumed..consumed + self.window_size], false);
+            self.process_audio_chunk(&target[consumed..consumed + self.window_size], false)?;
             consumed += self.window_size - self.overlap_size;
         }
         self.target_offset = consumed;
@@ -353,7 +438,12 @@ impl Analyzer {
             }
             padding.clear();
             self.sample_buffer = padding;
-            assert_eq!(self.emitted_samples, expected);
+            ensure!(
+                self.emitted_samples == expected,
+                "resampler emitted {} samples, expected {}",
+                self.emitted_samples,
+                expected
+            );
         }
         if self.target_offset < self.target_buffer.len() {
             if self.target_offset > 0 {
@@ -368,9 +458,9 @@ impl Analyzer {
             }
             self.target_buffer.resize(self.window_size, 0.0);
             let chunk = mem::take(&mut self.target_buffer);
-            self.process_audio_chunk(&chunk, false);
+            self.process_audio_chunk(&chunk, false)?;
         }
-        let mut sub_analyzer = self.sub_analyzer.take().expect("sub_analyzer missing");
+        let mut sub_analyzer = self.sub_analyzer.take().context("sub_analyzer missing")?;
         sub_analyzer.flush(self);
         self.sub_analyzer = Some(sub_analyzer);
         Ok(())
@@ -380,9 +470,10 @@ impl Analyzer {
         &mut self,
         format: &mut Box<dyn FormatReader>,
         decoder: &mut Box<dyn Decoder>,
-        track_id: u32,
+        mut track_id: u32,
     ) -> Result<()> {
         self.initialize_resampler()?;
+        let mut consecutive_decode_errors = 0usize;
 
         // Decode loop.
         loop {
@@ -398,6 +489,20 @@ impl Analyzer {
                 Err(Error::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
                     debug!("End of stream");
                     break;
+                }
+                Err(Error::ResetRequired) => {
+                    let next_track = format
+                        .tracks()
+                        .iter()
+                        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                        .ok_or_else(|| anyhow!("the next stream has no supported audio track"))?;
+                    track_id = next_track.id;
+                    let dec_opts: DecoderOptions = Default::default();
+                    *decoder = get_codecs()
+                        .make(&next_track.codec_params, &dec_opts)
+                        .context("recreate audio decoder after stream reset")?;
+                    consecutive_decode_errors = 0;
+                    continue;
                 }
                 Err(err) => return Err(anyhow!(err).context("read audio packet")),
             };
@@ -415,13 +520,28 @@ impl Analyzer {
                     debug!("IO Error while decoding");
                     continue;
                 }
-                Err(Error::DecodeError(_)) => {
-                    debug!("Decode Error");
+                Err(Error::DecodeError(err)) => {
+                    consecutive_decode_errors += 1;
+                    debug!(
+                        "Decode Error ({consecutive_decode_errors}/{MAX_CONSECUTIVE_DECODE_ERRORS}): {err}"
+                    );
+                    if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                        bail!("too many undecodable packets: {err}");
+                    }
                     continue;
                 }
                 Err(err) => return Err(anyhow!(err).context("decode audio packet")),
             };
+            consecutive_decode_errors = 0;
             debug!("Packet decoded successfully");
+
+            let spec = *decoded.spec();
+            ensure!(
+                spec.rate == self.sample_rate,
+                "the sample rate changes from {} Hz to {} Hz, which is not supported",
+                self.sample_rate,
+                spec.rate
+            );
 
             match decoded {
                 AudioBufferRef::U8(buf) => {
@@ -478,7 +598,7 @@ impl Analyzer {
         // Calculate the final average spectrum.
         for value in self.avg_spectrum.iter_mut() {
             // Store RMS magnitude, not the phase-sensitive mean complex FFT.
-            *value = Complex::new((value.re / self.count as f32).sqrt(), 0.0);
+            *value = (*value / self.count as f32).sqrt();
         }
         debug!("Final average spectrum calculated");
         Ok(())
@@ -557,7 +677,7 @@ mod streaming_tests {
             let cpu = Analyzer::new(1024, 512, None);
             let a = run(cpu, &[1.0], rate, 1);
             assert_eq!(a.count, 1);
-            assert!(a.avg_spectrum.iter().any(|x| x.re > 0.0));
+            assert!(a.avg_spectrum.iter().any(|&x| x > 0.0));
         }
     }
 
@@ -567,10 +687,20 @@ mod streaming_tests {
         let frame: Vec<f32> = (0..1024)
             .map(|i| (2.0 * PI * 21.0 * i as f32 / 1024.0).sin())
             .collect();
-        a.process_audio_chunk(&frame, false);
-        let power = a.avg_spectrum[21].re;
-        a.process_audio_chunk(&frame.iter().map(|x| -x).collect::<Vec<_>>(), true);
+        a.process_audio_chunk(&frame, false).unwrap();
+        let power = a.avg_spectrum[21];
+        a.process_audio_chunk(&frame.iter().map(|x| -x).collect::<Vec<_>>(), true)
+            .unwrap();
         assert!(power > 65000.0);
-        assert!((a.avg_spectrum[21].re - 2.0 * power).abs() < 0.01);
+        assert!((a.avg_spectrum[21] - 2.0 * power).abs() < 0.01);
+    }
+
+    #[test]
+    fn validate_samples_rejects_non_finite_and_excessive_magnitude() {
+        assert!(validate_samples(&[0.0, 0.5, -1.0, 1.0e11]).is_ok());
+        assert!(validate_samples(&[f32::NAN]).is_err());
+        assert!(validate_samples(&[f32::INFINITY]).is_err());
+        assert!(validate_samples(&[1.1e12]).is_err());
+        assert!(validate_samples(&[-1.1e12]).is_err());
     }
 }

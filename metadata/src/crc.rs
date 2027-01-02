@@ -1,11 +1,13 @@
+use media_compute::checksum::MediaCrc;
+
 // Preserve Rune's historical polynomial, byte order and initial/final state.
 // This is not the standard Ogg CRC-32 (nor the CRC-32C instruction on x86).
 const POLYNOMIAL: u32 = 0x1bf52;
 
-/// T[n][byte] is the contribution of a byte followed by n zero bytes.
-/// Eight tables break the per-byte dependency chain without changing the CRC.
-const fn generate_tables() -> [[u32; 256]; 8] {
-    let mut tables = [[0; 256]; 8];
+/// Single-byte table used only when continuing from a non-zero `initial` state,
+/// since `media_compute::checksum::MediaCrc` starts from zero with fixed params.
+const fn generate_table() -> [u32; 256] {
+    let mut table = [0; 256];
     let mut byte = 0;
     while byte < 256 {
         let mut crc = (byte as u32) << 24;
@@ -14,23 +16,13 @@ const fn generate_tables() -> [[u32; 256]; 8] {
             crc = (crc << 1) ^ ((crc >> 31) * POLYNOMIAL);
             bit += 1;
         }
-        tables[0][byte] = crc;
+        table[byte] = crc;
         byte += 1;
     }
-    let mut slice = 1;
-    while slice < 8 {
-        byte = 0;
-        while byte < 256 {
-            let crc = tables[slice - 1][byte];
-            tables[slice][byte] = (crc << 8) ^ tables[0][(crc >> 24) as usize];
-            byte += 1;
-        }
-        slice += 1;
-    }
-    tables
+    table
 }
 
-const TABLES: [[u32; 256]; 8] = generate_tables();
+const TABLE: [u32; 256] = generate_table();
 
 /// Computes Rune's legacy media checksum over `array[from..to]`.
 ///
@@ -43,21 +35,15 @@ pub fn media_crc32(array: &[u8], initial: u32, from: usize, to: usize) -> u32 {
     if from >= to {
         return initial;
     }
-    let mut result = initial;
-    let (blocks, rest) = array[from..to].as_chunks::<8>();
-    for block in blocks {
-        let head = result ^ u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
-        result = TABLES[7][(head >> 24) as usize]
-            ^ TABLES[6][((head >> 16) & 0xff) as usize]
-            ^ TABLES[5][((head >> 8) & 0xff) as usize]
-            ^ TABLES[4][(head & 0xff) as usize]
-            ^ TABLES[3][block[4] as usize]
-            ^ TABLES[2][block[5] as usize]
-            ^ TABLES[1][block[6] as usize]
-            ^ TABLES[0][block[7] as usize];
+    let slice = &array[from..to];
+    if initial == 0 {
+        let mut crc = MediaCrc::new();
+        crc.update(slice);
+        return crc.finalize();
     }
-    for &byte in rest {
-        result = (result << 8) ^ TABLES[0][(byte as u32 ^ (result >> 24)) as usize];
+    let mut result = initial;
+    for &byte in slice {
+        result = (result << 8) ^ TABLE[(byte as u32 ^ (result >> 24)) as usize];
     }
     result
 }

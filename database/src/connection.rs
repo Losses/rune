@@ -1,6 +1,5 @@
 use std::io::ErrorKind;
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
@@ -971,6 +970,15 @@ mod journal_mode_tests {
 /// file id.
 pub type RecommendationVectors = Arc<Vec<(u32, [f32; 61])>>;
 
+const MAX_PERCENTILE_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Default)]
+struct RecommendationState {
+    generation: u64,
+    vectors: RecommendationVectors,
+    percentiles: std::collections::HashMap<u64, [f32; 61]>,
+}
+
 /// The vectors of all analysed tracks, kept in memory for exact
 /// nearest-neighbour search.
 ///
@@ -985,7 +993,7 @@ pub type RecommendationVectors = Arc<Vec<(u32, [f32; 61])>>;
 /// computes (or awaits).
 #[derive(Debug, Default)]
 pub struct RecommendationDbConnection {
-    vectors: RwLock<RecommendationVectors>,
+    state: RwLock<RecommendationState>,
 }
 
 impl RecommendationDbConnection {
@@ -997,20 +1005,109 @@ impl RecommendationDbConnection {
 
     /// The current vectors, sorted by file id, one per file.
     pub fn vectors(&self) -> RecommendationVectors {
-        match self.vectors.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+        match self.state.read() {
+            Ok(guard) => guard.vectors.clone(),
+            Err(poisoned) => poisoned.into_inner().vectors.clone(),
         }
     }
 
     /// Replace all vectors. The input is sorted by file id; on duplicate ids
-    /// the last one wins.
+    /// the last one wins. Clears the cached percentile vectors.
     pub fn replace(&self, vectors: impl IntoIterator<Item = (u32, [f32; 61])>) {
-        let map: BTreeMap<u32, [f32; 61]> = vectors.into_iter().collect();
-        let vectors = Arc::new(map.into_iter().collect::<Vec<_>>());
-        match self.vectors.write() {
-            Ok(mut guard) => *guard = vectors,
-            Err(poisoned) => *poisoned.into_inner() = vectors,
+        let raw: Vec<(u32, [f32; 61])> = vectors.into_iter().collect();
+        let deduped = if raw.windows(2).all(|w| w[0].0 < w[1].0) {
+            raw
+        } else {
+            let mut order: Vec<usize> = (0..raw.len()).collect();
+            order.sort_unstable_by_key(|&i| (raw[i].0, i));
+            let mut out = Vec::with_capacity(order.len());
+            for pos in 0..order.len() {
+                let idx = order[pos];
+                let id = raw[idx].0;
+                if pos + 1 < order.len() && raw[order[pos + 1]].0 == id {
+                    continue;
+                }
+                out.push((id, raw[idx].1));
+            }
+            out
+        };
+        raw_drop_guard(deduped, &self.state);
+    }
+
+    /// Compute and cache the per-feature percentile vector over the in-memory
+    /// recommendation vectors using `select_nth_unstable_by`.
+    /// Invalidated automatically whenever `replace` is called.
+    pub fn percentile_vector(&self, percentile: f64) -> [f32; 61] {
+        let norm_p = if percentile == 0.0 { 0.0 } else { percentile };
+        let key = norm_p.to_bits();
+        let (observed_gen, vectors) = {
+            let guard = match self.state.read() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(cached) = guard.percentiles.get(&key) {
+                return *cached;
+            }
+            (guard.generation, guard.vectors.clone())
+        };
+
+        let n = vectors.len();
+        if n == 0 || !norm_p.is_finite() {
+            return [0.0; 61];
+        }
+        let index = (norm_p * (n as f64 - 1.0)).round() as usize;
+        if index >= n {
+            return [0.0; 61];
+        }
+
+        let mut col = Vec::with_capacity(n);
+        let mut virtual_point = [0.0f32; 61];
+        for (col_idx, slot) in virtual_point.iter_mut().enumerate() {
+            col.clear();
+            for (_, vec) in vectors.iter() {
+                col.push(vec[col_idx]);
+            }
+            let (_, nth, _) = col.select_nth_unstable_by(index, |a, b| a.total_cmp(b));
+            *slot = *nth;
+        }
+
+        let mut guard = match self.state.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.generation == observed_gen {
+            if guard.percentiles.len() >= MAX_PERCENTILE_CACHE_ENTRIES
+                && !guard.percentiles.contains_key(&key)
+            {
+                guard.percentiles.clear();
+            }
+            guard.percentiles.insert(key, virtual_point);
+        }
+        virtual_point
+    }
+
+    #[cfg(test)]
+    pub(crate) fn percentile_cache_len(&self) -> usize {
+        match self.state.read() {
+            Ok(g) => g.percentiles.len(),
+            Err(p) => p.into_inner().percentiles.len(),
+        }
+    }
+}
+
+fn raw_drop_guard(deduped: Vec<(u32, [f32; 61])>, state: &RwLock<RecommendationState>) {
+    let vectors = Arc::new(deduped);
+    match state.write() {
+        Ok(mut guard) => {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.vectors = vectors;
+            guard.percentiles.clear();
+        }
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.vectors = vectors;
+            guard.percentiles.clear();
         }
     }
 }

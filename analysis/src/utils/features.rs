@@ -1,7 +1,11 @@
-use std::{collections::HashMap, f32, f32::consts::PI, sync::Mutex};
+use std::{
+    collections::HashMap,
+    f32,
+    f32::consts::PI,
+    sync::{Arc, OnceLock, PoisonError, RwLock},
+};
 
 use anyhow::{Result, bail};
-use lazy_static::lazy_static;
 use rustfft::num_complex::Complex;
 use std::iter;
 
@@ -98,8 +102,7 @@ pub fn spectral_flatness(amp_spectrum: &[f32]) -> f32 {
 pub fn spectral_flux(signal: &[f32], previous_signal: &[f32], buffer_size: usize) -> f32 {
     let mut sf = 0.0;
     for i in 0..buffer_size / 2 {
-        let x = (signal[i] - previous_signal[i]).abs();
-        sf += (x + x.abs()) / 2.0;
+        sf += (signal[i] - previous_signal[i]).abs();
     }
     sf
 }
@@ -107,8 +110,7 @@ pub fn spectral_flux(signal: &[f32], previous_signal: &[f32], buffer_size: usize
 pub fn spectral_flux_from_zero(signal: &[f32], buffer_size: usize) -> f32 {
     let mut sf = 0.0;
     for &amp in &signal[..buffer_size / 2] {
-        let x = amp.abs();
-        sf += (x + x.abs()) / 2.0;
+        sf += amp.abs();
     }
     sf
 }
@@ -136,17 +138,19 @@ pub fn spectral_slope(amp_spectrum: &[f32], sample_rate: f32, buffer_size: usize
 /// First bin containing 99% of the cumulative amplitude (Nyquist excluded).
 pub fn spectral_rolloff(amp_spectrum: &[f32], sample_rate: f32) -> f32 {
     let total: f32 = amp_spectrum.iter().sum();
-    if total <= 0.0 {
+    if total <= 0.0 || amp_spectrum.is_empty() {
         return 0.0;
     }
+    let threshold = 0.99 * total;
+    let bin_hz = sample_rate / (2 * amp_spectrum.len()) as f32;
     let mut sum = 0.0;
     for (i, amp) in amp_spectrum.iter().enumerate() {
         sum += amp;
-        if sum >= 0.99 * total {
-            return i as f32 * sample_rate / (2 * amp_spectrum.len()) as f32;
+        if sum >= threshold {
+            return i as f32 * bin_hz;
         }
     }
-    0.0
+    (amp_spectrum.len() - 1) as f32 * bin_hz
 }
 
 fn central_moments(spectrum: &[f32]) -> (f64, f64, f64) {
@@ -204,17 +208,25 @@ pub fn spectral_kurtosis(spectrum: &[f32]) -> f32 {
     }
 }
 
-pub fn chroma(amp_spectrum: &[f32], chroma_filter_bank: &[Vec<f32>]) -> Vec<f32> {
-    let mut chromagram: Vec<f32> = chroma_filter_bank
-        .iter()
-        .map(|row| row.iter().zip(amp_spectrum).map(|(&r, &a)| r * a).sum())
-        .collect();
-
-    let max_val = chromagram.iter().cloned().fold(0., f32::max);
-    if max_val != 0.0 {
-        chromagram.iter_mut().for_each(|v| *v /= max_val);
+pub fn chroma_into(amp_spectrum: &[f32], chroma_filter_bank: &[Vec<f32>], out: &mut [f32]) {
+    let mut max_val = 0.0_f32;
+    for (slot, row) in out.iter_mut().zip(chroma_filter_bank.iter()) {
+        let sum: f32 = row.iter().zip(amp_spectrum).map(|(&r, &a)| r * a).sum();
+        *slot = sum;
+        if sum > max_val {
+            max_val = sum;
+        }
     }
+    if max_val != 0.0 {
+        for v in out.iter_mut() {
+            *v /= max_val;
+        }
+    }
+}
 
+pub fn chroma(amp_spectrum: &[f32], chroma_filter_bank: &[Vec<f32>]) -> Vec<f32> {
+    let mut chromagram = vec![0.0_f32; chroma_filter_bank.len()];
+    chroma_into(amp_spectrum, chroma_filter_bank, &mut chromagram);
     chromagram
 }
 
@@ -223,6 +235,9 @@ pub fn hz_to_octaves(freq: f32, a440: f32) -> f32 {
 }
 
 pub fn normalize_by_column(matrix: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+    if matrix.is_empty() || matrix[0].is_empty() {
+        return matrix;
+    }
     let num_cols = matrix[0].len();
     let mut col_sums = vec![0.0; num_cols];
 
@@ -237,7 +252,13 @@ pub fn normalize_by_column(matrix: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
         .map(|row| {
             row.into_iter()
                 .enumerate()
-                .map(|(j, val)| val / col_sums[j])
+                .map(|(j, val)| {
+                    if col_sums[j] != 0.0 {
+                        val / col_sums[j]
+                    } else {
+                        0.0
+                    }
+                })
                 .collect()
         })
         .collect()
@@ -252,6 +273,9 @@ pub fn create_chroma_filter_bank(
     base_c: bool,
     a440: f32,
 ) -> Vec<Vec<f32>> {
+    if num_filters == 0 || buffer_size < 2 || sample_rate <= 0.0 || a440 <= 0.0 {
+        return Vec::new();
+    }
     let num_output_bins = buffer_size / 2 + 1;
     let mut frequency_bins: Vec<f32> = (0..buffer_size)
         .map(|i| {
@@ -344,21 +368,31 @@ pub fn loudness(
         );
     }
 
+    if number_of_bark_bands == 0 || amp_spectrum.is_empty() {
+        return Ok(BarkLoudness {
+            specific: vec![0.0; number_of_bark_bands],
+            total: 0.0,
+        });
+    }
+
     let mut specific = vec![0.0; number_of_bark_bands];
     let normalised_spectrum = amp_spectrum;
     let mut bb_limits = vec![0; number_of_bark_bands + 1];
 
+    let max_bark = bark_scale[normalised_spectrum.len() - 1];
     bb_limits[0] = 0;
-    let mut current_band_end =
-        bark_scale[normalised_spectrum.len() - 1] / number_of_bark_bands as f32;
+    let mut current_band_end = max_bark / number_of_bark_bands as f32;
     let mut current_band = 1;
 
-    for i in 0..normalised_spectrum.len() {
-        while bark_scale[i] > current_band_end {
+    for (i, &bark) in bark_scale
+        .iter()
+        .enumerate()
+        .take(normalised_spectrum.len())
+    {
+        while current_band < number_of_bark_bands && bark > current_band_end {
             bb_limits[current_band] = i as i32;
             current_band += 1;
-            current_band_end = (current_band as f32 * bark_scale[normalised_spectrum.len() - 1])
-                / number_of_bark_bands as f32;
+            current_band_end = (current_band as f32 * max_bark) / number_of_bark_bands as f32;
         }
     }
 
@@ -442,6 +476,48 @@ pub fn power_spectrum(amp_spectrum: &[f32]) -> Vec<f32> {
     power_spectrum
 }
 
+/// Sparse representation of a single triangular filter storing only its contiguous
+/// non-zero slice starting at `start_bin`.
+#[derive(Debug, Clone)]
+pub struct SparseFilter {
+    pub start_bin: usize,
+    pub weights: Vec<f32>,
+}
+
+pub fn mel_bands_sparse(
+    amp_spectrum: &[f32],
+    mel_filter_bank: &[SparseFilter],
+    buffer_size: usize,
+) -> Result<Vec<f32>> {
+    if amp_spectrum.is_empty() {
+        bail!("Valid ampSpectrum is required to generate melBands");
+    }
+    if mel_filter_bank.is_empty() {
+        bail!("Valid melFilterBank is required to generate melBands");
+    }
+
+    let pow_spec = power_spectrum(amp_spectrum);
+    let max_bin = (buffer_size / 2).min(pow_spec.len());
+    let mut logged_mel_bands = vec![0.0f32; mel_filter_bank.len()];
+
+    for (i, filter) in mel_filter_bank.iter().enumerate() {
+        let end = (filter.start_bin + filter.weights.len()).min(max_bin);
+        if filter.start_bin < end {
+            let mut sum = 0.0f32;
+            let len = end - filter.start_bin;
+            for (&w, &p) in filter.weights[..len]
+                .iter()
+                .zip(&pow_spec[filter.start_bin..end])
+            {
+                sum += w * p;
+            }
+            logged_mel_bands[i] = (sum + 1.0).ln();
+        }
+    }
+
+    Ok(logged_mel_bands)
+}
+
 pub fn mel_bands(
     amp_spectrum: &[f32],
     mel_filter_bank: &[Vec<f32>],
@@ -468,29 +544,28 @@ pub fn mel_bands(
     Ok(logged_mel_bands)
 }
 
-lazy_static! {
-    static ref COS_MAP: Mutex<HashMap<usize, Vec<f32>>> = Mutex::new(HashMap::new());
+fn cached_dct_cosines(l: usize) -> Arc<[f32]> {
+    static COS_MAP: OnceLock<RwLock<HashMap<usize, Arc<[f32]>>>> = OnceLock::new();
+    let map = COS_MAP.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(cosines) = map.read().unwrap_or_else(PoisonError::into_inner).get(&l) {
+        return Arc::clone(cosines);
+    }
+    let pi_n = PI / l as f32;
+    let mut cosines = vec![0.0; l * l];
+    for k in 0..l {
+        for sample in 0..l {
+            cosines[sample + k * l] = (pi_n * (sample as f32 + 0.5) * k as f32).cos();
+        }
+    }
+    let cosines: Arc<[f32]> = cosines.into();
+    let mut guard = map.write().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(guard.entry(l).or_insert(cosines))
 }
 
 pub fn dct(signal: &[f32], scale: Option<f32>) -> Vec<f32> {
     let l = signal.len();
     let scale = scale.unwrap_or(2.0);
-
-    let mut cos_map = COS_MAP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cosines = cos_map.entry(l).or_insert_with(|| {
-        let pi_n = PI / l as f32;
-        let mut cosines = vec![0.0; l * l];
-
-        for k in 0..l {
-            for sample in 0..l {
-                cosines[sample + k * l] = (pi_n * (sample as f32 + 0.5) * k as f32).cos();
-            }
-        }
-
-        cosines
-    });
+    let cosines = cached_dct_cosines(l);
 
     let mut coefficients = vec![0.0; l];
 
@@ -503,6 +578,28 @@ pub fn dct(signal: &[f32], scale: Option<f32>) -> Vec<f32> {
     }
 
     coefficients
+}
+
+pub fn mfcc_sparse(
+    amp_spectrum: &[f32],
+    mel_filter_bank: &[SparseFilter],
+    number_of_mfcc_coefficients: usize,
+    buffer_size: usize,
+) -> Result<Vec<f32>> {
+    let number_of_mfcc_coefficients = number_of_mfcc_coefficients.clamp(1, 40).max(1);
+
+    let num_filters = mel_filter_bank.len();
+    if num_filters < number_of_mfcc_coefficients {
+        bail!("Insufficient filter bank for requested number of coefficients");
+    }
+
+    let logged_mel_bands_array = mel_bands_sparse(amp_spectrum, mel_filter_bank, buffer_size)?;
+    let mfccs = dct(&logged_mel_bands_array, None);
+
+    Ok(mfccs
+        .into_iter()
+        .take(number_of_mfcc_coefficients)
+        .collect())
 }
 
 pub fn mfcc(
@@ -583,6 +680,29 @@ pub fn create_mel_filter_bank(
     }
 
     filter_bank
+}
+
+pub fn create_sparse_mel_filter_bank(
+    num_filters: usize,
+    sample_rate: f32,
+    buffer_size: usize,
+) -> Vec<SparseFilter> {
+    create_mel_filter_bank(num_filters, sample_rate, buffer_size)
+        .into_iter()
+        .map(|row| {
+            let Some(first) = row.iter().position(|&w| w != 0.0) else {
+                return SparseFilter {
+                    start_bin: 0,
+                    weights: Vec::new(),
+                };
+            };
+            let last = row.iter().rposition(|&w| w != 0.0).unwrap_or(first);
+            SparseFilter {
+                start_bin: first,
+                weights: row[first..=last].to_vec(),
+            }
+        })
+        .collect()
 }
 
 fn freq_to_mel(freq: f32) -> f32 {

@@ -157,6 +157,10 @@ fn update_end_times(lyrics: &mut [LyricLine]) {
 /// Splits a line into word sections at its `<mm:ss.xx>` tags. Text without
 /// any valid tag becomes a single section covering the whole line.
 fn parse_enhanced_lrc(content: &str, line_start: &TimeTag) -> Vec<Section> {
+    if !content.contains('<') {
+        return vec![(*line_start, DUMMY_END_TIME, content.to_string())];
+    }
+
     // Find the valid word tags; a stray `<` (e.g. `I <3 you`) is just text
     let mut tags: Vec<(usize, usize, TimeTag)> = Vec::new();
     let mut search_from = 0;

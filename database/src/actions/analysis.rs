@@ -1,37 +1,53 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use fsio::FsIo;
-use log::info;
-use paste::paste;
+use log::{error, info, warn};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::prelude::ToPrimitive;
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::{Condition, Expr};
+use sea_orm::sea_query::{Condition, Expr, OnConflict};
 use sea_orm::{
     ActiveValue, ConnectionTrait, ExprTrait, JoinType, QueryOrder, QuerySelect, QueryTrait,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use seq_macro::seq;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use uuid::Uuid;
 
-use crate::actions::file::run_with_captured_content_bytes;
+use crate::actions::file::{FileReadCancelled, run_with_captured_content_bytes};
 use crate::actions::semantic_tone::{
     SinglePassAnalysisOutput, analyze_audio_and_default_semantic_tone_single_pass_with_bytes,
     current_default_semantic_tone_subquery, invalidate_semantic_tone_knn_cache,
     upsert_semantic_tone_prediction_in_txn,
 };
-use crate::actions::utils::{ParallelMediaFilesResult as BatchResult, begin_immediate};
-use crate::entities::{media_analysis, media_files};
-use crate::parallel_media_files_processing;
+use crate::actions::utils::{
+    PER_FILE_ANALYSIS_SOFT_TIMEOUT, background_compute_concurrency, background_compute_semaphore,
+    begin_immediate, with_soft_timeout,
+};
+use crate::entities::{media_analysis, media_analysis_failures, media_files};
 use crate::sync::model::BlobRef;
 
 /// Number of analyzed tracks committed in a single SQLite write transaction.
+/// Decoupled from worker `batch_size` so small concurrency settings still batch commits.
 pub(crate) const ANALYSIS_COMMIT_BATCH_SIZE: usize = 32;
+
+/// Summary counts from a library analysis run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnalysisRunReport {
+    /// Total candidate files processed (including skipped, failed, or discarded).
+    pub processed: usize,
+    /// Number of analysis rows actually persisted to SQLite.
+    pub persisted: usize,
+}
 
 pub fn empty_progress_callback(_processed: usize, _total: usize) {}
 
@@ -54,20 +70,160 @@ pub(crate) fn current_analysis_condition() -> Condition {
         )
 }
 
-/// Analyze the audio library by reading existing files, checking if they have been analyzed,
-/// and performing audio analysis if not. The function uses cursor pagination to process files
-/// in batches for memory efficiency and utilizes multi-core parallelism for faster processing.
-/// The analysis results are normalized before being stored in the database.
-///
-/// # Arguments
-/// * `main_db` - A reference to the database connection.
-/// * `lib_path` - The root path for the audio files.
-/// * `batch_size` - The number of files to process in each batch.
-/// * `progress_callback` - A callback function to report progress.
-/// * `cancel_token` - An optional cancellation token to support task cancellation.
-///
-/// # Returns
-/// * `Result<(), sea_orm::DbErr>` - A result indicating success or failure.
+/// Sort lightweight `(id, content_size)` candidates in descending `content_size`
+/// order (Longest Processing Time first) with ascending `id` tie-breaking.
+pub(crate) fn sort_candidates_lpt(candidates: &mut [(i32, Option<i64>)]) {
+    candidates.sort_by(|a, b| {
+        b.1.unwrap_or(0)
+            .cmp(&a.1.unwrap_or(0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+}
+
+fn current_failure_subquery() -> sea_orm::sea_query::SelectStatement {
+    media_analysis_failures::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_failures::Relation::MediaFiles.def(),
+        )
+        .filter(
+            Condition::all()
+                .add(
+                    media_analysis_failures::Column::AnalysisVersion
+                        .eq(analysis::CURRENT_ANALYSIS_VERSION),
+                )
+                .add(
+                    Expr::col((
+                        media_analysis_failures::Entity,
+                        media_analysis_failures::Column::SourceHash,
+                    ))
+                    .equals((media_files::Entity, media_files::Column::ContentHash)),
+                )
+                .add(
+                    Expr::col((
+                        media_analysis_failures::Entity,
+                        media_analysis_failures::Column::SourceSize,
+                    ))
+                    .equals((media_files::Entity, media_files::Column::ContentSize)),
+                ),
+        )
+        .select_only()
+        .column(media_analysis_failures::Column::FileId)
+        .into_query()
+}
+
+fn classify_analysis_error(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        if cause.is::<FileReadCancelled>() {
+            return "cancelled";
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return match io_err.kind() {
+                std::io::ErrorKind::NotFound => "missing_file",
+                std::io::ErrorKind::PermissionDenied => "permission_denied",
+                std::io::ErrorKind::TimedOut => "soft_timeout",
+                std::io::ErrorKind::Interrupted => "cancelled",
+                _ => "io_error",
+            };
+        }
+    }
+    let msg = format!("{error:#}").to_ascii_lowercase();
+    if msg.contains("unsupported format") || msg.contains("no supported audio tracks") {
+        "unsupported_format"
+    } else if msg.contains("permission denied") {
+        "permission_denied"
+    } else if msg.contains("not found") || msg.contains("no such file") {
+        "missing_file"
+    } else if msg.contains("timed out") || msg.contains("timeout") {
+        "soft_timeout"
+    } else if msg.contains("cancel") {
+        "cancelled"
+    } else if msg.contains("decode") || msg.contains("codec") {
+        "decode_error"
+    } else if msg.contains("invalid audio") || msg.contains("corrupt") {
+        "invalid_audio"
+    } else if msg.contains("i/o error") || msg.contains("input/output error") {
+        "io_error"
+    } else {
+        "analysis_error"
+    }
+}
+
+/// Returns `true` only for deterministic content/codec failures
+/// that should be persisted in `media_analysis_failures` to avoid retry storms.
+/// Transient or unclassified failures (`missing_file`, `permission_denied`,
+/// `io_error`, `soft_timeout`, `cancelled`, `analysis_error`) are never
+/// persisted so future runs retry them.
+pub(crate) fn is_persistent_analysis_failure(error_kind: &str) -> bool {
+    matches!(
+        error_kind,
+        "decode_error" | "unsupported_format" | "invalid_audio"
+    )
+}
+
+async fn persist_analysis_failure_if_not_cancelled(
+    db: &DatabaseConnection,
+    file: &media_files::Model,
+    error: &anyhow::Error,
+    file_cancel: &CancellationToken,
+    processor_cancel: &CancellationToken,
+) -> Result<()> {
+    if file_cancel.is_cancelled() || processor_cancel.is_cancelled() {
+        return Ok(());
+    }
+    persist_analysis_failure(db, file, error).await
+}
+
+async fn persist_analysis_failure(
+    db: &DatabaseConnection,
+    file: &media_files::Model,
+    error: &anyhow::Error,
+) -> Result<()> {
+    let error_kind = classify_analysis_error(error);
+    if !is_persistent_analysis_failure(error_kind) {
+        return Ok(());
+    }
+    let (Some(source_hash), Some(source_size)) = (&file.content_hash, file.content_size) else {
+        return Ok(());
+    };
+    if source_hash.trim().is_empty() || source_size < 0 {
+        return Ok(());
+    }
+    let now = Utc::now().to_rfc3339();
+    let model = media_analysis_failures::ActiveModel {
+        file_id: ActiveValue::Set(file.id),
+        source_hash: ActiveValue::Set(source_hash.clone()),
+        source_size: ActiveValue::Set(source_size),
+        analysis_version: ActiveValue::Set(analysis::CURRENT_ANALYSIS_VERSION),
+        error_kind: ActiveValue::Set(error_kind.to_owned()),
+        failed_at: ActiveValue::Set(now),
+        ..Default::default()
+    };
+    let txn = begin_immediate(db).await?;
+    media_analysis_failures::Entity::insert(model)
+        .on_conflict(
+            OnConflict::columns([
+                media_analysis_failures::Column::FileId,
+                media_analysis_failures::Column::AnalysisVersion,
+            ])
+            .update_columns([
+                media_analysis_failures::Column::SourceHash,
+                media_analysis_failures::Column::SourceSize,
+                media_analysis_failures::Column::ErrorKind,
+                media_analysis_failures::Column::FailedAt,
+            ])
+            .to_owned(),
+        )
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// Analyze the audio library by fetching pending `(id, content_size)` candidates once,
+/// dispatching them in Longest Processing Time (LPT) descending size order, skipping
+/// previously failed files matching `(file_id, source_hash, source_size, analysis_version)`,
+/// and committing normalized results in decoupled `BEGIN IMMEDIATE` batches.
 #[allow(clippy::too_many_arguments)]
 pub async fn analysis_audio_library<F>(
     fsio: Arc<FsIo>,
@@ -92,7 +248,8 @@ where
 
     let cursor_query = media_files::Entity::find()
         .filter(media_files::Column::LocalAvailable.eq(true))
-        .filter(media_files::Column::Id.not_in_subquery(current_analysis));
+        .filter(media_files::Column::Id.not_in_subquery(current_analysis))
+        .filter(media_files::Column::Id.not_in_subquery(current_failure_subquery()));
 
     run_analysis_audio_library(
         fsio,
@@ -104,6 +261,7 @@ where
         cursor_query,
     )
     .await
+    .map(|report| report.processed)
 }
 
 /// Analyze local library files that either lack a current acoustic `media_analysis` row
@@ -120,6 +278,31 @@ pub async fn analysis_audio_library_with_semantic_tone<F>(
     progress_callback: F,
     cancel_token: Option<CancellationToken>,
 ) -> Result<usize>
+where
+    F: Fn(usize, usize) + Send + Sync + 'static,
+{
+    analysis_audio_library_with_semantic_tone_report(
+        fsio,
+        main_db,
+        lib_path,
+        batch_size,
+        progress_callback,
+        cancel_token,
+    )
+    .await
+    .map(|report| report.processed)
+}
+
+/// Same as [`analysis_audio_library_with_semantic_tone`] but also returns the exact
+/// number of rows persisted so callers can skip downstream recommendation sync on no-op runs.
+pub async fn analysis_audio_library_with_semantic_tone_report<F>(
+    fsio: Arc<FsIo>,
+    main_db: &DatabaseConnection,
+    lib_path: &Path,
+    batch_size: usize,
+    progress_callback: F,
+    cancel_token: Option<CancellationToken>,
+) -> Result<AnalysisRunReport>
 where
     F: Fn(usize, usize) + Send + Sync + 'static,
 {
@@ -148,7 +331,8 @@ where
 
     let cursor_query = media_files::Entity::find()
         .filter(media_files::Column::LocalAvailable.eq(true))
-        .filter(pending_condition);
+        .filter(pending_condition)
+        .filter(media_files::Column::Id.not_in_subquery(current_failure_subquery()));
 
     run_analysis_audio_library(
         fsio,
@@ -170,41 +354,133 @@ async fn run_analysis_audio_library<F>(
     progress_callback: F,
     cancel_token: Option<CancellationToken>,
     cursor_query: sea_orm::Select<media_files::Entity>,
-) -> Result<usize>
+) -> Result<AnalysisRunReport>
 where
     F: Fn(usize, usize) + Send + Sync + 'static,
 {
+    anyhow::ensure!(batch_size > 0, "Batch size must be positive");
     let progress_callback = Arc::new(progress_callback);
-
-    info!("Starting audio library analysis with batch size: {batch_size}");
-
     let lib_path = Arc::new(lib_path.to_path_buf());
-    let commit_batch_size = ANALYSIS_COMMIT_BATCH_SIZE.min(batch_size.max(1));
+
+    info!("Starting audio library analysis with worker batch size: {batch_size}");
+
+    // Single lightweight candidate fetch eliminates repeated COUNT(*) + dual NOT IN
+    // cursor queries. Sort descending by content_size (LPT) to minimize tail latency.
+    let mut candidates: Vec<(i32, Option<i64>)> = cursor_query
+        .select_only()
+        .column(media_files::Column::Id)
+        .column(media_files::Column::ContentSize)
+        .into_tuple::<(i32, Option<i64>)>()
+        .all(main_db)
+        .await?;
+    sort_candidates_lpt(&mut candidates);
+    let total_tasks = candidates.len();
+    info!("Total analysis tasks: {total_tasks}");
+
+    if total_tasks == 0 {
+        return Ok(AnalysisRunReport::default());
+    }
+
+    let processor_cancel_token = match cancel_token.as_ref() {
+        Some(token) => token.child_token(),
+        None => CancellationToken::new(),
+    };
+    let max_decode_concurrency = batch_size.min(background_compute_concurrency());
+    let global_semaphore = background_compute_semaphore();
+    let local_semaphore = Arc::new(tokio::sync::Semaphore::new(max_decode_concurrency));
+    let writer_lock = Arc::new(AsyncMutex::new(()));
+    let processed_count = Arc::new(AtomicUsize::new(0));
+    let persisted_count = Arc::new(AtomicUsize::new(0));
+    let task_error: Arc<AsyncMutex<Option<anyhow::Error>>> = Arc::new(AsyncMutex::new(None));
+
+    // Decouple commit batching from worker batch_size for concurrent runs, while
+    // flushing immediately when batch_size == 1 so write failures stop queued files
+    // before the next file is dispatched.
+    let commit_batch_size = if batch_size == 1 {
+        1
+    } else {
+        ANALYSIS_COMMIT_BATCH_SIZE
+    };
     let pending: Arc<
         std::sync::Mutex<Vec<(media_files::Model, BlobRef, SinglePassAnalysisOutput)>>,
     > = Arc::new(std::sync::Mutex::new(Vec::with_capacity(commit_batch_size)));
-    let pending_for_handler = Arc::clone(&pending);
-    let processed: Result<usize> = parallel_media_files_processing!(
-        main_db,
-        batch_size,
-        progress_callback,
-        cancel_token,
-        cursor_query,
-        lib_path,
-        fsio,
-        move |fsio, file, lib_path, cancel_token| {
-            analysis_file(fsio, file, lib_path, cancel_token)
-        },
-        pending_for_handler,
-        |db,
-         file: media_files::Model,
-         analysis_result: Result<Option<(BlobRef, SinglePassAnalysisOutput)>>,
-         pending: Arc<
-            std::sync::Mutex<Vec<(media_files::Model, BlobRef, SinglePassAnalysisOutput)>>,
-        >| async move {
-            match analysis_result {
-                Ok(analysis_result) => {
-                    if let Some((source, output)) = analysis_result {
+
+    let prefetch_chunk_size = batch_size.clamp(ANALYSIS_COMMIT_BATCH_SIZE, 500);
+    let mut active_tasks: JoinSet<()> = JoinSet::new();
+
+    for id_chunk in candidates.chunks(prefetch_chunk_size) {
+        if processor_cancel_token.is_cancelled() {
+            break;
+        }
+        let chunk_ids: Vec<i32> = id_chunk.iter().map(|(id, _)| *id).collect();
+        let rows = media_files::Entity::find()
+            .filter(media_files::Column::Id.is_in(chunk_ids.iter().copied()))
+            .all(main_db)
+            .await?;
+        let mut by_id: HashMap<i32, media_files::Model> =
+            rows.into_iter().map(|m| (m.id, m)).collect();
+
+        for &id in &chunk_ids {
+            if processor_cancel_token.is_cancelled() {
+                break;
+            }
+            let Some(file) = by_id.remove(&id) else {
+                let done = processed_count.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                progress_callback(done, total_tasks);
+                continue;
+            };
+
+            let Ok(local_permit) = local_semaphore.clone().acquire_owned().await else {
+                break;
+            };
+            let Ok(global_permit) = global_semaphore.acquire().await else {
+                drop(local_permit);
+                break;
+            };
+            if processor_cancel_token.is_cancelled() {
+                drop(global_permit);
+                drop(local_permit);
+                break;
+            }
+
+            while let Some(res) = active_tasks.try_join_next() {
+                if let Err(e) = res {
+                    error!("Analysis task join error: {e:?}");
+                }
+            }
+
+            let main_db = main_db.clone();
+            let fsio = Arc::clone(&fsio);
+            let lib_path = Arc::clone(&lib_path);
+            let progress_callback = Arc::clone(&progress_callback);
+            let writer_lock = Arc::clone(&writer_lock);
+            let processed_count = Arc::clone(&processed_count);
+            let persisted_count = Arc::clone(&persisted_count);
+            let pending = Arc::clone(&pending);
+            let task_error = Arc::clone(&task_error);
+            let processor_cancel = processor_cancel_token.clone();
+            let (file_cancel, timeout_guard) =
+                with_soft_timeout(Some(&processor_cancel), PER_FILE_ANALYSIS_SOFT_TIMEOUT);
+            let file_clone = file.clone();
+
+            active_tasks.spawn(async move {
+                let file_cancel_check = file_cancel.clone();
+                let analysis_result = tokio::task::spawn_blocking(move || {
+                    analysis_file(fsio.as_ref(), &file_clone, &lib_path, Some(file_cancel))
+                })
+                .await;
+                drop(timeout_guard);
+
+                let permits = if max_decode_concurrency > 1 {
+                    drop(global_permit);
+                    drop(local_permit);
+                    None
+                } else {
+                    Some((global_permit, local_permit))
+                };
+
+                match analysis_result.context("Failed to spawn analysis task") {
+                    Ok(Ok(Some((source, output)))) => {
                         let flush_batch = {
                             let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
                             guard.push((file, source, output));
@@ -215,38 +491,95 @@ where
                             }
                         };
                         if let Some(batch) = flush_batch {
-                            match insert_analysis_result_batch(db, batch).await {
-                                Ok(()) => BatchResult::Processed,
-                                Err(error) => BatchResult::TaskFailed(error),
+                            let _writer = writer_lock.lock().await;
+                            match insert_analysis_result_batch(&main_db, batch).await {
+                                Ok(written) => {
+                                    persisted_count.fetch_add(written, AtomicOrdering::AcqRel);
+                                }
+                                Err(err) => {
+                                    error!("Analysis batch commit failed: {err:#}");
+                                    processor_cancel.cancel();
+                                    let mut first = task_error.lock().await;
+                                    if first.is_none() {
+                                        *first = Some(err);
+                                    }
+                                }
                             }
-                        } else {
-                            BatchResult::Processed
                         }
-                    } else {
-                        BatchResult::Processed
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        if file_cancel_check.is_cancelled() || processor_cancel.is_cancelled() {
+                            warn!(
+                                "Skipping analysis failure persistence for cancelled file {}: {err:#}",
+                                file.id
+                            );
+                        } else {
+                            warn!("File analysis failed for file {}: {err:#}", file.id);
+                            let _writer = writer_lock.lock().await;
+                            if let Err(persist_err) = persist_analysis_failure_if_not_cancelled(
+                                &main_db,
+                                &file,
+                                &err,
+                                &file_cancel_check,
+                                &processor_cancel,
+                            )
+                            .await
+                            {
+                                warn!(
+                                    "Failed to persist analysis failure for file {}: {persist_err:#}",
+                                    file.id
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!("Analysis worker join failed for file {}: {err:#}", file.id);
                     }
                 }
-                Err(error) => BatchResult::FileFailed(error),
-            }
+
+                let done = processed_count.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                progress_callback(done, total_tasks);
+                drop(permits);
+            });
         }
-    );
+    }
+
+    while let Some(res) = active_tasks.join_next().await {
+        if let Err(e) = res {
+            error!("Analysis task join error: {e:?}");
+        }
+    }
+
     let remaining = {
         let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
     };
     if !remaining.is_empty() {
-        match (
-            insert_analysis_result_batch(main_db, remaining).await,
-            &processed,
-        ) {
-            (Ok(()), _) => {}
-            (Err(flush_err), Ok(_)) => return Err(flush_err),
-            (Err(flush_err), Err(_)) => {
-                log::error!("Failed to flush remaining analysis batch after error: {flush_err:#}");
+        let _writer = writer_lock.lock().await;
+        match insert_analysis_result_batch(main_db, remaining).await {
+            Ok(written) => {
+                persisted_count.fetch_add(written, AtomicOrdering::AcqRel);
+            }
+            Err(flush_err) => {
+                let has_prior_error = task_error.lock().await.is_some();
+                if has_prior_error {
+                    error!("Failed to flush remaining analysis batch after error: {flush_err:#}");
+                } else {
+                    return Err(flush_err);
+                }
             }
         }
     }
-    processed
+
+    if let Some(err) = task_error.lock().await.take() {
+        return Err(err);
+    }
+
+    Ok(AnalysisRunReport {
+        processed: processed_count.load(AtomicOrdering::Acquire),
+        persisted: persisted_count.load(AtomicOrdering::Acquire),
+    })
 }
 
 /// The content identity a file must still have for its analysis to be stored.
@@ -275,40 +608,34 @@ fn resolve_analysis_path(lib_path: &Path, directory: &str, file_name: &str) -> P
 /// The result is bound to the bytes that were analyzed: the file is hashed
 /// before and after the computation, and a result whose bytes no longer match
 /// the observed file is discarded.
-///
-/// # Arguments
-/// * `db` - A reference to the database connection.
-/// * `file` - A reference to the file model.
-/// * `root_path` - The root path for the audio files.
-/// * `cancel_token` - An optional cancellation token to support task cancellation.
 fn analysis_file(
     fsio: &FsIo,
     file: &media_files::Model,
     lib_path: &Path,
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<(BlobRef, SinglePassAnalysisOutput)>> {
-    // Construct the full path to the file
     let file_path = resolve_analysis_path(lib_path, &file.directory, &file.file_name);
-
     let expected = verified_source(file);
 
-    // The file row can be older than the bytes at the path. Only analyze the
-    // content the row describes, or capture the identity once when a remote
-    // scan deferred full-file hashing.
-    let Some((source, analysis_result)) =
-        run_with_captured_content_bytes(fsio, &file_path, expected.as_ref(), |bytes| {
+    let Some((source, analysis_result)) = run_with_captured_content_bytes(
+        fsio,
+        &file_path,
+        expected.as_ref(),
+        cancel_token.as_ref(),
+        |bytes| {
             analyze_audio_and_default_semantic_tone_single_pass_with_bytes(
                 fsio,
                 &file_path,
                 bytes,
-                1024, // Example window size
-                512,  // Example overlap size
-                cancel_token,
+                1024,
+                512,
+                cancel_token.clone(),
             )
-        })?
+        },
+    )?
     else {
         info!(
-            "Discarding analysis for file {} because its source changed before or during analysis",
+            "Discarding analysis for file {} because its source changed or task was cancelled",
             file.id
         );
         return Ok(None);
@@ -318,14 +645,14 @@ fn analysis_file(
 }
 
 /// Persist one verified analysis result inside an active `BEGIN IMMEDIATE` write
-/// transaction. Returns `true` when a semantic tone row was written so the caller
-/// can invalidate the KNN cache strictly after the outer transaction commits.
+/// transaction. Returns `(wrote_analysis, wrote_semantic_tone)` so the caller can
+/// track persisted row counts and invalidate the KNN cache strictly after commit.
 async fn insert_analysis_result_on(
     txn: &sea_orm::DatabaseTransaction,
     observed: &media_files::Model,
     computed_source: &BlobRef,
     output: &SinglePassAnalysisOutput,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     let result = &output.normalized;
     let semantic_tone = &output.semantic_tone;
     let current = media_files::Entity::find_by_id(observed.id)
@@ -336,7 +663,7 @@ async fn insert_analysis_result_on(
             "Discarding analysis for file {} because the file disappeared",
             observed.id
         );
-        return Ok(false);
+        return Ok((false, false));
     };
     if current.source_uuid != observed.source_uuid
         || current.last_modified != observed.last_modified
@@ -348,7 +675,7 @@ async fn insert_analysis_result_on(
             "Discarding analysis for file {} because its source changed during analysis",
             observed.id
         );
-        return Ok(false);
+        return Ok((false, false));
     }
     let (source_hash, source_size) = match (current.content_hash.clone(), current.content_size) {
         (Some(hash), Some(size)) => (hash, size),
@@ -371,7 +698,7 @@ async fn insert_analysis_result_on(
                 "Discarding analysis for file {} because it has no verified content identity",
                 observed.id
             );
-            return Ok(false);
+            return Ok((false, false));
         }
     };
 
@@ -423,14 +750,58 @@ async fn insert_analysis_result_on(
         new_analysis.mfcc~N = ActiveValue::Set(Decimal::from_f32(result.raw.mfcc[N]));
     });
 
+    // Remove older analysis versions; current version is upserted via the unique
+    // (file_id, analysis_version) index.
     media_analysis::Entity::delete_many()
         .filter(media_analysis::Column::FileId.eq(current.id))
-        .filter(media_analysis::Column::AnalysisVersion.lte(analysis::CURRENT_ANALYSIS_VERSION))
+        .filter(media_analysis::Column::AnalysisVersion.lt(analysis::CURRENT_ANALYSIS_VERSION))
         .exec(txn)
         .await?;
+
+    let update_cols: Vec<media_analysis::Column> = [
+        media_analysis::Column::SourceHash,
+        media_analysis::Column::SourceSize,
+        media_analysis::Column::Rms,
+        media_analysis::Column::Zcr,
+        media_analysis::Column::Energy,
+        media_analysis::Column::SpectralCentroid,
+        media_analysis::Column::SpectralFlatness,
+        media_analysis::Column::SpectralSlope,
+        media_analysis::Column::SpectralRolloff,
+        media_analysis::Column::SpectralSpread,
+        media_analysis::Column::SpectralSkewness,
+        media_analysis::Column::SpectralKurtosis,
+        media_analysis::Column::PerceptualSpread,
+        media_analysis::Column::PerceptualSharpness,
+        media_analysis::Column::SourceUuid,
+    ]
+    .into_iter()
+    .chain(seq!(N in 0..12 {[ #(media_analysis::Column::Chroma~N,)* ]}))
+    .chain(seq!(N in 0..24 {[ #(media_analysis::Column::PerceptualLoudness~N,)* ]}))
+    .chain(seq!(N in 0..13 {[ #(media_analysis::Column::Mfcc~N,)* ]}))
+    .collect();
+
     media_analysis::Entity::insert(new_analysis)
+        .on_conflict(
+            OnConflict::columns([
+                media_analysis::Column::FileId,
+                media_analysis::Column::AnalysisVersion,
+            ])
+            .update_columns(update_cols)
+            .to_owned(),
+        )
         .exec(txn)
         .await?;
+
+    // Clear any stale failure record now that analysis succeeded for this file/version.
+    media_analysis_failures::Entity::delete_many()
+        .filter(media_analysis_failures::Column::FileId.eq(current.id))
+        .filter(
+            media_analysis_failures::Column::AnalysisVersion.eq(analysis::CURRENT_ANALYSIS_VERSION),
+        )
+        .exec(txn)
+        .await?;
+
     let mut wrote_semantic_tone = false;
     if let Some((model_sha256, prediction)) = &semantic_tone {
         wrote_semantic_tone = upsert_semantic_tone_prediction_in_txn(
@@ -444,41 +815,46 @@ async fn insert_analysis_result_on(
         )
         .await?;
     }
-    Ok(wrote_semantic_tone)
+    Ok((true, wrote_semantic_tone))
 }
 
 /// Insert a batch of normalized analysis results (and optional Semantic Tone predictions)
 /// in a single `BEGIN IMMEDIATE` SQLite transaction, invalidating the KNN cache strictly
 /// after commit when at least one Semantic Tone row was written.
 ///
-/// If the batched transaction fails and contains more than one item, rolls back and
-/// retries each item in its own `BEGIN IMMEDIATE` transaction so valid tracks are not
-/// lost due to a single failing item.
+/// Returns the number of analysis rows persisted. If the batched transaction fails and
+/// contains more than one item, rolls back and retries each item in its own `BEGIN IMMEDIATE`
+/// transaction so valid tracks are not lost due to a single failing item.
 pub(crate) async fn insert_analysis_result_batch(
     main_db: &DatabaseConnection,
     items: Vec<(media_files::Model, BlobRef, SinglePassAnalysisOutput)>,
-) -> Result<()> {
+) -> Result<usize> {
     if items.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
-    let batch_res: Result<bool> = async {
+    let batch_res: Result<(usize, bool)> = async {
         let txn = begin_immediate(main_db).await?;
+        let mut written = 0usize;
         let mut wrote_semantic_tone = false;
         for (observed, computed_source, output) in &items {
-            wrote_semantic_tone |=
+            let (wrote_analysis, wrote_tone) =
                 insert_analysis_result_on(&txn, observed, computed_source, output).await?;
+            if wrote_analysis {
+                written += 1;
+            }
+            wrote_semantic_tone |= wrote_tone;
         }
         txn.commit().await?;
-        Ok(wrote_semantic_tone)
+        Ok((written, wrote_semantic_tone))
     }
     .await;
 
     match batch_res {
-        Ok(wrote_semantic_tone) => {
+        Ok((written, wrote_semantic_tone)) => {
             if wrote_semantic_tone {
                 invalidate_semantic_tone_knn_cache();
             }
-            Ok(())
+            Ok(written)
         }
         Err(batch_err) if items.len() > 1 => {
             let mut first_err = None;
@@ -486,10 +862,10 @@ pub(crate) async fn insert_analysis_result_batch(
             for (observed, computed_source, output) in &items {
                 let item_res: Result<bool> = async {
                     let txn = begin_immediate(main_db).await?;
-                    let wrote =
+                    let (_, wrote_tone) =
                         insert_analysis_result_on(&txn, observed, computed_source, output).await?;
                     txn.commit().await?;
-                    Ok(wrote)
+                    Ok(wrote_tone)
                 }
                 .await;
                 match item_res {
@@ -514,12 +890,6 @@ pub(crate) async fn insert_analysis_result_batch(
 
 /// Insert the normalized analysis result (and single-pass full Semantic Tone prediction,
 /// if available) into the database.
-///
-/// # Arguments
-/// * `main_db` - A reference to the database connection.
-/// * `observed` - The file row the analysis was started from.
-/// * `computed_source` - The verified content identity captured during analysis.
-/// * `output` - The single-pass normalized acoustic analysis and optional Semantic Tone prediction.
 #[cfg(test)]
 async fn insert_analysis_result(
     main_db: &DatabaseConnection,
@@ -527,11 +897,8 @@ async fn insert_analysis_result(
     computed_source: BlobRef,
     output: SinglePassAnalysisOutput,
 ) -> Result<()> {
-    // Only the small replacement is transactional; decoding and DSP happen beforehand.
-    // Acquire the SQLite writer reservation up front so a concurrent writer causes
-    // busy_timeout waiting instead of an immediate SQLITE_BUSY snapshot upgrade error.
     let txn = begin_immediate(main_db).await?;
-    let wrote_semantic_tone =
+    let (_, wrote_semantic_tone) =
         insert_analysis_result_on(&txn, observed, &computed_source, &output).await?;
     txn.commit().await?;
     if wrote_semantic_tone {
@@ -668,60 +1035,6 @@ impl From<media_analysis::Model> for AggregatedAnalysisResult {
     }
 }
 
-/// Macro to process individual fields by updating their sum and count.
-macro_rules! process_field {
-    ($sum:expr, $count:expr, $result:expr, $field:ident) => {
-        if let Some(value) = $result.$field {
-            $sum.$field += value
-                .to_f64()
-                .context("Unable to convert analysis parameter to f64")?;
-            $count.$field += 1.0;
-        }
-    };
-}
-
-/// Macro to process array fields by updating their sum and count.
-macro_rules! process_array {
-    ($sum:expr, $count:expr, $result:expr, $field_prefix:ident, $size:expr) => {
-        seq!(N in 0..$size {
-            paste! {
-                if let Some(value) = $result.[<$field_prefix N>] {
-                    $sum.[<$field_prefix>][N] += value
-                        .to_f64()
-                        .context("Unable to convert analysis parameter to f64")?;
-                    $count.[<$field_prefix>][N] += 1.0;
-                }
-            }
-        });
-    };
-}
-
-/// Macro to calculate the mean of individual fields.
-macro_rules! calculate_mean {
-    ($sum:expr, $count:expr, $field:ident) => {
-        if $count.$field > 0.0 {
-            $sum.$field / $count.$field
-        } else {
-            0.0
-        }
-    };
-}
-
-/// Macro to calculate the mean of array fields.
-macro_rules! calculate_array_mean {
-    ($sum:expr, $count:expr, $field:ident, $size:expr) => {{
-        let mut result = [0.0; $size];
-        for i in 0..$size {
-            result[i] = if $count.$field[i] > 0.0 {
-                $sum.$field[i] / $count.$field[i]
-            } else {
-                0.0
-            };
-        }
-        result
-    }};
-}
-
 pub async fn if_analyze_exists(main_db: &DatabaseConnection, file_id: i32) -> Result<bool> {
     Ok(media_analysis::Entity::find()
         .join(
@@ -761,20 +1074,47 @@ pub async fn get_analyze_count(main_db: &DatabaseConnection) -> Result<u64> {
         .await?)
 }
 
-/// Computes the centralized analysis result from the database.
-///
-/// This function retrieves analysis results based on specified file IDs,
-/// sums the parameters, and calculates averages while handling potential `None` values.
-///
-/// # Arguments
-///
-/// * `main_db` - A reference to the database connection.
-/// * `file_ids` - A vector of file IDs to filter the analysis results.
-///
-/// # Returns
-///
-/// * `AnalysisResultMean` - A struct containing the mean values of the analysis results.
-///
+fn analysis_feature_columns() -> Vec<media_analysis::Column> {
+    [
+        media_analysis::Column::Rms,
+        media_analysis::Column::Zcr,
+        media_analysis::Column::Energy,
+        media_analysis::Column::SpectralCentroid,
+        media_analysis::Column::SpectralFlatness,
+        media_analysis::Column::SpectralSlope,
+        media_analysis::Column::SpectralRolloff,
+        media_analysis::Column::SpectralSpread,
+        media_analysis::Column::SpectralSkewness,
+        media_analysis::Column::SpectralKurtosis,
+    ]
+    .into_iter()
+    .chain(seq!(N in 0..12 {[
+        #(media_analysis::Column::Chroma~N,)*
+    ]}))
+    .chain([
+        media_analysis::Column::PerceptualSpread,
+        media_analysis::Column::PerceptualSharpness,
+    ])
+    .chain(seq!(N in 0..24 {[
+        #(media_analysis::Column::PerceptualLoudness~N,)*
+    ]}))
+    .chain(seq!(N in 0..13 {[
+        #(media_analysis::Column::Mfcc~N,)*
+    ]}))
+    .collect()
+}
+
+fn decode_row_f64(row: &sea_orm::QueryResult, idx: usize) -> Result<Option<f64>> {
+    row.try_get_by_index::<Option<f64>>(idx)
+        .or_else(|_| {
+            row.try_get_by_index::<Option<Decimal>>(idx)
+                .map(|d| d.and_then(|v| v.to_f64()))
+        })
+        .with_context(|| format!("Unable to decode analysis column {idx}"))
+}
+
+/// Computes the centralized analysis result from the database using raw `Option<f64>`
+/// column decoding to bypass per-cell `Decimal` conversion overhead.
 pub async fn get_centralized_analysis_result(
     main_db: &DatabaseConnection,
     file_ids: Vec<i32>,
@@ -783,91 +1123,57 @@ pub async fn get_centralized_analysis_result(
     unique_ids.sort_unstable();
     unique_ids.dedup();
 
-    let mut analysis_results = Vec::new();
+    let columns = analysis_feature_columns();
+    let mut sums = [0.0f64; 61];
+    let mut counts = [0usize; 61];
+
     for chunk in unique_ids.chunks(500) {
-        let mut rows = media_analysis::Entity::find()
+        let stmt = media_analysis::Entity::find()
             .join(
                 JoinType::InnerJoin,
                 media_analysis::Relation::MediaFiles.def(),
             )
             .filter(current_analysis_condition())
             .filter(media_analysis::Column::FileId.is_in(chunk.iter().copied()))
-            .all(main_db)
-            .await?;
-        analysis_results.append(&mut rows);
+            .select_only()
+            .columns(columns.iter().copied())
+            .build(main_db.get_database_backend());
+
+        let rows = main_db.query_all_raw(stmt).await?;
+        for row in &rows {
+            for i in 0..61 {
+                if let Some(value) = decode_row_f64(row, i)? {
+                    sums[i] += value;
+                    counts[i] += 1;
+                }
+            }
+        }
     }
 
-    let mut sum = AggregatedAnalysisResult {
-        rms: 0.0,
-        zcr: 0.0,
-        energy: 0.0,
-        spectral_centroid: 0.0,
-        spectral_flatness: 0.0,
-        spectral_slope: 0.0,
-        spectral_rolloff: 0.0,
-        spectral_spread: 0.0,
-        spectral_skewness: 0.0,
-        spectral_kurtosis: 0.0,
-        chroma: [0.0; 12],
-        perceptual_spread: 0.0,
-        perceptual_sharpness: 0.0,
-        perceptual_loudness: [0.0; 24],
-        mfcc: [0.0; 13],
+    let mean = |idx: usize| -> f64 {
+        if counts[idx] > 0 {
+            sums[idx] / counts[idx] as f64
+        } else {
+            0.0
+        }
     };
-
-    let mut count = AggregatedAnalysisResult {
-        rms: 0.0,
-        zcr: 0.0,
-        energy: 0.0,
-        spectral_centroid: 0.0,
-        spectral_flatness: 0.0,
-        spectral_slope: 0.0,
-        spectral_rolloff: 0.0,
-        spectral_spread: 0.0,
-        spectral_skewness: 0.0,
-        spectral_kurtosis: 0.0,
-        chroma: [0.0; 12],
-        perceptual_spread: 0.0,
-        perceptual_sharpness: 0.0,
-        perceptual_loudness: [0.0; 24],
-        mfcc: [0.0; 13],
-    };
-
-    for result in analysis_results {
-        process_field!(sum, count, result, rms);
-        process_field!(sum, count, result, zcr);
-        process_field!(sum, count, result, energy);
-        process_field!(sum, count, result, spectral_centroid);
-        process_field!(sum, count, result, spectral_flatness);
-        process_field!(sum, count, result, spectral_slope);
-        process_field!(sum, count, result, spectral_rolloff);
-        process_field!(sum, count, result, spectral_spread);
-        process_field!(sum, count, result, spectral_skewness);
-        process_field!(sum, count, result, spectral_kurtosis);
-        process_field!(sum, count, result, perceptual_spread);
-        process_field!(sum, count, result, perceptual_sharpness);
-
-        process_array!(sum, count, result, perceptual_loudness, 24);
-        process_array!(sum, count, result, mfcc, 13);
-        process_array!(sum, count, result, chroma, 12);
-    }
 
     Ok(AggregatedAnalysisResult {
-        rms: calculate_mean!(sum, count, rms),
-        zcr: calculate_mean!(sum, count, zcr),
-        energy: calculate_mean!(sum, count, energy),
-        spectral_centroid: calculate_mean!(sum, count, spectral_centroid),
-        spectral_flatness: calculate_mean!(sum, count, spectral_flatness),
-        spectral_slope: calculate_mean!(sum, count, spectral_slope),
-        spectral_rolloff: calculate_mean!(sum, count, spectral_rolloff),
-        spectral_spread: calculate_mean!(sum, count, spectral_spread),
-        spectral_skewness: calculate_mean!(sum, count, spectral_skewness),
-        spectral_kurtosis: calculate_mean!(sum, count, spectral_kurtosis),
-        perceptual_spread: calculate_mean!(sum, count, perceptual_spread),
-        perceptual_sharpness: calculate_mean!(sum, count, perceptual_sharpness),
-        chroma: calculate_array_mean!(sum, count, chroma, 12),
-        perceptual_loudness: calculate_array_mean!(sum, count, perceptual_loudness, 24),
-        mfcc: calculate_array_mean!(sum, count, mfcc, 13),
+        rms: mean(0),
+        zcr: mean(1),
+        energy: mean(2),
+        spectral_centroid: mean(3),
+        spectral_flatness: mean(4),
+        spectral_slope: mean(5),
+        spectral_rolloff: mean(6),
+        spectral_spread: mean(7),
+        spectral_skewness: mean(8),
+        spectral_kurtosis: mean(9),
+        chroma: std::array::from_fn(|i| mean(10 + i)),
+        perceptual_spread: mean(22),
+        perceptual_sharpness: mean(23),
+        perceptual_loudness: std::array::from_fn(|i| mean(24 + i)),
+        mfcc: std::array::from_fn(|i| mean(48 + i)),
     })
 }
 
@@ -1330,6 +1636,431 @@ mod tests {
             "all concurrent analysis inserts must succeed without SQLITE_BUSY"
         );
         db.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn sort_candidates_lpt_orders_descending_by_size_then_ascending_by_id() {
+        let mut items = vec![
+            (3, Some(100)),
+            (1, None),
+            (5, Some(500)),
+            (2, Some(500)),
+            (4, Some(250)),
+        ];
+        sort_candidates_lpt(&mut items);
+        assert_eq!(
+            items,
+            vec![
+                (2, Some(500)),
+                (5, Some(500)),
+                (4, Some(250)),
+                (3, Some(100)),
+                (1, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_analysis_is_persisted_skipped_and_cleared_on_content_change() -> Result<()> {
+        let _ = migration::initialize_node_id(Uuid::new_v4().to_string());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let temp_dir = tempfile::tempdir()?;
+        let corrupt_path = temp_dir.path().join("corrupt.ogg");
+        std::fs::write(&corrupt_path, b"not-a-valid-ogg-stream")?;
+        let fsio = Arc::new(FsIo::new());
+        let corrupt_blob = hash_file(&fsio, &corrupt_path)?;
+
+        let file = media_files::Entity::insert(media_files::ActiveModel {
+            file_name: Set("corrupt.ogg".into()),
+            directory: Set(String::new()),
+            extension: Set("ogg".into()),
+            file_hash: Set("corrupt-file-hash".into()),
+            last_modified: Set("2027".into()),
+            sample_rate: Set(44100),
+            duration: Set(1.into()),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            local_available: Set(true),
+            content_hash: Set(Some(corrupt_blob.digest.clone())),
+            content_size: Set(Some(corrupt_blob.size as i64)),
+            ..Default::default()
+        })
+        .exec_with_returning(&db)
+        .await?;
+
+        // First run attempts the corrupt file, persists a failure row, and persists 0 analysis rows.
+        let first = analysis_audio_library_with_semantic_tone_report(
+            Arc::clone(&fsio),
+            &db,
+            temp_dir.path(),
+            2,
+            empty_progress_callback,
+            None,
+        )
+        .await?;
+        assert_eq!(first.processed, 1);
+        assert_eq!(first.persisted, 0);
+        assert_eq!(
+            media_analysis_failures::Entity::find().count(&db).await?,
+            1,
+            "failed file must be recorded in media_analysis_failures"
+        );
+
+        // Second run skips the previously failed file with 0 re-attempts.
+        let second = analysis_audio_library_with_semantic_tone_report(
+            Arc::clone(&fsio),
+            &db,
+            temp_dir.path(),
+            2,
+            empty_progress_callback,
+            None,
+        )
+        .await?;
+        assert_eq!(second.processed, 0);
+        assert_eq!(second.persisted, 0);
+
+        // Changing content_hash/content_size re-enables analysis for the file.
+        let new_hash = "c".repeat(64);
+        media_files::Entity::update_many()
+            .col_expr(media_files::Column::ContentHash, Expr::value(new_hash))
+            .col_expr(media_files::Column::ContentSize, Expr::value(Some(999)))
+            .filter(media_files::Column::Id.eq(file.id))
+            .exec(&db)
+            .await?;
+
+        let reenabled = media_files::Entity::find()
+            .filter(media_files::Column::LocalAvailable.eq(true))
+            .filter(media_files::Column::Id.not_in_subquery(current_failure_subquery()))
+            .all(&db)
+            .await?;
+        assert_eq!(reenabled.len(), 1);
+        assert_eq!(reenabled[0].id, file.id);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn insert_analysis_result_upserts_and_clears_failure_row() -> Result<()> {
+        let _ = migration::initialize_node_id(Uuid::new_v4().to_string());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let hash = "d".repeat(64);
+        let file = media_files::Entity::insert(media_files::ActiveModel {
+            file_name: Set("track.ogg".into()),
+            directory: Set(String::new()),
+            extension: Set("ogg".into()),
+            file_hash: Set("file-hash".into()),
+            last_modified: Set("2027".into()),
+            sample_rate: Set(44100),
+            duration: Set(1.into()),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            local_available: Set(true),
+            content_hash: Set(Some(hash.clone())),
+            content_size: Set(Some(100)),
+            ..Default::default()
+        })
+        .exec_with_returning(&db)
+        .await?;
+
+        media_analysis_failures::Entity::insert(media_analysis_failures::ActiveModel {
+            file_id: Set(file.id),
+            source_hash: Set(hash.clone()),
+            source_size: Set(100),
+            analysis_version: Set(analysis::CURRENT_ANALYSIS_VERSION),
+            error_kind: Set("decode_error".into()),
+            failed_at: Set("2027-01-02T00:00:00Z".into()),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await?;
+
+        for centroid in [0.25f32, 0.75f32] {
+            insert_analysis_result(
+                &db,
+                &file,
+                BlobRef {
+                    digest: hash.clone(),
+                    size: 100,
+                },
+                SinglePassAnalysisOutput {
+                    normalized: normalized_result(centroid),
+                    semantic_tone: None,
+                },
+            )
+            .await?;
+        }
+
+        let rows = media_analysis::Entity::find().all(&db).await?;
+        assert_eq!(
+            rows.len(),
+            1,
+            "ON CONFLICT must keep a single row per (file_id, version)"
+        );
+        assert_eq!(
+            media_analysis_failures::Entity::find().count(&db).await?,
+            0,
+            "successful analysis must clear prior failure row"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn single_pass_bytes_reuse_matches_path_analysis_when_model_is_none() -> Result<()> {
+        let fsio = FsIo::new();
+        let fixture = audio_fixture();
+        let bytes = std::fs::read(&fixture)?;
+        let ext = fixture.extension().and_then(|e| e.to_str());
+        let path_str = fixture.to_str().expect("utf-8 fixture path");
+
+        let from_path = analysis::analysis::analyze_audio(&fsio, path_str, 1024, 512, None)?
+            .expect("path analysis result");
+        let from_bytes = analysis::analysis::analyze_audio_from_bytes(bytes, ext, 1024, 512, None)?
+            .expect("bytes analysis result");
+
+        assert_eq!(from_path.rms.to_bits(), from_bytes.rms.to_bits());
+        assert_eq!(from_path.energy.to_bits(), from_bytes.energy.to_bits());
+        assert_eq!(from_path.zcr, from_bytes.zcr);
+        assert_eq!(
+            from_path.spectral_centroid.to_bits(),
+            from_bytes.spectral_centroid.to_bits()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_analysis_failures_are_not_persisted_and_retry() -> Result<()> {
+        for transient in [
+            "missing_file",
+            "permission_denied",
+            "io_error",
+            "soft_timeout",
+            "cancelled",
+            "analysis_error",
+        ] {
+            assert!(
+                !is_persistent_analysis_failure(transient),
+                "{transient} must not be persisted"
+            );
+        }
+        for persistent in ["decode_error", "unsupported_format", "invalid_audio"] {
+            assert!(
+                is_persistent_analysis_failure(persistent),
+                "{persistent} must be persisted"
+            );
+        }
+
+        let _ = migration::initialize_node_id(Uuid::new_v4().to_string());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let temp_dir = tempfile::tempdir()?;
+        let missing_path = temp_dir.path().join("temporarily_missing.ogg");
+        let fsio = Arc::new(FsIo::new());
+
+        let file = media_files::Entity::insert(media_files::ActiveModel {
+            file_name: Set("temporarily_missing.ogg".into()),
+            directory: Set(String::new()),
+            extension: Set("ogg".into()),
+            file_hash: Set("missing-file-hash".into()),
+            last_modified: Set("2027".into()),
+            sample_rate: Set(44100),
+            duration: Set(1.into()),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            local_available: Set(true),
+            content_hash: Set(Some("e".repeat(64))),
+            content_size: Set(Some(1234)),
+            ..Default::default()
+        })
+        .exec_with_returning(&db)
+        .await?;
+
+        // Direct check: permission_denied IO error must never be persisted.
+        let perm_err: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied").into();
+        assert_eq!(classify_analysis_error(&perm_err), "permission_denied");
+        persist_analysis_failure(&db, &file, &perm_err).await?;
+        assert_eq!(
+            media_analysis_failures::Entity::find().count(&db).await?,
+            0,
+            "permission_denied must not be persisted"
+        );
+
+        // First run encounters a missing file (transient) -> 0 failure rows persisted.
+        let first = analysis_audio_library_with_semantic_tone_report(
+            Arc::clone(&fsio),
+            &db,
+            temp_dir.path(),
+            2,
+            empty_progress_callback,
+            None,
+        )
+        .await?;
+        assert_eq!(first.processed, 1);
+        assert_eq!(first.persisted, 0);
+        assert_eq!(
+            media_analysis_failures::Entity::find().count(&db).await?,
+            0,
+            "missing_file must not be persisted in media_analysis_failures"
+        );
+
+        // Second run still retries because no failure row was recorded.
+        let second = analysis_audio_library_with_semantic_tone_report(
+            Arc::clone(&fsio),
+            &db,
+            temp_dir.path(),
+            2,
+            empty_progress_callback,
+            None,
+        )
+        .await?;
+        assert_eq!(second.processed, 1);
+        assert_eq!(second.persisted, 0);
+
+        // Once the file appears with matching bytes, the retry proceeds normally.
+        let fixture = audio_fixture();
+        std::fs::copy(&fixture, &missing_path)?;
+        let blob = hash_file(&fsio, &missing_path)?;
+        media_files::Entity::update_many()
+            .col_expr(media_files::Column::ContentHash, Expr::value(blob.digest))
+            .col_expr(
+                media_files::Column::ContentSize,
+                Expr::value(Some(blob.size as i64)),
+            )
+            .filter(media_files::Column::Id.eq(file.id))
+            .exec(&db)
+            .await?;
+
+        let third = analysis_audio_library_with_semantic_tone_report(
+            Arc::clone(&fsio),
+            &db,
+            temp_dir.path(),
+            2,
+            empty_progress_callback,
+            None,
+        )
+        .await?;
+        assert_eq!(third.processed, 1);
+        assert_eq!(third.persisted, 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wrapped_io_and_cancel_errors_classify_via_chain_and_skip_persistence() -> Result<()> {
+        let _ = migration::initialize_node_id(Uuid::new_v4().to_string());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let file = media_files::Entity::insert(media_files::ActiveModel {
+            file_name: Set("wrapped.ogg".into()),
+            directory: Set(String::new()),
+            extension: Set("ogg".into()),
+            file_hash: Set("wrapped-file-hash".into()),
+            last_modified: Set("2027".into()),
+            sample_rate: Set(44100),
+            duration: Set(1.into()),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            local_available: Set(true),
+            content_hash: Set(Some("1".repeat(64))),
+            content_size: Set(Some(2048)),
+            ..Default::default()
+        })
+        .exec_with_returning(&db)
+        .await?;
+
+        let wrapped_cases = [
+            (
+                anyhow::Error::from(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "peer reset",
+                ))
+                .context("outer decode wrapper"),
+                "io_error",
+            ),
+            (
+                anyhow::Error::from(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing on disk",
+                ))
+                .context("outer decode wrapper"),
+                "missing_file",
+            ),
+            (
+                anyhow::Error::from(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied by OS",
+                ))
+                .context("outer decode wrapper"),
+                "permission_denied",
+            ),
+            (
+                anyhow::Error::from(FileReadCancelled).context("outer read wrapper"),
+                "cancelled",
+            ),
+            (
+                anyhow::anyhow!("unexpected internal failure"),
+                "analysis_error",
+            ),
+        ];
+
+        for (err, expected_kind) in wrapped_cases {
+            assert_eq!(classify_analysis_error(&err), expected_kind);
+            assert!(!is_persistent_analysis_failure(expected_kind));
+            persist_analysis_failure(&db, &file, &err).await?;
+        }
+        assert_eq!(
+            media_analysis_failures::Entity::find().count(&db).await?,
+            0,
+            "wrapped io, cancelled, and catch-all analysis_error must never be persisted"
+        );
+
+        let decode_err = anyhow::anyhow!("decode failed for corrupt frame");
+        assert_eq!(classify_analysis_error(&decode_err), "decode_error");
+
+        // When file_cancel is cancelled, even a decode-like error must not be persisted.
+        let file_cancel = CancellationToken::new();
+        let processor_cancel = CancellationToken::new();
+        file_cancel.cancel();
+        persist_analysis_failure_if_not_cancelled(
+            &db,
+            &file,
+            &decode_err,
+            &file_cancel,
+            &processor_cancel,
+        )
+        .await?;
+        assert_eq!(media_analysis_failures::Entity::find().count(&db).await?, 0);
+
+        // When processor_cancel is cancelled, even a decode-like error must not be persisted.
+        let file_cancel = CancellationToken::new();
+        let processor_cancel = CancellationToken::new();
+        processor_cancel.cancel();
+        persist_analysis_failure_if_not_cancelled(
+            &db,
+            &file,
+            &decode_err,
+            &file_cancel,
+            &processor_cancel,
+        )
+        .await?;
+        assert_eq!(media_analysis_failures::Entity::find().count(&db).await?, 0);
+
+        // When neither token is cancelled, deterministic decode_error IS persisted.
+        let file_cancel = CancellationToken::new();
+        let processor_cancel = CancellationToken::new();
+        persist_analysis_failure_if_not_cancelled(
+            &db,
+            &file,
+            &decode_err,
+            &file_cancel,
+            &processor_cancel,
+        )
+        .await?;
+        assert_eq!(media_analysis_failures::Entity::find().count(&db).await?, 1);
+
         Ok(())
     }
 }

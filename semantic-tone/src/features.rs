@@ -7,7 +7,10 @@
 //! - `[127..175]`: 12 coarse chroma mean + 12 std + 12 coarse timbre mean + 12 std
 //! - `[175..187]`: 12 `f32` Semantic Tone operator-chain descriptors
 
+use realfft::{RealFftPlanner, RealToComplex};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const SEMANTIC_TONE_FEATURE_DIM: usize = 187;
 pub const SEMANTIC_TONE_V2_FEATURE_DIM: usize = 285;
@@ -459,7 +462,7 @@ pub struct StreamingV2Accumulator {
     sum_sq: f64,
     sample_count: u64,
     contrast_frames: Vec<[f64; 7]>,
-    scratch: Vec<f64>,
+    scratch: Vec<f32>,
     contrast_invalid: bool,
 }
 
@@ -659,7 +662,7 @@ fn hz_bin_cn(freq_hz: f64) -> usize {
     }
 }
 
-fn compute_spectral_contrast_frame(frame: &[f32], scratch: &mut Vec<f64>) -> [f64; 7] {
+fn compute_spectral_contrast_frame(frame: &[f32], scratch: &mut Vec<f32>) -> [f64; 7] {
     let n_bins = frame.len();
     let mut bands = [0.0f64; 7];
     for (b, slot) in bands.iter_mut().enumerate() {
@@ -669,14 +672,11 @@ fn compute_spectral_contrast_frame(frame: &[f32], scratch: &mut Vec<f64>) -> [f6
         let k = ((0.2 * (width as f64)).ceil() as usize).max(1);
 
         scratch.clear();
-        scratch.reserve(width.saturating_sub(scratch.capacity()));
-        for &v in &frame[lo..hi] {
-            scratch.push(v as f64);
-        }
-        scratch.select_nth_unstable_by(k - 1, f64::total_cmp);
-        let valley: f64 = scratch[..k].iter().sum::<f64>() / (k as f64);
-        scratch[k..].select_nth_unstable_by(width - 2 * k, f64::total_cmp);
-        let peak: f64 = scratch[width - k..].iter().sum::<f64>() / (k as f64);
+        scratch.extend_from_slice(&frame[lo..hi]);
+        scratch.select_nth_unstable_by(k - 1, f32::total_cmp);
+        let valley: f64 = scratch[..k].iter().map(|&v| v as f64).sum::<f64>() / (k as f64);
+        scratch[k..].select_nth_unstable_by(width - 2 * k, f32::total_cmp);
+        let peak: f64 = scratch[width - k..].iter().map(|&v| v as f64).sum::<f64>() / (k as f64);
         *slot = 20.0 * ((peak + 1e-6) / (valley + 1e-6)).log10();
     }
     bands
@@ -782,6 +782,20 @@ pub fn estimate_key_from_chroma(chroma: &[f32; 12]) -> (usize, &'static str) {
     }
 }
 
+fn tonnetz_matrix() -> &'static [[f64; 12]; 6] {
+    static MAT: OnceLock<[[f64; 12]; 6]> = OnceLock::new();
+    MAT.get_or_init(|| {
+        [
+            std::array::from_fn(|pc| ((pc as f64) * 7.0 * PI / 6.0).sin()),
+            std::array::from_fn(|pc| ((pc as f64) * 7.0 * PI / 6.0).cos()),
+            std::array::from_fn(|pc| ((pc as f64) * 3.0 * PI / 2.0).sin()),
+            std::array::from_fn(|pc| ((pc as f64) * 3.0 * PI / 2.0).cos()),
+            std::array::from_fn(|pc| 0.5 * ((pc as f64) * 2.0 * PI / 3.0).sin()),
+            std::array::from_fn(|pc| 0.5 * ((pc as f64) * 2.0 * PI / 3.0).cos()),
+        ]
+    })
+}
+
 fn compute_key_and_tonnetz(coarse_chroma: &[[f64; 12]]) -> ([f32; 16], usize, &'static str) {
     let mut out = [0.0f32; 16];
     if coarse_chroma.is_empty() {
@@ -839,39 +853,22 @@ fn compute_key_and_tonnetz(coarse_chroma: &[[f64; 12]]) -> ([f32; 16], usize, &'
     };
 
     // Harte et al. (2006) 6-D Tonnetz projection on L1-normalized chroma frames
-    let pi = PI;
-    let tonnetz_mat: [[f64; 12]; 6] = [
-        std::array::from_fn(|pc| ((pc as f64) * 7.0 * pi / 6.0).sin()),
-        std::array::from_fn(|pc| ((pc as f64) * 7.0 * pi / 6.0).cos()),
-        std::array::from_fn(|pc| ((pc as f64) * 3.0 * pi / 2.0).sin()),
-        std::array::from_fn(|pc| ((pc as f64) * 3.0 * pi / 2.0).cos()),
-        std::array::from_fn(|pc| 0.5 * ((pc as f64) * 2.0 * pi / 3.0).sin()),
-        std::array::from_fn(|pc| 0.5 * ((pc as f64) * 2.0 * pi / 3.0).cos()),
-    ];
-
-    let mut t_frames: Vec<[f64; 6]> = Vec::with_capacity(coarse_chroma.len());
+    // using static basis matrix and Welford online mean/variance (no frame allocation).
+    let tonnetz_mat = tonnetz_matrix();
     let mut t_mean = [0.0f64; 6];
-    for row in coarse_chroma {
-        let r_sum = row.iter().sum::<f64>() + EPS;
-        let mut t = [0.0f64; 6];
+    let mut t_m2 = [0.0f64; 6];
+    for (idx, row) in coarse_chroma.iter().enumerate() {
+        let count = (idx + 1) as f64;
+        let inv_sum = 1.0 / (row.iter().sum::<f64>() + EPS);
         for d in 0..6 {
             let mut acc = 0.0f64;
             for pc in 0..12 {
-                acc += (row[pc] / r_sum) * tonnetz_mat[d][pc];
+                acc += row[pc] * inv_sum * tonnetz_mat[d][pc];
             }
-            t[d] = acc;
-            t_mean[d] += acc;
-        }
-        t_frames.push(t);
-    }
-    for m in &mut t_mean {
-        *m /= n;
-    }
-    let mut t_var = [0.0f64; 6];
-    for t in &t_frames {
-        for d in 0..6 {
-            let diff = t[d] - t_mean[d];
-            t_var[d] += diff * diff;
+            let delta = acc - t_mean[d];
+            t_mean[d] += delta / count;
+            let delta2 = acc - t_mean[d];
+            t_m2[d] += delta * delta2;
         }
     }
 
@@ -881,7 +878,7 @@ fn compute_key_and_tonnetz(coarse_chroma: &[[f64; 12]]) -> ([f32; 16], usize, &'
     out[3] = clarity as f32;
     for d in 0..6 {
         out[4 + d] = t_mean[d] as f32;
-        out[10 + d] = (t_var[d] / n).sqrt() as f32;
+        out[10 + d] = (t_m2[d] / n).sqrt() as f32;
     }
     (out, key_idx, mode)
 }
@@ -1007,109 +1004,31 @@ fn compute_dynamics_from_stats(
     ]
 }
 
-/// In-place radix-2 Cooley-Tukey FFT (`buf.len()` must be a power of two).
-fn fft_radix2(buf: &mut [(f64, f64)], inverse: bool) {
-    let n = buf.len();
-    debug_assert!(n.is_power_of_two());
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
+const MAX_CACHED_RFFT_PLANS: usize = 64;
+type RfftPlanCache = RwLock<HashMap<usize, Arc<dyn RealToComplex<f64>>>>;
 
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut twiddles = Vec::with_capacity(n >> 1);
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let step = sign * 2.0 * PI / (len as f64);
-        twiddles.clear();
-        for k in 0..half {
-            let (s, c) = (step * (k as f64)).sin_cos();
-            twiddles.push((c, s));
-        }
-        for chunk in buf.chunks_exact_mut(len) {
-            let (left, right) = chunk.split_at_mut(half);
-            for k in 0..half {
-                let (wr, wi) = twiddles[k];
-                let (ur, ui) = left[k];
-                let (vr, vi) = right[k];
-                let tr = vr * wr - vi * wi;
-                let ti = vr * wi + vi * wr;
-                left[k] = (ur + tr, ui + ti);
-                right[k] = (ur - tr, ui - ti);
-            }
-        }
-        len <<= 1;
+fn cached_rfft_forward(n: usize) -> Arc<dyn RealToComplex<f64>> {
+    static CACHE: OnceLock<RfftPlanCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some(plan) = guard.get(&n)
+    {
+        return Arc::clone(plan);
     }
-
-    if inverse {
-        let inv_n = 1.0 / (n as f64);
-        for (re, im) in buf.iter_mut() {
-            *re *= inv_n;
-            *im *= inv_n;
+    let mut planner = RealFftPlanner::<f64>::new();
+    let plan = planner.plan_fft_forward(n);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= MAX_CACHED_RFFT_PLANS {
+            guard.clear();
         }
+        guard.insert(n, Arc::clone(&plan));
     }
+    plan
 }
 
-/// Exact-length `n` real-input DFT via Bluestein's chirp-z algorithm in `O(n log n)`.
-fn dft_real_exact(input: &[f64]) -> Vec<(f64, f64)> {
-    let n = input.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    if n.is_power_of_two() {
-        let mut buf: Vec<(f64, f64)> = input.iter().map(|&x| (x, 0.0)).collect();
-        fft_radix2(&mut buf, false);
-        return buf;
-    }
-
-    let m = (2 * n - 1).next_power_of_two();
-    let n2 = 2 * (n as u64);
-    let nf = n as f64;
-    let mut chirp = Vec::with_capacity(n);
-    for t in 0..n {
-        let sq = ((t as u64) * (t as u64)) % n2;
-        let (s, c) = (PI * (sq as f64) / nf).sin_cos();
-        chirp.push((c, -s));
-    }
-
-    let mut a = vec![(0.0f64, 0.0f64); m];
-    let mut b = vec![(0.0f64, 0.0f64); m];
-    for t in 0..n {
-        let (cr, ci) = chirp[t];
-        a[t] = (input[t] * cr, input[t] * ci);
-    }
-    b[0] = (1.0, 0.0);
-    for t in 1..n {
-        let conj = (chirp[t].0, -chirp[t].1);
-        b[t] = conj;
-        b[m - t] = conj;
-    }
-
-    fft_radix2(&mut a, false);
-    fft_radix2(&mut b, false);
-    for (av, bv) in a.iter_mut().zip(&b) {
-        let (ar, ai) = *av;
-        let (br, bi) = *bv;
-        *av = (ar * br - ai * bi, ar * bi + ai * br);
-    }
-    fft_radix2(&mut a, true);
-
-    let mut out = Vec::with_capacity(n);
-    for k in 0..n {
-        let (cr, ci) = chirp[k];
-        let (ar, ai) = a[k];
-        out.push((ar * cr - ai * ci, ar * ci + ai * cr));
-    }
-    out
+fn modulation_edges() -> &'static [f64; 9] {
+    static EDGES: OnceLock<[f64; 9]> = OnceLock::new();
+    EDGES.get_or_init(|| std::array::from_fn(|b| 0.5 * (24.0f64).powf((b as f64) / 8.0)))
 }
 
 fn compute_modulation_envelope(flux: &[f64]) -> [f32; 8] {
@@ -1123,7 +1042,7 @@ fn compute_modulation_envelope(flux: &[f64]) -> [f32; 8] {
     let two_pi = 2.0 * PI;
 
     // Periodic Hann window matching `periodic_hann(n)`
-    let windowed: Vec<f64> = flux
+    let mut windowed: Vec<f64> = flux
         .iter()
         .enumerate()
         .map(|(i, &v)| {
@@ -1132,27 +1051,30 @@ fn compute_modulation_envelope(flux: &[f64]) -> [f32; 8] {
         })
         .collect();
 
-    // 8 log-spaced edges in [0.5, 12.0] Hz
-    let mut edges = [0.0f64; 9];
-    for (b, edge) in edges.iter_mut().enumerate() {
-        *edge = 0.5 * (24.0f64).powf((b as f64) / 8.0);
-    }
-
+    let edges = modulation_edges();
     let df = CHART_FPS / nf;
     let k_lo = (0.5 / df).floor().max(1.0) as usize;
     let k_hi = (12.0 / df).ceil().min((n / 2) as f64) as usize;
 
-    // Exact-length n DFT via O(n log n) Bluestein chirp-z FFT — preserves 1:1 numerical parity
-    // with offline 285-D training feature extraction.
-    let spectrum = dft_real_exact(&windowed);
+    // Exact-length n real-to-complex FFT via cached `realfft` plan (uses Bluestein for non-smooth
+    // lengths and preserves 1:1 numerical parity with offline 285-D training feature extraction).
+    let plan = cached_rfft_forward(n);
+    let mut spectrum = plan.make_output_vec();
+    let mut scratch = plan.make_scratch_vec();
+    if plan
+        .process_with_scratch(&mut windowed, &mut spectrum, &mut scratch)
+        .is_err()
+    {
+        return out;
+    }
 
     let mut bins = [0.0f64; 8];
-    for (k, &(re, im)) in spectrum.iter().enumerate().take(k_hi + 1).skip(k_lo) {
+    for (k, c) in spectrum.iter().enumerate().take(k_hi + 1).skip(k_lo) {
         let freq = (k as f64) * df;
         if freq < 0.5 || freq >= 12.0 {
             continue;
         }
-        let power = re * re + im * im;
+        let power = c.norm_sqr();
         for b in 0..8 {
             if freq >= edges[b] && freq < edges[b + 1] {
                 bins[b] += power;
@@ -1424,36 +1346,73 @@ mod tests {
     }
 
     #[test]
-    fn dft_real_exact_matches_naive_dft_for_even_and_odd_lengths() {
+    fn cached_rfft_forward_matches_naive_dft_for_even_and_odd_lengths() {
         for n in [64usize, 73, 100, 127, 250, 313] {
-            let input: Vec<f64> = (0..n)
+            let mut input: Vec<f64> = (0..n)
                 .map(|i| {
                     let x = i as f64;
                     (0.17 * x).sin() + 0.5 * (0.41 * x + 0.3).cos() - 0.25 * (0.03 * x)
                 })
                 .collect();
-            let got = dft_real_exact(&input);
-            assert_eq!(got.len(), n);
+            let orig = input.clone();
+            let plan = cached_rfft_forward(n);
+            let mut got = plan.make_output_vec();
+            let mut scratch = plan.make_scratch_vec();
+            plan.process_with_scratch(&mut input, &mut got, &mut scratch)
+                .expect("rfft forward should succeed");
+            assert_eq!(got.len(), n / 2 + 1);
 
             let nf = n as f64;
             let two_pi = 2.0 * PI;
             let mut max_err = 0.0f64;
-            for (k, &(gr, gi)) in got.iter().enumerate().take(n / 2 + 1) {
+            for (k, c) in got.iter().enumerate() {
                 let angle_step = two_pi * (k as f64) / nf;
                 let mut re = 0.0f64;
                 let mut im = 0.0f64;
-                for (t, &x) in input.iter().enumerate() {
+                for (t, &x) in orig.iter().enumerate() {
                     let theta = angle_step * (t as f64);
                     re += x * theta.cos();
                     im -= x * theta.sin();
                 }
-                max_err = max_err.max((gr - re).abs()).max((gi - im).abs());
+                max_err = max_err.max((c.re - re).abs()).max((c.im - im).abs());
             }
             assert!(
                 max_err < 1e-11,
-                "n={n}: Bluestein DFT diverged from naive DFT by {max_err:e}"
+                "n={n}: realfft diverged from naive DFT by {max_err:e}"
             );
         }
+    }
+
+    #[test]
+    fn tonnetz_welford_matches_two_pass_within_epsilon() {
+        let chroma: Vec<[f64; 12]> = (0..64)
+            .map(|i| std::array::from_fn(|pc| ((i * 7 + pc * 3) as f64 * 0.13).sin().abs() + 0.05))
+            .collect();
+        let (out, _, _) = compute_key_and_tonnetz(&chroma);
+        let mat = tonnetz_matrix();
+        let n = chroma.len() as f64;
+        let frames: Vec<[f64; 6]> = chroma
+            .iter()
+            .map(|row| {
+                let s = row.iter().sum::<f64>() + EPS;
+                std::array::from_fn(|d| (0..12).map(|pc| (row[pc] / s) * mat[d][pc]).sum())
+            })
+            .collect();
+        let mut max_diff = 0.0f32;
+        for d in 0..6 {
+            let mean = frames.iter().map(|f| f[d]).sum::<f64>() / n;
+            let var = frames
+                .iter()
+                .map(|f| {
+                    let diff = f[d] - mean;
+                    diff * diff
+                })
+                .sum::<f64>()
+                / n;
+            max_diff = max_diff.max((out[4 + d] - mean as f32).abs());
+            max_diff = max_diff.max((out[10 + d] - var.sqrt() as f32).abs());
+        }
+        assert!(max_diff <= 1e-6, "tonnetz max_diff={max_diff:e}");
     }
 
     #[test]

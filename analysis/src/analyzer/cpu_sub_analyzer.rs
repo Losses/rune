@@ -62,9 +62,9 @@ impl CpuSubAnalyzer {
 impl SubAnalyzer for CpuSubAnalyzer {
     fn process_audio_chunk(&mut self, core: &mut Analyzer, chunk: &[f32], _force: bool) {
         let (rms, zcr, energy) = time_domain_stats(chunk);
-        core.total_rms += rms;
+        core.total_rms += rms as f64;
         core.total_zcr += zcr;
-        core.total_energy += energy;
+        core.total_energy += energy as f64;
         self.kernels
             .apply_window(chunk, &self.hanning_window, &mut self.fft_input_buffer);
         self.cpu_fft
@@ -76,7 +76,7 @@ impl SubAnalyzer for CpuSubAnalyzer {
             .expect("Real FFT processing failed");
         core.count += 1;
         for (sum, bin) in core.avg_spectrum.iter_mut().zip(&self.fft_output_buffer) {
-            sum.re += bin.norm_sqr();
+            *sum += bin.norm_sqr();
         }
     }
 }

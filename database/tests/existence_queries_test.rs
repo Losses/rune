@@ -43,11 +43,22 @@ async fn existence_queries_preserve_filters_duplicates_and_errors() -> Result<()
         db.execute_unprepared(&format!(
             "INSERT INTO media_file_fingerprint (track_uuid,fingerprint,is_duplicated,source_uuid) VALUES ('{track_uuid}',X'0102',0,'fingerprint-{n}')"
         )).await?;
-        db.execute_unprepared(&format!(
-            "INSERT INTO media_analysis (file_id,analysis_version,source_uuid,source_hash,source_size) \
-             VALUES ({id},1,'analysis-{n}','{content_hash}',{content_size})"
-        )).await?;
     }
+    db.execute_unprepared(&format!(
+        "INSERT INTO media_analysis (file_id,analysis_version,source_uuid,source_hash,source_size) \
+         VALUES ({id},1,'analysis-0','{content_hash}',{content_size})"
+    ))
+    .await?;
+    let dup_analysis = db
+        .execute_unprepared(&format!(
+            "INSERT INTO media_analysis (file_id,analysis_version,source_uuid,source_hash,source_size) \
+             VALUES ({id},1,'analysis-1','{content_hash}',{content_size})"
+        ))
+        .await;
+    assert!(
+        dup_analysis.is_err(),
+        "UNIQUE(file_id, analysis_version) must reject duplicate media_analysis rows"
+    );
     assert!(has_fingerprint(&db, id).await?);
     assert!(!has_fingerprint(&db, id + 1).await?);
     assert!(!if_analyze_exists(&db, id).await?);

@@ -7541,6 +7541,7 @@ name = "semantic-tone"
 version = "0.1.0"
 dependencies = [
  "fearless_simd",
+ "realfft",
 ]
 
 [[package]]

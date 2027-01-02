@@ -11,8 +11,8 @@ use crate::entities::music_metadata::{
     audio as catalog_audio, credits as catalog_credits, values as catalog_values,
 };
 use crate::entities::{
-    media_analysis, media_files, portable_albums, portable_artists, source_tags,
-    sync_download_jobs, sync_download_jobs::Column,
+    media_analysis, media_analysis_failures, media_analysis_semantic_tone, media_files,
+    portable_albums, portable_artists, source_tags, sync_download_jobs, sync_download_jobs::Column,
 };
 use crate::error::ExpectedError;
 use crate::sync::model as sync_model;
@@ -1132,10 +1132,19 @@ async fn sync_file_descriptions_inner(
                         }
 
                         // Analysis describes the bytes it read, so a changed source
-                        // invalidates it before the next analysis run.
+                        // invalidates it (along with semantic tone and prior failure records)
+                        // before the next analysis run.
                         if content_changed {
                             media_analysis::Entity::delete_many()
                                 .filter(media_analysis::Column::FileId.eq(id))
+                                .exec(&txn)
+                                .await?;
+                            media_analysis_semantic_tone::Entity::delete_many()
+                                .filter(media_analysis_semantic_tone::Column::FileId.eq(id))
+                                .exec(&txn)
+                                .await?;
+                            media_analysis_failures::Entity::delete_many()
+                                .filter(media_analysis_failures::Column::FileId.eq(id))
                                 .exec(&txn)
                                 .await?;
                         }
@@ -3151,6 +3160,42 @@ mod remote_profile_tests {
         .exec(&db)
         .await?;
 
+        media_analysis_semantic_tone::Entity::insert(media_analysis_semantic_tone::ActiveModel {
+            file_id: ActiveValue::Set(file.id),
+            analysis_version: ActiveValue::Set(4),
+            source_hash: ActiveValue::Set(fake_digest.clone()),
+            source_size: ActiveValue::Set(42),
+            source_uuid: ActiveValue::Set(file.source_uuid.clone()),
+            model_sha256: ActiveValue::Set("m".repeat(64)),
+            bpm: ActiveValue::Set(120.0),
+            bpm_confidence: ActiveValue::Set(0.9),
+            feel_hz: ActiveValue::Set(2.0),
+            key_id: ActiveValue::Set(0),
+            tones_json: ActiveValue::Set("{}".to_owned()),
+            channels_json: ActiveValue::Set("{}".to_owned()),
+            tags_json: ActiveValue::Set("{}".to_owned()),
+            embedding_dim: ActiveValue::Set(0),
+            embedding_blob: ActiveValue::Set(Vec::new()),
+            updated_at: ActiveValue::Set("2027-01-02T00:00:00Z".to_owned()),
+            extraction_mode: ActiveValue::Set("full_285d".to_owned()),
+            vocab_version: ActiveValue::Set("v1".to_owned()),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await?;
+
+        media_analysis_failures::Entity::insert(media_analysis_failures::ActiveModel {
+            file_id: ActiveValue::Set(file.id),
+            source_hash: ActiveValue::Set(fake_digest.clone()),
+            source_size: ActiveValue::Set(42),
+            analysis_version: ActiveValue::Set(analysis::CURRENT_ANALYSIS_VERSION),
+            error_kind: ActiveValue::Set("decode_error".to_owned()),
+            failed_at: ActiveValue::Set("2027-01-02T00:00:00Z".to_owned()),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await?;
+
         // Forced re-scan with unchanged change_token & last_modified must preserve digests and analysis.
         scan_audio_library(
             &remote_fs,
@@ -3185,8 +3230,22 @@ mod remote_profile_tests {
                 .await?
                 .is_some()
         );
+        assert!(
+            media_analysis_semantic_tone::Entity::find()
+                .filter(media_analysis_semantic_tone::Column::FileId.eq(file.id))
+                .one(&db)
+                .await?
+                .is_some()
+        );
+        assert!(
+            media_analysis_failures::Entity::find()
+                .filter(media_analysis_failures::Column::FileId.eq(file.id))
+                .one(&db)
+                .await?
+                .is_some()
+        );
 
-        // Changing change_token must invalidate media_analysis and clear stale digests.
+        // Changing change_token must invalidate media_analysis, semantic tone, and failure rows.
         *token.lock().unwrap() = "etag-v2".to_owned();
         scan_audio_library(
             &remote_fs,
@@ -3215,6 +3274,20 @@ mod remote_profile_tests {
         assert!(
             media_analysis::Entity::find()
                 .filter(media_analysis::Column::FileId.eq(file.id))
+                .one(&db)
+                .await?
+                .is_none()
+        );
+        assert!(
+            media_analysis_semantic_tone::Entity::find()
+                .filter(media_analysis_semantic_tone::Column::FileId.eq(file.id))
+                .one(&db)
+                .await?
+                .is_none()
+        );
+        assert!(
+            media_analysis_failures::Entity::find()
+                .filter(media_analysis_failures::Column::FileId.eq(file.id))
                 .one(&db)
                 .await?
                 .is_none()

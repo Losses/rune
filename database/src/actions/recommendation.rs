@@ -1,3 +1,6 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use anyhow::{Context, Result};
 use log::warn;
 use sea_orm::entity::prelude::*;
@@ -6,7 +9,52 @@ use sea_orm::sqlx::{self, Row, sqlite::SqliteRow};
 use crate::connection::{MainDbConnection, RecommendationDbConnection};
 use crate::entities::media_files;
 
-use super::analysis::get_percentile_analysis_result;
+#[inline]
+fn l2_distance_sq_61(a: &[f32; 61], b: &[f32; 61]) -> f32 {
+    let mut acc = 0.0_f32;
+    let mut i = 0;
+    while i < 60 {
+        let d0 = a[i] - b[i];
+        let d1 = a[i + 1] - b[i + 1];
+        let d2 = a[i + 2] - b[i + 2];
+        let d3 = a[i + 3] - b[i + 3];
+        acc += d0 * d0;
+        acc += d1 * d1;
+        acc += d2 * d2;
+        acc += d3 * d3;
+        i += 4;
+    }
+    let d_last = a[60] - b[60];
+    acc + (d_last * d_last)
+}
+
+#[derive(Copy, Clone, Debug)]
+struct NearestCandidate {
+    dist_sq: f32,
+    id: u32,
+}
+
+impl PartialEq for NearestCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.dist_sq.total_cmp(&other.dist_sq).is_eq() && self.id == other.id
+    }
+}
+
+impl Eq for NearestCandidate {}
+
+impl PartialOrd for NearestCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NearestCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist_sq
+            .total_cmp(&other.dist_sq)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
 
 /// The `n` vectors closest to `query` by Euclidean distance, nearest first.
 ///
@@ -18,29 +66,34 @@ fn nearest(vectors: &[(u32, [f32; 61])], query: &[f32; 61], n: usize) -> Vec<(u3
         return Vec::new();
     }
 
-    let mut candidates: Vec<(f32, u32)> = vectors
-        .iter()
-        .map(|(id, vector)| {
-            let squared: f32 = vector
-                .iter()
-                .zip(query)
-                .map(|(a, b)| (a - b) * (a - b))
-                .sum();
-            (squared, *id)
-        })
-        .collect();
-
-    let order = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-    if n < candidates.len() {
-        candidates.select_nth_unstable_by(n - 1, order);
-        candidates.truncate(n);
+    let cap = n.min(vectors.len());
+    let mut heap = BinaryHeap::with_capacity(cap);
+    for (id, vector) in vectors {
+        let cand = NearestCandidate {
+            dist_sq: l2_distance_sq_61(vector, query),
+            id: *id,
+        };
+        if heap.len() < cap {
+            heap.push(cand);
+        } else if let Some(mut top) = heap.peek_mut()
+            && cand < *top
+        {
+            *top = cand;
+        }
     }
-    candidates.sort_unstable_by(order);
 
-    candidates
+    heap.into_sorted_vec()
         .into_iter()
-        .map(|(squared, id)| (id, squared.sqrt()))
+        .map(|cand| (cand.id, cand.dist_sq.sqrt()))
         .collect()
+}
+
+pub(crate) fn recommend_from_vectors(
+    vectors: &[(u32, [f32; 61])],
+    query: &[f32; 61],
+    n: usize,
+) -> Vec<(u32, f32)> {
+    nearest(vectors, query, n)
 }
 
 /// Get recommendations for a given item.
@@ -244,7 +297,7 @@ pub async fn get_recommendation_by_percentile(
 ) -> Result<Vec<(u32, f32)>> {
     let p = 1.0 / (total_groups + 2) as f64 * (group_index + 1) as f64;
 
-    let virtual_point = get_percentile_analysis_result(main_db, p).await?;
+    let virtual_point = recommend_db.percentile_vector(p);
     let total_files = media_files::Entity::find()
         .count(main_db)
         .await
@@ -433,5 +486,67 @@ mod tests {
         assert_eq!(decode_feature(Some(f64::INFINITY)), None);
         assert_eq!(decode_feature(Some(1e300)), None);
         assert_eq!(decode_feature(Some(-1e300)), None);
+    }
+
+    #[test]
+    fn percentile_vector_matches_naive_sort_caches_and_invalidates_on_replace() {
+        let vectors = random_vectors(120, 42);
+        let db = store(vectors.clone());
+        assert_eq!(db.percentile_cache_len(), 0);
+
+        for p in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let got = db.percentile_vector(p);
+            let idx = (p * (vectors.len() as f64 - 1.0)).round() as usize;
+            let mut expected = [0.0f32; 61];
+            for col in 0..61 {
+                let mut vals: Vec<f32> = vectors.iter().map(|(_, v)| v[col]).collect();
+                vals.sort_by(|a, b| a.total_cmp(b));
+                expected[col] = vals[idx];
+            }
+            assert_eq!(got, expected, "percentile={p}");
+        }
+        assert_eq!(db.percentile_cache_len(), 5);
+
+        // Cache hit does not grow cache.
+        let _ = db.percentile_vector(0.5);
+        assert_eq!(db.percentile_cache_len(), 5);
+
+        // replace() invalidates cached percentiles and updates output.
+        let new_vecs = random_vectors(15, 99);
+        db.replace(new_vecs.clone());
+        assert_eq!(db.percentile_cache_len(), 0);
+        let p50 = db.percentile_vector(0.5);
+        assert_eq!(db.percentile_cache_len(), 1);
+        let mut col0: Vec<f32> = new_vecs.iter().map(|(_, v)| v[0]).collect();
+        col0.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(p50[0], col0[7]);
+    }
+
+    #[test]
+    fn replace_out_of_order_preserves_last_wins_for_multiple_duplicates() {
+        let mut v1 = [0.0f32; 61];
+        v1[0] = 1.0;
+        let mut v2 = [0.0f32; 61];
+        v2[0] = 2.0;
+        let mut v3 = [0.0f32; 61];
+        v3[0] = 3.0;
+        let db = store(vec![(5, v1), (2, v2), (5, v2), (1, v1), (5, v3), (2, v3)]);
+        let vecs = db.vectors();
+        assert_eq!(vecs.len(), 3);
+        assert_eq!(vecs[0].0, 1);
+        assert_eq!(vecs[0].1[0], 1.0);
+        assert_eq!(vecs[1].0, 2);
+        assert_eq!(vecs[1].1[0], 3.0);
+        assert_eq!(vecs[2].0, 5);
+        assert_eq!(vecs[2].1[0], 3.0);
+    }
+
+    #[test]
+    fn nearest_unrolled_heap_matches_naive_on_large_set() {
+        let vectors = random_vectors(2_000, 77);
+        let query = random_vectors(1, 88)[0].1;
+        let got = nearest(&vectors, &query, 30);
+        let expected = naive(&vectors, &query, 30);
+        assert_eq!(got, expected);
     }
 }

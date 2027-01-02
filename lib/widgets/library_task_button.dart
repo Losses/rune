@@ -77,8 +77,8 @@ class _LibraryTaskButtonState extends State<LibraryTaskButton> {
   void initState() {
     super.initState();
     _failureSubscription = context
-        .read<LibraryManagerProvider>()
-        .failureFeedback
+        .read<LibraryManagerProvider?>()
+        ?.failureFeedback
         .listen((failure) {
           if (!mounted ||
               failure.callId == null ||
@@ -125,28 +125,34 @@ class _LibraryTaskButtonState extends State<LibraryTaskButton> {
 
   @override
   Widget build(BuildContext context) {
-    final libraryPath = Provider.of<LibraryOpenStateProvider>(
+    final libraryPath = Provider.of<LibraryOpenStateProvider?>(
       context,
       listen: true,
     );
-    final recordId = libraryPath.openRecord?.recordId;
+    final recordId = libraryPath?.openRecord?.recordId;
 
-    if (!libraryPath.hasCatalog || recordId == null) {
+    if (libraryPath == null || !libraryPath.hasCatalog || recordId == null) {
       return Container();
     }
 
     final (
+      hasManager,
       scanWorking,
       analyzeWorking,
       deduplicateWorking,
-    ) = context.select<LibraryManagerProvider, (bool, bool, bool)>(
+    ) = context.select<LibraryManagerProvider?, (bool, bool, bool, bool)>(
       (manager) => (
-        manager.getScanTaskProgress(recordId)?.status == TaskStatus.working,
-        manager.getAnalyzeTaskProgress(recordId)?.status == TaskStatus.working,
-        manager.getDeduplicateTaskProgress(recordId)?.status ==
+        manager != null,
+        manager?.getScanTaskProgress(recordId)?.status == TaskStatus.working,
+        manager?.getAnalyzeTaskProgress(recordId)?.status == TaskStatus.working,
+        manager?.getDeduplicateTaskProgress(recordId)?.status ==
             TaskStatus.working,
       ),
     );
+
+    if (!hasManager) {
+      return Container();
+    }
 
     final isWorking = scanWorking || analyzeWorking || deduplicateWorking;
     final isThisTaskWorking =
@@ -156,8 +162,12 @@ class _LibraryTaskButtonState extends State<LibraryTaskButton> {
     return isThisTaskWorking
         ? ProgressButton(
             title: widget.progressTitle,
-            onPressed: () =>
-                _cancelTask(context.read<LibraryManagerProvider>(), recordId),
+            onPressed: () {
+              final manager = context.read<LibraryManagerProvider?>();
+              if (manager != null) {
+                _cancelTask(manager, recordId);
+              }
+            },
             progress: widget.progress,
             filled: false,
           )
@@ -165,33 +175,30 @@ class _LibraryTaskButtonState extends State<LibraryTaskButton> {
             onSecondaryTapUp: isWorking || widget.onContextMenu == null
                 ? null
                 : (details) {
-                    _startTask(
-                      context.read<LibraryManagerProvider>(),
-                      recordId,
-                      widget.onContextMenu!,
-                    );
+                    final manager = context.read<LibraryManagerProvider?>();
+                    if (manager != null) {
+                      _startTask(manager, recordId, widget.onContextMenu!);
+                    }
                   },
             onLongPressEnd: isWorking || isDesktop
                 ? null
                 : (_) {
                     // Consume the hold so it cannot trigger a normal tap.
                     final onContextMenu = widget.onContextMenu;
-                    if (onContextMenu != null) {
-                      _startTask(
-                        context.read<LibraryManagerProvider>(),
-                        recordId,
-                        onContextMenu,
-                      );
+                    final manager = context.read<LibraryManagerProvider?>();
+                    if (onContextMenu != null && manager != null) {
+                      _startTask(manager, recordId, onContextMenu);
                     }
                   },
             child: Button(
               onPressed: isWorking
                   ? null
-                  : () => _startTask(
-                      context.read<LibraryManagerProvider>(),
-                      recordId,
-                      widget.onPressedStart,
-                    ),
+                  : () {
+                      final manager = context.read<LibraryManagerProvider?>();
+                      if (manager != null) {
+                        _startTask(manager, recordId, widget.onPressedStart);
+                      }
+                    },
               child: Text(widget.title),
             ),
           );
@@ -206,11 +213,13 @@ class ScanLibraryButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final recordId = Provider.of<LibraryOpenStateProvider>(
+    final recordId = Provider.of<LibraryOpenStateProvider?>(
       context,
-    ).openRecord?.recordId;
-    final progress = context.select<LibraryManagerProvider, double?>((manager) {
-      if (recordId == null) return null;
+    )?.openRecord?.recordId;
+    final progress = context.select<LibraryManagerProvider?, double?>((
+      manager,
+    ) {
+      if (manager == null || recordId == null) return null;
       final scanProgress = manager.getScanTaskProgress(recordId);
       return scanProgress == null
           ? null
@@ -423,11 +432,13 @@ class AnalyzeLibraryButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final recordId = Provider.of<LibraryOpenStateProvider>(
+    final recordId = Provider.of<LibraryOpenStateProvider?>(
       context,
-    ).openRecord?.recordId;
-    final progress = context.select<LibraryManagerProvider, double?>((manager) {
-      if (recordId == null) return null;
+    )?.openRecord?.recordId;
+    final progress = context.select<LibraryManagerProvider?, double?>((
+      manager,
+    ) {
+      if (manager == null || recordId == null) return null;
       final analyzeProgress = manager.getAnalyzeTaskProgress(recordId);
       return analyzeProgress == null
           ? null
@@ -482,11 +493,13 @@ class DeduplicateLibraryButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final recordId = Provider.of<LibraryOpenStateProvider>(
+    final recordId = Provider.of<LibraryOpenStateProvider?>(
       context,
-    ).openRecord?.recordId;
-    final progress = context.select<LibraryManagerProvider, double?>((manager) {
-      if (recordId == null) return null;
+    )?.openRecord?.recordId;
+    final progress = context.select<LibraryManagerProvider?, double?>((
+      manager,
+    ) {
+      if (manager == null || recordId == null) return null;
       final deduplicateProgress = manager.getDeduplicateTaskProgress(recordId);
       return deduplicateProgress == null
           ? null

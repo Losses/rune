@@ -10,7 +10,7 @@ use sea_orm::{ColumnTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, Rela
 use semantic_tone::{l2_normalize, unpack_f32_blob};
 
 use crate::actions::analysis::{current_analysis_condition, get_centralized_analysis_result};
-use crate::actions::recommendation::get_recommendation_by_parameter;
+use crate::actions::recommendation::recommend_from_vectors;
 use crate::actions::semantic_tone::{
     current_semantic_tone_condition, get_or_build_semantic_tone_knn,
 };
@@ -97,15 +97,10 @@ pub async fn has_current_semantic_tone_analysis(main_db: &MainDbConnection) -> R
     Ok(exists)
 }
 
-/// Compute an anchored Semantic 64-D ranking over all verified tracks matching the
-/// seed's `model_sha256` and embedding dimension.
-///
-/// The anchor is computed once from `seed_file_ids` (single seed embedding or
-/// L2-normalized centroid of multiple seeds) and never updated during selection.
-pub async fn semantic_anchored_ranking(
+async fn resolve_semantic_anchor(
     main_db: &MainDbConnection,
     seed_file_ids: &[i32],
-) -> Result<Option<Vec<i32>>> {
+) -> Result<Option<(String, i32, Vec<f32>)>> {
     if seed_file_ids.is_empty() {
         return Ok(None);
     }
@@ -143,7 +138,7 @@ pub async fn semantic_anchored_ranking(
     }
 
     let seed_ids_owned = seed_file_ids.to_vec();
-    let Some((seed_model, seed_dim_i32, anchor)) = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let mut seed_by_id: HashMap<i32, (String, i32, Vec<f32>)> =
             HashMap::with_capacity(raw_seed_rows.len());
         for (file_id, model_sha256, embedding_dim, embedding_blob) in raw_seed_rows {
@@ -193,7 +188,20 @@ pub async fn semantic_anchored_ranking(
         Some((seed_model, seed_dim_i32, l2_normalize(&anchor_sum)))
     })
     .await
-    .context("Roaming seed anchor worker panicked")?
+    .context("Roaming seed anchor worker panicked")
+}
+
+/// Compute an anchored Semantic 64-D ranking over all verified tracks matching the
+/// seed's `model_sha256` and embedding dimension.
+///
+/// The anchor is computed once from `seed_file_ids` (single seed embedding or
+/// L2-normalized centroid of multiple seeds) and never updated during selection.
+pub async fn semantic_anchored_ranking(
+    main_db: &MainDbConnection,
+    seed_file_ids: &[i32],
+) -> Result<Option<Vec<i32>>> {
+    let Some((seed_model, seed_dim_i32, anchor)) =
+        resolve_semantic_anchor(main_db, seed_file_ids).await?
     else {
         return Ok(None);
     };
@@ -215,18 +223,17 @@ pub async fn semantic_anchored_ranking(
     .context("Roaming k-NN ranking worker panicked")
 }
 
-/// Compute an anchored legacy 61-D Acoustic ranking over all vectors in `recommend_db`.
-pub async fn acoustic_anchored_ranking(
+async fn resolve_acoustic_anchor(
     main_db: &MainDbConnection,
     recommend_db: &RecommendationDbConnection,
     seed_file_ids: &[i32],
-) -> Result<Vec<i32>> {
+) -> Result<Option<[f32; 61]>> {
     if seed_file_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let total = recommend_db.vectors().len();
     if total == 0 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let mut has_analyzed_seed = false;
     for chunk in seed_file_ids.chunks(500) {
@@ -250,15 +257,35 @@ pub async fn acoustic_anchored_ranking(
         }
     }
     if !has_analyzed_seed {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let virtual_point: [f32; 61] = get_centralized_analysis_result(main_db, seed_file_ids.to_vec())
         .await
         .context("Failed to query centralized acoustic analysis for roaming")?
         .into();
-    let ranked = get_recommendation_by_parameter(recommend_db, virtual_point, total)
-        .context("Failed to compute acoustic roaming recommendations")?;
-    Ok(ranked.into_iter().map(|(id, _)| id as i32).collect())
+    Ok(Some(virtual_point))
+}
+
+/// Compute an anchored legacy 61-D Acoustic ranking over all vectors in `recommend_db`.
+pub async fn acoustic_anchored_ranking(
+    main_db: &MainDbConnection,
+    recommend_db: &RecommendationDbConnection,
+    seed_file_ids: &[i32],
+) -> Result<Vec<i32>> {
+    let Some(virtual_point) = resolve_acoustic_anchor(main_db, recommend_db, seed_file_ids).await?
+    else {
+        return Ok(Vec::new());
+    };
+    let vectors = recommend_db.vectors();
+    let total = vectors.len();
+    tokio::task::spawn_blocking(move || {
+        recommend_from_vectors(&vectors, &virtual_point, total)
+            .into_iter()
+            .map(|(id, _)| id as i32)
+            .collect()
+    })
+    .await
+    .context("Acoustic roaming ranking worker panicked")
 }
 
 /// Load artist identifiers (`artist_uuid`) for a set of `media_files.id` values.
@@ -308,20 +335,28 @@ pub async fn load_track_artist_map(
     Ok(map)
 }
 
-fn artists_collide(candidate_artists: &[String], window: &[&[String]]) -> bool {
-    if candidate_artists.is_empty() || window.is_empty() {
+#[inline]
+fn artists_collide_o1(
+    candidate_artists: &[String],
+    last_seen: &HashMap<String, usize>,
+    current_slot: usize,
+    spacing: usize,
+) -> bool {
+    if candidate_artists.is_empty() || spacing == 0 {
         return false;
     }
-    window.iter().any(|prev| {
-        prev.iter()
-            .any(|prev_artist| candidate_artists.iter().any(|a| a == prev_artist))
+    candidate_artists.iter().any(|artist| {
+        last_seen
+            .get(artist)
+            .is_some_and(|&prev_slot| current_slot.saturating_sub(prev_slot) <= spacing)
     })
 }
 
 fn pick_from_pool(
     pool: &[i32],
     selected: &mut Vec<i32>,
-    artist_history: &mut Vec<Vec<String>>,
+    last_seen: &mut HashMap<String, usize>,
+    current_slot: &mut usize,
     artist_map: &HashMap<i32, Vec<String>>,
     artist_spacing: usize,
     limit: usize,
@@ -333,12 +368,6 @@ fn pick_from_pool(
         let mut chosen_idx: Option<usize> = None;
 
         for spacing in (0..=artist_spacing).rev() {
-            let window_start = artist_history.len().saturating_sub(spacing);
-            let window: Vec<&[String]> = artist_history[window_start..]
-                .iter()
-                .map(Vec::as_slice)
-                .collect();
-
             if let Some((idx, _)) = pool.iter().enumerate().find(|(idx, file_id)| {
                 if used[*idx] {
                     return false;
@@ -347,7 +376,7 @@ fn pick_from_pool(
                     return true;
                 }
                 let artists = artist_map.get(file_id).unwrap_or(&empty);
-                !artists_collide(artists, &window)
+                !artists_collide_o1(artists, last_seen, *current_slot, spacing)
             }) {
                 chosen_idx = Some(idx);
                 break;
@@ -360,7 +389,12 @@ fn pick_from_pool(
         used[idx] = true;
         let file_id = pool[idx];
         selected.push(file_id);
-        artist_history.push(artist_map.get(&file_id).cloned().unwrap_or_default());
+        if let Some(artists) = artist_map.get(&file_id) {
+            for artist in artists {
+                last_seen.insert(artist.clone(), *current_slot);
+            }
+        }
+        *current_slot += 1;
     }
 }
 
@@ -398,16 +432,23 @@ pub fn select_roaming_candidates(
     // Seed artist history from the most recent `artist_spacing` tracks so the very first
     // picked track also respects artist spacing against recently played items.
     let tail_start = recent_track_ids.len().saturating_sub(artist_spacing);
-    let mut artist_history: Vec<Vec<String>> = recent_track_ids[tail_start..]
-        .iter()
-        .map(|id| artist_map.get(id).cloned().unwrap_or_default())
-        .collect();
+    let mut last_seen: HashMap<String, usize> = HashMap::new();
+    let mut current_slot = 0usize;
+    for id in &recent_track_ids[tail_start..] {
+        if let Some(artists) = artist_map.get(id) {
+            for artist in artists {
+                last_seen.insert(artist.clone(), current_slot);
+            }
+        }
+        current_slot += 1;
+    }
 
     let mut selected = Vec::with_capacity(limit.min(fresh.len() + history.len()));
     pick_from_pool(
         &fresh,
         &mut selected,
-        &mut artist_history,
+        &mut last_seen,
+        &mut current_slot,
         artist_map,
         artist_spacing,
         limit,
@@ -417,7 +458,8 @@ pub fn select_roaming_candidates(
         pick_from_pool(
             &history,
             &mut selected,
-            &mut artist_history,
+            &mut last_seen,
+            &mut current_slot,
             artist_map,
             artist_spacing,
             limit,
@@ -430,7 +472,8 @@ pub fn select_roaming_candidates(
 fn try_select_strict_fresh(
     ranked_prefix: &[i32],
     recent_set: &HashSet<i32>,
-    initial_artist_history: &[Vec<String>],
+    initial_last_seen: &HashMap<String, usize>,
+    initial_slot: usize,
     artist_map: &HashMap<i32, Vec<String>>,
     artist_spacing: usize,
     limit: usize,
@@ -447,34 +490,89 @@ fn try_select_strict_fresh(
     }
 
     let mut used = vec![false; fresh.len()];
-    let mut artist_history = initial_artist_history.to_vec();
+    let mut last_seen = initial_last_seen.clone();
+    let mut current_slot = initial_slot;
     let mut selected = Vec::with_capacity(limit);
     let empty: Vec<String> = Vec::new();
 
     while selected.len() < limit {
-        let window_start = artist_history.len().saturating_sub(artist_spacing);
-        let window: Vec<&[String]> = artist_history[window_start..]
-            .iter()
-            .map(Vec::as_slice)
-            .collect();
-
         let (idx, &file_id) = fresh.iter().enumerate().find(|(idx, file_id)| {
             if used[*idx] {
                 return false;
             }
             let artists = artist_map.get(file_id).unwrap_or(&empty);
-            !artists_collide(artists, &window)
+            !artists_collide_o1(artists, &last_seen, current_slot, artist_spacing)
         })?;
 
         used[idx] = true;
         selected.push(file_id);
-        artist_history.push(artist_map.get(&file_id).cloned().unwrap_or_default());
+        if let Some(artists) = artist_map.get(&file_id) {
+            for artist in artists {
+                last_seen.insert(artist.clone(), current_slot);
+            }
+        }
+        current_slot += 1;
     }
 
     Some(selected)
 }
 
-/// Run anchored similarity roaming from `seed_file_ids` using `options`.
+enum AnchorBackend {
+    Semantic {
+        knn: std::sync::Arc<semantic_tone::CalibratedKnn>,
+        anchor: Vec<f32>,
+    },
+    Acoustic {
+        vectors: crate::connection::RecommendationVectors,
+        anchor: Box<[f32; 61]>,
+    },
+}
+
+impl AnchorBackend {
+    fn total(&self) -> usize {
+        match self {
+            Self::Semantic { knn, .. } => knn.len(),
+            Self::Acoustic { vectors, .. } => vectors.len(),
+        }
+    }
+
+    async fn rank_top_k(&self, k: usize) -> Result<Vec<i32>> {
+        let capped = k.min(self.total());
+        if capped == 0 {
+            return Ok(Vec::new());
+        }
+        match self {
+            Self::Semantic { knn, anchor } => {
+                let knn = std::sync::Arc::clone(knn);
+                let anchor = anchor.clone();
+                tokio::task::spawn_blocking(move || {
+                    knn.nearest(&anchor, capped)
+                        .into_iter()
+                        .map(|(id, _)| id as i32)
+                        .collect()
+                })
+                .await
+                .context("Roaming progressive k-NN worker panicked")
+            }
+            Self::Acoustic { vectors, anchor } => {
+                let vectors = vectors.clone();
+                let anchor = **anchor;
+                tokio::task::spawn_blocking(move || {
+                    recommend_from_vectors(&vectors, &anchor, capped)
+                        .into_iter()
+                        .map(|(id, _)| id as i32)
+                        .collect()
+                })
+                .await
+                .context("Acoustic progressive roaming worker panicked")
+            }
+        }
+    }
+}
+
+/// Run anchored similarity roaming from `seed_file_ids` using `options` with
+/// progressive Top-K ranking so large libraries avoid full-library sorts when
+/// the top prefix satisfies `limit` and `artist_spacing`.
 pub async fn roam_from_anchor(
     main_db: &MainDbConnection,
     recommend_db: &RecommendationDbConnection,
@@ -496,84 +594,156 @@ pub async fn roam_from_anchor(
 
     let seed_set: HashSet<i32> = seed_file_ids.iter().copied().collect();
 
-    let (ranked_candidates, effective_engine) = match options.engine {
+    let (backend, effective_engine) = match options.engine {
         RoamingEngine::Semantic => {
-            let ranked = semantic_anchored_ranking(main_db, seed_file_ids)
-                .await?
-                .unwrap_or_default();
-            (ranked, RoamingEngine::Semantic)
+            let Some((seed_model, seed_dim_i32, anchor)) =
+                resolve_semantic_anchor(main_db, seed_file_ids).await?
+            else {
+                return Ok(RoamingResult {
+                    file_ids: Vec::new(),
+                    effective_engine: RoamingEngine::Semantic,
+                });
+            };
+            let knn = get_or_build_semantic_tone_knn(main_db, &seed_model, seed_dim_i32).await?;
+            (
+                AnchorBackend::Semantic { knn, anchor },
+                RoamingEngine::Semantic,
+            )
         }
         RoamingEngine::Acoustic => {
-            let ranked = acoustic_anchored_ranking(main_db, recommend_db, seed_file_ids).await?;
-            (ranked, RoamingEngine::Acoustic)
+            let Some(anchor) =
+                resolve_acoustic_anchor(main_db, recommend_db, seed_file_ids).await?
+            else {
+                return Ok(RoamingResult {
+                    file_ids: Vec::new(),
+                    effective_engine: RoamingEngine::Acoustic,
+                });
+            };
+            (
+                AnchorBackend::Acoustic {
+                    vectors: recommend_db.vectors(),
+                    anchor: Box::new(anchor),
+                },
+                RoamingEngine::Acoustic,
+            )
         }
         RoamingEngine::Auto => {
-            let semantic = semantic_anchored_ranking(main_db, seed_file_ids).await?;
-            if let Some(sem_ranked) = semantic {
-                let has_non_seed_semantic = sem_ranked.iter().any(|id| !seed_set.contains(id));
+            if let Some((seed_model, seed_dim_i32, anchor)) =
+                resolve_semantic_anchor(main_db, seed_file_ids).await?
+            {
+                let knn =
+                    get_or_build_semantic_tone_knn(main_db, &seed_model, seed_dim_i32).await?;
+                let sem_backend = AnchorBackend::Semantic { knn, anchor };
+                let probe_k = seed_set.len().saturating_add(1);
+                let probe = sem_backend.rank_top_k(probe_k).await?;
+                let has_non_seed_semantic = probe.iter().any(|id| !seed_set.contains(id));
                 if has_non_seed_semantic {
-                    (sem_ranked, RoamingEngine::Semantic)
-                } else {
-                    match acoustic_anchored_ranking(main_db, recommend_db, seed_file_ids).await {
-                        Ok(ac_ranked) if ac_ranked.iter().any(|id| !seed_set.contains(id)) => {
-                            (ac_ranked, RoamingEngine::Acoustic)
-                        }
-                        _ => (sem_ranked, RoamingEngine::Semantic),
+                    (sem_backend, RoamingEngine::Semantic)
+                } else if let Some(ac_anchor) =
+                    resolve_acoustic_anchor(main_db, recommend_db, seed_file_ids).await?
+                {
+                    let ac_backend = AnchorBackend::Acoustic {
+                        vectors: recommend_db.vectors(),
+                        anchor: Box::new(ac_anchor),
+                    };
+                    let ac_probe = ac_backend.rank_top_k(probe_k).await?;
+                    if ac_probe.iter().any(|id| !seed_set.contains(id)) {
+                        (ac_backend, RoamingEngine::Acoustic)
+                    } else {
+                        (sem_backend, RoamingEngine::Semantic)
                     }
+                } else {
+                    (sem_backend, RoamingEngine::Semantic)
                 }
             } else {
-                let ranked =
-                    acoustic_anchored_ranking(main_db, recommend_db, seed_file_ids).await?;
-                (ranked, RoamingEngine::Acoustic)
+                let Some(anchor) =
+                    resolve_acoustic_anchor(main_db, recommend_db, seed_file_ids).await?
+                else {
+                    return Ok(RoamingResult {
+                        file_ids: Vec::new(),
+                        effective_engine: RoamingEngine::Acoustic,
+                    });
+                };
+                (
+                    AnchorBackend::Acoustic {
+                        vectors: recommend_db.vectors(),
+                        anchor: Box::new(anchor),
+                    },
+                    RoamingEngine::Acoustic,
+                )
             }
         }
     };
 
-    if ranked_candidates.is_empty() {
+    let total = backend.total();
+    if total == 0 {
         return Ok(RoamingResult {
             file_ids: Vec::new(),
             effective_engine,
         });
     }
 
+    let recent_set: HashSet<i32> = recent_track_ids.iter().copied().collect();
+    let mut window_end = limit
+        .saturating_mul(4)
+        .saturating_add(recent_set.len())
+        .max(200)
+        .min(total);
+
     if options.artist_spacing == 0 {
-        let file_ids = select_roaming_candidates(
-            &ranked_candidates,
-            recent_track_ids,
-            &HashMap::new(),
-            0,
-            limit,
-            true,
-        );
+        let mut ranked = backend.rank_top_k(window_end).await?;
+        let mut file_ids =
+            select_roaming_candidates(&ranked, recent_track_ids, &HashMap::new(), 0, limit, false);
+        if file_ids.len() < limit && window_end < total {
+            ranked = backend.rank_top_k(total).await?;
+            file_ids = select_roaming_candidates(
+                &ranked,
+                recent_track_ids,
+                &HashMap::new(),
+                0,
+                limit,
+                true,
+            );
+        } else if file_ids.len() < limit {
+            file_ids = select_roaming_candidates(
+                &ranked,
+                recent_track_ids,
+                &HashMap::new(),
+                0,
+                limit,
+                true,
+            );
+        }
         return Ok(RoamingResult {
             file_ids,
             effective_engine,
         });
     }
 
-    let recent_set: HashSet<i32> = recent_track_ids.iter().copied().collect();
     let tail_start = recent_track_ids
         .len()
         .saturating_sub(options.artist_spacing);
     let recent_tail = &recent_track_ids[tail_start..];
 
-    let mut window_end = limit
-        .saturating_mul(4)
-        .max(200)
-        .min(ranked_candidates.len());
-
-    let mut initial_ids = Vec::with_capacity(window_end + recent_tail.len());
-    initial_ids.extend_from_slice(&ranked_candidates[..window_end]);
+    let mut ranked_candidates = backend.rank_top_k(window_end).await?;
+    let mut initial_ids = Vec::with_capacity(ranked_candidates.len() + recent_tail.len());
+    initial_ids.extend_from_slice(&ranked_candidates);
     initial_ids.extend_from_slice(recent_tail);
     let mut artist_map = load_track_artist_map(main_db, &initial_ids).await?;
 
-    let initial_artist_history: Vec<Vec<String>> = recent_tail
-        .iter()
-        .map(|id| artist_map.get(id).cloned().unwrap_or_default())
-        .collect();
+    let mut initial_last_seen: HashMap<String, usize> = HashMap::new();
+    let mut initial_slot = 0usize;
+    for id in recent_tail {
+        if let Some(artists) = artist_map.get(id) {
+            for artist in artists {
+                initial_last_seen.insert(artist.clone(), initial_slot);
+            }
+        }
+        initial_slot += 1;
+    }
 
     loop {
-        if window_end == ranked_candidates.len() {
+        if window_end >= total {
             let file_ids = select_roaming_candidates(
                 &ranked_candidates,
                 recent_track_ids,
@@ -589,9 +759,10 @@ pub async fn roam_from_anchor(
         }
 
         if let Some(file_ids) = try_select_strict_fresh(
-            &ranked_candidates[..window_end],
+            &ranked_candidates,
             &recent_set,
-            &initial_artist_history,
+            &initial_last_seen,
+            initial_slot,
             &artist_map,
             options.artist_spacing,
             limit,
@@ -602,10 +773,13 @@ pub async fn roam_from_anchor(
             });
         }
 
-        let prev_end = window_end;
-        window_end = window_end.saturating_mul(2).min(ranked_candidates.len());
-        let more = load_track_artist_map(main_db, &ranked_candidates[prev_end..window_end]).await?;
-        artist_map.extend(more);
+        let prev_len = ranked_candidates.len();
+        window_end = window_end.saturating_mul(2).min(total);
+        ranked_candidates = backend.rank_top_k(window_end).await?;
+        if ranked_candidates.len() > prev_len {
+            let more = load_track_artist_map(main_db, &ranked_candidates[prev_len..]).await?;
+            artist_map.extend(more);
+        }
     }
 }
 

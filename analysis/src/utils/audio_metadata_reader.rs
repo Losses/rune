@@ -161,6 +161,32 @@ pub fn get_format(fsio: &FsIo, file_path: &str) -> Result<Box<dyn FormatReader>>
     Ok(format)
 }
 
+/// Probe an in-memory audio buffer without reopening the file on disk.
+pub fn get_format_from_bytes(
+    bytes: Vec<u8>,
+    extension: Option<&str>,
+) -> Result<Box<dyn FormatReader>> {
+    let cursor = io::Cursor::new(bytes);
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = extension
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| !ext.is_empty())
+    {
+        hint.with_extension(&ext);
+    }
+
+    let meta_opts: MetadataOptions = Default::default();
+    let fmt_opts: FormatOptions = Default::default();
+
+    let probed = symphonia_default::get_probe()
+        .format(&hint, mss, &fmt_opts, &meta_opts)
+        .with_context(|| "unsupported format")?;
+
+    Ok(probed.format)
+}
+
 pub fn get_codec_information(track: &Track) -> Result<(u32, f64), Error> {
     let sample_rate = track
         .codec_params
@@ -276,12 +302,12 @@ mod tests {
 
         assert_eq!(source.seek(SeekFrom::Start(0)).unwrap(), 0);
         assert_eq!(source.inner.seeks, 0);
-        assert_eq!(source.seek(SeekFrom::Current(0)).unwrap(), 0);
+        assert_eq!(source.stream_position().unwrap(), 0);
 
         let mut single = [0u8; 1];
         source.read_exact(&mut single).unwrap();
         assert_eq!(single[0], b'O');
-        assert_eq!(source.seek(SeekFrom::Current(0)).unwrap(), 1);
+        assert_eq!(source.stream_position().unwrap(), 1);
 
         assert_eq!(source.seek(SeekFrom::Current(3)).unwrap(), 4);
         let mut tail = vec![0u8; 6];

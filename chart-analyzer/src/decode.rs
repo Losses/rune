@@ -175,7 +175,7 @@ pub fn decode_source_with_raw_and_resampled(
     }
     let mut resampler: Option<Resampler> = None;
     let mut source_rate: Option<u32> = None;
-    let (mut errors, mut mono) = (0, Vec::new());
+    let (mut errors, mut mono) = (0, Vec::with_capacity(4096));
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());

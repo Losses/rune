@@ -163,6 +163,18 @@ impl SimdKernels {
         l2_normalize_scalar(v, eps);
     }
 
+    /// In-place scaling `v[i] *= scale` without recomputing the vector norm.
+    pub fn scale_f32(&self, v: &mut [f32], scale: f32) {
+        #[cfg(feature = "simd")]
+        if self.use_simd {
+            dispatch!(self.level, simd => scale_kernel(simd, v, scale));
+            return;
+        }
+        for x in v {
+            *x *= scale;
+        }
+    }
+
     /// Batch cosine distances `1 - clamp(dot(query, row), -1, 1)` over a contiguous
     /// `[n_items, dim]` matrix of unit-normalized vectors (single SIMD dispatch for all rows).
     pub fn batch_cosine_dist_f32(&self, query: &[f32], matrix: &[f32], dim: usize) -> Vec<f32> {
@@ -181,6 +193,85 @@ impl SimdKernels {
         }
         out
     }
+
+    /// Single-pass Top-K cosine distance search over a contiguous `[n_items, dim]` matrix
+    /// of unit-normalized vectors using a bounded max-heap (single SIMD dispatch, O(K) memory).
+    /// Ties are broken strictly by ascending `id`.
+    pub fn batch_cosine_dist_top_k_f32(
+        &self,
+        query: &[f32],
+        matrix: &[f32],
+        ids: &[u32],
+        dim: usize,
+        k: usize,
+    ) -> Vec<(u32, f32)> {
+        debug_assert_eq!(query.len(), dim);
+        debug_assert_eq!(matrix.len(), ids.len() * dim);
+        if k == 0 || ids.is_empty() || dim == 0 {
+            return Vec::new();
+        }
+        #[cfg(feature = "simd")]
+        if self.use_simd {
+            return dispatch!(self.level, simd => batch_cosine_dist_top_k_kernel(simd, query, matrix, ids, dim, k));
+        }
+        batch_cosine_dist_top_k_scalar(query, matrix, ids, dim, k)
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CosineHeapEntry {
+    dist: f32,
+    id: u32,
+}
+
+impl PartialEq for CosineHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.dist.total_cmp(&other.dist).is_eq() && self.id == other.id
+    }
+}
+
+impl Eq for CosineHeapEntry {}
+
+impl PartialOrd for CosineHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CosineHeapEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+fn batch_cosine_dist_top_k_scalar(
+    query: &[f32],
+    matrix: &[f32],
+    ids: &[u32],
+    dim: usize,
+    k: usize,
+) -> Vec<(u32, f32)> {
+    let cap = k.min(ids.len());
+    let mut heap = std::collections::BinaryHeap::with_capacity(cap);
+    for (i, &id) in ids.iter().enumerate() {
+        let row = &matrix[i * dim..(i + 1) * dim];
+        let dot = dot_scalar(query, row);
+        let dist = (1.0_f32 - dot.clamp(-1.0, 1.0)).max(0.0);
+        let entry = CosineHeapEntry { dist, id };
+        if heap.len() < cap {
+            heap.push(entry);
+        } else if let Some(mut top) = heap.peek_mut()
+            && entry < *top
+        {
+            *top = entry;
+        }
+    }
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|e| (e.id, e.dist))
+        .collect()
 }
 
 static GLOBAL_KERNELS: OnceLock<SimdKernels> = OnceLock::new();
@@ -432,20 +523,25 @@ fn zscore_kernel_into<S: Simd>(
 
 #[cfg(feature = "simd")]
 #[inline(always)]
-fn l2_normalize_kernel<S: Simd>(simd: S, v: &mut [f32], eps: f32) {
-    let norm = dot_kernel(simd, v, v).sqrt().max(eps);
-    let inv = 1.0 / norm;
+fn scale_kernel<S: Simd>(simd: S, v: &mut [f32], scale: f32) {
     let n = S::f32s::LEN;
     let len = v.len();
     let end = (len / n) * n;
-    let inv_v = S::f32s::splat(simd, inv);
+    let scale_v = S::f32s::splat(simd, scale);
     for i in (0..end).step_by(n) {
         let x = S::f32s::from_slice(simd, &v[i..i + n]);
-        (x * inv_v).store_slice(&mut v[i..i + n]);
+        (x * scale_v).store_slice(&mut v[i..i + n]);
     }
     for x in &mut v[end..len] {
-        *x *= inv;
+        *x *= scale;
     }
+}
+
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn l2_normalize_kernel<S: Simd>(simd: S, v: &mut [f32], eps: f32) {
+    let norm = dot_kernel(simd, v, v).sqrt().max(eps);
+    scale_kernel(simd, v, 1.0 / norm);
 }
 
 #[cfg(feature = "simd")]
@@ -464,6 +560,37 @@ fn batch_cosine_dist_kernel<S: Simd>(
         out.push((1.0_f32 - dot.clamp(-1.0, 1.0)).max(0.0));
     }
     out
+}
+
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn batch_cosine_dist_top_k_kernel<S: Simd>(
+    simd: S,
+    query: &[f32],
+    matrix: &[f32],
+    ids: &[u32],
+    dim: usize,
+    k: usize,
+) -> Vec<(u32, f32)> {
+    let cap = k.min(ids.len());
+    let mut heap = std::collections::BinaryHeap::with_capacity(cap);
+    for (i, &id) in ids.iter().enumerate() {
+        let row = &matrix[i * dim..(i + 1) * dim];
+        let dot = dot_kernel(simd, query, row);
+        let dist = (1.0_f32 - dot.clamp(-1.0, 1.0)).max(0.0);
+        let entry = CosineHeapEntry { dist, id };
+        if heap.len() < cap {
+            heap.push(entry);
+        } else if let Some(mut top) = heap.peek_mut()
+            && entry < *top
+        {
+            *top = entry;
+        }
+    }
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|e| (e.id, e.dist))
+        .collect()
 }
 
 #[cfg(test)]

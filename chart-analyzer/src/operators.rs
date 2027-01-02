@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::curves::{TONAL_ANGLES, TONAL_RADII};
 use crate::front::{CFPS, CHOP, EPS, EPS32, NO_PITCH, SR};
 use crate::loudness::{FLOOR_LUFS, LRA_HIGH_PERCENTILE, LRA_LOW_PERCENTILE, LRA_RELATIVE_GATE_LU};
-use crate::ndimage::{gaussian_filter1d, maximum_filter1d, uniform_filter1d};
+use crate::ndimage::{
+    gaussian_filter1d, gaussian_filter1d_with_kernel, gaussian_kernel, maximum_filter1d,
+    uniform_filter1d,
+};
 use crate::np::{mean, percentile_in_place, std};
 
 /// The profile of a major key and of a minor one, probe-tone ratings per semitone above the
@@ -305,7 +308,12 @@ pub(crate) fn tonal_centroid_hcdf_with(
         }
     }
     let sigma = HCDF_SIGMA_FRAMES * HCDF_FRAME_S * CFPS;
-    let smooth: [Vec<f64>; 6] = std::array::from_fn(|d| gaussian_smooth(&dims[d], sigma));
+    let kernel = gaussian_kernel(sigma);
+    let mut pad_buf = Vec::new();
+    let mut smooth: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::with_capacity(n));
+    for d in 0..6 {
+        gaussian_filter1d_with_kernel(&dims[d], &kernel, &mut pad_buf, &mut smooth[d]);
+    }
     let hop = CHOP as f64 / SR as f64;
     (0..n)
         .map(|i| {

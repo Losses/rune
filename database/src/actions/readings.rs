@@ -24,7 +24,6 @@ use sea_orm::{
         extension::sqlite::SqliteBinOper,
     },
 };
-use tokio::task::spawn_blocking;
 
 use crate::entities::{
     audio_artists, collection_readings, media_files,
@@ -35,7 +34,7 @@ use crate::entities::{
 use super::{
     browse::Kind,
     resolved_metadata::{column, ensure_tracks_current, queries::field},
-    utils::{background_compute_pool, generate_group_name},
+    utils::{generate_group_name, run_background_compute},
 };
 
 /// Names, or files, looked up by one query.
@@ -234,13 +233,11 @@ async fn read_names(
                 (id.clone(), name.clone(), evidence)
             })
             .collect();
-        let answers = spawn_blocking(move || {
-            background_compute_pool().install(|| {
-                questions
-                    .into_par_iter()
-                    .map(|(id, name, evidence)| (id, read_name(&name, &evidence)))
-                    .collect::<Vec<_>>()
-            })
+        let answers = run_background_compute(move || {
+            questions
+                .into_par_iter()
+                .map(|(id, name, evidence)| (id, read_name(&name, &evidence)))
+                .collect::<Vec<_>>()
         })
         .await
         .context("Reading names failed")?;

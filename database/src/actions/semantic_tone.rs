@@ -1,14 +1,15 @@
 //! Semantic Tone native-Rust analysis, Migration 38 provenance persistence, DSL querying,
 //! and calibrated `64-D` L2-normalized k-NN recommendations.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use analysis::analysis::{
-    NormalizedAnalysisResult, StreamingAnalyzer, analyze_audio, normalize_analysis_result,
+    NormalizedAnalysisResult, StreamingAnalyzer, analyze_audio, analyze_audio_from_bytes,
+    normalize_analysis_result,
 };
 use anyhow::{Context, Result, ensure};
 use chart_analyzer::{PriorValue, SemanticPrior, compat_v1, decode, front};
@@ -35,7 +36,9 @@ use crate::actions::analysis::{AggregatedAnalysisResult, current_analysis_condit
 use crate::actions::file::run_with_verified_content_bytes;
 use crate::actions::history::cosmos::project_tone;
 use crate::actions::utils::{
-    ParallelMediaFilesResult as BatchResult, background_compute_concurrency, begin_immediate,
+    PER_FILE_ANALYSIS_SOFT_TIMEOUT, ParallelMediaFilesResult as BatchResult,
+    background_compute_concurrency, background_compute_semaphore, begin_immediate,
+    run_background_compute, with_soft_timeout,
 };
 use crate::connection::MainDbConnection;
 use crate::entities::{media_analysis, media_analysis_semantic_tone, media_files};
@@ -700,11 +703,16 @@ pub(crate) fn analyze_audio_and_semantic_tone_single_pass_with_bytes(
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<SinglePassAnalysisOutput>> {
     let Some(model) = model else {
-        let path_str = audio_path
-            .to_str()
-            .context("Audio path is not valid UTF-8")?;
-        let Some(raw_res) = analyze_audio(fsio, path_str, window_size, overlap_size, cancel_token)?
-        else {
+        let raw_opt = if let Some(buf) = bytes {
+            let ext = audio_path.extension().and_then(|e| e.to_str());
+            analyze_audio_from_bytes(buf, ext, window_size, overlap_size, cancel_token)?
+        } else {
+            let path_str = audio_path
+                .to_str()
+                .context("Audio path is not valid UTF-8")?;
+            analyze_audio(fsio, path_str, window_size, overlap_size, cancel_token)?
+        };
+        let Some(raw_res) = raw_opt else {
             return Ok(None);
         };
         return Ok(Some(SinglePassAnalysisOutput {
@@ -1505,7 +1513,7 @@ pub async fn upsert_semantic_tone_prediction_with(
     .await?;
     txn.commit().await?;
     if wrote {
-        invalidate_semantic_tone_knn_cache();
+        invalidate_semantic_tone_knn_cache_for_conn(db).await;
     }
     Ok(wrote)
 }
@@ -1562,7 +1570,7 @@ async fn upsert_semantic_tone_preview(
     .await?;
     txn.commit().await?;
     if wrote {
-        invalidate_semantic_tone_knn_cache();
+        invalidate_semantic_tone_knn_cache_for_conn(db).await;
     }
     Ok(wrote)
 }
@@ -1719,23 +1727,20 @@ where
         }
 
         let model_for_batch = Arc::clone(&model);
-        let predictions = tokio::task::spawn_blocking(move || {
-            use crate::actions::utils::background_compute_pool;
-            background_compute_pool().install(|| {
-                work_items
-                    .into_par_iter()
-                    .map(
-                        |(file_id, content_hash, content_size, source_uuid, rune_61)| {
-                            let pred = predict_semantic_tone_from_rune_61(
-                                &rune_61,
-                                model_for_batch.as_ref(),
-                                vocab,
-                            )?;
-                            Ok((file_id, content_hash, content_size, source_uuid, pred))
-                        },
-                    )
-                    .collect::<Result<Vec<_>>>()
-            })
+        let predictions = run_background_compute(move || {
+            work_items
+                .into_par_iter()
+                .map(
+                    |(file_id, content_hash, content_size, source_uuid, rune_61)| {
+                        let pred = predict_semantic_tone_from_rune_61(
+                            &rune_61,
+                            model_for_batch.as_ref(),
+                            vocab,
+                        )?;
+                        Ok((file_id, content_hash, content_size, source_uuid, pred))
+                    },
+                )
+                .collect::<Result<Vec<_>>>()
         })
         .await
         .context("Semantic Tone backfill worker panicked")??;
@@ -1767,7 +1772,7 @@ where
         }
         txn.commit().await?;
         if batch_wrote {
-            invalidate_semantic_tone_knn_cache();
+            invalidate_semantic_tone_knn_cache_for_conn(main_db).await;
         }
         progress_callback(processed.min(total), total);
     }
@@ -1854,6 +1859,48 @@ pub(crate) fn current_default_semantic_tone_subquery() -> Option<sea_orm::sea_qu
 ///
 /// Tracks that already have a full (non-preview) V4 row for the default model and current
 /// `(content_hash, content_size)` are skipped (including legitimate `bpm == 0.0` tracks).
+/// Number of pending Semantic Tone predictions persisted per `BEGIN IMMEDIATE` transaction.
+pub(crate) const SEMANTIC_TONE_COMMIT_BATCH_SIZE: usize = 32;
+
+/// Persist a batch of Semantic Tone predictions in a single `BEGIN IMMEDIATE`
+/// transaction, invalidating the KNN cache once strictly after commit when at
+/// least one row was written. Returns the number of rows written.
+pub(crate) async fn upsert_semantic_tone_prediction_batch(
+    main_db: &DatabaseConnection,
+    model_sha256: &str,
+    items: Vec<(media_files::Model, SemanticToneFilePrediction)>,
+) -> Result<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let txn = begin_immediate(main_db).await?;
+    let mut written = 0usize;
+    for (file, prediction) in &items {
+        let (Some(content_hash), Some(content_size)) = (&file.content_hash, file.content_size)
+        else {
+            continue;
+        };
+        if upsert_semantic_tone_prediction_in_txn(
+            &txn,
+            file.id,
+            content_hash,
+            content_size,
+            &file.source_uuid,
+            model_sha256,
+            prediction,
+        )
+        .await?
+        {
+            written += 1;
+        }
+    }
+    txn.commit().await?;
+    if written > 0 {
+        invalidate_semantic_tone_knn_cache_for_conn(main_db).await;
+    }
+    Ok(written)
+}
+
 /// Tracks with stale `< V4` rows or `61-D` preview rows are upgraded in place and stale
 /// `< V4` rows are deleted atomically in the same transaction.
 pub async fn analyze_pending_library_semantic_tone<F>(
@@ -1893,7 +1940,13 @@ where
 
     let lib_path = Arc::new(lib_path.to_path_buf());
     let model_sha: Arc<str> = Arc::from(model.sha256.as_str());
-    parallel_media_files_processing!(
+    let model_sha_for_batch = Arc::clone(&model_sha);
+    type PendingToneBatch = Arc<Mutex<Vec<(media_files::Model, SemanticToneFilePrediction)>>>;
+    let pending: PendingToneBatch = Arc::new(Mutex::new(Vec::with_capacity(
+        SEMANTIC_TONE_COMMIT_BATCH_SIZE,
+    )));
+    let pending_for_handler = Arc::clone(&pending);
+    let processed: Result<usize> = parallel_media_files_processing!(
         main_db,
         batch_size,
         progress_callback,
@@ -1917,8 +1970,12 @@ where
                 size: size as u64,
             };
             let file_path = resolve_file_path(lib_path, &file.directory, &file.file_name);
-            let Some(out) =
-                run_with_verified_content_bytes(fsio, &file_path, &expected, |bytes| {
+            let Some(out) = run_with_verified_content_bytes(
+                fsio,
+                &file_path,
+                &expected,
+                cancel_token.as_ref(),
+                |bytes| {
                     analyze_audio_and_semantic_tone_single_pass_with_bytes(
                         fsio,
                         &file_path,
@@ -1927,45 +1984,67 @@ where
                         512,
                         Some(model.as_ref()),
                         default_vocab(),
-                        cancel_token,
+                        cancel_token.clone(),
                     )
-                })?
+                },
+            )?
             else {
                 return Ok(None);
             };
             Ok(out.and_then(|o| o.semantic_tone.map(|(_, pred)| pred)))
         },
+        pending_for_handler,
         |db,
          file: media_files::Model,
-         prediction_result: Result<Option<SemanticToneFilePrediction>>| async move {
+         prediction_result: Result<Option<SemanticToneFilePrediction>>,
+         pending: PendingToneBatch| async move {
             match prediction_result {
                 Ok(Some(prediction)) => {
-                    let (Some(content_hash), Some(content_size)) =
-                        (&file.content_hash, file.content_size)
-                    else {
-                        return BatchResult::Processed;
+                    let flush_batch = {
+                        let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.push((file, prediction));
+                        if guard.len() >= SEMANTIC_TONE_COMMIT_BATCH_SIZE {
+                            Some(std::mem::take(&mut *guard))
+                        } else {
+                            None
+                        }
                     };
-                    match upsert_semantic_tone_prediction(
-                        db,
-                        file.id,
-                        content_hash,
-                        content_size,
-                        &file.source_uuid,
-                        &model_sha,
-                        &prediction,
-                    )
-                    .await
-                    {
-                        Ok(_) => BatchResult::Processed,
-                        Err(error) => BatchResult::TaskFailed(error),
+                    if let Some(batch) = flush_batch {
+                        match upsert_semantic_tone_prediction_batch(db, &model_sha_for_batch, batch)
+                            .await
+                        {
+                            Ok(_) => BatchResult::Processed,
+                            Err(error) => BatchResult::TaskFailed(error),
+                        }
+                    } else {
+                        BatchResult::Processed
                     }
                 }
                 Ok(None) => BatchResult::Processed,
                 Err(error) => BatchResult::FileFailed(error),
             }
         },
-        clone = [model, model_sha]
-    )
+        clone = [model, model_sha_for_batch]
+    );
+    let remaining = {
+        let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    };
+    if !remaining.is_empty() {
+        match (
+            upsert_semantic_tone_prediction_batch(main_db, &model_sha, remaining).await,
+            &processed,
+        ) {
+            (Ok(_), _) => {}
+            (Err(flush_err), Ok(_)) => return Err(flush_err),
+            (Err(flush_err), Err(_)) => {
+                log::error!(
+                    "Failed to flush remaining semantic tone batch after error: {flush_err:#}"
+                );
+            }
+        }
+    }
+    processed
 }
 
 /// Analyze verified local files in `main_db` that lack a current Semantic Tone row from the
@@ -1976,6 +2055,18 @@ pub async fn analyze_library_semantic_tone(
     main_db: &MainDbConnection,
     lib_path: &Path,
     model_path: &Path,
+) -> Result<SemanticToneAnalyzeSummary> {
+    analyze_library_semantic_tone_cancellable(fsio, main_db, lib_path, model_path, None).await
+}
+
+/// Cancellable variant of [`analyze_library_semantic_tone`] that uses verified
+/// single-read content capture and respects the shared background concurrency limit.
+pub async fn analyze_library_semantic_tone_cancellable(
+    fsio: &FsIo,
+    main_db: &MainDbConnection,
+    lib_path: &Path,
+    model_path: &Path,
+    cancel_token: Option<CancellationToken>,
 ) -> Result<SemanticToneAnalyzeSummary> {
     let model = Arc::new(
         SemanticToneStudentModel::load_from_file(model_path, true)
@@ -2043,11 +2134,12 @@ pub async fn analyze_library_semantic_tone(
         }
         txn.commit().await?;
         if batch_wrote {
-            invalidate_semantic_tone_knn_cache();
+            invalidate_semantic_tone_knn_cache_for_conn(main_db).await;
         }
         Ok(())
     }
 
+    let global_semaphore = background_compute_semaphore();
     let max_concurrency = background_compute_concurrency();
     let mut active_tasks: tokio::task::JoinSet<SemanticToneTaskOutput> =
         tokio::task::JoinSet::new();
@@ -2084,70 +2176,100 @@ pub async fn analyze_library_semantic_tone(
         }};
     }
 
-    for file in files {
-        let (Some(content_hash), Some(content_size)) = (file.content_hash, file.content_size)
-        else {
-            skipped += 1;
-            continue;
-        };
-        if content_hash.trim().is_empty() || content_size < 0 || file.file_name.trim().is_empty() {
-            skipped += 1;
-            continue;
+    for chunk in files.chunks(TXN_BATCH_SIZE) {
+        if cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            break;
         }
-
-        while active_tasks.len() >= max_concurrency {
-            if let Some(res) = active_tasks.join_next().await {
-                handle_completed_task!(res);
+        for file in chunk {
+            if cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                break;
             }
-        }
+            let (Some(content_hash), Some(content_size)) =
+                (file.content_hash.clone(), file.content_size)
+            else {
+                skipped += 1;
+                continue;
+            };
+            if content_hash.trim().is_empty()
+                || content_size < 0
+                || file.file_name.trim().is_empty()
+            {
+                skipped += 1;
+                continue;
+            }
 
-        let rel_dir = file.directory.trim_start_matches(['/', '\\']);
-        let full_path = if rel_dir.is_empty() {
-            lib_path.join(&file.file_name)
-        } else {
-            lib_path.join(rel_dir).join(&file.file_name)
-        };
-
-        let file_id = file.id;
-        let source_uuid = file.source_uuid;
-        let fsio_cloned = fsio.clone();
-        let model_arc = Arc::clone(&model);
-        let vocab_arc = Arc::clone(&vocab);
-        active_tasks.spawn_blocking(move || {
-            let outcome = (|| {
-                if !full_path.is_file() {
-                    return FileAnalyzeOutcome::Skipped;
+            while active_tasks.len() >= max_concurrency {
+                if let Some(res) = active_tasks.join_next().await {
+                    handle_completed_task!(res);
                 }
-                let Ok(meta_before) = fs::metadata(&full_path) else {
-                    return FileAnalyzeOutcome::Skipped;
-                };
-                if meta_before.len() as i64 != content_size {
-                    return FileAnalyzeOutcome::Skipped;
-                }
+            }
 
-                match analyze_file_semantic_tone_with_vocab(
+            let Ok(permit) = global_semaphore.acquire().await else {
+                break;
+            };
+            if cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                drop(permit);
+                break;
+            }
+
+            let rel_dir = file.directory.trim_start_matches(['/', '\\']);
+            let full_path = if rel_dir.is_empty() {
+                lib_path.join(&file.file_name)
+            } else {
+                lib_path.join(rel_dir).join(&file.file_name)
+            };
+
+            let file_id = file.id;
+            let source_uuid = file.source_uuid.clone();
+            let fsio_cloned = fsio.clone();
+            let model_arc = Arc::clone(&model);
+            let vocab_arc = Arc::clone(&vocab);
+            let expected = BlobRef {
+                digest: content_hash.clone(),
+                size: content_size as u64,
+            };
+            let (task_cancel, timeout_guard) =
+                with_soft_timeout(cancel_token.as_ref(), PER_FILE_ANALYSIS_SOFT_TIMEOUT);
+            active_tasks.spawn_blocking(move || {
+                let outcome = match run_with_verified_content_bytes(
                     &fsio_cloned,
                     &full_path,
-                    &model_arc,
-                    &vocab_arc,
+                    &expected,
+                    Some(&task_cancel),
+                    |bytes| {
+                        analyze_audio_and_semantic_tone_single_pass_with_bytes(
+                            &fsio_cloned,
+                            &full_path,
+                            bytes,
+                            1024,
+                            512,
+                            Some(&model_arc),
+                            &vocab_arc,
+                            Some(task_cancel.clone()),
+                        )
+                    },
                 ) {
-                    Ok(prediction) => {
-                        // Verify the local file size & modified time did not change during analysis.
-                        let Ok(meta_after) = fs::metadata(&full_path) else {
-                            return FileAnalyzeOutcome::Skipped;
-                        };
-                        if meta_after.len() as i64 != content_size
-                            || meta_after.modified().ok() != meta_before.modified().ok()
-                        {
-                            return FileAnalyzeOutcome::Skipped;
-                        }
-                        FileAnalyzeOutcome::Ready(prediction)
-                    }
+                    Ok(Some(Some(out))) => match out.semantic_tone {
+                        Some((_, prediction)) => FileAnalyzeOutcome::Ready(prediction),
+                        None => FileAnalyzeOutcome::Skipped,
+                    },
+                    Ok(Some(None)) | Ok(None) => FileAnalyzeOutcome::Skipped,
                     Err(_) => FileAnalyzeOutcome::Failed,
-                }
-            })();
-            (file_id, content_hash, content_size, source_uuid, outcome)
-        });
+                };
+                drop(timeout_guard);
+                drop(permit);
+                (file_id, content_hash, content_size, source_uuid, outcome)
+            });
+        }
     }
 
     while let Some(res) = active_tasks.join_next().await {
@@ -2412,10 +2534,13 @@ struct KnnCacheSignature {
 struct CachedKnnEntry {
     signature: KnnCacheSignature,
     knn: Arc<CalibratedKnn>,
+    last_used: u64,
 }
 
 struct KnnCacheState {
-    generation: u64,
+    global_generation: u64,
+    db_generations: HashMap<String, u64>,
+    access_clock: u64,
     entries: HashMap<KnnCacheKey, CachedKnnEntry>,
 }
 
@@ -2423,17 +2548,113 @@ fn knn_cache() -> &'static Mutex<KnnCacheState> {
     static CACHE: OnceLock<Mutex<KnnCacheState>> = OnceLock::new();
     CACHE.get_or_init(|| {
         Mutex::new(KnnCacheState {
-            generation: 0,
+            global_generation: 0,
+            db_generations: HashMap::new(),
+            access_clock: 0,
             entries: HashMap::new(),
         })
     })
 }
 
+fn knn_build_locks() -> &'static Mutex<HashMap<KnnCacheKey, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<KnnCacheKey, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct KnnBuildLockGuard {
+    key: KnnCacheKey,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl KnnBuildLockGuard {
+    fn acquire(key: &KnnCacheKey) -> Self {
+        let mut locks = knn_build_locks()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let lock = locks
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        Self {
+            key: key.clone(),
+            lock: Some(lock),
+        }
+    }
+
+    async fn lock(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        match self.lock.as_ref() {
+            Some(mutex) => Some(mutex.lock().await),
+            None => None,
+        }
+    }
+}
+
+impl Drop for KnnBuildLockGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            drop(lock);
+            let mut locks = knn_build_locks()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = locks.get(&self.key)
+                && Arc::strong_count(existing) == 1
+            {
+                locks.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn knn_build_lock_contains(key: &KnnCacheKey) -> bool {
+    let locks = knn_build_locks()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    locks.contains_key(key)
+}
+
 /// Clear all cached `CalibratedKnn` indices so subsequent queries rebuild from SQLite.
 pub fn invalidate_semantic_tone_knn_cache() {
     let mut state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
-    state.generation = state.generation.wrapping_add(1);
+    state.global_generation = state.global_generation.wrapping_add(1);
     state.entries.clear();
+}
+
+/// Clear cached `CalibratedKnn` indices only for a specific SQLite database file path.
+pub fn invalidate_semantic_tone_knn_cache_for_db(db_file: &str) {
+    let mut state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    let gen_entry = state.db_generations.entry(db_file.to_owned()).or_insert(0);
+    *gen_entry = gen_entry.wrapping_add(1);
+    state.entries.retain(|k, _| k.db_file != db_file);
+}
+
+/// Clear cached `CalibratedKnn` indices for `main_db`'s underlying file when available,
+/// falling back to global invalidation for in-memory connections.
+pub(crate) async fn invalidate_semantic_tone_knn_cache_for_conn(main_db: &impl ConnectionTrait) {
+    let db_file = query_db_file(main_db).await;
+    if db_file.is_empty() {
+        invalidate_semantic_tone_knn_cache();
+    } else {
+        invalidate_semantic_tone_knn_cache_for_db(&db_file);
+    }
+}
+
+#[cfg(test)]
+fn knn_cache_entry_count() -> usize {
+    let state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    state.entries.len()
+}
+
+#[cfg(test)]
+fn knn_cache_contains(db_file: &str, model_sha256: &str, embedding_dim: i32) -> bool {
+    let key = KnnCacheKey {
+        db_file: db_file.to_owned(),
+        model_sha256: model_sha256.to_owned(),
+        embedding_dim,
+    };
+    let state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    state.entries.contains_key(&key)
 }
 
 fn file_stamp(path: &Path) -> FileStamp {
@@ -2448,7 +2669,7 @@ fn file_stamp(path: &Path) -> FileStamp {
     Some((len, modified_nanos))
 }
 
-async fn query_db_file(main_db: &MainDbConnection) -> String {
+async fn query_db_file(main_db: &impl ConnectionTrait) -> String {
     let stmt = Statement::from_string(DbBackend::Sqlite, "PRAGMA database_list".to_owned());
     let Ok(rows) = main_db.query_all_raw(stmt).await else {
         return String::new();
@@ -2578,8 +2799,9 @@ async fn build_semantic_tone_knn(
 }
 
 /// Return a cached `Arc<CalibratedKnn>` for `(db_file, model_sha256, embedding_dim)` when its
-/// lightweight OS file-stamp and SQLite metadata signature still matches, otherwise rebuild using
-/// `from_flat`. In-memory SQLite DBs bypass the process-global cache entirely.
+/// SQLite metadata signature still matches, otherwise rebuild using `from_flat` under a
+/// cancellation-safe per-key singleflight build lock.
+/// In-memory SQLite DBs bypass the process-global cache entirely.
 pub(crate) async fn get_or_build_semantic_tone_knn(
     main_db: &MainDbConnection,
     model_sha256: &str,
@@ -2603,30 +2825,68 @@ pub(crate) async fn get_or_build_semantic_tone_knn(
         model_sha256: model_sha256.to_owned(),
         embedding_dim: embedding_dim_i32,
     };
-    let signature = query_knn_signature(main_db, &db_file, model_sha256, embedding_dim_i32).await?;
 
-    let observed_generation = {
-        let state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = state.entries.get(&key)
+    // Always validate against the SQLite signature before serving a cached index so
+    // same-tick / same-size in-place raw SQL or cross-connection mutations cannot serve stale data.
+    let signature = query_knn_signature(main_db, &db_file, model_sha256, embedding_dim_i32).await?;
+    {
+        let mut state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        state.access_clock = state.access_clock.wrapping_add(1);
+        let now = state.access_clock;
+        if let Some(entry) = state.entries.get_mut(&key)
             && entry.signature == signature
         {
+            entry.last_used = now;
             return Ok(Arc::clone(&entry.knn));
         }
-        state.generation
+    }
+
+    // Cancellation-safe per-key singleflight build lock prevents thundering-herd rebuilds
+    // for the same key while allowing independent keys to build concurrently.
+    let build_lock = KnnBuildLockGuard::acquire(&key);
+    let _guard = build_lock.lock().await;
+
+    let signature = query_knn_signature(main_db, &db_file, model_sha256, embedding_dim_i32).await?;
+
+    let (observed_global_gen, observed_db_gen) = {
+        let mut state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        state.access_clock = state.access_clock.wrapping_add(1);
+        let now = state.access_clock;
+        if let Some(entry) = state.entries.get_mut(&key)
+            && entry.signature == signature
+        {
+            entry.last_used = now;
+            return Ok(Arc::clone(&entry.knn));
+        }
+        (
+            state.global_generation,
+            state.db_generations.get(&db_file).copied().unwrap_or(0),
+        )
     };
 
     let knn = build_semantic_tone_knn(main_db, model_sha256, embedding_dim_i32).await?;
 
     let mut state = knn_cache().lock().unwrap_or_else(PoisonError::into_inner);
-    if state.generation == observed_generation {
-        if state.entries.len() >= MAX_KNN_CACHE_ENTRIES && !state.entries.contains_key(&key) {
-            state.entries.clear();
+    let current_db_gen = state.db_generations.get(&db_file).copied().unwrap_or(0);
+    if state.global_generation == observed_global_gen && current_db_gen == observed_db_gen {
+        state.access_clock = state.access_clock.wrapping_add(1);
+        let now = state.access_clock;
+        if state.entries.len() >= MAX_KNN_CACHE_ENTRIES
+            && !state.entries.contains_key(&key)
+            && let Some(lru_key) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            state.entries.remove(&lru_key);
         }
         state.entries.insert(
             key,
             CachedKnnEntry {
                 signature,
                 knn: Arc::clone(&knn),
+                last_used: now,
             },
         );
     }
@@ -2697,6 +2957,70 @@ pub async fn recommend_semantic_tone_knn(
     .context("Semantic Tone k-NN worker panicked")?
 }
 
+struct TagFrequencyVisitor<'a> {
+    row_keys: &'a mut HashSet<String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for TagFrequencyVisitor<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for TagFrequencyVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object mapping qualified semantic tag keys to scores")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            let _ = map.next_value::<f64>()?;
+            if let Some((kind, term)) = key.split_once(':')
+                && matches!(kind, "mood" | "genre" | "instrument")
+                && !term.is_empty()
+                && !self.row_keys.contains(key.as_ref())
+            {
+                self.row_keys.insert(key.into_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn accumulate_tag_frequencies(
+    tags_json: &str,
+    row_keys: &mut HashSet<String>,
+    counts: &mut HashMap<String, u32>,
+) -> bool {
+    row_keys.clear();
+    let mut de = serde_json::Deserializer::from_str(tags_json);
+    let parsed = serde::de::DeserializeSeed::deserialize(TagFrequencyVisitor { row_keys }, &mut de)
+        .and_then(|()| de.end());
+    if parsed.is_ok() {
+        for key in row_keys.drain() {
+            if let Some(count) = counts.get_mut(&key) {
+                *count += 1;
+            } else {
+                counts.insert(key, 1);
+            }
+        }
+        true
+    } else {
+        row_keys.clear();
+        false
+    }
+}
+
 /// Count occurrences of each qualified semantic tag (`mood:*`, `genre:*`, `instrument:*`)
 /// in `media_analysis_semantic_tone` for the currently verified library tracks.
 pub async fn list_semantic_tag_frequencies(
@@ -2715,26 +3039,18 @@ pub async fn list_semantic_tag_frequencies(
         .await?;
 
     tokio::task::spawn_blocking(move || {
-        let mut counts: HashMap<(String, String), u32> = HashMap::new();
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut row_keys: HashSet<String> = HashSet::new();
         for tags_json in tag_jsons {
-            let Ok(tags) = serde_json::from_str::<HashMap<String, f64>>(&tags_json) else {
-                continue;
-            };
-            for key in tags.keys() {
-                if let Some((kind, term)) = key.split_once(':')
-                    && matches!(kind, "mood" | "genre" | "instrument")
-                    && !term.is_empty()
-                {
-                    *counts
-                        .entry((kind.to_owned(), term.to_owned()))
-                        .or_insert(0) += 1;
-                }
-            }
+            accumulate_tag_frequencies(&tags_json, &mut row_keys, &mut counts);
         }
 
         let mut out: Vec<(String, String, u32)> = counts
             .into_iter()
-            .map(|((kind, term), count)| (kind, term, count))
+            .filter_map(|(key, count)| {
+                let (kind, term) = key.split_once(':')?;
+                Some((kind.to_owned(), term.to_owned(), count))
+            })
             .collect();
         out.sort_by(|a, b| {
             b.2.cmp(&a.2)
@@ -3218,12 +3534,10 @@ mod tests {
         );
 
         // In-place raw SQL UPDATE of embedding_blob with same byte length and unchanged metadata columns
-        // must still invalidate the cached entry via DB/WAL OS file-stamp change.
+        // must immediately (zero sleep) invalidate the cached entry without serving stale data.
         let knn_before_inplace = get_or_build_semantic_tone_knn(&db_a, "model-u08", 4)
             .await
             .unwrap();
-        // Ensure filesystem mtime advances on filesystems with coarse timestamp resolution.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let orthogonal_blob = pack_f32_blob(&[0.0, 1.0, 0.0, 0.0]).unwrap();
         db_a.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
@@ -3237,7 +3551,7 @@ mod tests {
             .unwrap();
         assert!(
             !Arc::ptr_eq(&knn_before_inplace, &knn_after_inplace),
-            "in-place raw SQL BLOB UPDATE must invalidate cache via file stamp"
+            "in-place raw SQL BLOB UPDATE must immediately invalidate cache"
         );
         let rec_a_after_inplace = recommend_semantic_tone_knn(&db_a, 1, 2, true)
             .await
@@ -3264,6 +3578,179 @@ mod tests {
             vec![2],
             "cache signature must detect raw SQL deletion of track 3"
         );
+    }
+
+    #[tokio::test]
+    async fn knn_cache_per_db_invalidation_keeps_other_db_warm() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_a = open_file_migrated_db(&dir.path().join("iso_a.sqlite")).await;
+        let db_b = open_file_migrated_db(&dir.path().join("iso_b.sqlite")).await;
+
+        insert_test_track_with_tone(&db_a, 1, "a1", 120.0, 0.5, "{}", vec![1.0, 0.0, 0.0, 0.0])
+            .await;
+        insert_test_track_with_tone(&db_b, 1, "b1", 120.0, 0.5, "{}", vec![0.0, 1.0, 0.0, 0.0])
+            .await;
+
+        let knn_a1 = get_or_build_semantic_tone_knn(&db_a, "model-iso", 4)
+            .await
+            .unwrap();
+        let knn_b1 = get_or_build_semantic_tone_knn(&db_b, "model-iso", 4)
+            .await
+            .unwrap();
+
+        invalidate_semantic_tone_knn_cache_for_conn(&db_a).await;
+
+        let knn_a2 = get_or_build_semantic_tone_knn(&db_a, "model-iso", 4)
+            .await
+            .unwrap();
+        let knn_b2 = get_or_build_semantic_tone_knn(&db_b, "model-iso", 4)
+            .await
+            .unwrap();
+
+        assert!(
+            !Arc::ptr_eq(&knn_a1, &knn_a2),
+            "db_a must rebuild after per-db invalidation"
+        );
+        assert!(
+            Arc::ptr_eq(&knn_b1, &knn_b2),
+            "db_b must remain cached when only db_a is invalidated"
+        );
+    }
+
+    #[tokio::test]
+    async fn knn_cache_lru_evicts_oldest_not_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_file_migrated_db(&dir.path().join("lru.sqlite")).await;
+        let db_file = query_db_file(&db).await;
+
+        invalidate_semantic_tone_knn_cache();
+        for i in 0..MAX_KNN_CACHE_ENTRIES {
+            let model = format!("lru-model-{i}");
+            let _ = get_or_build_semantic_tone_knn(&db, &model, 4)
+                .await
+                .unwrap();
+        }
+        assert_eq!(knn_cache_entry_count(), MAX_KNN_CACHE_ENTRIES);
+
+        // Touch model 0 so model 1 becomes the least recently used entry.
+        let _ = get_or_build_semantic_tone_knn(&db, "lru-model-0", 4)
+            .await
+            .unwrap();
+
+        // Inserting one more model must evict only lru-model-1.
+        let _ = get_or_build_semantic_tone_knn(&db, "lru-model-new", 4)
+            .await
+            .unwrap();
+        assert_eq!(knn_cache_entry_count(), MAX_KNN_CACHE_ENTRIES);
+        assert!(knn_cache_contains(&db_file, "lru-model-0", 4));
+        assert!(!knn_cache_contains(&db_file, "lru-model-1", 4));
+        assert!(knn_cache_contains(&db_file, "lru-model-new", 4));
+    }
+
+    #[tokio::test]
+    async fn knn_cache_singleflight_builds_identical_arc_under_concurrency() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_file_migrated_db(&dir.path().join("sf.sqlite")).await;
+        insert_test_track_with_tone(&db, 1, "s1", 120.0, 0.5, "{}", vec![1.0, 0.0, 0.0, 0.0]).await;
+        insert_test_track_with_tone(&db, 2, "s2", 120.0, 0.5, "{}", vec![0.0, 1.0, 0.0, 0.0]).await;
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db_clone = db.clone();
+            handles.push(tokio::spawn(async move {
+                get_or_build_semantic_tone_knn(&db_clone, "model-sf", 4)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap());
+        }
+        let first = &results[0];
+        for other in &results[1..] {
+            assert!(
+                Arc::ptr_eq(first, other),
+                "concurrent cold callers for the same key must share a single built Arc"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn knn_build_lock_guard_cleans_up_on_drop_and_cancel() {
+        let key = KnnCacheKey {
+            db_file: "/tmp/cancel-test.sqlite".to_owned(),
+            model_sha256: "model-cancel".to_owned(),
+            embedding_dim: 4,
+        };
+        assert!(!knn_build_lock_contains(&key));
+
+        let holder = KnnBuildLockGuard::acquire(&key);
+        let holder_mutex = holder.lock().await;
+        assert!(knn_build_lock_contains(&key));
+
+        let waiter_key = key.clone();
+        let timed = tokio::time::timeout(std::time::Duration::from_millis(10), async move {
+            let waiter = KnnBuildLockGuard::acquire(&waiter_key);
+            let _waiter_guard = waiter.lock().await;
+        })
+        .await;
+        assert!(timed.is_err(), "waiter must block while holder owns lock");
+        // Waiter future was dropped on timeout; holder still owns the lock entry.
+        assert!(knn_build_lock_contains(&key));
+
+        drop(holder_mutex);
+        drop(holder);
+        assert!(
+            !knn_build_lock_contains(&key),
+            "dropping cancelled waiter and holder must prune lock map entry"
+        );
+    }
+
+    #[test]
+    fn streaming_tag_frequency_visitor_matches_hashmap_parse() {
+        let samples = vec![
+            r#"{"mood:calm":0.9,"genre:rock":0.8,"instrument:guitar":0.7,"other:ignored":1.0,"mood:":0.5}"#,
+            r#"{"mood:calm":0.4,"genre:jazz":0.6,"instrument:piano\u0020solo":0.5}"#,
+            // Duplicate keys within a single track must be counted only once.
+            r#"{"mood:calm":0.2,"mood:calm":0.95,"genre:ambient":0.7}"#,
+            // Mid-object malformed JSON must leave zero partial mutations.
+            r#"{"mood:partial_should_not_count":0.9,"genre:broken":}"#,
+            // Non-numeric value must reject the entire row atomically.
+            r#"{"mood:non_numeric_before":0.9,"genre:bad":"not-a-number"}"#,
+            // Trailing garbage after closing brace must reject the entire row atomically.
+            r#"{"mood:trailing_garbage":0.9} trailing"#,
+            r#"not-valid-json"#,
+            r#"{}"#,
+        ];
+
+        let mut stream_counts: HashMap<String, u32> = HashMap::new();
+        let mut row_keys: HashSet<String> = HashSet::new();
+        for s in &samples {
+            accumulate_tag_frequencies(s, &mut row_keys, &mut stream_counts);
+        }
+
+        let mut ref_counts: HashMap<String, u32> = HashMap::new();
+        for s in &samples {
+            let Ok(map) = serde_json::from_str::<HashMap<String, f64>>(s) else {
+                continue;
+            };
+            for key in map.keys() {
+                if let Some((kind, term)) = key.split_once(':')
+                    && matches!(kind, "mood" | "genre" | "instrument")
+                    && !term.is_empty()
+                {
+                    *ref_counts.entry(key.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        assert_eq!(stream_counts, ref_counts);
+        assert_eq!(stream_counts.get("mood:calm"), Some(&3));
+        assert_eq!(stream_counts.get("genre:ambient"), Some(&1));
+        assert!(!stream_counts.contains_key("mood:partial_should_not_count"));
+        assert!(!stream_counts.contains_key("mood:non_numeric_before"));
+        assert!(!stream_counts.contains_key("mood:trailing_garbage"));
     }
 }
 
