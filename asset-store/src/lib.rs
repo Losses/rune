@@ -20,8 +20,8 @@ pub use manifest::{
     validate_relative_path, validate_url,
 };
 pub use store::{
-    AssetActivator, AssetRollback, AssetStore, AssetStoreConfig, AssetValidator, InstallHooks,
-    InstalledAsset, atomic_write_file,
+    AssetActivator, AssetDeactivator, AssetRollback, AssetStore, AssetStoreConfig, AssetValidator,
+    InstallHooks, InstalledAsset, atomic_write_file,
 };
 pub use transport::{
     AssetTransport, DEFAULT_MAX_MANIFEST_BYTES, DownloadPhase, DownloadProgress,

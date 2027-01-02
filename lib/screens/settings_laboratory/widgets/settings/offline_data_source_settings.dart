@@ -29,6 +29,9 @@ class _OfflineDataSourceSettingsState extends State<OfflineDataSourceSettings> {
   int _revision = 0;
   AssetManifestSourceMode _sourceMode = AssetManifestSourceMode.defaultSource;
   String? _manifestUrl;
+  bool _loaded = false;
+  bool _loading = true;
+  String? _loadError;
   bool _busy = false;
   bool _refreshing = false;
 
@@ -41,20 +44,34 @@ class _OfflineDataSourceSettingsState extends State<OfflineDataSourceSettings> {
 
   Future<void> _load() async {
     final rev = _revision;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _loadError = null;
+      });
+    }
     try {
       final resp = await _api.listAssets();
       if (!mounted || rev != _revision) return;
       setState(() {
         _sourceMode = resp.sourceMode;
         _manifestUrl = resp.manifestUrl;
+        _loaded = true;
+        _loading = false;
+        _loadError = null;
       });
-    } on Object {
-      // Keep default subtitle silently when backend is still initializing.
+    } on Object catch (error) {
+      if (!mounted || rev != _revision) return;
+      setState(() {
+        _loaded = false;
+        _loading = false;
+        _loadError = error.toString();
+      });
     }
   }
 
   Future<void> _configure() async {
-    if (_busy) return;
+    if (_busy || !_loaded) return;
     final result = await showAssetManifestDialog(
       context,
       initialSourceMode: _sourceMode,
@@ -93,7 +110,11 @@ class _OfflineDataSourceSettingsState extends State<OfflineDataSourceSettings> {
   }
 
   Future<void> _checkForUpdates() async {
-    if (_refreshing || _sourceMode == AssetManifestSourceMode.disabled) return;
+    if (_refreshing ||
+        !_loaded ||
+        _sourceMode == AssetManifestSourceMode.disabled) {
+      return;
+    }
     final rev = _revision;
     setState(() => _refreshing = true);
     Object? failure;
@@ -129,6 +150,12 @@ class _OfflineDataSourceSettingsState extends State<OfflineDataSourceSettings> {
   }
 
   String _subtitle(AppLocalizations s) {
+    if (_loadError != null) {
+      return s.error(_loadError!);
+    }
+    if (!_loaded) {
+      return s.offlineDataConnecting;
+    }
     return switch (_sourceMode) {
       AssetManifestSourceMode.defaultSource =>
         s.offlineDataSourceBuiltInDefault,
@@ -143,7 +170,7 @@ class _OfflineDataSourceSettingsState extends State<OfflineDataSourceSettings> {
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
-    final busyAny = _busy || _refreshing;
+    final busyAny = _busy || _refreshing || _loading;
 
     return SettingsBlock(
       title: s.offlineDataSource,
@@ -153,11 +180,16 @@ class _OfflineDataSourceSettingsState extends State<OfflineDataSourceSettings> {
         runSpacing: 8,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
+          if (_loadError != null)
+            Button(
+              onPressed: busyAny ? null : _load,
+              child: Text(s.offlineDataRetry),
+            ),
           Button(
-            onPressed: busyAny ? null : _configure,
+            onPressed: (busyAny || !_loaded) ? null : _configure,
             child: Text(s.offlineDataConfigureSource),
           ),
-          if (_sourceMode != AssetManifestSourceMode.disabled)
+          if (_loaded && _sourceMode != AssetManifestSourceMode.disabled)
             Button(
               onPressed: busyAny ? null : _checkForUpdates,
               child: Text(s.offlineDataCheckUpdates),

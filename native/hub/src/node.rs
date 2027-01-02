@@ -1751,15 +1751,30 @@ impl NodeContext {
             }
             .into());
         }
+        let dict_gen_before =
+            (asset_id == ASSET_ID_IPADIC).then(name_reading::dictionary_generation);
         let hooks = asset_runtime::asset_install_hooks(asset_id, Arc::clone(&self.token));
-        let installed = self
+        let result = self
             .asset_store
             .ensure_asset_with_hooks(asset_id, hooks)
-            .await?;
-        if asset_id == ASSET_ID_IPADIC && !self.token.is_cancelled() {
-            self.refresh_open_local_library_readings().await;
+            .await;
+        match result {
+            Ok(installed) => {
+                if asset_id == ASSET_ID_IPADIC && !self.token.is_cancelled() {
+                    self.refresh_open_local_library_readings().await;
+                }
+                Ok(installed)
+            }
+            Err(err) => {
+                if dict_gen_before
+                    .is_some_and(|before| name_reading::dictionary_generation() != before)
+                    && !self.token.is_cancelled()
+                {
+                    self.refresh_open_local_library_readings().await;
+                }
+                Err(err.into())
+            }
         }
-        Ok(installed)
     }
 
     /// Remove an installed asset from disk and detach any active external runtime override.
@@ -1771,13 +1786,17 @@ impl NodeContext {
             }
             .into());
         }
-        let removed = self.asset_store.remove_asset_async(asset_id).await?;
-        if !self.token.is_cancelled() {
-            let id_owned = asset_id.to_owned();
-            tokio::task::spawn_blocking(move || asset_runtime::deactivate_asset(&id_owned))
-                .await
-                .context("Asset deactivation task panicked")?;
-        }
+        let id_owned = asset_id.to_owned();
+        let token_for_deactivate = Arc::clone(&self.token);
+        let deactivator: asset_store::AssetDeactivator = Arc::new(move || {
+            if !token_for_deactivate.is_cancelled() {
+                asset_runtime::deactivate_asset(&id_owned);
+            }
+        });
+        let removed = self
+            .asset_store
+            .remove_asset_async_with_hook(asset_id, Some(deactivator))
+            .await?;
         if removed && asset_id == ASSET_ID_IPADIC && !self.token.is_cancelled() {
             self.refresh_open_local_library_readings().await;
         }

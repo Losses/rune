@@ -72,6 +72,13 @@ const SCRIPT: &str = "script";
 /// Read every name again and save what changed. Returns how many rows were added, changed or
 /// removed.
 pub async fn refresh_readings(db: &DatabaseConnection) -> Result<u64> {
+    refresh_readings_with_hook(db, |_| {}).await
+}
+
+async fn refresh_readings_with_hook<F>(db: &DatabaseConnection, mut on_after_read: F) -> Result<u64>
+where
+    F: FnMut(u8),
+{
     ensure_tracks_current(db).await?;
     // Capture the dictionary generation before reading names and verify it stayed unchanged
     // when capturing `(rules_version, gen_after)` afterwards so:
@@ -90,6 +97,7 @@ pub async fn refresh_readings(db: &DatabaseConnection) -> Result<u64> {
             let readings = read_names(db, kind, &mut artist_languages).await?;
             pending.push((kind, readings));
         }
+        on_after_read(attempts);
         let (rules_version, gen_after) = current_rules_version_and_generation();
         if gen_after == gen_before {
             break (rules_version, pending);
@@ -502,8 +510,13 @@ async fn save(
 mod tests {
     use super::*;
 
+    static READING_CACHE_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
     #[test]
     fn a_name_alone_gives_its_letter() {
+        let _lock = READING_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for (name, letter) in [
             ("宇多田ヒカル", "U"),
             ("椎名林檎", "S"),
@@ -519,6 +532,9 @@ mod tests {
 
     #[test]
     fn clear_reading_cache_removes_cached_entries() {
+        let _lock = READING_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let _ = name_reading_key("宇多田ヒカル");
         assert!(
             !READING_KEYS
@@ -535,6 +551,95 @@ mod tests {
         let cache = READING_KEYS.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(cache.entries.is_empty());
         assert_eq!(cache.generation, before.wrapping_add(1));
+    }
+
+    #[tokio::test]
+    async fn refresh_readings_discards_torn_batch_and_retries_deterministically() -> Result<()> {
+        use migration::catalog_identity::{self, ParentKind};
+        use name_reading::{
+            DictionarySource, active_dictionary_source, build_test_dictionary_dir,
+            set_external_dictionary_dir,
+        };
+        use sea_orm::sea_query::OnConflict;
+        use tempfile::TempDir;
+        use uuid::Uuid;
+
+        struct ExternalDictGuard;
+        impl Drop for ExternalDictGuard {
+            fn drop(&mut self) {
+                set_external_dictionary_dir(None);
+            }
+        }
+
+        let _lock = READING_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = ExternalDictGuard;
+        set_external_dictionary_dir(None);
+
+        let db = crate::test_fixtures::fixtures::memory_database(Uuid::new_v4()).await?;
+        let artist_name = "椎名";
+        let id = catalog_identity::parent(ParentKind::Artist, artist_name);
+        crate::entities::portable_artists::Entity::insert(
+            crate::entities::portable_artists::ActiveModel {
+                source_uuid: Set(id.to_string()),
+                name: Set(artist_name.to_owned()),
+                group: Set(generate_group_name(artist_name)),
+                ..Default::default()
+            },
+        )
+        .on_conflict(
+            OnConflict::column(crate::entities::portable_artists::Column::SourceUuid)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(&db)
+        .await?;
+
+        // 1. Generation changes on every attempt -> both attempts see mismatch, batch discarded.
+        let mut observed_attempts = Vec::new();
+        let changed = refresh_readings_with_hook(&db, |attempt| {
+            observed_attempts.push(attempt);
+            set_external_dictionary_dir(None);
+        })
+        .await?;
+        assert_eq!(observed_attempts, vec![0, 1]);
+        assert_eq!(changed, 0);
+        assert!(
+            collection_readings::Entity::find()
+                .all(&db)
+                .await?
+                .is_empty()
+        );
+        assert!(readings_outdated(&db).await?);
+
+        // 2. Single switch to a real external dictionary on attempt 0 -> retries on attempt 1
+        // and commits every row under the real external dictionary rules version.
+        let ext_root = TempDir::new()?;
+        build_test_dictionary_dir(ext_root.path(), "シイナガワ").expect("build test dict");
+        let ext_dict = ext_root.path().join("dict");
+        let mut single_attempts = Vec::new();
+        let changed = refresh_readings_with_hook(&db, |attempt| {
+            single_attempts.push(attempt);
+            if attempt == 0 {
+                set_external_dictionary_dir(Some(ext_dict.clone()));
+            }
+        })
+        .await?;
+        assert_eq!(single_attempts, vec![0, 1]);
+        assert_eq!(changed, 1);
+        assert_eq!(
+            active_dictionary_source(),
+            Some(DictionarySource::External(ext_dict))
+        );
+        let ext_ver = current_rules_version();
+        assert!(ext_ver >= 1000);
+        let rows = collection_readings::Entity::find().all(&db).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rules_version, ext_ver);
+        assert!(!readings_outdated(&db).await?);
+
+        Ok(())
     }
 
     #[test]

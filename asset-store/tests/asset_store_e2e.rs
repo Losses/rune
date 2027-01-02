@@ -1197,7 +1197,7 @@ async fn cancel_during_validation_aborts_and_new_request_runs_fresh() {
     let s2 = Arc::clone(&store);
     let e2 = entry.clone();
     let t2 = tokio::spawn(async move { s2.ensure_entry(&e2, None).await });
-    release.notify_waiters();
+    release.notify_one();
 
     let err1 = t1.await.expect("join t1").expect_err("t1 must cancel");
     assert!(matches!(err1, AssetStoreError::Cancelled { .. }));
@@ -1370,7 +1370,7 @@ async fn cancel_during_stale_failing_validator_lets_immediate_retry_succeed() {
     let e2 = entry.clone();
     let t2 = tokio::spawn(async move { s2.ensure_entry(&e2, None).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    release.notify_waiters();
+    release.notify_one();
 
     let err1 = t1.await.expect("join t1").expect_err("t1 must cancel");
     assert!(matches!(err1, AssetStoreError::Cancelled { .. }));
@@ -1560,23 +1560,125 @@ async fn size_bytes_mismatch_not_reused_and_remove_preserves_sibling_blob_dir() 
 
 #[tokio::test]
 async fn shutdown_and_drain_waits_for_inflight_remove_and_rejects_new_writes() {
-    let payload = b"r3-shutdown-drain".to_vec();
-    let p_c = payload.clone();
-    let router = Router::new().route("/sd.bin", get(move || async move { p_c }));
-    let (base, server) = start_server(router).await;
-    let dir = TempDir::new().expect("dir");
-    let store =
-        Arc::new(AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("store"));
-    let entry = sample_file_entry(base.join("sd.bin").expect("u").as_str(), &payload);
-    let installed = store.ensure_entry(&entry, None).await.expect("install");
+    let v1_bytes = b"r3-shutdown-drain-v1".to_vec();
+    let v2_bytes = b"r3-shutdown-drain-v2".to_vec();
+    let v1 = AssetManifestEntry {
+        id: "drain-pack".to_owned(),
+        version: "1".to_owned(),
+        format_version: 1,
+        format: AssetFormat::File,
+        url: "https://assets.example/v1.bin".to_owned(),
+        sha256: sha256_hex(&v1_bytes),
+        size_bytes: v1_bytes.len() as u64,
+        entry_filename: Some("model.bin".to_owned()),
+        required_files: vec!["model.bin".to_owned()],
+        policy: DownloadPolicy::OnDemand,
+    };
+    let v2 = AssetManifestEntry {
+        id: "drain-pack".to_owned(),
+        version: "2".to_owned(),
+        format_version: 1,
+        format: AssetFormat::File,
+        url: "https://assets.example/v2.bin".to_owned(),
+        sha256: sha256_hex(&v2_bytes),
+        size_bytes: v2_bytes.len() as u64,
+        entry_filename: Some("model.bin".to_owned()),
+        required_files: vec!["model.bin".to_owned()],
+        policy: DownloadPolicy::OnDemand,
+    };
 
-    // Enter a blocking transport download so remove_asset_async waits for exit while shutdown runs.
+    struct BlockingUpgradeTransport {
+        v1_bytes: Vec<u8>,
+        v2_started: Arc<tokio::sync::Notify>,
+        v2_cancelled: Arc<tokio::sync::Notify>,
+        v2_release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl AssetTransport for BlockingUpgradeTransport {
+        async fn fetch_manifest(&self, _url: &Url) -> Result<AssetManifest, AssetStoreError> {
+            Err(AssetStoreError::ManifestNotConfigured)
+        }
+
+        async fn fetch_asset(
+            &self,
+            entry: &AssetManifestEntry,
+            _resolved_url: &Url,
+            dest: &TransportDestination,
+            _progress: ProgressSink,
+            cancel: CancellationToken,
+        ) -> Result<TransportOutcome, AssetStoreError> {
+            if entry.version == "1" {
+                std::fs::write(&dest.part_path, &self.v1_bytes)?;
+                return Ok(TransportOutcome::DownloadedFile {
+                    path: dest.part_path.clone(),
+                });
+            }
+            self.v2_started.notify_one();
+            cancel.cancelled().await;
+            self.v2_cancelled.notify_one();
+            self.v2_release.notified().await;
+            Err(AssetStoreError::Cancelled {
+                id: entry.id.clone(),
+            })
+        }
+    }
+
+    let v2_started = Arc::new(tokio::sync::Notify::new());
+    let v2_cancelled = Arc::new(tokio::sync::Notify::new());
+    let v2_release = Arc::new(tokio::sync::Notify::new());
+    let transport = Arc::new(BlockingUpgradeTransport {
+        v1_bytes,
+        v2_started: Arc::clone(&v2_started),
+        v2_cancelled: Arc::clone(&v2_cancelled),
+        v2_release: Arc::clone(&v2_release),
+    });
+
+    let dir = TempDir::new().expect("dir");
+    let store = Arc::new(
+        AssetStore::with_transport(AssetStoreConfig::new(dir.path().to_path_buf()), transport)
+            .expect("store"),
+    );
+    store.ensure_entry(&v1, None).await.expect("install v1");
+
+    // Start a blocking v2 upgrade so remove_asset_async is admitted and waits on v2's exit barrier.
+    let s_up = Arc::clone(&store);
+    let v2_for_task = v2.clone();
+    let upgrade_task = tokio::spawn(async move { s_up.ensure_entry(&v2_for_task, None).await });
+    v2_started.notified().await;
+
     let remove_store = Arc::clone(&store);
-    let remove_id = entry.id.clone();
+    let remove_id = v1.id.clone();
     let remove_task =
         tokio::spawn(async move { remove_store.remove_asset_async(&remove_id).await });
-    store.shutdown_and_drain().await;
-    let _ = remove_task.await.expect("join remove");
+    // Removal cancels v2 only AFTER acquiring lifecycle_gate.read() (proving admission).
+    v2_cancelled.notified().await;
+
+    let shutdown_done = Arc::new(AtomicBool::new(false));
+    let shutdown_done_c = Arc::clone(&shutdown_done);
+    let s_sd = Arc::clone(&store);
+    let shutdown_task = tokio::spawn(async move {
+        s_sd.shutdown_and_drain().await;
+        shutdown_done_c.store(true, Ordering::Release);
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !shutdown_done.load(Ordering::Acquire),
+        "shutdown_and_drain must wait until the admitted removal exits"
+    );
+
+    v2_release.notify_one();
+    shutdown_task.await.expect("join shutdown");
+    assert!(matches!(
+        upgrade_task.await.expect("join upgrade"),
+        Err(AssetStoreError::Cancelled { .. })
+    ));
+    let removed = remove_task
+        .await
+        .expect("join remove")
+        .expect("admitted remove must succeed");
+    assert!(removed);
+    assert!(store.installed_asset(&v1.id).is_none());
 
     // All subsequent mutating calls must be rejected after shutdown.
     assert!(matches!(
@@ -1584,19 +1686,17 @@ async fn shutdown_and_drain_waits_for_inflight_remove_and_rejects_new_writes() {
         Err(AssetStoreError::Cancelled { .. })
     ));
     assert!(matches!(
-        store.remove_asset(&entry.id),
+        store.remove_asset(&v1.id),
         Err(AssetStoreError::Cancelled { .. })
     ));
     assert!(matches!(
-        store.ensure_entry(&entry, None).await,
+        store.ensure_entry(&v1, None).await,
         Err(AssetStoreError::Cancelled { .. })
     ));
     assert!(matches!(
         store.refresh_manifest().await,
         Err(AssetStoreError::Cancelled { .. })
     ));
-    let _ = installed;
-    server.abort();
 }
 
 #[tokio::test]
@@ -2754,4 +2854,148 @@ async fn stale_cache_retry_target_switch_coalesces_waiter_on_cancel_and_remove()
     assert!(matches!(rb2, Err(AssetStoreError::Cancelled { .. })));
     assert!(store2.installed_asset("switch-pack").is_none());
     assert_eq!(v3_fetches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn installed_fast_return_runs_hooks_and_reinstalls_damaged_copy() {
+    let payload = b"valid-model-bytes-12345".to_vec();
+    let p_c = payload.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let router = Router::new().route(
+        "/model.bin",
+        get(move || {
+            let body = p_c.clone();
+            let hits = Arc::clone(&hits_c);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                body
+            }
+        }),
+    );
+    let (base, server) = start_server(router).await;
+    let dir = TempDir::new().expect("dir");
+    let store = AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("store");
+    let entry = sample_file_entry(base.join("model.bin").expect("u").as_str(), &payload);
+
+    // 1. Install without hooks (simulating already-on-disk asset whose startup activation failed).
+    let initial = store.ensure_entry(&entry, None).await.expect("install");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2. Subsequent ensure_entry_with_hooks MUST invoke validator + activator even on cache hit.
+    let activated_count = Arc::new(AtomicUsize::new(0));
+    let act_c = Arc::clone(&activated_count);
+    let hooks = asset_store::InstallHooks {
+        validator: Some(Arc::new(|dir, _| {
+            let bytes = std::fs::read(dir.join("model.bin")).map_err(|e| e.to_string())?;
+            if bytes == b"valid-model-bytes-12345" {
+                Ok(())
+            } else {
+                Err("corrupt content".to_owned())
+            }
+        })),
+        activator: Some(Arc::new(move |_| {
+            act_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })),
+        rollback: None,
+    };
+    let reused = store
+        .ensure_entry_with_hooks(&entry, None, hooks.clone())
+        .await
+        .expect("re-activate existing match");
+    assert_eq!(reused.dir_rel_path, initial.dir_rel_path);
+    assert_eq!(activated_count.load(Ordering::SeqCst), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3. Same-length on-disk corruption fails validator -> evicts damaged copy & downloads fresh.
+    std::fs::write(
+        initial.dir_path().join("model.bin"),
+        b"CORRUPT-BYTES-999999999",
+    )
+    .expect("corrupt installed file with exact same length");
+    let repaired = store
+        .ensure_entry_with_hooks(&entry, None, hooks)
+        .await
+        .expect("reinstall damaged copy");
+    assert_ne!(repaired.dir_rel_path, initial.dir_rel_path);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(activated_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        std::fs::read(repaired.dir_path().join("model.bin")).expect("read repaired"),
+        payload
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn load_index_preserves_corrupt_file_and_rejects_unreadable_index() {
+    let dir = TempDir::new().expect("dir");
+    let index_path = dir.path().join("index.json");
+
+    // 1. Corrupt JSON is backed up rather than silently overwritten.
+    std::fs::write(&index_path, b"{ not valid json").expect("write corrupt index");
+    let store = AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf()))
+        .expect("recovers by backing up corrupt index");
+    assert!(store.list_installed().is_empty());
+    let backups: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("readdir")
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("index.json.corrupt-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        std::fs::read(backups[0].path()).expect("read backup"),
+        b"{ not valid json"
+    );
+
+    // 2. Non-NotFound read error (e.g., index.json replaced by a directory) fails store creation.
+    let dir2 = TempDir::new().expect("dir2");
+    std::fs::create_dir(dir2.path().join("index.json")).expect("mkdir blocker");
+    assert!(AssetStore::new(AssetStoreConfig::new(dir2.path().to_path_buf())).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_asset_preserves_index_when_directory_deletion_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let payload = b"remove-rollback-payload".to_vec();
+    let p_c = payload.clone();
+    let router = Router::new().route("/rmfail.bin", get(move || async move { p_c }));
+    let (base, server) = start_server(router).await;
+    let dir = TempDir::new().expect("dir");
+    let store = AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("store");
+    let entry = sample_file_entry(base.join("rmfail.bin").expect("u").as_str(), &payload);
+    let installed = store.ensure_entry(&entry, None).await.expect("install");
+
+    // Make the asset's blob directory read-only so fs::remove_dir_all fails on its child file.
+    let target_dir = installed.dir_path();
+    std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 555");
+
+    let res = store.remove_asset_async(&entry.id).await;
+    // Restore permissions immediately so TempDir cleanup always succeeds.
+    std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 755");
+
+    assert!(res.is_err(), "remove_dir_all failure must propagate");
+    assert!(
+        store.installed_asset(&entry.id).is_some(),
+        "index record must be preserved for retry when deletion fails"
+    );
+    // Retry succeeds cleanly once filesystem permissions are restored.
+    assert!(
+        store
+            .remove_asset_async(&entry.id)
+            .await
+            .expect("retry remove")
+    );
+    assert!(store.installed_asset(&entry.id).is_none());
+    assert!(!target_dir.exists());
+    server.abort();
 }

@@ -116,13 +116,24 @@ pub fn reload_default_model() -> Result<Arc<SemanticToneStudentModel>, ModelErro
     }
 }
 
-/// Validate that `dir` contains a loadable `semantic_tone_285d_fp16.bin` model without mutating
-/// global state.
+fn validate_default_model_dim(model: &SemanticToneStudentModel) -> Result<(), ModelError> {
+    if model.input_dim != crate::SEMANTIC_TONE_V2_FEATURE_DIM {
+        return Err(ModelError::InvalidHeader(format!(
+            "Default semantic-tone asset requires {}-D input, got {}-D",
+            crate::SEMANTIC_TONE_V2_FEATURE_DIM,
+            model.input_dim
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that `dir` contains a loadable 285-D `semantic_tone_285d_fp16.bin` model without
+/// mutating global state.
 pub fn validate_model_dir(dir: &Path) -> Result<(), String> {
     let model_path = dir.join(DEFAULT_MODEL_FILENAME);
-    SemanticToneStudentModel::load_from_file(&model_path, true)
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+    let model = SemanticToneStudentModel::load_from_file(&model_path, true)
+        .map_err(|err| err.to_string())?;
+    validate_default_model_dim(&model).map_err(|err| err.to_string())
 }
 
 /// Return the currently cached [`ModelSource`] without triggering any filesystem I/O.
@@ -194,7 +205,7 @@ pub fn active_default_model() -> Result<Arc<SemanticToneStudentModel>, ModelErro
     );
 
     let mut state = ACTIVE_MODEL.write().unwrap_or_else(PoisonError::into_inner);
-    if state.generation == gen_id {
+    if state.generation == gen_id && state.loaded_generation != Some(gen_id) {
         match loaded {
             Ok((model, source)) => {
                 state.model = Some(Ok(Arc::clone(&model)));
@@ -238,7 +249,9 @@ fn load_best_model(
     if let Some(dir) = external_dir {
         let model_path = dir.join(DEFAULT_MODEL_FILENAME);
         if model_path.is_file() {
-            match SemanticToneStudentModel::load_from_file(&model_path, true) {
+            match SemanticToneStudentModel::load_from_file(&model_path, true)
+                .and_then(|model| validate_default_model_dim(&model).map(|()| model))
+            {
                 Ok(model) => {
                     return Ok((Arc::new(model), ModelSource::External(dir.to_path_buf())));
                 }
@@ -261,7 +274,9 @@ fn load_best_model(
     {
         let model_path = dir.join(DEFAULT_MODEL_FILENAME);
         if model_path.is_file() {
-            match SemanticToneStudentModel::load_from_file(&model_path, true) {
+            match SemanticToneStudentModel::load_from_file(&model_path, true)
+                .and_then(|model| validate_default_model_dim(&model).map(|()| model))
+            {
                 Ok(model) => {
                     return Ok((Arc::new(model), ModelSource::Bundled(dir)));
                 }
@@ -274,7 +289,9 @@ fn load_best_model(
 
     // Tier 3: compile-time embedded weights (gracefully handles unmaterialized LFS pointers).
     if embedded_enabled {
-        match load_embedded_model(DEFAULT_MODEL_BYTES, DEFAULT_MODEL_SHA256) {
+        match load_embedded_model(DEFAULT_MODEL_BYTES, DEFAULT_MODEL_SHA256)
+            .and_then(|model| validate_default_model_dim(&model).map(|()| model))
+        {
             Ok(model) => return Ok((Arc::new(model), ModelSource::Embedded)),
             Err(err) => last_err = Some(err),
         }
@@ -1168,9 +1185,43 @@ mod tests {
         assert_eq!(pred.channel_probs.len(), 13);
         assert_eq!(pred.embedding.len(), 4);
 
-        // Verify validate_model_dir checks without mutating global state.
+        // Verify validate_model_dir checks without mutating global state and enforces 285-D.
         assert!(validate_model_dir(&dir).is_ok());
         assert!(validate_model_dir(&dir.join("missing")).is_err());
+
+        for bad_dim in [64usize, 187usize] {
+            let bad_dir = env::temp_dir().join(format!(
+                "rune-semantic-tone-bad-dim-{bad_dim}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&bad_dir).expect("mkdir bad_dir");
+            let bad_bytes = build_synthetic_rnst0001(bad_dim);
+            let bad_sha = sha256_hex(&bad_bytes);
+            fs::write(bad_dir.join(DEFAULT_MODEL_FILENAME), &bad_bytes).expect("write bad model");
+            fs::write(
+                bad_dir.join("semantic_tone_285d_fp16.meta.json"),
+                format!("{{\"sha256\":\"{bad_sha}\"}}"),
+            )
+            .expect("write bad meta");
+            // Explicit custom-model API still loads generic dimensions.
+            let custom = SemanticToneStudentModel::load_from_file(
+                bad_dir.join(DEFAULT_MODEL_FILENAME),
+                true,
+            )
+            .expect("generic custom load succeeds");
+            assert_eq!(custom.input_dim, bad_dim);
+            // Default 285-D validator and tier loader reject non-285-D artifacts.
+            assert!(validate_model_dir(&bad_dir).is_err());
+            set_external_model_dir(Some(bad_dir.clone()));
+            assert!(reload_default_model().is_err());
+            let _ = fs::remove_dir_all(&bad_dir);
+        }
+        set_external_model_dir(Some(dir.clone()));
+        assert!(reload_default_model().is_ok());
 
         // Verify failed lookup does not latch across subsequent ordinary active_default_model() calls.
         let late_dir = env::temp_dir().join(format!(

@@ -541,9 +541,11 @@ pub fn build_asset_status_entry_for_mode(
             m.sha256
                 .eq_ignore_ascii_case(semantic_tone::DEFAULT_MODEL_SHA256)
         });
+    let needs_activation = installed.is_some() && active_source != AssetActiveSource::External;
     let can_download = !is_active
         && !embedded_matches_manifest
         && (update_available
+            || needs_activation
             || (installed.is_none()
                 && (available_in_manifest
                     || (source_mode != AssetManifestSourceMode::Disabled
@@ -1355,11 +1357,12 @@ pub(crate) mod tests {
                 }],
             };
             deactivate_asset(ASSET_ID_SEMANTIC_TONE_285D);
+            let idle_tracker = AssetProgressTracker::default();
             let same_entry = build_asset_status_entry_for_mode(
                 ASSET_ID_SEMANTIC_TONE_285D,
                 &empty_store,
                 Some(&matching_manifest),
-                &tracker,
+                &idle_tracker,
                 AssetManifestSourceMode::DefaultSource,
             );
             assert!(!same_entry.can_download);
@@ -1369,7 +1372,7 @@ pub(crate) mod tests {
                 ASSET_ID_SEMANTIC_TONE_285D,
                 &empty_store,
                 Some(&matching_manifest),
-                &tracker,
+                &idle_tracker,
                 AssetManifestSourceMode::DefaultSource,
             );
             assert!(diff_entry.can_download);

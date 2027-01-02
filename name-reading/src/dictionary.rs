@@ -316,7 +316,7 @@ fn segmenter() -> Option<Arc<Segmenter>> {
     );
 
     let mut state = SEGMENTER.write().unwrap_or_else(PoisonError::into_inner);
-    if state.generation == gen_id {
+    if state.generation == gen_id && state.loaded_generation != Some(gen_id) {
         match loaded {
             Some((segmenter, source)) => {
                 state.segmenter = Some(Arc::clone(&segmenter));
@@ -444,13 +444,47 @@ fn set_embedded_dictionary_enabled(enabled: bool) {
     state.source = None;
 }
 
+/// Build a tiny loadable Lindera filesystem dictionary inside `dir/dict` for integration tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_test_dictionary_dir(dir: &Path, reading: &str) -> Result<(), String> {
+    use std::fs;
+
+    use lindera::dictionary::Metadata;
+    use lindera::dictionary::builder::DictionaryBuilder;
+
+    let src = dir.join("src");
+    let out = dir.join("dict");
+    fs::create_dir_all(&src).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+
+    fs::write(
+        src.join("char.def"),
+        "DEFAULT 0 1 0\nKANJI 0 0 2\n0x4E00..0x9FFF KANJI\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        src.join("unk.def"),
+        "DEFAULT,0,0,5000,名詞,一般,*,*,*,*,*,*,*\nKANJI,0,0,5000,名詞,一般,*,*,*,*,*,*,*\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(src.join("matrix.def"), "1 1\n0 0 0\n").map_err(|e| e.to_string())?;
+    fs::write(
+        src.join("lex.csv"),
+        format!("椎名,0,0,100,名詞,固有名詞,人名,姓,*,*,椎名,{reading},{reading}\n"),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let metadata = Metadata::default();
+    DictionaryBuilder::new(metadata)
+        .build_dictionary(&src, &out)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
     use std::sync::{Mutex, MutexGuard};
-
-    use lindera::dictionary::Metadata;
-    use lindera::dictionary::builder::DictionaryBuilder;
 
     use super::*;
 
@@ -479,32 +513,7 @@ pub(crate) mod tests {
     }
 
     fn build_minimal_fs_dictionary(dir: &Path, reading: &str) {
-        let src = dir.join("src");
-        let out = dir.join("dict");
-        fs::create_dir_all(&src).expect("create src");
-        fs::create_dir_all(&out).expect("create out");
-
-        fs::write(
-            src.join("char.def"),
-            "DEFAULT 0 1 0\nKANJI 0 0 2\n0x4E00..0x9FFF KANJI\n",
-        )
-        .expect("char.def");
-        fs::write(
-            src.join("unk.def"),
-            "DEFAULT,0,0,5000,名詞,一般,*,*,*,*,*,*,*\nKANJI,0,0,5000,名詞,一般,*,*,*,*,*,*,*\n",
-        )
-        .expect("unk.def");
-        fs::write(src.join("matrix.def"), "1 1\n0 0 0\n").expect("matrix.def");
-        fs::write(
-            src.join("lex.csv"),
-            format!("椎名,0,0,100,名詞,固有名詞,人名,姓,*,*,椎名,{reading},{reading}\n"),
-        )
-        .expect("lex.csv");
-
-        let metadata = Metadata::default();
-        DictionaryBuilder::new(metadata)
-            .build_dictionary(&src, &out)
-            .expect("build minimal lindera dictionary");
+        build_test_dictionary_dir(dir, reading).expect("build minimal lindera dictionary");
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

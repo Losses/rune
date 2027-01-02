@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 
 use deunicode::deunicode;
 
+#[cfg(feature = "test-support")]
+pub use dictionary::build_test_dictionary_dir;
 pub use dictionary::{
     DictionarySource, active_dictionary_source, current_rules_version,
     current_rules_version_and_generation, dictionary_available, dictionary_generation,

@@ -45,6 +45,7 @@ class _FakeAssetsApi implements AssetsApi {
   Completer<ListAssetsResponse>? pendingList;
   Completer<RefreshAssetManifestResponse>? pendingRefresh;
   Completer<DownloadAssetResponse>? pendingDownload;
+  Object? nextListError;
   Object? nextError;
   Object? nextRefreshError;
   int listCalls = 0;
@@ -65,6 +66,11 @@ class _FakeAssetsApi implements AssetsApi {
       final completer = pendingList!;
       pendingList = null;
       return completer.future;
+    }
+    if (nextListError != null) {
+      final err = nextListError!;
+      nextListError = null;
+      throw err;
     }
     return ListAssetsResponse(
       sourceMode: sourceMode,
@@ -1004,6 +1010,146 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'laboratory OfflineDataSourceSettings shows load error with Retry and disables Configure until loaded',
+    (tester) async {
+      final api = _FakeAssetsApi(
+        assets: [
+          _entry('ipadic', source: AssetActiveSource.none, canDownload: false),
+        ],
+        sourceMode: AssetManifestSourceMode.custom,
+        manifestUrl: 'https://mirror.example.com/manifest.json',
+      )..nextListError = StateError('backend warming up');
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        _wrapSystemApp(
+          captureKey: GlobalKey(),
+          brightness: Brightness.dark,
+          children: [OfflineDataSourceSettings(api: api)],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Failed load must NOT claim DefaultSource and must disable Configure until loaded.
+      expect(find.text('Default (Losses/rune-assets)'), findsNothing);
+      expect(find.text('Retry'), findsOneWidget);
+      final configureBtn = tester.widget<Button>(
+        find.widgetWithText(Button, 'Configure'),
+      );
+      expect(configureBtn.onPressed, isNull);
+      expect(find.text('Check for updates'), findsNothing);
+
+      // Tapping Retry loads the real saved custom source and re-enables Configure.
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('https://mirror.example.com/manifest.json'),
+        findsOneWidget,
+      );
+      expect(find.text('Retry'), findsNothing);
+      final enabledConfigureBtn = tester.widget<Button>(
+        find.widgetWithText(Button, 'Configure'),
+      );
+      expect(enabledConfigureBtn.onPressed, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'delayed stale listAssets response does not overwrite active retry progress or hide Cancel',
+    (tester) async {
+      final failedIpadic = _entry(
+        'ipadic',
+        source: AssetActiveSource.none,
+        canDownload: true,
+        state: AssetDownloadState.failed,
+        lastError: 'timeout',
+      );
+      final api = _FakeAssetsApi(
+        assets: [
+          failedIpadic,
+          _entry(
+            'semantic-tone-285d',
+            source: AssetActiveSource.embedded,
+            canDownload: false,
+          ),
+        ],
+      );
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        _wrapSystemApp(
+          captureKey: GlobalKey(),
+          brightness: Brightness.dark,
+          children: [ModelsAssetsSetting(api: api)],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Retry'), findsOneWidget);
+
+      // Another asset's terminal event triggers a slow listAssets() whose snapshot still has
+      // IPADIC in `failed`.
+      final delayedList = Completer<ListAssetsResponse>();
+      api.pendingList = delayedList;
+      api.progressController.add(
+        AssetDownloadProgressEvent(
+          assetId: 'semantic-tone-285d',
+          state: AssetDownloadState.completed,
+          bytesDownloaded: Uint64.fromBigInt(BigInt.zero),
+          totalBytes: null,
+        ),
+      );
+      await tester.pump();
+
+      // Meanwhile user retries IPADIC and `connecting` arrives BEFORE the delayed list returns.
+      api.progressController.add(
+        AssetDownloadProgressEvent(
+          assetId: 'ipadic',
+          state: AssetDownloadState.connecting,
+          bytesDownloaded: Uint64.fromBigInt(BigInt.zero),
+          totalBytes: null,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Cancel'), findsOneWidget);
+
+      // Now deliver the stale listAssets() response showing IPADIC as `failed`.
+      delayedList.complete(
+        ListAssetsResponse(
+          sourceMode: api.sourceMode,
+          manifestUrl: api.manifestUrl,
+          hasManifest: api.hasManifest,
+          totalExternalBytes: Uint64.fromBigInt(BigInt.zero),
+          assets: [
+            failedIpadic,
+            _entry(
+              'semantic-tone-285d',
+              source: AssetActiveSource.embedded,
+              canDownload: false,
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+
+      // Active retry must NOT be reverted to `failed`, Cancel stays visible, and subsequent
+      // `downloading` progress continues updating.
+      expect(find.text('Cancel'), findsOneWidget);
+      api.progressController.add(
+        AssetDownloadProgressEvent(
+          assetId: 'ipadic',
+          state: AssetDownloadState.downloading,
+          bytesDownloaded: Uint64.fromBigInt(BigInt.from(4 * 1024 * 1024)),
+          totalBytes: Uint64.fromBigInt(BigInt.from(10 * 1024 * 1024)),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Cancel'), findsOneWidget);
+      expect(find.textContaining('40%'), findsOneWidget);
     },
   );
 }

@@ -18,15 +18,14 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Resolve release tag
+      - name: Resolve release tag and checkout ref
         id: tag
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             value="$INPUT_TAG"
@@ -37,7 +36,23 @@ jobs:
             echo "Error: invalid release tag '$value'" >&2
             exit 1
           fi
+          exact_ref="refs/tags/${value}"
+          if ref_json="$(gh api "repos/${REPO}/git/ref/tags/${value}" 2>/dev/null)" \
+             && jq -e --arg ref "$exact_ref" 'type == "object" and .ref == $ref' <<<"$ref_json" >/dev/null 2>&1; then
+            checkout_ref="$exact_ref"
+            tag_exists="true"
+          else
+            checkout_ref="${GITHUB_SHA}"
+            tag_exists="false"
+          fi
           printf 'value=%s\n' "$value" >> "$GITHUB_OUTPUT"
+          printf 'checkout_ref=%s\n' "$checkout_ref" >> "$GITHUB_OUTPUT"
+          printf 'tag_exists=%s\n' "$tag_exists" >> "$GITHUB_OUTPUT"
+
+      - name: Check out release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.checkout_ref }}
 
       - name: Build deterministic asset pack
         run: |
@@ -53,9 +68,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.value }}
+          TAG_EXISTS: ${{ steps.tag.outputs.tag_exists }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Error: release '$TAG' already exists; publish a new tag instead of overwriting assets in place." >&2
             exit 1
           fi
-          gh release create "$TAG" dist/assets/* --title "$TAG" --generate-notes --latest
+          if [[ "$TAG_EXISTS" == "true" ]]; then
+            gh release create "$TAG" dist/assets/* --title "$TAG" --generate-notes --latest
+          else
+            gh release create "$TAG" dist/assets/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest
+          fi

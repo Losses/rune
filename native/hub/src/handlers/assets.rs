@@ -554,6 +554,7 @@ mod tests {
         let db_path = dir.path().join("db");
         std::fs::create_dir_all(&config_path).expect("config dir");
         std::fs::create_dir_all(&db_path).expect("db dir");
+        crate::test_node::disable_media_server(&config_path).expect("disable media server");
         NodeContext::new(
             config_path.to_str().expect("utf8"),
             db_path.to_str().expect("utf8"),

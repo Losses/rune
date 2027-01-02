@@ -60,6 +60,10 @@ pub type AssetActivator = Arc<dyn Fn(&InstalledAsset) -> Result<(), String> + Se
 /// previously installed asset (if any) so callers restore it rather than clearing to `None`.
 pub type AssetRollback = Arc<dyn Fn(Option<&InstalledAsset>) + Send + Sync>;
 
+/// Deactivation callback invoked while holding the per-asset lock during removal so runtime
+/// deactivation is serialized with concurrent installs and releases file handles before cleanup.
+pub type AssetDeactivator = Arc<dyn Fn() + Send + Sync>;
+
 /// Optional transactional hooks passed to [`AssetStore::ensure_asset_with_hooks`] and
 /// [`AssetStore::ensure_entry_with_hooks`].
 #[derive(Clone, Default)]
@@ -425,7 +429,7 @@ impl AssetStore {
         transport: Arc<dyn AssetTransport>,
     ) -> Result<Self, AssetStoreError> {
         fs::create_dir_all(&config.root_dir)?;
-        let index = load_index(&config.root_dir);
+        let index = load_index(&config.root_dir)?;
         let (progress_tx, _) = broadcast::channel(PROGRESS_CHANNEL_CAPACITY);
         let manifest_state = Arc::new(RwLock::new(ManifestState {
             url: config.manifest_url.clone(),
@@ -970,22 +974,54 @@ impl AssetStore {
                 return Err(err);
             }
 
-            if let Some(installed) = self.installed_matching_entry(&entry) {
-                if let Some(h) = handoff.take() {
-                    let _ = self.progress_tx.send(DownloadProgress {
-                        task_id: h.pending_guard.task_id,
-                        asset_id: asset_id.clone(),
-                        bytes_downloaded: installed.size_bytes,
-                        total_bytes: Some(installed.size_bytes),
-                        phase: DownloadPhase::Completed,
-                        error: None,
-                    });
-                    h.pending_guard
-                        .complete(Ok(PendingRefreshOutcome::Installed(Box::new(
-                            installed.clone(),
-                        ))));
+            if self.installed_matching_entry(&entry).is_some() {
+                let asset_lock = self.asset_lock(&asset_id);
+                match verify_and_activate_installed_match(
+                    &self.config.root_dir,
+                    &self.index,
+                    &asset_lock,
+                    &entry,
+                    &hooks,
+                )
+                .await
+                {
+                    Ok(Some(installed)) => {
+                        if let Some(h) = handoff.take() {
+                            let _ = self.progress_tx.send(DownloadProgress {
+                                task_id: h.pending_guard.task_id,
+                                asset_id: asset_id.clone(),
+                                bytes_downloaded: installed.size_bytes,
+                                total_bytes: Some(installed.size_bytes),
+                                phase: DownloadPhase::Completed,
+                                error: None,
+                            });
+                            h.pending_guard
+                                .complete(Ok(PendingRefreshOutcome::Installed(Box::new(
+                                    installed.clone(),
+                                ))));
+                        }
+                        return Ok(installed);
+                    }
+                    Ok(None) => {
+                        // Damaged or removed on disk; fall through to download a fresh copy.
+                    }
+                    Err(err) => {
+                        if let Some(h) = handoff.take() {
+                            let _ = self.progress_tx.send(DownloadProgress {
+                                task_id: h.pending_guard.task_id,
+                                asset_id,
+                                bytes_downloaded: 0,
+                                total_bytes: None,
+                                phase: DownloadPhase::Failed,
+                                error: Some(err.to_string()),
+                            });
+                            let cloned = err.clone_error();
+                            h.pending_guard.complete(Err(err));
+                            return Err(cloned);
+                        }
+                        return Err(err);
+                    }
                 }
-                return Ok(installed);
             }
 
             let action = {
@@ -1045,21 +1081,24 @@ impl AssetStore {
                         TaskAction::Join(join_rx)
                     }
                 } else if let Some(installed) = self.installed_matching_entry(&entry) {
-                    if let Some(h) = handoff.take() {
-                        let _ = self.progress_tx.send(DownloadProgress {
-                            task_id: h.pending_guard.task_id,
-                            asset_id: asset_id.clone(),
-                            bytes_downloaded: installed.size_bytes,
-                            total_bytes: Some(installed.size_bytes),
-                            phase: DownloadPhase::Completed,
-                            error: None,
-                        });
-                        h.pending_guard
-                            .complete(Ok(PendingRefreshOutcome::Installed(Box::new(
-                                installed.clone(),
-                            ))));
+                    if hooks.validator.is_none() && hooks.activator.is_none() {
+                        if let Some(h) = handoff.take() {
+                            let _ = self.progress_tx.send(DownloadProgress {
+                                task_id: h.pending_guard.task_id,
+                                asset_id: asset_id.clone(),
+                                bytes_downloaded: installed.size_bytes,
+                                total_bytes: Some(installed.size_bytes),
+                                phase: DownloadPhase::Completed,
+                                error: None,
+                            });
+                            h.pending_guard
+                                .complete(Ok(PendingRefreshOutcome::Installed(Box::new(
+                                    installed.clone(),
+                                ))));
+                        }
+                        return Ok(installed);
                     }
-                    return Ok(installed);
+                    TaskAction::VerifyInstalled
                 } else {
                     let taken_handoff = handoff.take();
                     let taken_retry = stale_retry.take();
@@ -1099,6 +1138,53 @@ impl AssetStore {
             };
 
             match action {
+                TaskAction::VerifyInstalled => {
+                    let asset_lock = self.asset_lock(&asset_id);
+                    match verify_and_activate_installed_match(
+                        &self.config.root_dir,
+                        &self.index,
+                        &asset_lock,
+                        &entry,
+                        &hooks,
+                    )
+                    .await
+                    {
+                        Ok(Some(installed)) => {
+                            if let Some(h) = handoff.take() {
+                                let _ = self.progress_tx.send(DownloadProgress {
+                                    task_id: h.pending_guard.task_id,
+                                    asset_id: asset_id.clone(),
+                                    bytes_downloaded: installed.size_bytes,
+                                    total_bytes: Some(installed.size_bytes),
+                                    phase: DownloadPhase::Completed,
+                                    error: None,
+                                });
+                                h.pending_guard
+                                    .complete(Ok(PendingRefreshOutcome::Installed(Box::new(
+                                        installed.clone(),
+                                    ))));
+                            }
+                            return Ok(installed);
+                        }
+                        Ok(None) => continue,
+                        Err(err) => {
+                            if let Some(h) = handoff.take() {
+                                let _ = self.progress_tx.send(DownloadProgress {
+                                    task_id: h.pending_guard.task_id,
+                                    asset_id,
+                                    bytes_downloaded: 0,
+                                    total_bytes: None,
+                                    phase: DownloadPhase::Failed,
+                                    error: Some(err.to_string()),
+                                });
+                                let cloned = err.clone_error();
+                                h.pending_guard.complete(Err(err));
+                                return Err(cloned);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
                 TaskAction::WaitDifferent(mut other_rx) => {
                     while other_rx.borrow().is_none() {
                         if other_rx.changed().await.is_err() {
@@ -1383,12 +1469,22 @@ impl AssetStore {
         let _ = self.cancel_download(id);
         let asset_lock = self.asset_lock(id);
         let _guard = asset_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        self.remove_asset_locked(id)
+        remove_asset_locked(&self.config.root_dir, &self.index, id, None)
     }
 
     /// Async variant of [`remove_asset`](Self::remove_asset) that waits for any cancelled
     /// in-flight task of `id` to exit before removing files and updating the index.
     pub async fn remove_asset_async(&self, id: &str) -> Result<bool, AssetStoreError> {
+        self.remove_asset_async_with_hook(id, None).await
+    }
+
+    /// Async removal variant that runs `deactivator` while holding the per-asset lock so runtime
+    /// deactivation is serialized with concurrent installs and releases handles before cleanup.
+    pub async fn remove_asset_async_with_hook(
+        &self,
+        id: &str,
+        deactivator: Option<AssetDeactivator>,
+    ) -> Result<bool, AssetStoreError> {
         validate_asset_id(id)?;
         let life = self.lifecycle_gate.read().await;
         if !*life || self.shutdown.load(Ordering::Acquire) {
@@ -1442,43 +1538,17 @@ impl AssetStore {
             }
         }
         let asset_lock = self.asset_lock(id);
-        let _guard = asset_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        self.remove_asset_locked(id)
-    }
-
-    fn remove_asset_locked(&self, id: &str) -> Result<bool, AssetStoreError> {
-        let removed = {
-            let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
-            if !index.assets.contains_key(id) {
-                None
-            } else {
-                let mut candidate = index.clone();
-                let removed = candidate.assets.remove(id);
-                // Persist candidate index BEFORE mutating in-memory state.
-                save_index(&self.config.root_dir, &candidate)?;
-                *index = candidate;
-                removed
-            }
-        };
-
-        if let Some(asset) = &removed
-            && asset.external_path.is_none()
-            && !asset.dir_rel_path.is_empty()
-        {
-            // Delete ONLY the removed asset's own immutable directory, never the whole blobs/<id>
-            // tree, so concurrent or newer version directories are never touched.
-            let target_dir = self.config.root_dir.join(&asset.dir_rel_path);
-            if target_dir.exists() {
-                let _ = fs::remove_dir_all(&target_dir);
-            }
-            let asset_blob_dir = self.config.root_dir.join(BLOBS_DIRNAME).join(id);
-            let _ = fs::remove_dir(&asset_blob_dir);
-        }
-        let staging_dir = asset_staging_dir(&self.config.root_dir, id);
-        if staging_dir.exists() {
-            let _ = fs::remove_dir_all(&staging_dir);
-        }
-        Ok(removed.is_some())
+        let root_dir = self.config.root_dir.clone();
+        let index = Arc::clone(&self.index);
+        let id_owned = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _guard = asset_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            remove_asset_locked(&root_dir, &index, &id_owned, deactivator.as_ref())
+        })
+        .await
+        .map_err(|err| AssetStoreError::Transport {
+            message: format!("asset removal task panicked: {err}"),
+        })?
     }
 
     fn asset_lock(&self, id: &str) -> Arc<Mutex<()>> {
@@ -1507,6 +1577,7 @@ impl AssetStore {
 }
 
 enum TaskAction {
+    VerifyInstalled,
     Join(watch::Receiver<Option<InFlightResult>>),
     WaitDifferent(watch::Receiver<Option<InFlightResult>>),
     Spawn {
@@ -1836,20 +1907,41 @@ async fn run_install_task(
                     .await
                     {
                         Ok(Some((fresh_entry, fresh_url))) => {
-                            if let Some(installed) = installed_matching_entry_from(
-                                &index,
-                                &config.root_dir,
-                                &fresh_entry,
-                            ) {
-                                emit(DownloadProgress {
-                                    task_id,
-                                    asset_id: fresh_entry.id,
-                                    bytes_downloaded: installed.size_bytes,
-                                    total_bytes: Some(installed.size_bytes),
-                                    phase: DownloadPhase::Completed,
-                                    error: None,
-                                });
-                                return Ok(installed);
+                            if installed_matching_entry_from(&index, &config.root_dir, &fresh_entry)
+                                .is_some()
+                            {
+                                match verify_and_activate_installed_match(
+                                    &config.root_dir,
+                                    &index,
+                                    &asset_lock,
+                                    &fresh_entry,
+                                    &hooks,
+                                )
+                                .await
+                                {
+                                    Ok(Some(installed)) => {
+                                        emit(DownloadProgress {
+                                            task_id,
+                                            asset_id: fresh_entry.id,
+                                            bytes_downloaded: installed.size_bytes,
+                                            total_bytes: Some(installed.size_bytes),
+                                            phase: DownloadPhase::Completed,
+                                            error: None,
+                                        });
+                                        return Ok(installed);
+                                    }
+                                    Ok(None) => {}
+                                    Err(act_err) => {
+                                        emit_failure_or_cancel(
+                                            &emit,
+                                            &fresh_entry,
+                                            &part_path,
+                                            &meta_path,
+                                            &act_err,
+                                        );
+                                        return Err(act_err);
+                                    }
+                                }
                             }
                             current_entry = fresh_entry;
                             current_url = fresh_url;
@@ -2593,12 +2685,141 @@ fn verify_required_files_in_dir(
     Ok(())
 }
 
-fn load_index(root_dir: &Path) -> StoreIndex {
+fn remove_asset_locked(
+    root_dir: &Path,
+    index: &Mutex<StoreIndex>,
+    id: &str,
+    deactivator: Option<&AssetDeactivator>,
+) -> Result<bool, AssetStoreError> {
+    let (original_index, candidate, removed) = {
+        let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.assets.contains_key(id) {
+            (None, None, None)
+        } else {
+            let orig = guard.clone();
+            let mut cand = guard.clone();
+            let rem = cand.assets.remove(id);
+            (Some(orig), Some(cand), rem)
+        }
+    };
+
+    if let (Some(original), Some(cand), Some(asset)) = (original_index, candidate, &removed) {
+        // Persist candidate index first so a read-only store root fails before touching memory or
+        // files on disk.
+        save_index(root_dir, &cand)?;
+
+        if asset.external_path.is_none() && !asset.dir_rel_path.is_empty() {
+            let target_dir = root_dir.join(&asset.dir_rel_path);
+            if target_dir.exists() {
+                // Deactivate before removing files so OS/mmap handles are released first.
+                if let Some(deactivate) = deactivator {
+                    deactivate();
+                }
+                // Delete ONLY this asset's immutable directory, never the whole blobs/<id> tree.
+                if let Err(err) = fs::remove_dir_all(&target_dir) {
+                    // Roll back persisted index so ownership metadata and disk accounting remain
+                    // intact for a future retry once the filesystem error clears.
+                    let _ = save_index(root_dir, &original);
+                    return Err(AssetStoreError::Io(err));
+                }
+            }
+            let asset_blob_dir = root_dir.join(BLOBS_DIRNAME).join(id);
+            let _ = fs::remove_dir(&asset_blob_dir);
+        }
+
+        // Commit in-memory index only after both index persistence and directory removal succeed.
+        *index.lock().unwrap_or_else(PoisonError::into_inner) = cand;
+    }
+
+    if let Some(deactivate) = deactivator {
+        deactivate();
+    }
+
+    let staging_dir = asset_staging_dir(root_dir, id);
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    Ok(removed.is_some())
+}
+
+async fn verify_and_activate_installed_match(
+    root_dir: &Path,
+    index: &Arc<Mutex<StoreIndex>>,
+    asset_lock: &Arc<Mutex<()>>,
+    entry: &AssetManifestEntry,
+    hooks: &InstallHooks,
+) -> Result<Option<InstalledAsset>, AssetStoreError> {
+    if hooks.validator.is_none() && hooks.activator.is_none() {
+        return Ok(installed_matching_entry_from(index, root_dir, entry));
+    }
+    let root_dir = root_dir.to_path_buf();
+    let index = Arc::clone(index);
+    let asset_lock = Arc::clone(asset_lock);
+    let entry_id = entry.id.clone();
+    let entry = entry.clone();
+    let validator = hooks.validator.clone();
+    let activator = hooks.activator.clone();
+    let rollback = hooks.rollback.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<Option<InstalledAsset>, AssetStoreError> {
+        let _guard = asset_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(installed) = installed_matching_entry_from(&index, &root_dir, &entry) else {
+            return Ok(None);
+        };
+        if let Some(validate_fn) = validator
+            && validate_fn(&installed.dir_path(), &entry).is_err()
+        {
+            // Installed copy on disk is damaged: evict it so the caller downloads a clean copy.
+            let _ = remove_asset_locked(&root_dir, &index, &entry.id, None);
+            return Ok(None);
+        }
+        if let Some(activate_fn) = activator
+            && let Err(detail) = activate_fn(&installed)
+        {
+            if let Some(rollback_fn) = rollback {
+                rollback_fn(None);
+            }
+            return Err(AssetStoreError::ValidationFailed {
+                id: entry.id.clone(),
+                detail,
+            });
+        }
+        Ok(Some(installed))
+    })
+    .await
+    .map_err(|err| AssetStoreError::ValidationFailed {
+        id: entry_id,
+        detail: format!("installed asset activation task panicked: {err}"),
+    })?
+}
+
+fn load_index(root_dir: &Path) -> Result<StoreIndex, AssetStoreError> {
     let path = root_dir.join(INDEX_FILENAME);
-    fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<StoreIndex>(&bytes).ok())
-        .unwrap_or_default()
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(StoreIndex::default()),
+        Err(err) => return Err(AssetStoreError::Io(err)),
+    };
+    match serde_json::from_slice::<StoreIndex>(&bytes) {
+        Ok(index) => Ok(index),
+        Err(parse_err) => {
+            // Preserve the corrupt index file rather than silently overwriting it on the next
+            // install. If backup fails, propagate the error instead of discarding metadata.
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let backup_path = root_dir.join(format!("{INDEX_FILENAME}.corrupt-{nanos}"));
+            fs::rename(&path, &backup_path).map_err(|rename_err| {
+                AssetStoreError::InvalidManifest {
+                    reason: format!(
+                        "corrupt store index ({parse_err}) could not be backed up: {rename_err}"
+                    ),
+                }
+            })?;
+            Ok(StoreIndex::default())
+        }
+    }
 }
 
 fn save_index(root_dir: &Path, index: &StoreIndex) -> Result<(), AssetStoreError> {

@@ -64,6 +64,7 @@ class _ModelsAssetsSettingState extends State<ModelsAssetsSetting> {
   StreamSubscription<AssetDownloadProgressEvent>? _progressSub;
 
   int _listRequestId = 0;
+  final Map<String, int> _progressSeq = <String, int>{};
   bool _loading = true;
   AssetManifestSourceMode _sourceMode = AssetManifestSourceMode.defaultSource;
   String? _manifestUrl;
@@ -95,6 +96,7 @@ class _ModelsAssetsSettingState extends State<ModelsAssetsSetting> {
               event.state == AssetDownloadState.verifying ||
               event.state == AssetDownloadState.extracting);
       if (!isLateNonTerminal) {
+        _progressSeq[event.assetId] = (_progressSeq[event.assetId] ?? 0) + 1;
         final active = _isActiveState(event.state);
         final next = AssetStatusEntry(
           id: current.id,
@@ -131,13 +133,21 @@ class _ModelsAssetsSettingState extends State<ModelsAssetsSetting> {
 
   Future<void> _loadAssets({bool showError = true}) async {
     final reqId = ++_listRequestId;
+    final startSeq = Map<String, int>.of(_progressSeq);
     try {
       final resp = await _api.listAssets();
       if (!mounted || reqId != _listRequestId) return;
+      final liveById = <String, AssetStatusEntry>{
+        for (final entry in _assets) entry.id: entry,
+      };
+      final merged = <AssetStatusEntry>[
+        for (final incoming in resp.assets)
+          _mergeLiveProgress(incoming, liveById[incoming.id], startSeq),
+      ];
       setState(() {
         _sourceMode = resp.sourceMode;
         _manifestUrl = resp.manifestUrl;
-        _assets = resp.assets;
+        _assets = merged;
         _loading = false;
       });
     } on Object catch (error) {
@@ -147,6 +157,38 @@ class _ModelsAssetsSettingState extends State<ModelsAssetsSetting> {
         await _showFailure(error);
       }
     }
+  }
+
+  AssetStatusEntry _mergeLiveProgress(
+    AssetStatusEntry incoming,
+    AssetStatusEntry? live,
+    Map<String, int> startSeq,
+  ) {
+    if (live == null) return incoming;
+    final currentSeq = _progressSeq[incoming.id] ?? 0;
+    final snapshotSeq = startSeq[incoming.id] ?? 0;
+    if (currentSeq > snapshotSeq && _isActiveState(live.downloadState)) {
+      return AssetStatusEntry(
+        id: incoming.id,
+        activeSource: incoming.activeSource,
+        installedExternally: incoming.installedExternally,
+        installedVersion: incoming.installedVersion,
+        installedSha256: incoming.installedSha256,
+        installedSizeBytes: incoming.installedSizeBytes,
+        installedDiskSizeBytes: incoming.installedDiskSizeBytes,
+        availableInManifest: incoming.availableInManifest,
+        manifestVersion: incoming.manifestVersion,
+        manifestSha256: incoming.manifestSha256,
+        manifestSizeBytes: incoming.manifestSizeBytes,
+        updateAvailable: incoming.updateAvailable,
+        canDownload: false,
+        downloadState: live.downloadState,
+        bytesDownloaded: live.bytesDownloaded,
+        totalBytes: live.totalBytes ?? incoming.totalBytes,
+        lastError: null,
+      );
+    }
+    return incoming;
   }
 
   bool _isVisible(AssetStatusEntry asset) {

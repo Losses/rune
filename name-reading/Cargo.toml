@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [features]
 default = []
 embed-ipadic = ["lindera/embed-ipadic"]
+test-support = []
 
 [dependencies]
 deunicode = "1.6.0"
