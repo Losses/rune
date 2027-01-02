@@ -173,7 +173,10 @@ void main() {
     final library = await pumpDialog(tester);
 
     // The button that would start it shows the progress and takes no press.
-    expect(find.byType(FilledButton), findsNothing);
+    expect(
+      tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+      isNull,
+    );
     expect(
       tester.widget<ProgressButton>(find.byType(ProgressButton)).onPressed,
       isNull,

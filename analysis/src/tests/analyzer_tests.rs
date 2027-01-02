@@ -23,7 +23,7 @@ mod tests {
         }
     }
 
-    fn make_temp_audio(ext: &str, ffmpeg_args: &[&str]) -> (TempDirGuard, PathBuf) {
+    fn make_temp_audio(ext: &str, ffmpeg_args: &[&str]) -> Option<(TempDirGuard, PathBuf)> {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -33,16 +33,24 @@ mod tests {
             id
         ));
         fs::create_dir_all(&dir).expect("create temp test dir");
+        let guard = TempDirGuard(dir.clone());
         let src = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/startup_0.ogg");
         let out = dir.join(format!("fixture.{ext}"));
-        let status = Command::new("ffmpeg")
+        let status = match Command::new("ffmpeg")
             .args(["-y", "-loglevel", "error", "-i", src])
             .args(ffmpeg_args)
             .arg(&out)
             .status()
-            .expect("ffmpeg must be available to generate codec fixtures");
+        {
+            Ok(status) => status,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping {ext} codec test: ffmpeg not found");
+                return None;
+            }
+            Err(err) => panic!("failed to spawn ffmpeg for {ext}: {err}"),
+        };
         assert!(status.success(), "ffmpeg failed for {ext}: {status}");
-        (TempDirGuard(dir), out)
+        Some((guard, out))
     }
 
     #[test]
@@ -69,7 +77,10 @@ mod tests {
     #[test]
     fn test_analyze_opus() {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-        let (_guard, path) = make_temp_audio("opus", &["-c:a", "libopus", "-ar", "48000"]);
+        let Some((_guard, path)) = make_temp_audio("opus", &["-c:a", "libopus", "-ar", "48000"])
+        else {
+            return;
+        };
         let file_path = path.to_str().expect("utf8 temp path");
         let fsio = FsIo::new();
         let mut analyzer = Analyzer::new(1024, 512, None);
@@ -92,7 +103,9 @@ mod tests {
     #[test]
     fn test_analyze_aac() {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-        let (_guard, path) = make_temp_audio("m4a", &["-c:a", "aac", "-ar", "44100"]);
+        let Some((_guard, path)) = make_temp_audio("m4a", &["-c:a", "aac", "-ar", "44100"]) else {
+            return;
+        };
         let file_path = path.to_str().expect("utf8 temp path");
         let fsio = FsIo::new();
         let mut analyzer = Analyzer::new(1024, 512, None);

@@ -45,48 +45,64 @@ class NoItems extends StatelessWidget {
                 .clamp(0, 48),
           );
         }
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Symbols.select, size: 48),
-            const SizedBox(height: 8),
-            Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.center,
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final content = Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  title,
-                  style: typography.title,
-                  textAlign: TextAlign.center,
-                ),
-                if (showDetail) const SizedBox(height: 4),
-                if (showDetail)
-                  userGenerated
-                      ? Text(
-                          S.of(context).tryCreatingYourOwnCollection,
-                          textAlign: TextAlign.center,
-                        )
-                      : hasRecommendation
+                const Icon(Symbols.select, size: 48),
+                const SizedBox(height: 8),
+                Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      style: typography.title,
+                      textAlign: TextAlign.center,
+                    ),
+                    if (showDetail) const SizedBox(height: 4),
+                    if (showDetail)
+                      userGenerated
                           ? Text(
-                              S.of(context).theseActionsMayHelp,
+                              S.of(context).tryCreatingYourOwnCollection,
                               textAlign: TextAlign.center,
                             )
-                          : Text(
-                              S.of(context).tryScanningNewFiles,
-                              textAlign: TextAlign.center,
-                            ),
-              ],
-            ),
-            if (showDetail)
-              if (!userGenerated) ...[
-                const SizedBox(height: 24),
-                ActionButtons(
-                  reloadData: reloadData,
-                  hasRecommendation: hasRecommendation,
+                          : hasRecommendation
+                              ? Text(
+                                  S.of(context).theseActionsMayHelp,
+                                  textAlign: TextAlign.center,
+                                )
+                              : Text(
+                                  S.of(context).tryScanningNewFiles,
+                                  textAlign: TextAlign.center,
+                                ),
+                  ],
                 ),
-              ]
-          ],
+                if (showDetail)
+                  if (!userGenerated) ...[
+                    const SizedBox(height: 24),
+                    ActionButtons(
+                      reloadData: reloadData,
+                      hasRecommendation: hasRecommendation,
+                    ),
+                  ]
+              ],
+            );
+
+            return FittedBox(
+              fit: BoxFit.scaleDown,
+              child: constraints.hasBoundedWidth
+                  ? ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth,
+                      ),
+                      child: content,
+                    )
+                  : content,
+            );
+          },
         );
       },
     );

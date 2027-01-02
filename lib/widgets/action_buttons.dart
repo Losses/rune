@@ -15,21 +15,20 @@ class ActionButtons extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      crossAxisAlignment: CrossAxisAlignment.center,
+    return Wrap(
+      alignment: WrapAlignment.center,
+      spacing: 12,
+      runSpacing: 8,
       children: [
         ScanLibraryButton(
           title: S.of(context).scanLibrary,
           onFinished: reloadData,
         ),
-        if (hasRecommendation) ...[
-          const SizedBox(width: 12),
+        if (hasRecommendation)
           AnalyzeLibraryButton(
             title: S.of(context).analyzeTracks,
             onFinished: reloadData,
           ),
-        ]
       ],
     );
   }
