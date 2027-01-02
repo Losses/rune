@@ -24,7 +24,7 @@ pub fn l2_normalize_in_place(v: &mut [f32]) {
     if norm <= 1e-12 {
         v.fill(0.0);
     } else {
-        kernels.l2_normalize_f32(v, 1e-12);
+        kernels.scale_f32(v, 1.0 / norm);
     }
 }
 
@@ -152,22 +152,12 @@ impl CalibratedKnn {
             if norm <= 1e-12 {
                 scaled.fill(0.0);
             } else {
-                kernels.l2_normalize_f32(&mut scaled, 1e-12);
+                kernels.scale_f32(&mut scaled, 1.0 / norm);
             }
             scaled
         };
 
-        let dists = kernels.batch_cosine_dist_f32(&q, &self.vectors, self.dim);
-        let mut candidates: Vec<(f32, u32)> =
-            dists.into_iter().zip(self.ids.iter().copied()).collect();
-
-        let order = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-        if k < candidates.len() {
-            candidates.select_nth_unstable_by(k - 1, order);
-            candidates.truncate(k);
-        }
-        candidates.sort_unstable_by(order);
-        candidates.into_iter().map(|(d, id)| (id, d)).collect()
+        kernels.batch_cosine_dist_top_k_f32(&q, &self.vectors, &self.ids, self.dim, k)
     }
 
     /// Query nearest neighbors for an indexed `file_id`, optionally excluding itself.
@@ -214,5 +204,37 @@ mod tests {
         assert!(unit.iter().all(|v| v.is_finite()));
         assert!((unit[0] - 0.6).abs() < 1e-5);
         assert!((unit[1] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn batch_cosine_top_k_matches_full_sort_and_scalar_parity() {
+        let dim = 64usize;
+        let n = 250usize;
+        let items: Vec<(u32, Vec<f32>)> = (0..n)
+            .map(|i| {
+                let id = ((n - i) * 3) as u32;
+                let v: Vec<f32> = (0..dim)
+                    .map(|j| ((i as f32) * 0.13 + (j as f32) * 0.29).sin())
+                    .collect();
+                (id, v)
+            })
+            .collect();
+        let knn = CalibratedKnn::new(items);
+        let query: Vec<f32> = (0..dim).map(|j| ((j as f32) * 0.19).cos()).collect();
+        let simd = SimdKernels::new();
+        let scalar = SimdKernels::scalar();
+
+        assert!(knn.nearest(&query, 0).is_empty());
+
+        for k in [1usize, 10, 50, n, n + 20] {
+            let got_simd = knn.nearest_with_kernels(&query, k, &simd);
+            let got_scalar = knn.nearest_with_kernels(&query, k, &scalar);
+            assert_eq!(got_simd.len(), k.min(n));
+            assert_eq!(got_simd.len(), got_scalar.len());
+            for ((id_a, d_a), (id_b, d_b)) in got_simd.iter().zip(got_scalar.iter()) {
+                assert_eq!(id_a, id_b);
+                assert!((d_a - d_b).abs() < 1e-5, "simd={d_a} scalar={d_b}");
+            }
+        }
     }
 }

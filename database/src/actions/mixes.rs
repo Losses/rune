@@ -25,9 +25,7 @@ use sea_orm::{
     sea_query::{BinOper, Condition, Expr, Query, SelectStatement, UnionType},
 };
 
-use crate::actions::analysis::{
-    current_analysis_condition, get_percentile_analysis_result, has_any_analysis,
-};
+use crate::actions::analysis::{current_analysis_condition, has_any_analysis};
 use crate::connection::{MainDbConnection, RecommendationDbConnection};
 use crate::entities::{
     audio_artists, genres, media_analysis, media_analysis_semantic_tone, media_file_fingerprint,
@@ -2131,18 +2129,30 @@ pub async fn query_mix_media_files_with_roaming(
             ));
         }
 
-        let mut scored: Vec<(i32, f64)> = Vec::new();
-        for rec in &records {
-            if let Some(score) = semantic_plan.evaluate(rec) {
-                scored.push((rec.file_id, score));
-            }
-        }
-
         let has_explicit_sort = sort_track_number_asc.is_some()
             || sort_last_modified_asc.is_some()
             || sort_duration_asc.is_some()
             || sort_playedthrough_asc.is_some()
             || sort_skipped_asc.is_some();
+
+        let plan_for_worker = semantic_plan.clone();
+        let scored: Vec<(i32, f64)> = tokio::task::spawn_blocking(move || {
+            let mut scored: Vec<(i32, f64)> = Vec::new();
+            for rec in &records {
+                if let Some(score) = plan_for_worker.evaluate(rec) {
+                    scored.push((rec.file_id, score));
+                }
+            }
+            if !has_explicit_sort {
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                if let Some(limit) = pipe_limit {
+                    scored.truncate(limit as usize);
+                }
+            }
+            scored
+        })
+        .await
+        .context("Semantic Mix evaluation worker panicked")?;
 
         if has_explicit_sort {
             if scored.is_empty() {
@@ -2151,11 +2161,6 @@ pub async fn query_mix_media_files_with_roaming(
             let matched_ids: Vec<i32> = scored.into_iter().map(|(id, _)| id).collect();
             query = query.filter(media_files::Column::Id.is_in(matched_ids));
         } else {
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-
-            if let Some(limit) = pipe_limit {
-                scored.truncate(limit as usize);
-            }
             let ranked_ids: Vec<i32> = scored
                 .into_iter()
                 .skip(cursor)
@@ -2208,10 +2213,6 @@ pub async fn query_mix_media_files_with_roaming(
             );
         }
 
-        if let Some(query_limit) = pipe_limit {
-            query = query.limit(query_limit);
-        }
-
         let candidate_file_ids = query
             .select_only()
             .column(media_files::Column::Id)
@@ -2228,12 +2229,8 @@ pub async fn query_mix_media_files_with_roaming(
         let recommend_n = pipe_limit.unwrap_or(30) as usize;
 
         let file_ids = if recommend_group >= 0 {
-            let virtual_point: [f32; 61] = get_percentile_analysis_result(
-                main_db,
-                1.0 / (9 + 2) as f64 * (recommend_group + 1) as f64,
-            )
-            .await
-            .with_context(|| "Failed to query percentile data")?;
+            let virtual_point: [f32; 61] =
+                recommend_db.percentile_vector(1.0 / (9 + 2) as f64 * (recommend_group + 1) as f64);
 
             recommendation_file_ids(
                 get_recommendation_by_parameter(recommend_db, virtual_point, recommend_n)
