@@ -3186,3 +3186,85 @@ async fn partial_directory_deletion_preserves_index_and_allows_retry_cleanup() {
     assert!(!target_dir.exists());
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_sweeps_orphaned_blob_dirs_unless_index_missing_or_corrupt_backup_present() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let v1_bytes = b"orphan-sweep-v1".to_vec();
+    let v2_bytes = b"orphan-sweep-v2".to_vec();
+    let b1 = v1_bytes.clone();
+    let b2 = v2_bytes.clone();
+    let router = Router::new()
+        .route("/v1.bin", get(move || async move { b1 }))
+        .route("/v2.bin", get(move || async move { b2 }));
+    let (base, server) = start_server(router).await;
+    let dir = TempDir::new().expect("dir");
+    let store = AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("store");
+
+    let mut entry_v1 = sample_file_entry(base.join("v1.bin").expect("u").as_str(), &v1_bytes);
+    entry_v1.id = "sweep-pack".to_owned();
+    entry_v1.version = "1".to_owned();
+    let mut entry_v2 = sample_file_entry(base.join("v2.bin").expect("u").as_str(), &v2_bytes);
+    entry_v2.id = "sweep-pack".to_owned();
+    entry_v2.version = "2".to_owned();
+
+    // 1. Lock v1 directory during upgrade so post-commit deletion fails, then add a simulated
+    // crash orphan dir; reopen after unlocking must sweep both while keeping v2 intact.
+    let installed_v1 = store
+        .ensure_entry(&entry_v1, None)
+        .await
+        .expect("install v1");
+    let v1_dir = installed_v1.dir_path();
+    std::fs::set_permissions(&v1_dir, std::fs::Permissions::from_mode(0o555)).expect("lock v1");
+
+    let installed_v2 = store
+        .ensure_entry(&entry_v2, None)
+        .await
+        .expect("upgrade v2");
+    let v2_dir = installed_v2.dir_path();
+    assert!(v1_dir.exists(), "locked v1 dir remains as an orphan");
+    assert!(v2_dir.exists());
+
+    let crash_orphan = dir.path().join("blobs/sweep-pack/crash-orphan-dir");
+    std::fs::create_dir_all(&crash_orphan).expect("mkdir crash orphan");
+    std::fs::write(crash_orphan.join("model.bin"), b"stale").expect("write crash orphan");
+
+    // 2. While an index.json.corrupt-* backup exists, reopen must NOT sweep any blob directories.
+    let backup = dir.path().join("index.json.corrupt-12345");
+    std::fs::write(&backup, b"backup").expect("write backup");
+    std::fs::set_permissions(&v1_dir, std::fs::Permissions::from_mode(0o755)).expect("unlock v1");
+
+    let _store_with_backup =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("open w/ backup");
+    assert!(v1_dir.exists(), "backup file must suppress orphan sweep");
+    assert!(
+        crash_orphan.exists(),
+        "backup file must suppress orphan sweep"
+    );
+    assert!(v2_dir.exists());
+
+    // 3. Once the backup file is gone, reopening sweeps both v1 and crash_orphan while keeping v2.
+    std::fs::remove_file(&backup).expect("remove backup");
+    let reopened =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("open sweep");
+    assert!(!v1_dir.exists(), "superseded v1 orphan must be swept");
+    assert!(!crash_orphan.exists(), "crash orphan must be swept");
+    assert!(v2_dir.exists(), "active indexed v2 dir must stay intact");
+    assert_eq!(
+        reopened.installed_asset("sweep-pack").expect("v2").version,
+        "2"
+    );
+
+    // 4. When index.json is missing entirely, opening must NOT sweep existing blob directories.
+    let dir_no_idx = TempDir::new().expect("dir_no_idx");
+    let preserved = dir_no_idx.path().join("blobs/some-asset/existing-dir");
+    std::fs::create_dir_all(&preserved).expect("mkdir preserved");
+    std::fs::write(preserved.join("model.bin"), b"keep").expect("write preserved");
+    let _no_idx_store =
+        AssetStore::new(AssetStoreConfig::new(dir_no_idx.path().to_path_buf())).expect("open");
+    assert!(preserved.exists(), "missing index must not sweep blobs");
+
+    server.abort();
+}

@@ -2,7 +2,7 @@
 //! per-asset staging, full-stage cancellation, manifest generation guards, and target-aware
 //! single-flight coalescing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -429,7 +429,10 @@ impl AssetStore {
         transport: Arc<dyn AssetTransport>,
     ) -> Result<Self, AssetStoreError> {
         fs::create_dir_all(&config.root_dir)?;
-        let index = load_index(&config.root_dir)?;
+        let loaded = load_index(&config.root_dir)?;
+        if loaded.can_sweep_orphans {
+            sweep_orphaned_blob_dirs(&config.root_dir, &loaded.index);
+        }
         let (progress_tx, _) = broadcast::channel(PROGRESS_CHANNEL_CAPACITY);
         let manifest_state = Arc::new(RwLock::new(ManifestState {
             url: config.manifest_url.clone(),
@@ -439,7 +442,7 @@ impl AssetStore {
             config,
             manifest_state,
             transport,
-            index: Arc::new(Mutex::new(index)),
+            index: Arc::new(Mutex::new(loaded.index)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             pending_refreshes: Arc::new(Mutex::new(HashMap::new())),
             asset_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -2266,8 +2269,13 @@ async fn execute_install_attempt(
                     && prev.dir_rel_path != candidate.dir_rel_path
                 {
                     let old_dir = commit_config.root_dir.join(&prev.dir_rel_path);
-                    if old_dir.exists() {
-                        let _ = fs::remove_dir_all(&old_dir);
+                    if old_dir.exists()
+                        && let Err(err) = fs::remove_dir_all(&old_dir)
+                    {
+                        eprintln!(
+                            "asset-store: failed to remove superseded blob directory {} (will retry on next open): {err}",
+                            old_dir.display()
+                        );
                     }
                 }
 
@@ -2839,15 +2847,95 @@ async fn verify_and_activate_installed_match(
     })?
 }
 
-fn load_index(root_dir: &Path) -> Result<StoreIndex, AssetStoreError> {
+struct LoadedIndex {
+    index: StoreIndex,
+    can_sweep_orphans: bool,
+}
+
+fn has_corrupt_index_backup(root_dir: &Path) -> bool {
+    let prefix = format!("{INDEX_FILENAME}.corrupt-");
+    let Ok(entries) = fs::read_dir(root_dir) else {
+        // Conservatively skip orphan sweeping if the store root cannot be listed.
+        return true;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+}
+
+fn sweep_orphaned_blob_dirs(root_dir: &Path, index: &StoreIndex) {
+    let blobs_root = root_dir.join(BLOBS_DIRNAME);
+    let Ok(meta) = fs::symlink_metadata(&blobs_root) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+
+    let referenced: HashSet<String> = index
+        .assets
+        .values()
+        .filter(|asset| asset.external_path.is_none() && !asset.dir_rel_path.is_empty())
+        .map(|asset| asset.dir_rel_path.replace('\\', "/"))
+        .collect();
+
+    let Ok(id_dirs) = fs::read_dir(&blobs_root) else {
+        return;
+    };
+    for id_entry in id_dirs.flatten() {
+        let Ok(id_ft) = id_entry.file_type() else {
+            continue;
+        };
+        if !id_ft.is_dir() {
+            continue;
+        }
+        let Some(id_name) = id_entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(blob_dirs) = fs::read_dir(id_entry.path()) else {
+            continue;
+        };
+        for blob_entry in blob_dirs.flatten() {
+            let Ok(blob_ft) = blob_entry.file_type() else {
+                continue;
+            };
+            if !blob_ft.is_dir() {
+                continue;
+            }
+            let Some(blob_name) = blob_entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let rel = format!("{BLOBS_DIRNAME}/{id_name}/{blob_name}");
+            if !referenced.contains(&rel)
+                && let Err(err) = fs::remove_dir_all(blob_entry.path())
+            {
+                eprintln!(
+                    "asset-store: failed to sweep orphaned blob directory {} (will retry on next open): {err}",
+                    blob_entry.path().display()
+                );
+            }
+        }
+        let _ = fs::remove_dir(id_entry.path());
+    }
+}
+
+fn load_index(root_dir: &Path) -> Result<LoadedIndex, AssetStoreError> {
     let path = root_dir.join(INDEX_FILENAME);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(StoreIndex::default()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(LoadedIndex {
+                index: StoreIndex::default(),
+                can_sweep_orphans: false,
+            });
+        }
         Err(err) => return Err(AssetStoreError::Io(err)),
     };
     match serde_json::from_slice::<StoreIndex>(&bytes) {
-        Ok(index) => Ok(index),
+        Ok(index) => Ok(LoadedIndex {
+            index,
+            can_sweep_orphans: !has_corrupt_index_backup(root_dir),
+        }),
         Err(parse_err) => {
             // Preserve the corrupt index file rather than silently overwriting it on the next
             // install. If backup fails, propagate the error instead of discarding metadata.
@@ -2868,7 +2956,10 @@ fn load_index(root_dir: &Path) -> Result<StoreIndex, AssetStoreError> {
                 path.display(),
                 backup_path.display()
             );
-            Ok(StoreIndex::default())
+            Ok(LoadedIndex {
+                index: StoreIndex::default(),
+                can_sweep_orphans: false,
+            })
         }
     }
 }
