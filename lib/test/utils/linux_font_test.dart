@@ -26,53 +26,65 @@ void main() {
   });
 
   group('resolveLinuxDefaultFont', () {
-    test('returns null on non-Linux without invoking process', () {
+    test('returns null on non-Linux without invoking query', () {
       var called = false;
       final font = resolveLinuxDefaultFont(
         isLinux: false,
-        runSync: (_, _) {
+        queryFontconfig: () {
           called = true;
-          return ProcessResult(0, 0, 'DejaVu Sans', '');
+          return 'DejaVu Sans';
         },
       );
       expect(font, isNull);
       expect(called, isFalse);
     });
 
-    test('parses successful fc-match output', () {
+    test('returns trimmed single family name', () {
       final font = resolveLinuxDefaultFont(
         isLinux: true,
-        runSync: (executable, arguments) {
-          expect(executable, 'fc-match');
-          expect(arguments, const ['--format=%{family}', 'sans-serif']);
-          return ProcessResult(0, 0, 'DejaVu Sans,Fallback\n', '');
-        },
+        queryFontconfig: () => '  DejaVu Sans  ',
       );
       expect(font, 'DejaVu Sans');
     });
 
-    test('returns null on non-zero exit code', () {
+    test('returns first non-empty family from comma-separated list', () {
       final font = resolveLinuxDefaultFont(
         isLinux: true,
-        runSync: (_, _) => ProcessResult(0, 1, 'DejaVu Sans', 'error'),
+        queryFontconfig: () => 'DejaVu Sans,Fallback\n',
+      );
+      expect(font, 'DejaVu Sans');
+    });
+
+    test('returns null for empty output', () {
+      final font = resolveLinuxDefaultFont(
+        isLinux: true,
+        queryFontconfig: () => '   \n',
       );
       expect(font, isNull);
     });
 
-    test('returns null on non-String stdout', () {
+    test('returns null for null output', () {
       final font = resolveLinuxDefaultFont(
         isLinux: true,
-        runSync: (_, _) => ProcessResult(0, 0, <int>[65, 66], ''),
+        queryFontconfig: () => null,
       );
       expect(font, isNull);
     });
 
-    test('returns null gracefully when fc-match throws', () {
+    test('returns null gracefully when query throws', () {
       final font = resolveLinuxDefaultFont(
         isLinux: true,
-        runSync: (_, _) => throw const ProcessException('fc-match', []),
+        queryFontconfig: () => throw StateError('fontconfig unavailable'),
       );
       expect(font, isNull);
     });
+
+    test('executes in-process Fontconfig lookup safely on Linux', () {
+      final font = resolveLinuxDefaultFont();
+      if (font != null) {
+        expect(font.trim(), isNotEmpty);
+        expect(font, isNot(contains(',')));
+      }
+    }, skip: !Platform.isLinux);
   });
 }
