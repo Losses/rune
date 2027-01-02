@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:ffi' as ffi;
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -40,6 +41,12 @@ const int kLyricGlMaxCachedLines = 24;
 const int kLyricGlMaxWordsPerLine = 32;
 const int kLyricGlFlagWholeLine = 1 << 0;
 const double kLyricGlDefaultFadeFraction = 0.30;
+
+/// Whether the surface lights [line] word by word. It can hold
+/// [kLyricGlMaxWordsPerLine] of them, and lights a line with more as a whole.
+@visibleForTesting
+bool isWordTimedLyricGlLine(LyricContentLine line) =>
+    line.sections.length > 1 && line.sections.length <= kLyricGlMaxWordsPerLine;
 
 /// Prefetch buffer (in lines above and below the visible range).
 const int _kPrefetchBufferLines = 3;
@@ -424,7 +431,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
     for (final lineIndex in widget.activeLinesSet) {
       if (lineIndex >= 0 &&
           lineIndex < widget.lyrics.length &&
-          widget.lyrics[lineIndex].sections.length > 1) {
+          isWordTimedLyricGlLine(widget.lyrics[lineIndex])) {
         hasWordTimed = true;
         break;
       }
@@ -1033,13 +1040,11 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       visibleLineIndices.add(lineIndex);
       visibleLeadingEdges.add(pos.itemLeadingEdge);
       final line = widget.lyrics[lineIndex];
-      if (line.sections.length > 1) {
-        final maxWords = line.sections.length < uploaded.wordBoxesPhys.length
-            ? line.sections.length
-            : uploaded.wordBoxesPhys.length;
-        wordCount += maxWords > kLyricGlMaxWordsPerLine
-            ? kLyricGlMaxWordsPerLine
-            : maxWords;
+      if (isWordTimedLyricGlLine(line)) {
+        wordCount += math.min(
+          line.sections.length,
+          uploaded.wordBoxesPhys.length,
+        );
       }
     }
 
@@ -1080,7 +1085,7 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       final anim = _lineAnims[lineIndex];
       final isActive = widget.activeLinesSet.contains(lineIndex);
       final isPassed = line.endTime <= cT;
-      final wholeLine = line.sections.length <= 1;
+      final wholeLine = !isWordTimedLyricGlLine(line);
 
       final blurSigma = anim?.blur.current ?? 0.0;
       final glowStrength = anim?.glow.current ?? (isActive ? 5.0 : 0.0);
@@ -1104,13 +1109,11 @@ class _NativeLyricsSurfaceState extends State<NativeLyricsSurface>
       var lineWordCount = 0;
 
       if (!wholeLine) {
-        final maxWords = line.sections.length < uploaded.wordBoxesPhys.length
-            ? line.sections.length
-            : uploaded.wordBoxesPhys.length;
-        final clampedCount = maxWords > kLyricGlMaxWordsPerLine
-            ? kLyricGlMaxWordsPerLine
-            : maxWords;
-        for (var w = 0; w < clampedCount; w++) {
+        final maxWords = math.min(
+          line.sections.length,
+          uploaded.wordBoxesPhys.length,
+        );
+        for (var w = 0; w < maxWords; w++) {
           final section = line.sections[w];
           final box = uploaded.wordBoxesPhys[w];
           final double progress;

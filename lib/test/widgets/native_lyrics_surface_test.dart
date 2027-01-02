@@ -351,6 +351,22 @@ void main() {
     },
   );
 
+  test('lights a line with more words than it can hold as a whole', () {
+    LyricContentLine line(int words) => LyricContentLine(
+      startTime: 0,
+      endTime: words,
+      sections: [
+        for (var i = 0; i < words; i++)
+          LyricContentLineSection(startTime: i, endTime: i + 1, content: '字'),
+      ],
+    );
+
+    expect(isWordTimedLyricGlLine(line(1)), isFalse);
+    expect(isWordTimedLyricGlLine(line(2)), isTrue);
+    expect(isWordTimedLyricGlLine(line(kLyricGlMaxWordsPerLine)), isTrue);
+    expect(isWordTimedLyricGlLine(line(kLyricGlMaxWordsPerLine + 1)), isFalse);
+  });
+
   testWidgets('has no native surface over a scene, which has its own', (
     tester,
   ) async {

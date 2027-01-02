@@ -3,15 +3,14 @@ use database::actions::collection::CollectionQueryType;
 use database::actions::readings::{name_letter, name_reading_key};
 use database::actions::utils::generate_group_name;
 use database::error::ExpectedError;
-use lyric::lrc::parse_lrc;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
 use subsonic::{
-    SearchLimits, SubsonicAlbum, SubsonicArtist, SubsonicClient, SubsonicError, SubsonicPlaylist,
-    SubsonicServerError, SubsonicSong,
+    SearchLimits, SubsonicAlbum, SubsonicArtist, SubsonicClient, SubsonicCueLine, SubsonicError,
+    SubsonicLyrics, SubsonicPlaylist, SubsonicProbe, SubsonicServerError, SubsonicSong,
 };
 
 use crate::TypedRequest;
@@ -59,7 +58,10 @@ use crate::service::{
     },
 };
 use crate::subsonic_binding::{SubsonicBinding, SubsonicCatalog, SubsonicIdKind};
-use crate::utils::RESOLVED_TRACK_LIMIT;
+use crate::utils::{
+    RESOLVED_TRACK_LIMIT,
+    lyric_lines::{UNKNOWN_END, text_lines, whole_line},
+};
 use reqwest::StatusCode as ReqwestStatusCode;
 use uuid::Uuid;
 
@@ -119,68 +121,96 @@ pub(crate) async fn get_liked_request(
     }))
 }
 
-/// Converts a Subsonic lyrics response into Rune's `LyricContentLine` list.
-pub(crate) fn subsonic_lyrics_to_lines(lyrics: subsonic::SubsonicLyrics) -> Vec<LyricContentLine> {
-    let mut lines = Vec::new();
-    if let Some(lyric) = lyrics
-        .synced_lyrics
-        .into_iter()
-        .find(|lyrics| lyrics.synced)
-    {
-        for (index, line) in lyric.lines.iter().enumerate() {
-            let start = line.start.min(i32::MAX as u32) as i32;
-            let end = lyric
-                .lines
-                .get(index + 1)
-                .map(|next| next.start.min(i32::MAX as u32) as i32)
-                .unwrap_or(start);
-            lines.push(LyricContentLine {
-                start_time: start,
-                end_time: end,
-                sections: vec![LyricContentLineSection {
-                    start_time: start,
-                    end_time: end,
-                    content: line.value.clone(),
-                }],
-            });
+fn millis(time: u32) -> i32 {
+    i32::try_from(time).unwrap_or(i32::MAX)
+}
+
+/// Reads the lyrics of a track in the best way that the server offers.
+pub(crate) async fn read_lyrics(
+    client: &SubsonicClient,
+    probe: &SubsonicProbe,
+    track: &str,
+    artist: &str,
+    title: &str,
+) -> Result<SubsonicLyrics, SubsonicError> {
+    if probe.has_extension("songLyrics") {
+        let enhanced = probe.has_enhanced_lyrics();
+        client.lyrics_by_song_id(track, enhanced).await
+    } else {
+        client.lyrics(artist, title).await
+    }
+}
+
+/// The words of a line that ends at `line_end`. Text that no cue covers goes with the word before
+/// it, or with the first one. `None` if the cues do not fit their text.
+fn cue_sections(cue_line: &SubsonicCueLine, line_end: i32) -> Option<Vec<LyricContentLineSection>> {
+    let (text, cues) = (&cue_line.value, &cue_line.cues);
+    let mut covered = 0;
+    for cue in cues {
+        let after = cue.byte_end.checked_add(1)?;
+        let is_in_order = (covered..after).contains(&cue.byte_start);
+        if !is_in_order || text.get(cue.byte_start..after)? != cue.value {
+            return None;
         }
-    } else if let Some(plain) = lyrics.plain_lyrics.filter(|value| !value.trim().is_empty()) {
-        let parsed_lines = parse_lrc(&plain).ok().map(|parsed| parsed.lyrics);
-        if let Some(parsed_lines) = parsed_lines.filter(|lines| !lines.is_empty()) {
-            lines = parsed_lines
-                .into_iter()
-                .map(|line| {
-                    let start_time = line.start_time.into();
-                    let end_time = line.end_time.into();
-                    let content = line.text;
-                    LyricContentLine {
-                        start_time,
-                        end_time,
-                        sections: vec![LyricContentLineSection {
-                            start_time,
-                            end_time,
-                            content,
-                        }],
-                    }
-                })
-                .collect();
-        } else {
-            lines = plain
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(|line| LyricContentLine {
-                    start_time: 0,
-                    end_time: 0,
-                    sections: vec![LyricContentLineSection {
-                        start_time: 0,
-                        end_time: 0,
-                        content: line.to_owned(),
-                    }],
-                })
-                .collect();
+        covered = after;
+    }
+    let line_end = cue_line.end.map_or(line_end, millis);
+    let sections = cues.iter().enumerate().map(|(index, cue)| {
+        let next = cues.get(index + 1);
+        let from = if index == 0 { 0 } else { cue.byte_start };
+        let to = next.map_or(text.len(), |next| next.byte_start);
+        let start_time = millis(cue.start);
+        let end_time = (cue.end.or(next.map(|next| next.start))).map_or(line_end, millis);
+        Some(LyricContentLineSection {
+            start_time,
+            end_time: end_time.max(start_time),
+            content: text.get(from..to)?.to_owned(),
+        })
+    });
+    let sections: Vec<_> = sections.collect::<Option<_>>()?;
+    (!sections.is_empty()).then_some(sections)
+}
+
+/// Converts a Subsonic lyrics response into Rune's `LyricContentLine` list.
+pub(crate) fn subsonic_lyrics_to_lines(lyrics: SubsonicLyrics) -> Vec<LyricContentLine> {
+    let mut synced = lyrics.synced_lyrics.into_iter();
+    let Some(lyric) = synced.find(|lyrics| lyrics.synced && lyrics.is_main()) else {
+        return lyrics
+            .plain_lyrics
+            .as_deref()
+            .map(text_lines)
+            .unwrap_or_default();
+    };
+    // Singers who share a line have texts of their own, which the line does not show.
+    let mut cue_lines: HashMap<usize, &SubsonicCueLine> = HashMap::new();
+    for cue_line in &lyric.cue_lines {
+        let line = lyric.lines.get(cue_line.index);
+        if line.is_some_and(|line| line.value == cue_line.value) {
+            cue_lines.entry(cue_line.index).or_insert(cue_line);
         }
     }
+    let lines = lyric.lines.iter().enumerate();
     lines
+        .map(|(index, line)| {
+            let start_time = millis(line.start);
+            let next = lyric.lines.get(index + 1).map(|next| next.start);
+            let end_time = line.end.or(next).map_or(UNKNOWN_END, millis);
+            let end_time = end_time.max(start_time);
+            let cue_line = cue_lines.get(&index);
+            match cue_line.and_then(|cue_line| cue_sections(cue_line, end_time)) {
+                Some(sections) => LyricContentLine {
+                    start_time,
+                    // A line that ends where the next begins is not over before its words are.
+                    end_time: match line.end {
+                        Some(_) => end_time,
+                        None => sections.iter().fold(end_time, |end, s| end.max(s.end_time)),
+                    },
+                    sections,
+                },
+                None => whole_line(start_time, end_time, line.value.clone()),
+            }
+        })
+        .collect()
 }
 
 pub(crate) async fn get_lyric_request(
@@ -217,19 +247,14 @@ pub(crate) async fn get_lyric_request(
         }
     };
     binding.remember_song(&track, song.clone());
-    let needs_extension = binding
-        .probe()
-        .extensions
-        .iter()
-        .any(|(name, _)| name == "songLyrics");
-    let lyrics_res = if needs_extension {
-        binding.client.lyrics_by_song_id(&track).await
-    } else {
-        binding
-            .client
-            .lyrics(song.artist.as_deref().unwrap_or_default(), &song.title)
-            .await
-    };
+    let lyrics_res = read_lyrics(
+        &binding.client,
+        &binding.probe(),
+        &track,
+        song.artist.as_deref().unwrap_or_default(),
+        &song.title,
+    )
+    .await;
     let lyrics = match lyrics_res {
         Ok(lyrics) => {
             binding.reach.mark_online();
@@ -3267,7 +3292,8 @@ mod tests {
     use database::library_registry::SubsonicOpenMode;
     use playback::player::PlayingItem;
     use subsonic::{
-        SubsonicClient, SubsonicCredentials, SubsonicError, SubsonicProbe, SubsonicRoles,
+        SubsonicClient, SubsonicCredentials, SubsonicCue, SubsonicCueLine, SubsonicError,
+        SubsonicLyrics, SubsonicProbe, SubsonicRoles, SubsonicSyncedLine, SubsonicSyncedLyrics,
     };
     use tempfile::TempDir;
     use tokio::net::TcpListener;
@@ -3275,7 +3301,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        add_item_to_playlist_request, complex_query_request, create_playlist_request,
+        UNKNOWN_END, add_item_to_playlist_request, complex_query_request, create_playlist_request,
         fetch_all_playlists_request, fetch_collection_by_ids_request,
         fetch_collection_group_summary_request, fetch_collection_groups_request,
         fetch_media_file_by_ids_request, fetch_media_files_request,
@@ -3285,7 +3311,8 @@ mod tests {
         remove_item_from_playlist_request, remove_playlist_request,
         reorder_playlist_item_position_request, resolve_mix_query_request, resolve_playlist_id,
         search_collection_summary_request, search_for_request, search_media_file_summary_request,
-        set_liked_request, subsonic_request_error, update_playlist_request,
+        set_liked_request, subsonic_lyrics_to_lines, subsonic_request_error,
+        update_playlist_request,
     };
     use crate::{
         TypedRequest,
@@ -3298,10 +3325,10 @@ mod tests {
             FetchDirectoryTreeRequest, FetchMediaFileByIdsRequest, FetchMediaFilesRequest,
             FetchParsedMediaFileRequest, FetchPlaylistOccurrencesRequest, GetLikedRequest,
             GetLyricByTrackIdRequest, GetMediaFilesCountRequest, GetPlaylistByIdRequest,
-            HandoffLoadRequest, LoadPlay, LoadRequest, LoadResolvedItemsRequest, MixQuery,
-            MixQueryRequest, MovePlaylistItemRequest, NextRequest, PauseRequest, PlayRequest,
-            PlaybackMode, PlayingItemRef, PlaylistOccurrenceCursor, PlaylistOperateMode,
-            PlaylistRevisionRequest, PreviousRequest, RefreshSessionRequest,
+            HandoffLoadRequest, LoadPlay, LoadRequest, LoadResolvedItemsRequest, LyricContentLine,
+            MixQuery, MixQueryRequest, MovePlaylistItemRequest, NextRequest, PauseRequest,
+            PlayRequest, PlaybackMode, PlayingItemRef, PlaylistOccurrenceCursor,
+            PlaylistOperateMode, PlaylistRevisionRequest, PreviousRequest, RefreshSessionRequest,
             RemoveItemFromPlaylistRequest, RemovePlaylistRequest, RemoveRequest,
             ReorderPlaylistItemPositionRequest, ResolveMixQueryRequest,
             SearchCollectionSummaryRequest, SearchForRequest, SearchMediaFileSummaryRequest,
@@ -3718,6 +3745,15 @@ mod tests {
             }
             "getLyricsBySongId" if query.get("id").is_some_and(|id| id == "plain-extension") => {
                 serde_json::json!({"lyricsList":{"plainLyrics":{"lang":"en","text":"extension plain text"}}})
+            }
+            "getLyricsBySongId" if query.get("enhanced").is_some_and(|value| value == "true") => {
+                serde_json::json!({"lyricsList":{"structuredLyrics":[
+                    {"lang":"en","kind":"translation","synced":true,"line":[{"start":1200,"value":"translated"}]},
+                    {"lang":"en","kind":"main","synced":true,"line":[{"start":1200,"value":"timed line"}],
+                     "cueLine":[{"index":0,"value":"timed line","cue":[
+                        {"start":1200,"end":1500,"value":"timed","byteStart":0,"byteEnd":4},
+                        {"start":1600,"end":1900,"value":"line","byteStart":6,"byteEnd":9}]}]}
+                ]}})
             }
             "getLyricsBySongId" => {
                 serde_json::json!({"lyricsList":{"structuredLyrics":{"lang":"en","synced":true,"line":[{"start":1200,"value":"timed line"}]}}})
@@ -4854,6 +4890,186 @@ mod tests {
         );
     }
 
+    fn sections(line: &LyricContentLine) -> Vec<(i32, i32, &str)> {
+        let sections = line.sections.iter();
+        sections
+            .map(|s| (s.start_time, s.end_time, s.content.as_str()))
+            .collect()
+    }
+
+    /// The cues of `words`, each with its start, its end and where it begins in `value`.
+    fn cue_line(
+        index: usize,
+        value: &str,
+        words: &[(u32, Option<u32>, usize, &str)],
+    ) -> SubsonicCueLine {
+        let cues = words
+            .iter()
+            .map(|&(start, end, byte_start, word)| SubsonicCue {
+                start,
+                end,
+                value: word.into(),
+                byte_start,
+                byte_end: byte_start + word.len() - 1,
+            });
+        SubsonicCueLine {
+            index,
+            value: value.into(),
+            end: None,
+            cues: cues.collect(),
+        }
+    }
+
+    fn lines_of(
+        lines: &[(u32, Option<u32>, &str)],
+        cue_lines: Vec<SubsonicCueLine>,
+    ) -> Vec<LyricContentLine> {
+        let lines = lines.iter().map(|&(start, end, value)| SubsonicSyncedLine {
+            start,
+            end,
+            value: value.into(),
+        });
+        subsonic_lyrics_to_lines(SubsonicLyrics {
+            plain_lyrics: None,
+            synced_lyrics: vec![SubsonicSyncedLyrics {
+                synced: true,
+                lines: lines.collect(),
+                cue_lines,
+                ..Default::default()
+            }],
+        })
+    }
+
+    #[test]
+    fn cues_become_sections_that_cover_the_whole_line() {
+        let lines = lines_of(
+            &[(0, None, "Oh love love me"), (3000, None, "- 눈을 뜬")],
+            vec![
+                // In any order, and with some for lines that there are not.
+                cue_line(usize::MAX, "눈", &[(0, None, 0, "눈")]),
+                cue_line(
+                    1,
+                    "- 눈을 뜬",
+                    &[
+                        (3000, None, 2, "눈"),
+                        (3200, None, 5, "을"),
+                        (3500, Some(4100), 9, "뜬"),
+                    ],
+                ),
+                cue_line(
+                    0,
+                    "Oh love love me",
+                    &[
+                        (0, Some(300), 0, "Oh"),
+                        (900, Some(1300), 8, "love"),
+                        (1300, None, 13, "me"),
+                    ],
+                ),
+                cue_line(0, "Oh love love me", &[(7, None, 0, "Oh")]),
+            ],
+        );
+        assert_eq!(
+            sections(&lines[0]),
+            [
+                (0, 300, "Oh love "),
+                (900, 1300, "love "),
+                (1300, 3000, "me")
+            ]
+        );
+        assert_eq!(
+            sections(&lines[1]),
+            [
+                (3000, 3200, "- 눈"),
+                (3200, 3500, "을 "),
+                (3500, 4100, "뜬")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_word_lasts_as_long_as_its_line() {
+        let words: &[_] = &[(1000, None, 0, "A"), (1600, None, 2, "B")];
+        let last = |end: Option<u32>, of_the_words: Option<u32>| {
+            let mut cues = cue_line(0, "A B", words);
+            cues.end = of_the_words;
+            let lines = lines_of(&[(1000, end, "A B")], vec![cues]);
+            (lines[0].end_time, lines[0].sections[1].end_time)
+        };
+        assert_eq!(last(Some(2300), None), (2300, 2300));
+        assert_eq!(last(Some(2300), Some(2000)), (2300, 2000));
+        assert_eq!(last(None, None), (UNKNOWN_END, UNKNOWN_END));
+    }
+
+    #[test]
+    fn words_that_go_on_into_the_next_line_keep_their_own_lit() {
+        let ends = |end: Option<u32>| {
+            let mut cues = cue_line(0, "A B", &[(1000, None, 0, "A"), (1600, None, 2, "B")]);
+            cues.end = Some(2300);
+            let lines = lines_of(&[(1000, end, "A B"), (1800, None, "C")], vec![cues]);
+            (lines[0].end_time, lines[0].sections[1].end_time)
+        };
+        assert_eq!(ends(None), (2300, 2300));
+        assert_eq!(ends(Some(2000)), (2000, 2300));
+    }
+
+    #[test]
+    fn lines_keep_the_gaps_and_overlaps_that_the_server_tells() {
+        let lines = lines_of(
+            &[
+                (0, Some(800), "a gap follows"),
+                (2000, Some(3500), "over the next"),
+                (3000, None, "until the next"),
+                (4000, Some(1), "ends before it begins"),
+                (3900, None, "not in order, and the last"),
+            ],
+            vec![],
+        );
+        let ends: Vec<i32> = lines.iter().map(|line| line.end_time).collect();
+        assert_eq!(ends, [800, 3500, 4000, 4000, UNKNOWN_END]);
+    }
+
+    #[test]
+    fn cues_that_do_not_fit_their_line_leave_it_whole() {
+        let whole = |cue: SubsonicCueLine| {
+            let good = cue_line(1, "a b", &[(900, None, 0, "a"), (1000, None, 2, "b")]);
+            let lines = lines_of(&[(0, None, "눈을"), (900, None, "a b")], vec![cue, good]);
+            assert_eq!(sections(&lines[0]), [(0, 900, "눈을")]);
+            assert_eq!(lines[1].sections.len(), 2);
+        };
+        let both = [(0, None, 0, "눈"), (400, None, 3, "을")];
+        let with = |change: fn(&mut Vec<SubsonicCue>)| {
+            let mut cue = cue_line(0, "눈을", &both);
+            change(&mut cue.cues);
+            cue
+        };
+        whole(with(|cues| cues[0].byte_start = 1));
+        whole(with(|cues| cues[1].byte_start = 99));
+        whole(with(|cues| cues[1].byte_end = 99));
+        whole(with(|cues| cues[1].byte_end = usize::MAX));
+        whole(with(|cues| {
+            cues[1].byte_end = 2;
+            cues[1].value.clear();
+        }));
+        whole(with(|cues| cues[1].value = "눈".into()));
+        whole(with(|cues| cues.reverse()));
+        whole(with(|cues| cues[1] = cues[0].clone()));
+        whole(with(Vec::clear));
+        // Another singer's part.
+        whole(cue_line(0, "을", &[(0, None, 0, "을")]));
+    }
+
+    #[test]
+    fn plain_lyrics_of_a_server_keep_the_times_of_their_words() {
+        let lines = subsonic_lyrics_to_lines(SubsonicLyrics {
+            plain_lyrics: Some("[00:01.00]<00:01.00>one <00:01.50>two<00:02.00>".into()),
+            synced_lyrics: Vec::new(),
+        });
+        assert_eq!(
+            sections(&lines[0]),
+            [(1000, 1500, "one "), (1500, 2000, "two")]
+        );
+    }
+
     #[tokio::test]
     async fn subsonic_likes_and_lyrics_translate_and_reject_cross_library_items() {
         let root = TempDir::new().unwrap();
@@ -4983,6 +5199,22 @@ mod tests {
         .unwrap();
         assert_eq!(lyrics.lines[0].start_time, 0);
         assert_eq!(lyrics.lines[0].sections[0].content, "extension plain text");
+        binding.probe.lock().unwrap().extensions = vec![("songLyrics".into(), vec![1, 2])];
+        let lyrics = get_lyric_request(
+            &binding,
+            &GetLyricByTrackIdRequest {
+                item: Some(item.clone()),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(
+            sections(&lyrics.lines[0]),
+            [(1200, 1500, "timed "), (1600, 1900, "line")]
+        );
         binding.probe.lock().unwrap().extensions.clear();
         let lyrics = get_lyric_request(
             &binding,
