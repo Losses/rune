@@ -232,15 +232,30 @@ fn partial_date(value: &str) -> Option<String> {
     }
 }
 
+fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = value.len().checked_sub(suffix.len())?;
+    let tail = value.get(start..)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(&value[..start])
+}
+
 fn number(value: &str) -> Option<f64> {
-    value
-        .strip_suffix(" dB")
-        .or_else(|| value.strip_suffix(" LUFS"))
-        .unwrap_or(value)
+    let trimmed = value.trim();
+    strip_suffix_ignore_ascii_case(trimmed, "db")
+        .or_else(|| strip_suffix_ignore_ascii_case(trimmed, "lufs"))
+        .unwrap_or(trimmed)
         .trim()
         .parse::<f64>()
         .ok()
         .filter(|number| number.is_finite())
+}
+
+/// RFC 7845 / Opus R128 gain tags store a signed Q7.8 fixed-point integer in dB
+/// relative to -23 LUFS.
+const R128_REFERENCE_LUFS: f64 = -23.0;
+
+fn r128_gain(value: &str) -> Option<f64> {
+    let raw = value.trim().parse::<i16>().ok()?;
+    Some(f64::from(raw) / 256.0)
 }
 
 fn tagged_bool(value: &str) -> Option<bool> {
@@ -931,6 +946,27 @@ fn album(tags: &mut Tags<'_>, directory: &str) -> AlbumMetadata {
         ],
     );
     let (release_type, release_secondary_types) = release_types(tags);
+    let replaygain_album_gain = tags.read(
+        "replaygain_album_gain_db",
+        &["REPLAYGAIN_ALBUM_GAIN"],
+        number,
+    );
+    let (replaygain_album_gain_db, used_r128_album) = match replaygain_album_gain {
+        Some(gain) => (Some(gain), false),
+        None => {
+            let r128 = tags.read("replaygain_album_gain_db", &["R128_ALBUM_GAIN"], r128_gain);
+            (r128, r128.is_some())
+        }
+    };
+    let replaygain_reference_lufs = if used_r128_album {
+        Some(R128_REFERENCE_LUFS)
+    } else {
+        tags.read(
+            "replaygain_reference_lufs",
+            &["REPLAYGAIN_REFERENCE_LOUDNESS"],
+            number,
+        )
+    };
     AlbumMetadata {
         base,
         needs_review: false,
@@ -982,11 +1018,7 @@ fn album(tags: &mut Tags<'_>, directory: &str) -> AlbumMetadata {
             &["ALBUMTRACKTOTAL", "ALBUMTOTALTRACKS"],
             positive,
         ),
-        replaygain_album_gain_db: tags.read(
-            "replaygain_album_gain_db",
-            &["REPLAYGAIN_ALBUM_GAIN"],
-            number,
-        ),
+        replaygain_album_gain_db,
 
         // Remaining optional tags in this scope.
         replaygain_album_peak: tags.read(
@@ -994,11 +1026,7 @@ fn album(tags: &mut Tags<'_>, directory: &str) -> AlbumMetadata {
             &["REPLAYGAIN_ALBUM_PEAK"],
             number,
         ),
-        replaygain_reference_lufs: tags.read(
-            "replaygain_reference_lufs",
-            &["REPLAYGAIN_REFERENCE_LOUDNESS"],
-            number,
-        ),
+        replaygain_reference_lufs,
     }
 }
 
@@ -1106,6 +1134,27 @@ fn audio(tags: &mut Tags<'_>, path: &str, size: u64) -> AudioMetadata {
     );
     base.links = links(tags);
 
+    let replaygain_track_gain = tags.read(
+        "replaygain_track_gain_db",
+        &["REPLAYGAIN_TRACK_GAIN"],
+        number,
+    );
+    let (replaygain_track_gain_db, used_r128_track) = match replaygain_track_gain {
+        Some(gain) => (Some(gain), false),
+        None => {
+            let r128 = tags.read("replaygain_track_gain_db", &["R128_TRACK_GAIN"], r128_gain);
+            (r128, r128.is_some())
+        }
+    };
+    let replaygain_reference_lufs = if used_r128_track {
+        Some(R128_REFERENCE_LUFS)
+    } else {
+        tags.read(
+            "replaygain_reference_lufs",
+            &["REPLAYGAIN_REFERENCE_LOUDNESS"],
+            number,
+        )
+    };
     let mut audio = AudioMetadata {
         base,
         title: tags
@@ -1127,11 +1176,7 @@ fn audio(tags: &mut Tags<'_>, path: &str, size: u64) -> AudioMetadata {
             &["MOVEMENTCOUNT", "MOVEMENTTOTAL"],
             positive,
         ),
-        replaygain_track_gain_db: tags.read(
-            "replaygain_track_gain_db",
-            &["REPLAYGAIN_TRACK_GAIN"],
-            number,
-        ),
+        replaygain_track_gain_db,
         replaygain_track_peak: tags.read(
             "replaygain_track_peak",
             &["REPLAYGAIN_TRACK_PEAK"],
@@ -1139,11 +1184,7 @@ fn audio(tags: &mut Tags<'_>, path: &str, size: u64) -> AudioMetadata {
         ),
 
         // Remaining optional tags in this scope.
-        replaygain_reference_lufs: tags.read(
-            "replaygain_reference_lufs",
-            &["REPLAYGAIN_REFERENCE_LOUDNESS"],
-            number,
-        ),
+        replaygain_reference_lufs,
         lyrics: tags.text("lyrics", &["LYRICS", "UNSYNCED LYRICS", "USLT"]),
         synced_lyrics: tags.text("synced_lyrics", &["SYLT", "SYNCED LYRICS", "SYNCEDLYRICS"]),
         original_album_title: tags.text(
@@ -1704,5 +1745,103 @@ mod cache_sharing_tests {
         assert_eq!(counting.cover_open_calls.load(Ordering::Relaxed), 1);
 
         let _ = std::fs::remove_dir_all(&lib_dir);
+    }
+}
+
+#[cfg(test)]
+mod loudness_tag_tests {
+    use super::*;
+
+    fn test_node(path: &Path) -> FsNode {
+        FsNode {
+            filename: "01 Track.opus".into(),
+            path: path.to_path_buf(),
+            raw_path: path.to_string_lossy().into_owned(),
+            size: 1024,
+            is_dir: false,
+            is_file: true,
+            modified_time: None,
+            change_token: None,
+        }
+    }
+
+    #[test]
+    fn number_parses_case_and_space_insensitive_units() {
+        assert_eq!(number("-6.25 dB"), Some(-6.25));
+        assert_eq!(number("-6.25db"), Some(-6.25));
+        assert_eq!(number("  +2.5  DB  "), Some(2.5));
+        assert_eq!(number("-14.0 lufs"), Some(-14.0));
+        assert_eq!(number("-18.0 LUFS "), Some(-18.0));
+        assert_eq!(number("NaN dB"), None);
+        assert_eq!(number("inf"), None);
+    }
+
+    #[test]
+    fn r128_gain_decodes_q7_8_and_sets_minus_23_lufs_reference() {
+        let root = Path::new("/lib");
+        let path = root.join("Album/01 Track.opus");
+        let node = test_node(&path);
+
+        let mut tags = RawTagMap::new();
+        tags.insert("R128_TRACK_GAIN".into(), vec!["-512".into()]);
+        tags.insert("R128_ALBUM_GAIN".into(), vec!["256".into()]);
+        let resolved = resolve(&tags, &node, root, &[], true);
+        assert_eq!(resolved.audio.replaygain_track_gain_db, Some(-2.0));
+        assert_eq!(resolved.audio.replaygain_reference_lufs, Some(-23.0));
+        assert_eq!(resolved.album.replaygain_album_gain_db, Some(1.0));
+        assert_eq!(resolved.album.replaygain_reference_lufs, Some(-23.0));
+
+        // Explicit REPLAYGAIN_* takes priority over R128_*.
+        tags.insert("REPLAYGAIN_TRACK_GAIN".into(), vec!["-3.5db".into()]);
+        tags.insert("REPLAYGAIN_ALBUM_GAIN".into(), vec!["-4.25 dB ".into()]);
+        tags.insert(
+            "REPLAYGAIN_REFERENCE_LOUDNESS".into(),
+            vec!["-18.0 lufs".into()],
+        );
+        let resolved = resolve(&tags, &node, root, &[], true);
+        assert_eq!(resolved.audio.replaygain_track_gain_db, Some(-3.5));
+        assert_eq!(resolved.audio.replaygain_reference_lufs, Some(-18.0));
+        assert_eq!(resolved.album.replaygain_album_gain_db, Some(-4.25));
+        assert_eq!(resolved.album.replaygain_reference_lufs, Some(-18.0));
+
+        // Invalid R128 values are ignored.
+        assert_eq!(r128_gain("12.5"), None);
+        assert_eq!(r128_gain("40000"), None);
+        assert_eq!(r128_gain("bad"), None);
+    }
+
+    #[test]
+    fn mixed_r128_and_replaygain_reference_uses_minus_23_lufs_for_r128_scope() {
+        let root = Path::new("/lib");
+        let path = root.join("Album/01 Track.opus");
+        let node = test_node(&path);
+
+        // R128_TRACK_GAIN + REPLAYGAIN_REFERENCE_LOUDNESS without REPLAYGAIN_TRACK_GAIN
+        // must keep -23.0 LUFS for the track reference.
+        let mut track_tags = RawTagMap::new();
+        track_tags.insert("R128_TRACK_GAIN".into(), vec!["-512".into()]);
+        track_tags.insert(
+            "REPLAYGAIN_REFERENCE_LOUDNESS".into(),
+            vec!["-18.0 LUFS".into()],
+        );
+        let resolved_track = resolve(&track_tags, &node, root, &[], true);
+        assert_eq!(resolved_track.audio.replaygain_track_gain_db, Some(-2.0));
+        assert_eq!(resolved_track.audio.replaygain_reference_lufs, Some(-23.0));
+        assert_eq!(resolved_track.album.replaygain_album_gain_db, None);
+        assert_eq!(resolved_track.album.replaygain_reference_lufs, Some(-18.0));
+
+        // R128_ALBUM_GAIN + REPLAYGAIN_REFERENCE_LOUDNESS without REPLAYGAIN_ALBUM_GAIN
+        // must keep -23.0 LUFS for the album reference.
+        let mut album_tags = RawTagMap::new();
+        album_tags.insert("R128_ALBUM_GAIN".into(), vec!["256".into()]);
+        album_tags.insert(
+            "REPLAYGAIN_REFERENCE_LOUDNESS".into(),
+            vec!["-18.0 LUFS".into()],
+        );
+        let resolved_album = resolve(&album_tags, &node, root, &[], true);
+        assert_eq!(resolved_album.album.replaygain_album_gain_db, Some(1.0));
+        assert_eq!(resolved_album.album.replaygain_reference_lufs, Some(-23.0));
+        assert_eq!(resolved_album.audio.replaygain_track_gain_db, None);
+        assert_eq!(resolved_album.audio.replaygain_reference_lufs, Some(-18.0));
     }
 }

@@ -1,7 +1,7 @@
 mod candidates;
 mod source;
 
-use crate::actions::file::run_with_verified_content;
+use crate::actions::file::run_with_verified_content_bytes;
 use crate::actions::utils::{background_compute_concurrency, background_compute_semaphore};
 use crate::sync::model::{BlobRef, MAX_PORTABLE_FINGERPRINT_BYTES};
 use migration::catalog_identity;
@@ -28,8 +28,8 @@ use sea_orm::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use tag_editor::music_brainz::fingerprint::calc_fingerprint;
 pub use tag_editor::music_brainz::fingerprint::{Configuration, Segment};
+use tag_editor::music_brainz::fingerprint::{calc_fingerprint, calc_fingerprint_from_bytes};
 
 use crate::entities::{
     media_file_fingerprint, media_files,
@@ -64,10 +64,22 @@ fn compute_single_fingerprint(
         },
         _ => bail!("fingerprint source has no verified content identity"),
     };
-    run_with_verified_content(fsio, &file_path, &expected, || {
-        calc_fingerprint(fsio, &file_path, config)
-            .with_context(|| format!("compute fingerprint for: {}", file_path.display()))
-    })
+    run_with_verified_content_bytes(
+        fsio,
+        &file_path,
+        &expected,
+        cancel_token.as_ref(),
+        |bytes| {
+            if let Some(bytes) = bytes {
+                let extension = file_path.extension().and_then(|e| e.to_str());
+                calc_fingerprint_from_bytes(bytes, extension, config)
+                    .with_context(|| format!("compute fingerprint for: {}", file_path.display()))
+            } else {
+                calc_fingerprint(fsio, &file_path, config)
+                    .with_context(|| format!("compute fingerprint for: {}", file_path.display()))
+            }
+        },
+    )
 }
 
 pub async fn has_fingerprint(main_db: &DatabaseConnection, file_id: i32) -> Result<bool> {
@@ -87,24 +99,15 @@ pub async fn get_fingerprint_count(main_db: &DatabaseConnection) -> Result<u64> 
 }
 
 pub fn bytes_to_u32s(bytes: Vec<u8>) -> Result<Vec<u32>> {
-    if !bytes.len().is_multiple_of(4) {
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
         bail!("The length of the input byte vector must be a multiple of 4.".to_string());
     }
 
-    let mut u32s = Vec::new();
-    for chunk in bytes.chunks(4) {
-        // Use try_into to convert the byte slice to a [u8; 4] array
-        let byte_array: [u8; 4] = match chunk.try_into() {
-            Ok(arr) => arr,
-            Err(_) => {
-                // Theoretically, chunks_exact guarantees a length of 4, so this error should not occur
-                bail!("Internal error: byte chunk is not 4 bytes.".to_string());
-            }
-        };
-
+    let mut u32s = Vec::with_capacity(chunks.len());
+    for &chunk in chunks {
         // Create u32 from little-endian byte array
-        let u32_value = u32::from_le_bytes(byte_array);
-        u32s.push(u32_value);
+        u32s.push(u32::from_le_bytes(chunk));
     }
 
     Ok(u32s)
@@ -187,22 +190,44 @@ async fn collect_duplicate_files<C: ConnectionTrait>(
     db: &C,
     cancel_token: Option<&CancellationToken>,
 ) -> Result<Vec<(media_files::Model, blake3::Hash)>> {
-    let files = MediaFiles::find().all(db).await?;
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(Vec::new());
+    }
+    let duplicated_rows = MediaFileFingerprint::find()
+        .filter(media_file_fingerprint::Column::IsDuplicated.eq(1))
+        .all(db)
+        .await?;
+    if duplicated_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut unique_track_uuids: Vec<String> = Vec::with_capacity(duplicated_rows.len());
+    let mut seen_track_uuids: HashSet<String> = HashSet::with_capacity(duplicated_rows.len());
+    for row in duplicated_rows {
+        if seen_track_uuids.insert(row.track_uuid.clone()) {
+            unique_track_uuids.push(row.track_uuid);
+        }
+    }
+
     let mut duplicates = Vec::new();
-    for chunk in files.chunks(FINGERPRINT_CHUNK_SIZE) {
+    for chunk in unique_track_uuids.chunks(FINGERPRINT_CHUNK_SIZE) {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
-        let fps = batch_current_fingerprints(db, chunk).await?;
-        for file in chunk {
+        let files = MediaFiles::find()
+            .filter(media_files::Column::SourceUuid.is_in(chunk.iter().cloned()))
+            .all(db)
+            .await?;
+        let fps = batch_current_fingerprints(db, &files).await?;
+        for file in files {
             if cancel_token.is_some_and(CancellationToken::is_cancelled) {
                 return Ok(duplicates);
             }
             if let Some(row) = fps.get(&file.source_uuid)
                 && row.is_duplicated == 1
-                && fingerprint_status(row, file) == SourceStatus::Verified
+                && fingerprint_status(row, &file) == SourceStatus::Verified
             {
-                duplicates.push((file.clone(), blake3::hash(&row.fingerprint)));
+                duplicates.push((file, blake3::hash(&row.fingerprint)));
             }
         }
     }
@@ -671,4 +696,107 @@ where
         progress(reset, total);
     }
     Ok(reset)
+}
+
+#[cfg(test)]
+mod batch5_tests {
+    use super::*;
+    use crate::connection::initialize_db;
+    use sea_orm::{Database, Set};
+
+    #[test]
+    fn bytes_to_u32s_preserves_endianness_and_rejects_trailing_bytes() {
+        assert_eq!(bytes_to_u32s(vec![]).unwrap(), Vec::<u32>::new());
+        let expected = vec![0x0102_0304u32, 0xdead_beefu32, 0u32, u32::MAX];
+        let raw: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes_to_u32s(raw).unwrap(), expected);
+
+        for len in [1usize, 2, 3, 5, 7] {
+            assert!(bytes_to_u32s(vec![0u8; len]).is_err(), "len={len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_duplicate_files_returns_only_verified_duplicates() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        initialize_db(&db, "fingerprint-collect-duplicates-test").await?;
+
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let u3 = Uuid::new_v4();
+        let digest = "a".repeat(64);
+        for (id, uuid) in [(1, u1), (2, u2), (3, u3)] {
+            media_files::Entity::insert(media_files::ActiveModel {
+                id: Set(id),
+                file_name: Set(format!("{id}.ogg")),
+                directory: Set(String::new()),
+                extension: Set("ogg".into()),
+                file_hash: Set(format!("h{id}")),
+                last_modified: Set("2027".into()),
+                sample_rate: Set(44100),
+                duration: Set(10.into()),
+                source_uuid: Set(uuid.to_string()),
+                local_available: Set(true),
+                content_hash: Set(Some(digest.clone())),
+                content_size: Set(Some(1024)),
+                ..Default::default()
+            })
+            .exec(&db)
+            .await?;
+        }
+
+        async fn insert_fp(
+            db: &DatabaseConnection,
+            id: i32,
+            track: Uuid,
+            is_dup: i32,
+            src_hash: &str,
+            payload: &[u8],
+        ) -> Result<()> {
+            let fp_uuid = catalog_identity::fingerprint(
+                track,
+                Some("chromaprint"),
+                Some("rusty-chromaprint-0.3.0/default"),
+                Some(1),
+            );
+            media_file_fingerprint::Entity::insert(media_file_fingerprint::ActiveModel {
+                id: Set(id),
+                track_uuid: Set(track.to_string()),
+                source_uuid: Set(fp_uuid.to_string()),
+                algorithm: Set(Some("chromaprint".into())),
+                configuration: Set(Some("rusty-chromaprint-0.3.0/default".into())),
+                format_version: Set(Some(1)),
+                source_hash: Set(Some(src_hash.to_owned())),
+                source_size: Set(Some(1024)),
+                fingerprint: Set(payload.to_vec()),
+                is_duplicated: Set(is_dup),
+                ..Default::default()
+            })
+            .exec(db)
+            .await?;
+            Ok(())
+        }
+
+        // File 1: verified duplicate -> included
+        insert_fp(&db, 1, u1, 1, &digest, &[1, 2, 3, 4]).await?;
+        // File 2: verified non-duplicate -> excluded
+        insert_fp(&db, 2, u2, 0, &digest, &[5, 6, 7, 8]).await?;
+        // File 3: duplicate with stale source hash -> excluded
+        insert_fp(&db, 3, u3, 1, &"b".repeat(64), &[9, 10, 11, 12]).await?;
+
+        let duplicates = collect_duplicate_files(&db, None).await?;
+        assert_eq!(duplicates.len(), 1);
+        assert_eq!(duplicates[0].0.id, 1);
+        assert_eq!(duplicates[0].1, blake3::hash(&[1, 2, 3, 4]));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            collect_duplicate_files(&db, Some(&cancelled))
+                .await?
+                .is_empty()
+        );
+
+        Ok(())
+    }
 }

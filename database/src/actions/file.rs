@@ -14,7 +14,7 @@ pub use access::{
 pub(super) use content::index_cached_download;
 pub(crate) use content::{
     FileReadCancelled, canonical_download_path, run_with_captured_content_bytes,
-    run_with_verified_content, run_with_verified_content_bytes,
+    run_with_verified_content_bytes,
 };
 pub use content::{
     MANAGED_AUDIO_DIRECTORY, MAX_BLOB_BYTES, attach_download, blob_path, blob_path_for_track,

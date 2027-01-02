@@ -69,6 +69,7 @@ mod m20261219_000051_add_semantic_tone_extraction_mode;
 mod m20261225_000052_add_collection_readings;
 mod m20261230_000053_index_release_key_sources;
 mod m20270102_000054_analysis_failures_and_unique_index;
+mod m20270102_000055_add_index_media_files_cover_art_uuid;
 mod retired;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
@@ -198,6 +199,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261225_000052_add_collection_readings::Migration),
             Box::new(m20261230_000053_index_release_key_sources::Migration),
             Box::new(m20270102_000054_analysis_failures_and_unique_index::Migration),
+            Box::new(m20270102_000055_add_index_media_files_cover_art_uuid::Migration),
         ]
     }
 }

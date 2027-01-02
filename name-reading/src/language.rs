@@ -90,14 +90,36 @@ fn tagged_language(tags: &[String]) -> Option<Language> {
 /// The language of one `LANGUAGE` or `SCRIPT` value: a code, with or without a region, or a
 /// name. `Hani` stands for Han characters of any language, so it names none.
 fn language_named(value: &str) -> Option<Language> {
-    let value = value.trim().to_lowercase();
-    match value.split(['-', '_']).next()? {
-        "ja" | "jpn" | "jp" | "japanese" | "日本語" | "jpan" | "hira" | "kana" | "hrkt" => {
-            Some(Language::Japanese)
-        }
-        "zh" | "zho" | "chi" | "cmn" | "yue" | "nan" | "wuu" | "chinese" | "mandarin"
-        | "cantonese" | "中文" | "hans" | "hant" => Some(Language::Chinese),
-        _ => None,
+    let base = value.trim().split(['-', '_']).next()?;
+    if matches!(base, "日本語")
+        || [
+            "ja", "jpn", "jp", "japanese", "jpan", "hira", "kana", "hrkt",
+        ]
+        .iter()
+        .any(|tag| base.eq_ignore_ascii_case(tag))
+    {
+        Some(Language::Japanese)
+    } else if matches!(base, "中文")
+        || [
+            "zh",
+            "zho",
+            "chi",
+            "cmn",
+            "yue",
+            "nan",
+            "wuu",
+            "chinese",
+            "mandarin",
+            "cantonese",
+            "hans",
+            "hant",
+        ]
+        .iter()
+        .any(|tag| base.eq_ignore_ascii_case(tag))
+    {
+        Some(Language::Chinese)
+    } else {
+        None
     }
 }
 
@@ -163,5 +185,19 @@ mod tests {
         for other in ["みゆき", "아이유", "Aurora"] {
             assert!(!contains_kanji(other), "{other}");
         }
+    }
+
+    #[test]
+    fn language_named_matches_ascii_case_insensitively_with_regions() {
+        assert_eq!(language_named(" JA "), Some(Language::Japanese));
+        assert_eq!(language_named("jpn-JP"), Some(Language::Japanese));
+        assert_eq!(language_named("Japanese"), Some(Language::Japanese));
+        assert_eq!(language_named("Hira"), Some(Language::Japanese));
+        assert_eq!(language_named("ZH_hant"), Some(Language::Chinese));
+        assert_eq!(language_named("CMN"), Some(Language::Chinese));
+        assert_eq!(language_named("Mandarin"), Some(Language::Chinese));
+        assert_eq!(language_named("Hani"), None);
+        assert_eq!(language_named("en-US"), None);
+        assert_eq!(language_named(""), None);
     }
 }

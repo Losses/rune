@@ -139,6 +139,7 @@ pub(crate) fn file_version_snapshot(fsio: &FsIo, path: &Path) -> Option<(u64, u6
 /// full-file hash; otherwise falls back to re-hashing to confirm the bytes did
 /// not change mid-flight. Returns `Ok(None)` when pre- or post-verification
 /// fails.
+#[cfg(test)]
 pub(crate) fn run_with_verified_content<T>(
     fsio: &FsIo,
     path: &Path,
@@ -424,6 +425,7 @@ pub(crate) fn run_with_captured_content_bytes<T>(
 /// remote scan deferred full-file hashing), computes the identity once before
 /// `work` and re-hashes afterwards only if the `(size, mtime)` snapshot changed
 /// or is unavailable.
+#[cfg(test)]
 pub(crate) fn run_with_captured_content<T>(
     fsio: &FsIo,
     path: &Path,

@@ -1,4 +1,4 @@
-use crate::actions::file::{get_files_by_ids, hash_file, run_with_verified_content};
+use crate::actions::file::{get_files_by_ids, hash_file, run_with_verified_content_bytes};
 use crate::actions::utils::background_compute_concurrency;
 use crate::error::ExpectedError;
 use crate::sync::SeaOrmSyncStore;
@@ -406,14 +406,30 @@ where
                 let expected = file_reference(&file);
                 let inspected = task::spawn_blocking(move || {
                     if let Some(expected) = &expected {
-                        run_with_verified_content(&fs, &path, expected, || {
-                            Ok(cover_art::extract_cover_art_binary_checked_with_cache(
-                                &fs,
-                                Some(&root),
-                                &path,
-                                &external_cache,
-                            ))
-                        })
+                        run_with_verified_content_bytes(
+                            &fs,
+                            &path,
+                            expected,
+                            token.as_ref(),
+                            |bytes| {
+                                if let Some(bytes) = bytes {
+                                    Ok(cover_art::extract_cover_art_from_bytes_checked_with_cache(
+                                        &fs,
+                                        Some(&root),
+                                        &path,
+                                        bytes,
+                                        &external_cache,
+                                    ))
+                                } else {
+                                    Ok(cover_art::extract_cover_art_binary_checked_with_cache(
+                                        &fs,
+                                        Some(&root),
+                                        &path,
+                                        &external_cache,
+                                    ))
+                                }
+                            },
+                        )
                         .ok()
                         .flatten()
                     } else {
@@ -1026,6 +1042,9 @@ mod tests {
 }
 
 /// Store an already-verified body in the primary artwork table within the caller transaction.
+///
+/// All `ensure!` checks (duplicate identity and collision detection) run before the single SQL
+/// write, so any error in `batch_tx` rolls back cleanly with no orphan cover bodies.
 async fn attach_verified_body_on(
     tx: &sea_orm::DatabaseTransaction,
     id: Uuid,
@@ -1185,23 +1204,30 @@ async fn assign_inspected_batch(
     if items.is_empty() {
         return Ok(failures);
     }
-    // Precompute artwork digests before acquiring the SQLite/sync write lock.
-    let prepared: Vec<(
-        media_files::Model,
-        Option<cover_art::CoverArt>,
-        Option<String>,
-    )> = items
-        .into_iter()
-        .map(|(observed, art)| {
-            let digest = art
-                .as_ref()
-                .map(|a| blake3::hash(&a.data).to_hex().to_string());
-            (observed, art, digest)
-        })
-        .collect();
+    // Precompute artwork digests and validate bodies before acquiring the SQLite/sync write lock.
+    type PreparedArtwork = (Uuid, String, cover_art::CoverArt);
+    let mut prepared: Vec<(media_files::Model, Option<PreparedArtwork>)> =
+        Vec::with_capacity(items.len());
+    for (observed, art) in items {
+        let Some(art) = art else {
+            prepared.push((observed, None));
+            continue;
+        };
+        let digest = blake3::hash(&art.data).to_hex().to_string();
+        let id = catalog_identity::artwork(&digest);
+        let size = art.data.len() as u64;
+        if let Err(error) = verify_body(id, &digest, size, &art.data) {
+            failures.push((observed.id, error));
+            continue;
+        }
+        prepared.push((observed, Some((id, digest, art))));
+    }
+    if prepared.is_empty() {
+        return Ok(failures);
+    }
     let batch_tx = db.begin().await?;
     store.lock(&batch_tx).await?;
-    let ids: Vec<i32> = prepared.iter().map(|(file, _, _)| file.id).collect();
+    let ids: Vec<i32> = prepared.iter().map(|(file, _)| file.id).collect();
     let mut current_rows = HashMap::new();
     for chunk in ids.chunks(ASSIGNMENT_ID_CHUNK) {
         for row in media_files::Entity::find()
@@ -1212,10 +1238,16 @@ async fn assign_inspected_batch(
             current_rows.insert(row.id, row);
         }
     }
+    let checked_at = Utc::now().to_rfc3339();
     let mut attached_artworks: collections::HashSet<Uuid> = collections::HashSet::new();
-    let mut pending_authors: Vec<ObjectKey> = Vec::new();
+    let mut failed_artworks: collections::HashMap<Uuid, String> = collections::HashMap::new();
+    let mut pending_artwork_authors: Vec<ObjectKey> = Vec::new();
+    let mut pending_track_authors: Vec<ObjectKey> = Vec::new();
     let mut unchanged_none_ids: Vec<i32> = Vec::new();
-    for (observed, art, digest) in prepared {
+    let mut cleared_none_ids: Vec<i32> = Vec::new();
+    let mut updates_by_cover_uuid: HashMap<String, Vec<i32>> = HashMap::new();
+
+    for (observed, art) in prepared {
         let (file_id, current) = match checked_inspection(&current_rows, &observed) {
             Ok(checked) => checked,
             Err(error) => {
@@ -1228,80 +1260,94 @@ async fn assign_inspected_batch(
             unchanged_none_ids.push(observed.id);
             continue;
         }
-        let mut authors: Vec<ObjectKey> = Vec::new();
-        let mut newly_attached: Option<Uuid> = None;
-        let savepoint = batch_tx.begin().await?;
-        let assigned = async {
-            let new_cover_uuid = if let (Some(art), Some(digest)) = (art, digest) {
-                let id = catalog_identity::artwork(&digest);
+        let new_cover_uuid = if let Some((id, digest, art)) = art {
+            if let Some(message) = failed_artworks.get(&id) {
+                failures.push((observed.id, anyhow::anyhow!("{message}")));
+                continue;
+            }
+            if !attached_artworks.contains(&id) {
                 let size = art.data.len() as u64;
-                if !attached_artworks.contains(&id) {
-                    attach_body(
-                        &savepoint,
-                        id,
-                        &digest,
-                        size,
-                        art.data,
-                        Some(art.primary_color),
-                    )
-                    .await?;
-                    newly_attached = Some(id);
-                    authors.push(ObjectKey {
-                        collection: Collection::Artworks,
-                        id,
-                    });
+                if let Err(error) = attach_verified_body_on(
+                    &batch_tx,
+                    id,
+                    &digest,
+                    size,
+                    art.data,
+                    Some(art.primary_color),
+                )
+                .await
+                {
+                    failed_artworks.insert(id, format!("{error:#}"));
+                    failures.push((observed.id, error));
+                    continue;
                 }
-                Some(id.to_string())
-            } else {
-                None
-            };
+                attached_artworks.insert(id);
+                pending_artwork_authors.push(ObjectKey {
+                    collection: Collection::Artworks,
+                    id,
+                });
+            }
+            Some(id.to_string())
+        } else {
+            None
+        };
+        if current.cover_art_uuid != new_cover_uuid {
+            pending_track_authors.push(ObjectKey {
+                collection: Collection::Tracks,
+                id: file_id,
+            });
+        }
+        match new_cover_uuid {
+            Some(uuid_str) => updates_by_cover_uuid
+                .entry(uuid_str)
+                .or_default()
+                .push(current.id),
+            None => cleared_none_ids.push(current.id),
+        }
+    }
+
+    for (uuid_str, file_ids) in updates_by_cover_uuid {
+        for chunk in file_ids.chunks(ASSIGNMENT_ID_CHUNK) {
             media_files::Entity::update_many()
                 .col_expr(
                     media_files::Column::CoverArtUuid,
-                    Expr::value(new_cover_uuid.clone()),
+                    Expr::value(Some(uuid_str.clone())),
                 )
                 .col_expr(
                     media_files::Column::CoverArtCheckedAt,
-                    Expr::value(Some(Utc::now().to_rfc3339())),
+                    Expr::value(Some(checked_at.clone())),
                 )
-                .filter(media_files::Column::Id.eq(current.id))
-                .exec(&savepoint)
+                .filter(media_files::Column::Id.is_in(chunk.iter().copied()))
+                .exec(&batch_tx)
                 .await?;
-            // An unchanged assignment leaves the replicated track payload identical.
-            if current.cover_art_uuid != new_cover_uuid {
-                authors.push(ObjectKey {
-                    collection: Collection::Tracks,
-                    id: file_id,
-                });
-            }
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        match assigned {
-            Ok(()) => {
-                savepoint.commit().await?;
-                if let Some(id) = newly_attached {
-                    attached_artworks.insert(id);
-                }
-                pending_authors.extend(authors);
-            }
-            Err(error) => {
-                savepoint.rollback().await?;
-                failures.push((observed.id, error));
-            }
         }
     }
-    for chunk in unchanged_none_ids.chunks(ASSIGNMENT_ID_CHUNK) {
+    for chunk in cleared_none_ids.chunks(ASSIGNMENT_ID_CHUNK) {
         media_files::Entity::update_many()
             .col_expr(
+                media_files::Column::CoverArtUuid,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(
                 media_files::Column::CoverArtCheckedAt,
-                Expr::value(Some(Utc::now().to_rfc3339())),
+                Expr::value(Some(checked_at.clone())),
             )
             .filter(media_files::Column::Id.is_in(chunk.iter().copied()))
             .exec(&batch_tx)
             .await?;
     }
-    flush_cover_authors_on(&batch_tx, store, &pending_authors).await?;
+    for chunk in unchanged_none_ids.chunks(ASSIGNMENT_ID_CHUNK) {
+        media_files::Entity::update_many()
+            .col_expr(
+                media_files::Column::CoverArtCheckedAt,
+                Expr::value(Some(checked_at.clone())),
+            )
+            .filter(media_files::Column::Id.is_in(chunk.iter().copied()))
+            .exec(&batch_tx)
+            .await?;
+    }
+    pending_artwork_authors.extend(pending_track_authors);
+    flush_cover_authors_on(&batch_tx, store, &pending_artwork_authors).await?;
     batch_tx.commit().await?;
     Ok(failures)
 }
