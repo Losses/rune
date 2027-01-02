@@ -785,6 +785,16 @@ pub fn activate_installed_asset_with_previous(
     Ok(())
 }
 
+/// Detach external overrides for all well-known assets, falling back to bundled/embedded defaults.
+///
+/// Called when `AssetStore` cannot be opened on startup so the node never inherits stale external
+/// overrides from an earlier node instance.
+pub fn deactivate_all_external_assets() {
+    for asset_id in WELL_KNOWN_ASSET_IDS {
+        deactivate_asset(asset_id);
+    }
+}
+
 /// Detach an external asset override and fall back to bundled/embedded defaults (if available).
 pub fn deactivate_asset(asset_id: &str) {
     match asset_id {

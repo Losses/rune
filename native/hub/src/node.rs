@@ -306,7 +306,11 @@ pub struct NodeContext {
     /// Serialises consent writes and resets for `online_lyrics`.
     pub(crate) online_lyrics_update: Mutex<()>,
     /// Lazy-loaded external models and dictionary store rooted at `<config_dir>/models`.
-    pub asset_store: Arc<AssetStore>,
+    /// `None` when the store failed to open on startup so optional asset failures never block node
+    /// initialization or overwrite an unreadable `index.json`.
+    pub asset_store: Option<Arc<AssetStore>>,
+    /// Startup error detail when [`Self::asset_store`] is unavailable.
+    pub asset_store_init_error: Option<String>,
     /// Active remote catalog source mode (`Default`, `Custom`, or `Disabled`).
     pub asset_source_mode: StdMutex<crate::messages::AssetManifestSourceMode>,
     /// Per-node download progress and error tracker for the asset management UI.
@@ -856,9 +860,24 @@ impl NodeContext {
             services.lyrics.clone(),
             Arc::clone(&services.clock),
         ));
-        let (asset_store, asset_source_mode) =
-            asset_runtime::build_asset_store_with_mode(Path::new(config_path))?;
-        asset_runtime::sync_installed_assets(&asset_store);
+        let (asset_store, asset_source_mode, asset_store_init_error) =
+            match asset_runtime::build_asset_store_with_mode(Path::new(config_path)) {
+                Ok((store, mode)) => {
+                    asset_runtime::sync_installed_assets(&store);
+                    (Some(store), mode, None)
+                }
+                Err(err) => {
+                    log::error!(
+                        "Failed to initialize asset store under '{config_path}': {err:#}; continuing with offline asset management unavailable"
+                    );
+                    asset_runtime::deactivate_all_external_assets();
+                    (
+                        None,
+                        crate::messages::AssetManifestSourceMode::Disabled,
+                        Some(format!("{err:#}")),
+                    )
+                }
+            };
         let asset_progress = Arc::new(asset_runtime::AssetProgressTracker::default());
         let (handoff_playback_events, _) = broadcast::channel(128);
         let node = Arc::new(Self {
@@ -890,6 +909,7 @@ impl NodeContext {
             online_lyrics,
             online_lyrics_update: Mutex::new(()),
             asset_store,
+            asset_store_init_error,
             asset_source_mode: StdMutex::new(asset_source_mode),
             asset_progress,
             asset_lifecycle: RwLock::new(true),
@@ -1738,12 +1758,26 @@ impl NodeContext {
         })
     }
 
+    /// Return the initialized [`AssetStore`], or the startup failure reason if asset management
+    /// is unavailable for this node.
+    pub fn asset_store(&self) -> std::result::Result<&Arc<AssetStore>, String> {
+        self.asset_store.as_ref().ok_or_else(|| {
+            self.asset_store_init_error
+                .as_deref()
+                .map(|err| format!("Asset store is unavailable: {err}"))
+                .unwrap_or_else(|| "Asset store is unavailable".to_owned())
+        })
+    }
+
     /// Download, verify, install, and transactionally hot-load the asset identified by `asset_id`.
     ///
     /// Activation runs inside `AssetStore`'s commit transaction before `index.json` is persisted,
     /// old directories are recycled, or `DownloadPhase::Completed` is emitted. When `asset_id` is
     /// the Japanese IPADIC dictionary, refreshes readings on the currently open local library.
     pub async fn ensure_and_activate_asset(&self, asset_id: &str) -> Result<InstalledAsset> {
+        let store = self
+            .asset_store()
+            .map_err(|detail| anyhow::anyhow!(detail))?;
         let life = self.asset_lifecycle.read().await;
         if !*life || self.token.is_cancelled() {
             return Err(asset_store::AssetStoreError::Cancelled {
@@ -1754,10 +1788,7 @@ impl NodeContext {
         let dict_gen_before =
             (asset_id == ASSET_ID_IPADIC).then(name_reading::dictionary_generation);
         let hooks = asset_runtime::asset_install_hooks(asset_id, Arc::clone(&self.token));
-        let result = self
-            .asset_store
-            .ensure_asset_with_hooks(asset_id, hooks)
-            .await;
+        let result = store.ensure_asset_with_hooks(asset_id, hooks).await;
         match result {
             Ok(installed) => {
                 if asset_id == ASSET_ID_IPADIC && !self.token.is_cancelled() {
@@ -1779,6 +1810,9 @@ impl NodeContext {
 
     /// Remove an installed asset from disk and detach any active external runtime override.
     pub async fn remove_and_deactivate_asset(&self, asset_id: &str) -> Result<bool> {
+        let store = self
+            .asset_store()
+            .map_err(|detail| anyhow::anyhow!(detail))?;
         let life = self.asset_lifecycle.read().await;
         if !*life || self.token.is_cancelled() {
             return Err(asset_store::AssetStoreError::Cancelled {
@@ -1795,8 +1829,7 @@ impl NodeContext {
                 asset_runtime::deactivate_asset(&id_owned);
             }
         });
-        let result = self
-            .asset_store
+        let result = store
             .remove_asset_async_with_hook(asset_id, Some(deactivator))
             .await;
         match result {
@@ -2950,12 +2983,16 @@ impl NodeContext {
             Ok(())
         };
         self.token.cancel();
-        self.asset_store.begin_shutdown();
+        if let Some(store) = &self.asset_store {
+            store.begin_shutdown();
+        }
         {
             let mut gate = self.asset_lifecycle.write().await;
             *gate = false;
         }
-        self.asset_store.shutdown_and_drain().await;
+        if let Some(store) = &self.asset_store {
+            store.shutdown_and_drain().await;
+        }
         if let Some(params) = self
             .current_ui
             .lock()
@@ -3454,7 +3491,9 @@ mod nofile_tests {
 
 impl Drop for NodeContext {
     fn drop(&mut self) {
-        self.asset_store.begin_shutdown();
+        if let Some(store) = &self.asset_store {
+            store.begin_shutdown();
+        }
         self.token.cancel();
     }
 }

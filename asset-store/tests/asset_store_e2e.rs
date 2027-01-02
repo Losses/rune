@@ -3161,19 +3161,25 @@ async fn partial_directory_deletion_preserves_index_and_allows_retry_cleanup() {
     let installed = store.ensure_entry(&entry, None).await.expect("install");
     let target_dir = installed.dir_path();
     let sub_dir = target_dir.join("sub");
-    // Lock only `sub/` so `remove_dir_all` deletes `required.bin` first and fails on `sub/locked.bin`.
+    // Deterministically damage the installation by deleting `required.bin` before locking `sub/`,
+    // rather than relying on `remove_dir_all` traversal order across filesystems.
+    std::fs::remove_file(target_dir.join("required.bin")).expect("remove required.bin");
     std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o555)).expect("chmod sub");
 
     let err = store.remove_asset_async(&entry.id).await;
     assert!(err.is_err());
 
-    // Even if `required.bin` was already unlinked, `indexed_asset` and `list_indexed` preserve
-    // ownership across store reopen, and retrying after unlocking cleans up cleanly.
+    // `installed_asset` must report None because `required.bin` is missing, while `indexed_asset`
+    // and `list_indexed` preserve ownership across store reopen so retrying after unlocking cleans
+    // up cleanly.
+    assert!(store.installed_asset(&entry.id).is_none());
     assert!(store.indexed_asset(&entry.id).is_some());
     assert_eq!(store.list_indexed().len(), 1);
     let reopened =
         AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("reopen");
+    assert!(reopened.installed_asset(&entry.id).is_none());
     assert!(reopened.indexed_asset(&entry.id).is_some());
+    assert_eq!(reopened.list_indexed().len(), 1);
 
     std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o755)).expect("unlock sub");
     assert!(
@@ -3267,4 +3273,207 @@ async fn startup_sweeps_orphaned_blob_dirs_unless_index_missing_or_corrupt_backu
     assert!(preserved.exists(), "missing index must not sweep blobs");
 
     server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_open_skips_orphan_sweep_while_install_holds_store_lock() {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    use asset_store::InstallHooks;
+    use tokio::sync::oneshot;
+
+    let payload = b"in-flight-lock-payload".to_vec();
+    let body = payload.clone();
+    let router = Router::new().route("/pack.bin", get(move || async move { body }));
+    let (base, server) = start_server(router).await;
+    let dir = TempDir::new().expect("dir");
+    let store =
+        Arc::new(AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("store"));
+
+    // Seed an initial index.json so subsequent opens would otherwise enable orphan sweeping.
+    let mut seed = sample_file_entry(base.join("pack.bin").expect("u").as_str(), &payload);
+    seed.id = "seed-pack".to_owned();
+    store.ensure_entry(&seed, None).await.expect("seed install");
+
+    // Pre-create an unindexed orphan dir to observe whether concurrent open skips sweeping.
+    let unindexed_orphan = dir.path().join("blobs/seed-pack/preexisting-orphan");
+    std::fs::create_dir_all(&unindexed_orphan).expect("mkdir orphan");
+    std::fs::write(unindexed_orphan.join("stale.bin"), b"stale").expect("write stale");
+
+    // Pause Process A inside activator (after publish_staged_dir, before commit_index_locked)
+    // while holding the shared cross-process store lock.
+    let (entered_tx, entered_rx) = oneshot::channel::<PathBuf>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let hooks = InstallHooks {
+        validator: None,
+        activator: Some(Arc::new(move |candidate| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(candidate.dir_path());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+            Ok(())
+        })),
+        rollback: None,
+    };
+
+    let mut target = sample_file_entry(base.join("pack.bin").expect("u").as_str(), &payload);
+    target.id = "inflight-pack".to_owned();
+    let store_bg = Arc::clone(&store);
+    let target_bg = target.clone();
+    let install_task = tokio::spawn(async move {
+        store_bg
+            .ensure_entry_with_hooks(&target_bg, None, hooks)
+            .await
+    });
+
+    let published_dir = entered_rx.await.expect("activator reached");
+    assert!(
+        published_dir.exists(),
+        "candidate dir is published before index commit"
+    );
+
+    // Simulating a second app instance opening the same store root during Process A's
+    // publish-through-commit window: open must succeed promptly, skip orphan sweep, and keep
+    // Process A's published candidate directory intact.
+    let _second =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("second open");
+    assert!(
+        published_dir.exists(),
+        "second open must not sweep an in-flight published directory"
+    );
+    assert!(
+        unindexed_orphan.exists(),
+        "second open must defer orphan sweep while store lock is held"
+    );
+
+    // Release Process A to finish committing index.json.
+    release_tx.send(()).expect("release activator");
+    let installed = install_task
+        .await
+        .expect("join install")
+        .expect("install succeeds");
+    assert_eq!(installed.dir_path(), published_dir);
+    assert!(store.installed_asset("inflight-pack").is_some());
+
+    // Once Process A drops the shared lock, a later open acquires the exclusive lock, sweeps the
+    // real orphan, and preserves the newly committed installation.
+    let later =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("later open");
+    assert!(
+        !unindexed_orphan.exists(),
+        "later open must retry and sweep real orphan"
+    );
+    assert!(later.installed_asset("inflight-pack").is_some());
+    assert!(published_dir.exists());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn materialized_dir_inside_managed_blobs_is_rejected_and_indexed_external_path_protected() {
+    struct FixedDirTransport {
+        dir: std::path::PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl AssetTransport for FixedDirTransport {
+        async fn fetch_manifest(
+            &self,
+            _manifest_url: &Url,
+        ) -> Result<AssetManifest, AssetStoreError> {
+            Err(AssetStoreError::ManifestNotConfigured)
+        }
+
+        async fn fetch_asset(
+            &self,
+            _entry: &AssetManifestEntry,
+            _resolved_url: &Url,
+            _dest: &TransportDestination,
+            _progress: ProgressSink,
+            _cancel: CancellationToken,
+        ) -> Result<TransportOutcome, AssetStoreError> {
+            Ok(TransportOutcome::MaterializedDir {
+                path: self.dir.clone(),
+            })
+        }
+    }
+
+    let dir = TempDir::new().expect("dir");
+    let inside_blobs = dir.path().join("blobs/ext-pack/v1");
+    std::fs::create_dir_all(&inside_blobs).expect("mkdir inside blobs");
+    std::fs::write(inside_blobs.join("model.bin"), b"external-bytes").expect("write model");
+
+    // 1. Installing a MaterializedDir inside `<root>/blobs` must be rejected at install time
+    // without deleting the external files.
+    let transport = Arc::new(FixedDirTransport {
+        dir: inside_blobs.clone(),
+    });
+    let store =
+        AssetStore::with_transport(AssetStoreConfig::new(dir.path().to_path_buf()), transport)
+            .expect("open store");
+    let entry = AssetManifestEntry {
+        id: "ext-pack".to_owned(),
+        version: "1".to_owned(),
+        format_version: 1,
+        format: AssetFormat::File,
+        url: "https://example.invalid/ext.bin".to_owned(),
+        sha256: sha256_hex(b"external-bytes"),
+        size_bytes: 14,
+        entry_filename: Some("model.bin".to_owned()),
+        required_files: vec!["model.bin".to_owned()],
+        policy: DownloadPolicy::OnDemand,
+    };
+    let err = store.ensure_entry(&entry, None).await;
+    assert!(
+        matches!(err, Err(AssetStoreError::ValidationFailed { .. })),
+        "MaterializedDir inside blobs must be rejected, got {err:?}"
+    );
+    assert!(
+        inside_blobs.join("model.bin").is_file(),
+        "rejection must not delete externally managed files"
+    );
+
+    // 2. Even if an existing index.json already records an external_path inside `<root>/blobs`,
+    // reopening the store must NOT sweep that directory while still sweeping unrelated orphans.
+    let unrelated_orphan = dir.path().join("blobs/ext-pack/orphan-v0");
+    std::fs::create_dir_all(&unrelated_orphan).expect("mkdir orphan");
+    std::fs::write(unrelated_orphan.join("old.bin"), b"old").expect("write old");
+
+    let index_json = serde_json::json!({
+        "assets": {
+            "ext-pack": {
+                "id": "ext-pack",
+                "version": "1",
+                "format_version": 1,
+                "format": "file",
+                "sha256": entry.sha256,
+                "size_bytes": 14,
+                "disk_size_bytes": 14,
+                "entry_filename": "model.bin",
+                "required_files": ["model.bin"],
+                "dir_rel_path": "",
+                "external_path": inside_blobs,
+            }
+        }
+    });
+    std::fs::write(
+        dir.path().join("index.json"),
+        serde_json::to_vec_pretty(&index_json).expect("serialize index"),
+    )
+    .expect("write index");
+
+    let reopened =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("reopen");
+    assert!(
+        inside_blobs.join("model.bin").is_file(),
+        "indexed external_path under blobs must be protected from orphan sweep"
+    );
+    assert!(
+        !unrelated_orphan.exists(),
+        "unrelated orphan under blobs should still be swept"
+    );
+    assert!(reopened.installed_asset("ext-pack").is_some());
 }

@@ -30,6 +30,7 @@ use crate::transport::{
 };
 
 const INDEX_FILENAME: &str = "index.json";
+const STORE_LOCK_FILENAME: &str = ".store.lock";
 const CACHE_DIRNAME: &str = "cache";
 const MANIFEST_CACHE_FILENAME: &str = "manifest.json";
 const BLOBS_DIRNAME: &str = "blobs";
@@ -429,10 +430,12 @@ impl AssetStore {
         transport: Arc<dyn AssetTransport>,
     ) -> Result<Self, AssetStoreError> {
         fs::create_dir_all(&config.root_dir)?;
+        let exclusive_lock = try_acquire_store_exclusive_lock(&config.root_dir);
         let loaded = load_index(&config.root_dir)?;
-        if loaded.can_sweep_orphans {
+        if exclusive_lock.is_some() && loaded.can_sweep_orphans {
             sweep_orphaned_blob_dirs(&config.root_dir, &loaded.index);
         }
+        drop(exclusive_lock);
         let (progress_tx, _) = broadcast::channel(PROGRESS_CHANNEL_CAPACITY);
         let manifest_state = Arc::new(RwLock::new(ManifestState {
             url: config.manifest_url.clone(),
@@ -2211,6 +2214,14 @@ async fn execute_install_attempt(
                     .cloned()
                     .map(|a| a.with_root(&commit_config.root_dir));
 
+                let _store_lock = match acquire_store_shared_lock(&commit_config.root_dir) {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&commit_extract);
+                        return Err(err);
+                    }
+                };
+
                 if let Err(err) = fs::create_dir_all(&asset_parent) {
                     let _ = fs::remove_dir_all(&commit_extract);
                     return Err(AssetStoreError::Io(err));
@@ -2309,6 +2320,7 @@ async fn execute_install_attempt(
                 store_root: config.root_dir.clone(),
             };
             verify_materialized_asset(&candidate)?;
+            ensure_materialized_outside_managed_dirs(&config.root_dir, &entry.id, &path)?;
             if let Some(validate_fn) = hooks.validator {
                 let v_entry = entry.clone();
                 let v_res = tokio::task::spawn_blocking(move || validate_fn(&path, &v_entry))
@@ -2362,6 +2374,8 @@ async fn execute_install_attempt(
                     .get(&commit_entry.id)
                     .cloned()
                     .map(|a| a.with_root(&commit_config.root_dir));
+
+                let _store_lock = acquire_store_shared_lock(&commit_config.root_dir)?;
 
                 if let Some(activate_fn) = activator
                     && let Err(detail) = activate_fn(&candidate)
@@ -2847,6 +2861,104 @@ async fn verify_and_activate_installed_match(
     })?
 }
 
+struct StoreFileLock(File);
+
+impl Drop for StoreFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn open_store_lock_file(root_dir: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(root_dir.join(STORE_LOCK_FILENAME))
+}
+
+fn try_acquire_store_exclusive_lock(root_dir: &Path) -> Option<StoreFileLock> {
+    let file = match open_store_lock_file(root_dir) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!(
+                "asset-store: failed to open store lock at {} (skipping orphan sweep): {err}",
+                root_dir.join(STORE_LOCK_FILENAME).display()
+            );
+            return None;
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Some(StoreFileLock(file)),
+        Err(fs::TryLockError::WouldBlock) => None,
+        Err(fs::TryLockError::Error(err)) => {
+            eprintln!(
+                "asset-store: failed to lock {} (skipping orphan sweep): {err}",
+                root_dir.join(STORE_LOCK_FILENAME).display()
+            );
+            None
+        }
+    }
+}
+
+fn acquire_store_shared_lock(root_dir: &Path) -> Result<StoreFileLock, AssetStoreError> {
+    let file = open_store_lock_file(root_dir)?;
+    file.lock_shared()?;
+    Ok(StoreFileLock(file))
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path;
+    let mut suffix = Vec::new();
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(mut canon) = fs::canonicalize(parent) {
+                    for part in suffix.into_iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    path.to_path_buf()
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let a = canonicalize_best_effort(a);
+    let b = canonicalize_best_effort(b);
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+fn ensure_materialized_outside_managed_dirs(
+    root_dir: &Path,
+    asset_id: &str,
+    materialized_dir: &Path,
+) -> Result<(), AssetStoreError> {
+    let blobs_root = root_dir.join(BLOBS_DIRNAME);
+    let staging_root = root_dir.join(STAGING_DIRNAME);
+    if paths_overlap(materialized_dir, &blobs_root)
+        || paths_overlap(materialized_dir, &staging_root)
+    {
+        return Err(AssetStoreError::ValidationFailed {
+            id: asset_id.to_owned(),
+            detail: format!(
+                "materialized asset directory '{}' must not overlap store-managed blobs or staging directories",
+                materialized_dir.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 struct LoadedIndex {
     index: StoreIndex,
     can_sweep_orphans: bool,
@@ -2858,9 +2970,16 @@ fn has_corrupt_index_backup(root_dir: &Path) -> bool {
         // Conservatively skip orphan sweeping if the store root cannot be listed.
         return true;
     };
-    entries
-        .flatten()
-        .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+    for entry in entries {
+        let Ok(entry) = entry else {
+            // Conservatively skip orphan sweeping if any directory entry cannot be enumerated.
+            return true;
+        };
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 fn sweep_orphaned_blob_dirs(root_dir: &Path, index: &StoreIndex) {
@@ -2878,11 +2997,26 @@ fn sweep_orphaned_blob_dirs(root_dir: &Path, index: &StoreIndex) {
         .filter(|asset| asset.external_path.is_none() && !asset.dir_rel_path.is_empty())
         .map(|asset| asset.dir_rel_path.replace('\\', "/"))
         .collect();
+    let protected_external_paths: Vec<PathBuf> = index
+        .assets
+        .values()
+        .filter_map(|asset| asset.external_path.as_deref().map(canonicalize_best_effort))
+        .collect();
 
     let Ok(id_dirs) = fs::read_dir(&blobs_root) else {
         return;
     };
-    for id_entry in id_dirs.flatten() {
+    for id_entry in id_dirs {
+        let id_entry = match id_entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!(
+                    "asset-store: failed to enumerate blobs root {} during orphan sweep: {err}",
+                    blobs_root.display()
+                );
+                continue;
+            }
+        };
         let Ok(id_ft) = id_entry.file_type() else {
             continue;
         };
@@ -2895,7 +3029,17 @@ fn sweep_orphaned_blob_dirs(root_dir: &Path, index: &StoreIndex) {
         let Ok(blob_dirs) = fs::read_dir(id_entry.path()) else {
             continue;
         };
-        for blob_entry in blob_dirs.flatten() {
+        for blob_entry in blob_dirs {
+            let blob_entry = match blob_entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    eprintln!(
+                        "asset-store: failed to enumerate {} during orphan sweep: {err}",
+                        id_entry.path().display()
+                    );
+                    continue;
+                }
+            };
             let Ok(blob_ft) = blob_entry.file_type() else {
                 continue;
             };
@@ -2906,12 +3050,17 @@ fn sweep_orphaned_blob_dirs(root_dir: &Path, index: &StoreIndex) {
                 continue;
             };
             let rel = format!("{BLOBS_DIRNAME}/{id_name}/{blob_name}");
+            let blob_path = blob_entry.path();
+            let overlaps_external = protected_external_paths
+                .iter()
+                .any(|ext| paths_overlap(&blob_path, ext));
             if !referenced.contains(&rel)
-                && let Err(err) = fs::remove_dir_all(blob_entry.path())
+                && !overlaps_external
+                && let Err(err) = fs::remove_dir_all(&blob_path)
             {
                 eprintln!(
                     "asset-store: failed to sweep orphaned blob directory {} (will retry on next open): {err}",
-                    blob_entry.path().display()
+                    blob_path.display()
                 );
             }
         }

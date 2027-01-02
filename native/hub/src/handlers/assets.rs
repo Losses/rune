@@ -66,6 +66,37 @@ impl ProgressForwarder {
         });
         *guard = Some((Arc::downgrade(store), handle));
     }
+
+    fn detach(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, prev_handle)) = guard.take() {
+            prev_handle.abort();
+        }
+    }
+}
+
+fn attach_progress_forwarder(forwarder: &ProgressForwarder, node: &NodeContext) {
+    if let Some(store) = &node.asset_store {
+        forwarder.ensure_attached(store, &node.asset_progress);
+    } else {
+        forwarder.detach();
+    }
+}
+
+fn require_asset_store<'a, T: RequestCallId>(
+    node: &'a NodeContext,
+    request: &T,
+    request_name: &str,
+) -> HandlerResult<&'a Arc<AssetStore>> {
+    node.asset_store().map_err(|detail| {
+        Box::new(RequestFailedResponse::for_request(
+            request,
+            request_name,
+            RequestErrorKind::Unavailable,
+            detail,
+            None,
+        ))
+    })
 }
 
 fn unavailable_failure<T: RequestCallId>(request: &T, request_name: &str) -> RequestFailedResponse {
@@ -97,33 +128,35 @@ fn current_source_mode(node: &NodeContext) -> AssetManifestSourceMode {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn handle_list(node: Arc<NodeContext>, request: &ListAssetsRequest) -> ListAssetsResponse {
+async fn handle_list(
+    node: Arc<NodeContext>,
+    request: &ListAssetsRequest,
+) -> HandlerResult<ListAssetsResponse> {
+    let store = Arc::clone(require_asset_store(&node, request, "ListAssetsRequest")?);
     let call_id = request.call_id;
     let source_mode = current_source_mode(&node);
-    let node_for_snap = Arc::clone(&node);
+    let progress = Arc::clone(&node.asset_progress);
     let snapshot = tokio::task::spawn_blocking(move || {
-        build_asset_status_snapshot_for_mode(
-            &node_for_snap.asset_store,
-            &node_for_snap.asset_progress,
-            source_mode,
-        )
+        build_asset_status_snapshot_for_mode(&store, &progress, source_mode)
     })
     .await
-    .unwrap_or_else(|_| crate::asset_runtime::AssetStatusSnapshot {
-        source_mode,
-        manifest_url: None,
-        has_manifest: false,
-        total_external_bytes: 0,
-        assets: Vec::new(),
-    });
-    ListAssetsResponse {
+    .map_err(|err| {
+        Box::new(RequestFailedResponse::for_request(
+            request,
+            "ListAssetsRequest",
+            RequestErrorKind::Internal,
+            format!("Snapshot task panicked: {err}"),
+            None,
+        ))
+    })?;
+    Ok(ListAssetsResponse {
         source_mode: snapshot.source_mode,
         manifest_url: snapshot.manifest_url,
         has_manifest: snapshot.has_manifest,
         total_external_bytes: snapshot.total_external_bytes,
         assets: snapshot.assets,
         call_id,
-    }
+    })
 }
 
 /// Validates the requested mode/URL, atomically persists `settings.json` FIRST, and only updates
@@ -132,6 +165,7 @@ async fn handle_set_manifest_url(
     node: &NodeContext,
     request: &SetAssetManifestUrlRequest,
 ) -> HandlerResult<SetAssetManifestUrlResponse> {
+    let store = require_asset_store(node, request, "SetAssetManifestUrlRequest")?;
     let mode = request.source_mode;
     let parsed = match mode {
         AssetManifestSourceMode::DefaultSource => Some(default_manifest_url()),
@@ -209,17 +243,15 @@ async fn handle_set_manifest_url(
         ))
     })?;
 
-    node.asset_store
-        .set_manifest_url(parsed.clone())
-        .map_err(|err| {
-            Box::new(RequestFailedResponse::for_request(
-                request,
-                "SetAssetManifestUrlRequest",
-                store_error_kind(&err),
-                err.to_string(),
-                None,
-            ))
-        })?;
+    store.set_manifest_url(parsed.clone()).map_err(|err| {
+        Box::new(RequestFailedResponse::for_request(
+            request,
+            "SetAssetManifestUrlRequest",
+            store_error_kind(&err),
+            err.to_string(),
+            None,
+        ))
+    })?;
     *node
         .asset_source_mode
         .lock()
@@ -236,6 +268,11 @@ async fn handle_refresh(
     node: Arc<NodeContext>,
     request: &RefreshAssetManifestRequest,
 ) -> HandlerResult<RefreshAssetManifestResponse> {
+    let store = Arc::clone(require_asset_store(
+        &node,
+        request,
+        "RefreshAssetManifestRequest",
+    )?);
     let _life = node.asset_lifecycle.read().await;
     if !*_life || node.token.is_cancelled() {
         return Err(Box::new(RequestFailedResponse::for_request(
@@ -246,7 +283,7 @@ async fn handle_refresh(
             None,
         )));
     }
-    node.asset_store.refresh_manifest().await.map_err(|err| {
+    store.refresh_manifest().await.map_err(|err| {
         Box::new(RequestFailedResponse::for_request(
             request,
             "RefreshAssetManifestRequest",
@@ -256,13 +293,9 @@ async fn handle_refresh(
         ))
     })?;
     let source_mode = current_source_mode(&node);
-    let node_for_snap = Arc::clone(&node);
+    let progress = Arc::clone(&node.asset_progress);
     let snapshot = tokio::task::spawn_blocking(move || {
-        build_asset_status_snapshot_for_mode(
-            &node_for_snap.asset_store,
-            &node_for_snap.asset_progress,
-            source_mode,
-        )
+        build_asset_status_snapshot_for_mode(&store, &progress, source_mode)
     })
     .await
     .map_err(|err| {
@@ -288,6 +321,7 @@ async fn handle_download(
     node: Arc<NodeContext>,
     request: &DownloadAssetRequest,
 ) -> HandlerResult<DownloadAssetResponse> {
+    let store = Arc::clone(require_asset_store(&node, request, "DownloadAssetRequest")?);
     let asset_id = request.asset_id.trim().to_owned();
     if let Err(err) = node.ensure_and_activate_asset(&asset_id).await {
         let msg = err.to_string();
@@ -321,16 +355,17 @@ async fn handle_download(
         )));
     }
     let source_mode = current_source_mode(&node);
+    let progress = Arc::clone(&node.asset_progress);
     let (asset, total_bytes) = tokio::task::spawn_blocking(move || {
-        let cached = node.asset_store.cached_manifest();
+        let cached = store.cached_manifest();
         let entry = build_asset_status_entry_for_mode(
             &asset_id,
-            &node.asset_store,
+            &store,
             cached.as_ref(),
-            &node.asset_progress,
+            &progress,
             source_mode,
         );
-        (entry, total_external_bytes(&node.asset_store))
+        (entry, total_external_bytes(&store))
     })
     .await
     .map_err(|err| {
@@ -352,22 +387,24 @@ async fn handle_download(
 fn handle_cancel(
     node: &NodeContext,
     request: &CancelAssetDownloadRequest,
-) -> CancelAssetDownloadResponse {
+) -> HandlerResult<CancelAssetDownloadResponse> {
+    let store = require_asset_store(node, request, "CancelAssetDownloadRequest")?;
     let asset_id = request.asset_id.trim();
-    let cancelled = node.asset_store.cancel_download(asset_id);
+    let cancelled = store.cancel_download(asset_id);
     if cancelled {
         node.asset_progress.record_cancelled(asset_id);
     }
-    CancelAssetDownloadResponse {
+    Ok(CancelAssetDownloadResponse {
         cancelled,
         call_id: request.call_id,
-    }
+    })
 }
 
 async fn handle_remove(
     node: Arc<NodeContext>,
     request: &RemoveAssetRequest,
 ) -> HandlerResult<RemoveAssetResponse> {
+    let store = Arc::clone(require_asset_store(&node, request, "RemoveAssetRequest")?);
     let asset_id = request.asset_id.trim().to_owned();
     let removed = node
         .remove_and_deactivate_asset(&asset_id)
@@ -387,16 +424,17 @@ async fn handle_remove(
         })?;
     node.asset_progress.clear(&asset_id);
     let source_mode = current_source_mode(&node);
+    let progress = Arc::clone(&node.asset_progress);
     let (asset, total_bytes) = tokio::task::spawn_blocking(move || {
-        let cached = node.asset_store.cached_manifest();
+        let cached = store.cached_manifest();
         let entry = build_asset_status_entry_for_mode(
             &asset_id,
-            &node.asset_store,
+            &store,
             cached.as_ref(),
-            &node.asset_progress,
+            &progress,
             source_mode,
         );
-        (entry, total_external_bytes(&node.asset_store))
+        (entry, total_external_bytes(&store))
     })
     .await
     .map_err(|err| {
@@ -433,10 +471,13 @@ pub(crate) async fn receive_asset_requests(node_slot: &'static NodeSlot) {
             Some(pack) = list_rx.recv() => {
                 match node_slot.current().await {
                     Ok(node) => {
-                        forwarder.ensure_attached(&node.asset_store, &node.asset_progress);
+                        attach_progress_forwarder(&forwarder, &node);
                         let req = pack.message;
                         tokio::spawn(async move {
-                            handle_list(node, &req).await.send_signal_to_dart();
+                            match handle_list(node, &req).await {
+                                Ok(resp) => resp.send_signal_to_dart(),
+                                Err(err) => err.send_signal_to_dart(),
+                            }
                         });
                     }
                     Err(_) => unavailable_failure(&pack.message, "ListAssetsRequest").send_signal_to_dart(),
@@ -445,7 +486,7 @@ pub(crate) async fn receive_asset_requests(node_slot: &'static NodeSlot) {
             Some(pack) = set_url_rx.recv() => {
                 match node_slot.current().await {
                     Ok(node) => {
-                        forwarder.ensure_attached(&node.asset_store, &node.asset_progress);
+                        attach_progress_forwarder(&forwarder, &node);
                         let lock = Arc::clone(&set_url_lock);
                         let req = pack.message;
                         tokio::spawn(async move {
@@ -462,7 +503,7 @@ pub(crate) async fn receive_asset_requests(node_slot: &'static NodeSlot) {
             Some(pack) = refresh_rx.recv() => {
                 match node_slot.current().await {
                     Ok(node) => {
-                        forwarder.ensure_attached(&node.asset_store, &node.asset_progress);
+                        attach_progress_forwarder(&forwarder, &node);
                         let req = pack.message;
                         tokio::spawn(async move {
                             match handle_refresh(node, &req).await {
@@ -477,7 +518,7 @@ pub(crate) async fn receive_asset_requests(node_slot: &'static NodeSlot) {
             Some(pack) = download_rx.recv() => {
                 match node_slot.current().await {
                     Ok(node) => {
-                        forwarder.ensure_attached(&node.asset_store, &node.asset_progress);
+                        attach_progress_forwarder(&forwarder, &node);
                         let req = pack.message;
                         tokio::spawn(async move {
                             match handle_download(node, &req).await {
@@ -492,8 +533,11 @@ pub(crate) async fn receive_asset_requests(node_slot: &'static NodeSlot) {
             Some(pack) = cancel_rx.recv() => {
                 match node_slot.current().await {
                     Ok(node) => {
-                        forwarder.ensure_attached(&node.asset_store, &node.asset_progress);
-                        handle_cancel(&node, &pack.message).send_signal_to_dart();
+                        attach_progress_forwarder(&forwarder, &node);
+                        match handle_cancel(&node, &pack.message) {
+                            Ok(resp) => resp.send_signal_to_dart(),
+                            Err(err) => err.send_signal_to_dart(),
+                        }
                     }
                     Err(_) => unavailable_failure(&pack.message, "CancelAssetDownloadRequest").send_signal_to_dart(),
                 }
@@ -501,7 +545,7 @@ pub(crate) async fn receive_asset_requests(node_slot: &'static NodeSlot) {
             Some(pack) = remove_rx.recv() => {
                 match node_slot.current().await {
                     Ok(node) => {
-                        forwarder.ensure_attached(&node.asset_store, &node.asset_progress);
+                        attach_progress_forwarder(&forwarder, &node);
                         let req = pack.message;
                         tokio::spawn(async move {
                             match handle_remove(node, &req).await {
@@ -643,7 +687,10 @@ mod tests {
 
         let dir = TempDir::new().expect("tempdir");
         let node = test_node(&dir).await;
-        let mut rx = node.asset_store.subscribe_progress();
+        let mut rx = node
+            .asset_store()
+            .expect("asset store")
+            .subscribe_progress();
         let tracker_bg = Arc::clone(&node.asset_progress);
         let progress_task = tokio::spawn(async move {
             let mut saw_progress = false;
@@ -660,7 +707,9 @@ mod tests {
         });
 
         // 1. Default list includes all 4 well-known assets and uses Default source mode.
-        let initial = handle_list(Arc::clone(&node), &ListAssetsRequest { call_id: Some(1) }).await;
+        let initial = handle_list(Arc::clone(&node), &ListAssetsRequest { call_id: Some(1) })
+            .await
+            .unwrap_or_else(|e| panic!("list failed: {}", e.detail));
         assert_eq!(initial.call_id, Some(1));
         assert_eq!(initial.source_mode, AssetManifestSourceMode::DefaultSource);
         assert_eq!(initial.assets.len(), 4);
@@ -738,7 +787,8 @@ mod tests {
                 asset_id: ASSET_ID_SEMANTIC_TONE_285D.to_owned(),
                 call_id: Some(6),
             },
-        );
+        )
+        .unwrap_or_else(|e| panic!("cancel failed: {}", e.detail));
         assert!(cancel_resp.cancelled);
         let dl_err = match dl_task.await.expect("join") {
             Ok(_) => panic!("expected cancel"),
@@ -794,7 +844,8 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let node = test_node(&dir).await;
         let initial_url = Url::parse("https://old.example.com/manifest.json").expect("url");
-        node.asset_store
+        node.asset_store()
+            .expect("asset store")
             .set_manifest_url(Some(initial_url.clone()))
             .expect("set initial");
 
@@ -818,7 +869,10 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.kind, RequestErrorKind::Internal);
-        assert_eq!(node.asset_store.manifest_url(), Some(initial_url));
+        assert_eq!(
+            node.asset_store().expect("asset store").manifest_url(),
+            Some(initial_url)
+        );
     }
 
     #[tokio::test]
@@ -880,12 +934,17 @@ mod tests {
 
         let dir = TempDir::new().expect("tempdir");
         let node = test_node(&dir).await;
-        node.asset_store
+        node.asset_store()
+            .expect("asset store")
             .set_manifest_url(Some(
                 Url::parse(&format!("http://{addr}/manifest.json")).expect("u"),
             ))
             .expect("set url");
-        node.asset_store.refresh_manifest().await.expect("refresh");
+        node.asset_store()
+            .expect("asset store")
+            .refresh_manifest()
+            .await
+            .expect("refresh");
 
         let node_dl = Arc::clone(&node);
         let dl = tokio::spawn(async move {
@@ -922,7 +981,8 @@ mod tests {
 
         let dir = TempDir::new().expect("tempdir");
         let node = test_node(&dir).await;
-        node.asset_store
+        node.asset_store()
+            .expect("asset store")
             .set_manifest_url(Some(
                 Url::parse(&format!("http://{addr}/manifest.json")).expect("u"),
             ))
@@ -948,5 +1008,128 @@ mod tests {
             .expect("join");
         assert!(res.is_err());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn node_starts_with_assets_unavailable_when_store_open_fails() {
+        let _lock = GLOBAL_ASSET_TEST_LOCK.lock().await;
+
+        // Pre-activate a stale external model override so we verify startup failure deactivates it.
+        let ext_dir = TempDir::new().expect("ext dir");
+        std::fs::write(
+            ext_dir.path().join("semantic_tone_285d_fp16.bin"),
+            build_synthetic_rnst0001(285),
+        )
+        .expect("write external model");
+        semantic_tone::set_external_model_dir(Some(ext_dir.path().to_path_buf()));
+        semantic_tone::reload_default_model().expect("load external model");
+        assert!(matches!(
+            semantic_tone::active_model_source(),
+            Some(semantic_tone::ModelSource::External(_))
+        ));
+
+        // Placing a directory at `<config_dir>/models/index.json` causes `load_index` to fail
+        // with a non-NotFound I/O error across all platforms and permission models.
+        let dir = TempDir::new().expect("tempdir");
+        let config_path = dir.path().join("config");
+        let db_path = dir.path().join("db");
+        let index_blocker = config_path.join("models").join("index.json");
+        std::fs::create_dir_all(&index_blocker).expect("index blocker dir");
+        let sentinel = index_blocker.join("keep");
+        std::fs::write(&sentinel, b"preserve").expect("write sentinel");
+        std::fs::create_dir_all(&db_path).expect("db dir");
+        crate::test_node::disable_media_server(&config_path).expect("disable media server");
+
+        let node = NodeContext::new(
+            config_path.to_str().expect("utf8"),
+            db_path.to_str().expect("utf8"),
+            Arc::new(QuietBroadcaster),
+            false,
+            RunMode::App,
+            Arc::new(Visualizer::default()),
+        )
+        .await
+        .expect("optional asset store failure must not block node initialization");
+
+        assert!(node.asset_store.is_none());
+        assert_eq!(
+            current_source_mode(&node),
+            AssetManifestSourceMode::Disabled
+        );
+        assert!(
+            !matches!(
+                semantic_tone::active_model_source(),
+                Some(semantic_tone::ModelSource::External(_))
+            ),
+            "external overrides must be deactivated when asset store fails to open"
+        );
+
+        let list_err = handle_list(Arc::clone(&node), &ListAssetsRequest { call_id: Some(20) })
+            .await
+            .expect_err("list unavailable");
+        assert_eq!(list_err.kind, RequestErrorKind::Unavailable);
+
+        let set_err = handle_set_manifest_url(
+            &node,
+            &SetAssetManifestUrlRequest {
+                source_mode: AssetManifestSourceMode::DefaultSource,
+                manifest_url: None,
+                call_id: Some(21),
+            },
+        )
+        .await
+        .expect_err("set url unavailable");
+        assert_eq!(set_err.kind, RequestErrorKind::Unavailable);
+
+        let refresh_err = handle_refresh(
+            Arc::clone(&node),
+            &RefreshAssetManifestRequest { call_id: Some(22) },
+        )
+        .await
+        .expect_err("refresh unavailable");
+        assert_eq!(refresh_err.kind, RequestErrorKind::Unavailable);
+
+        let download_err = handle_download(
+            Arc::clone(&node),
+            &DownloadAssetRequest {
+                asset_id: ASSET_ID_IPADIC.to_owned(),
+                call_id: Some(23),
+            },
+        )
+        .await
+        .expect_err("download unavailable");
+        assert_eq!(download_err.kind, RequestErrorKind::Unavailable);
+
+        let cancel_err = handle_cancel(
+            &node,
+            &CancelAssetDownloadRequest {
+                asset_id: ASSET_ID_IPADIC.to_owned(),
+                call_id: Some(24),
+            },
+        )
+        .expect_err("cancel unavailable");
+        assert_eq!(cancel_err.kind, RequestErrorKind::Unavailable);
+
+        let remove_err = handle_remove(
+            Arc::clone(&node),
+            &RemoveAssetRequest {
+                asset_id: ASSET_ID_IPADIC.to_owned(),
+                call_id: Some(25),
+            },
+        )
+        .await
+        .expect_err("remove unavailable");
+        assert_eq!(remove_err.kind, RequestErrorKind::Unavailable);
+
+        assert!(
+            sentinel.is_file(),
+            "failed open must never overwrite or disturb the unreadable index path"
+        );
+        assert!(
+            !config_path.join("models").join("settings.json").exists(),
+            "unavailable set_manifest_url must not write settings into the broken store root"
+        );
+
+        node.shutdown().await.expect("shutdown succeeds cleanly");
     }
 }
