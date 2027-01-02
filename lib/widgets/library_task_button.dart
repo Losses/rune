@@ -47,7 +47,8 @@ class LibraryTaskButton extends StatefulWidget {
   onPressedStart;
   final Future<void> Function(LibraryManagerProvider, String, Uint64 callId)?
   onContextMenu;
-  final void Function(LibraryManagerProvider, String) onPressedCancel;
+  final void Function(LibraryManagerProvider, String, Uint64 callId)
+  onPressedCancel;
   final bool Function(bool, bool, bool) isTaskWorking;
   final double? progress;
 
@@ -67,6 +68,8 @@ class LibraryTaskButton extends StatefulWidget {
 }
 
 class _LibraryTaskButtonState extends State<LibraryTaskButton> {
+  static const int _maxPendingCallIds = 32;
+
   StreamSubscription<RequestFailure>? _failureSubscription;
   final Set<int> _pendingCallIds = {};
 
@@ -93,7 +96,17 @@ class _LibraryTaskButtonState extends State<LibraryTaskButton> {
   @override
   void dispose() {
     _failureSubscription?.cancel();
+    _pendingCallIds.clear();
     super.dispose();
+  }
+
+  Uint64 _trackCallId() {
+    final callId = nextCallId();
+    _pendingCallIds.add(callId.toInt());
+    while (_pendingCallIds.length > _maxPendingCallIds) {
+      _pendingCallIds.remove(_pendingCallIds.first);
+    }
+    return callId;
   }
 
   void _startTask(
@@ -101,9 +114,13 @@ class _LibraryTaskButtonState extends State<LibraryTaskButton> {
     String recordId,
     Future<void> Function(LibraryManagerProvider, String, Uint64 callId) start,
   ) {
-    final callId = nextCallId();
-    _pendingCallIds.add(callId.toInt());
+    final callId = _trackCallId();
     unawaited(start(libraryManager, recordId, callId));
+  }
+
+  void _cancelTask(LibraryManagerProvider libraryManager, String recordId) {
+    final callId = _trackCallId();
+    widget.onPressedCancel(libraryManager, recordId, callId);
   }
 
   @override
@@ -132,16 +149,15 @@ class _LibraryTaskButtonState extends State<LibraryTaskButton> {
     );
 
     final isWorking = scanWorking || analyzeWorking || deduplicateWorking;
+    final isThisTaskWorking =
+        isWorking &&
+        widget.isTaskWorking(scanWorking, analyzeWorking, deduplicateWorking);
 
-    return isWorking &&
-            widget.isTaskWorking(
-              scanWorking,
-              analyzeWorking,
-              deduplicateWorking,
-            )
+    return isThisTaskWorking
         ? ProgressButton(
             title: widget.progressTitle,
-            onPressed: null,
+            onPressed: () =>
+                _cancelTask(context.read<LibraryManagerProvider>(), recordId),
             progress: widget.progress,
             filled: false,
           )
@@ -216,6 +232,9 @@ class ScanLibraryButton extends StatelessWidget {
       } else if (status == TaskStatus.failed) {
         final labels = S.of(context);
         final progress = libraryManager.getScanTaskProgress(recordId);
+        if (progress?.failure?.callId == callId.toInt()) {
+          return;
+        }
         final error = progress?.errorMessage(labels) ?? labels.unknownError;
         final open = context.read<LibraryOpenStateProvider>().openRecord;
         final kind = open?.kind;
@@ -247,11 +266,16 @@ class ScanLibraryButton extends StatelessWidget {
       title: title ?? S.of(context).scan,
       progressTitle: S.of(context).scanning,
       progress: progress,
-      onPressedCancel: (libraryManager, recordId) async {
+      onPressedCancel: (libraryManager, recordId, callId) async {
         final confirm = await showCancelDialog(context);
+        if (!context.mounted) return;
 
         if (confirm == true) {
-          libraryManager.cancelTask(recordId, CancelTaskType.scanAudioLibrary);
+          libraryManager.cancelTask(
+            recordId,
+            CancelTaskType.scanAudioLibrary,
+            callId: callId,
+          );
         }
       },
       onPressedStart: scan,
@@ -413,22 +437,34 @@ class AnalyzeLibraryButton extends StatelessWidget {
     return LibraryTaskButton(
       title: title ?? S.of(context).analyze,
       progressTitle: S.of(context).analyzing,
-      onPressedCancel: (libraryManager, recordId) async {
+      onPressedCancel: (libraryManager, recordId, callId) async {
         final confirm = await showCancelDialog(context);
+        if (!context.mounted) return;
 
         if (confirm == true) {
           libraryManager.cancelTask(
             recordId,
             CancelTaskType.analyzeAudioLibrary,
+            callId: callId,
           );
         }
       },
       onPressedStart: (libraryManager, recordId, callId) async {
-        libraryManager.analyzeLibrary(recordId, false, callId);
+        await libraryManager.analyzeLibrary(recordId, false, callId);
         await libraryManager.waitForAnalyzeToComplete(recordId);
+        if (!context.mounted) return;
 
-        if (onFinished != null) {
-          onFinished!();
+        final progress = libraryManager.getAnalyzeTaskProgress(recordId);
+        if (progress?.status == TaskStatus.finished) {
+          onFinished?.call();
+        } else if (progress?.status == TaskStatus.failed &&
+            progress?.failure?.callId != callId.toInt()) {
+          final labels = S.of(context);
+          await showErrorDialog(
+            context: context,
+            title: labels.analyze,
+            errorMessage: progress?.errorMessage(labels) ?? labels.unknownError,
+          );
         }
       },
       isTaskWorking: (scanWorking, analyzeWorking, deduplicateWorking) =>
@@ -460,22 +496,34 @@ class DeduplicateLibraryButton extends StatelessWidget {
     return LibraryTaskButton(
       title: title ?? S.of(context).deduplicate,
       progressTitle: S.of(context).deduplicating,
-      onPressedCancel: (libraryManager, recordId) async {
+      onPressedCancel: (libraryManager, recordId, callId) async {
         final confirm = await showCancelDialog(context);
+        if (!context.mounted) return;
 
         if (confirm == true) {
           libraryManager.cancelTask(
             recordId,
             CancelTaskType.deduplicateAudioLibrary,
+            callId: callId,
           );
         }
       },
       onPressedStart: (libraryManager, recordId, callId) async {
-        libraryManager.deduplicateLibrary(recordId, callId: callId);
+        await libraryManager.deduplicateLibrary(recordId, callId: callId);
         await libraryManager.waitForDeduplicateToComplete(recordId);
+        if (!context.mounted) return;
 
-        if (onFinished != null) {
-          onFinished!();
+        final progress = libraryManager.getDeduplicateTaskProgress(recordId);
+        if (progress?.status == TaskStatus.finished) {
+          onFinished?.call();
+        } else if (progress?.status == TaskStatus.failed &&
+            progress?.failure?.callId != callId.toInt()) {
+          final labels = S.of(context);
+          await showErrorDialog(
+            context: context,
+            title: labels.deduplicate,
+            errorMessage: progress?.errorMessage(labels) ?? labels.unknownError,
+          );
         }
       },
       isTaskWorking: (scanWorking, analyzeWorking, deduplicateWorking) =>

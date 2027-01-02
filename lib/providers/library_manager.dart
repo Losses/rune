@@ -15,15 +15,18 @@ import '../utils/api/library_registry.dart' as library_api;
 enum TaskStatus { working, finished, cancelled, failed }
 
 class _PendingLibraryTaskCall {
-  const _PendingLibraryTaskCall({
+  _PendingLibraryTaskCall({
     required this.recordId,
     required this.task,
     required this.fromButton,
+    this.dispatched = false,
   });
 
   final String recordId;
   final LibraryTaskKind task;
   final bool fromButton;
+  bool dispatched;
+  bool cancelled = false;
 }
 
 class AnalyzeTaskProgress {
@@ -32,6 +35,9 @@ class AnalyzeTaskProgress {
   int total;
   TaskStatus status;
   bool isInitializeTask;
+  String? error;
+  RequestFailure? failure;
+  AnalysisFailure? analysisFailure;
 
   AnalyzeTaskProgress({
     required this.recordId,
@@ -40,6 +46,14 @@ class AnalyzeTaskProgress {
     this.status = TaskStatus.working,
     this.isInitializeTask = false,
   });
+
+  String? errorMessage(AppLocalizations labels) => switch (analysisFailure) {
+    AnalysisFailure.analysisFailed => labels.analysisFailed,
+    AnalysisFailure.recommendationSyncFailed =>
+      labels.analysisRecommendationSyncFailed,
+    AnalysisFailure.workerFailed => labels.analysisWorkerFailed,
+    null => error,
+  };
 
   @override
   String toString() {
@@ -83,6 +97,9 @@ class DeduplicateTaskProgress {
   int progress;
   int total;
   TaskStatus status;
+  String? error;
+  RequestFailure? failure;
+  DeduplicationFailure? deduplicationFailure;
 
   DeduplicateTaskProgress({
     required this.recordId,
@@ -90,6 +107,18 @@ class DeduplicateTaskProgress {
     this.total = 0,
     this.status = TaskStatus.working,
   });
+
+  String? errorMessage(AppLocalizations labels) =>
+      switch (deduplicationFailure) {
+        DeduplicationFailure.fingerprintingFailed =>
+          labels.deduplicationFingerprintingFailed,
+        DeduplicationFailure.comparisonFailed =>
+          labels.deduplicationComparisonFailed,
+        DeduplicationFailure.markingDuplicatesFailed =>
+          labels.deduplicationMarkingDuplicatesFailed,
+        DeduplicationFailure.workerFailed => labels.deduplicationWorkerFailed,
+        null => error,
+      };
 
   @override
   String toString() {
@@ -165,6 +194,8 @@ class LibraryManagerProvider with ChangeNotifier {
   final Map<String, Completer<void>> _analyzeCompleters = {};
   final Map<String, Completer<void>> _deduplicateCompleters = {};
   final Map<(String, LibraryTaskKind), String> _taskRunIds = {};
+  final Map<(String, LibraryTaskKind), int> _taskGenerations = {};
+  int _nextClearedRunSequence = 0;
   final Map<String, bool> _analysisInitializeIntent = {};
   final Map<String, bool> _scanInitializeUsesLibraryNavigator = {};
   final Map<String, bool> _peerSyncInitializeUsesLibraryNavigator = {};
@@ -184,6 +215,10 @@ class LibraryManagerProvider with ChangeNotifier {
   bool _disposed = false;
 
   final void Function(ScanAudioLibraryRequest)? _sendScanRequest;
+  final void Function(AnalyzeAudioLibraryRequest)? _sendAnalyzeRequest;
+  final void Function(DeduplicateAudioLibraryRequest)? _sendDeduplicateRequest;
+  final void Function(CancelTaskRequest)? _dispatchCancelRequest;
+  final Future<String?> Function(String key)? _readSetting;
   final void Function(String)? _navigate;
   final Future<ShareSyncFailure?> Function(String libraryId) _syncShareLibrary;
   final Future<SyncAppleMusicLibraryResponse> Function(String libraryId)
@@ -191,6 +226,7 @@ class LibraryManagerProvider with ChangeNotifier {
   final Future<void> Function(String libraryId, bool enabled)
   _setAppleMusicSyncMixes;
   final Stream<LibraryTaskStateChanged> _libraryTaskStates;
+  final Stream<CancelTaskResponse> _cancelTaskResponses;
   final Stream<RequestFailedResponse> _requestFailures;
   final Stream<LibraryContentChanged> _libraryContentChanges;
   final Stream<PeerMetadataSyncStatusUpdated> _peerMetadataStatuses;
@@ -199,6 +235,10 @@ class LibraryManagerProvider with ChangeNotifier {
 
   LibraryManagerProvider({
     void Function(ScanAudioLibraryRequest)? sendScanRequest,
+    void Function(AnalyzeAudioLibraryRequest)? sendAnalyzeRequest,
+    void Function(DeduplicateAudioLibraryRequest)? sendDeduplicateRequest,
+    void Function(CancelTaskRequest)? dispatchCancelRequest,
+    Future<String?> Function(String key)? readSetting,
     void Function(String)? navigate,
     Future<ShareSyncFailure?> Function(String libraryId)? syncShareLibrary,
     Future<SyncAppleMusicLibraryResponse> Function(String libraryId)?
@@ -206,12 +246,17 @@ class LibraryManagerProvider with ChangeNotifier {
     Future<void> Function(String libraryId, bool enabled)?
     setAppleMusicSyncMixes,
     Stream<LibraryTaskStateChanged>? libraryTaskStates,
+    Stream<CancelTaskResponse>? cancelTaskResponses,
     Stream<RequestFailedResponse>? requestFailures,
     Stream<LibraryContentChanged>? libraryContentChanges,
     Stream<PeerMetadataSyncStatusUpdated>? peerMetadataStatuses,
     Stream<PeerMetadataSyncProgressUpdated>? peerMetadataProgresses,
     Stream<AppleMusicSyncProgressUpdated>? appleMusicSyncProgresses,
   }) : _sendScanRequest = sendScanRequest,
+       _sendAnalyzeRequest = sendAnalyzeRequest,
+       _sendDeduplicateRequest = sendDeduplicateRequest,
+       _dispatchCancelRequest = dispatchCancelRequest,
+       _readSetting = readSetting,
        _navigate = navigate,
        _syncShareLibrary = syncShareLibrary ?? library_api.syncShareLibrary,
        _syncAppleMusicLibrary =
@@ -223,6 +268,9 @@ class LibraryManagerProvider with ChangeNotifier {
            LibraryTaskStateChanged.rustSignalStream.map(
              (event) => event.message,
            ),
+       _cancelTaskResponses =
+           cancelTaskResponses ??
+           CancelTaskResponse.rustSignalStream.map((event) => event.message),
        _requestFailures =
            requestFailures ??
            RequestFailedResponse.rustSignalStream.map((event) => event.message),
@@ -379,10 +427,6 @@ class LibraryManagerProvider with ChangeNotifier {
       response.cause,
       id,
     );
-    if (pending.fromButton) {
-      _failureFeedback.add(failure);
-      return;
-    }
     switch (pending.task) {
       case LibraryTaskKind.scan:
         _updateScanProgress(
@@ -392,11 +436,13 @@ class LibraryManagerProvider with ChangeNotifier {
           ScanTaskPhase.indexFiles,
           TaskStatus.failed,
           _scanTasks[pending.recordId]?.initialize ?? false,
+          error: failure.detail,
+          failure: failure,
         );
-        _scanTasks[pending.recordId]!
-          ..failure = failure
-          ..error = failure.detail;
-        _scanCompleters.remove(pending.recordId)?.complete(TaskStatus.failed);
+        _completeStatusWaiter(
+          _scanCompleters.remove(pending.recordId),
+          TaskStatus.failed,
+        );
       case LibraryTaskKind.analyze:
         _updateAnalyzeProgress(
           pending.recordId,
@@ -404,11 +450,23 @@ class LibraryManagerProvider with ChangeNotifier {
           0,
           TaskStatus.failed,
           _analysisInitializeIntent.remove(pending.recordId) ?? false,
+          error: failure.detail,
+          failure: failure,
         );
-        _analyzeCompleters.remove(pending.recordId)?.complete();
+        _completeVoidWaiter(_analyzeCompleters.remove(pending.recordId));
       case LibraryTaskKind.deduplicate:
-        _updateDeduplicateProgress(pending.recordId, 0, 0, TaskStatus.failed);
-        _deduplicateCompleters.remove(pending.recordId)?.complete();
+        _updateDeduplicateProgress(
+          pending.recordId,
+          0,
+          0,
+          TaskStatus.failed,
+          error: failure.detail,
+          failure: failure,
+        );
+        _completeVoidWaiter(_deduplicateCompleters.remove(pending.recordId));
+    }
+    if (pending.fromButton) {
+      _failureFeedback.add(failure);
     }
   }
 
@@ -418,9 +476,23 @@ class LibraryManagerProvider with ChangeNotifier {
     );
   }
 
+  void _bumpTaskGeneration(String recordId, LibraryTaskKind task) {
+    final key = (recordId, task);
+    _taskGenerations[key] = (_taskGenerations[key] ?? 0) + 1;
+  }
+
   /// Records the run that a record's task is currently following.
   void _followRun(String recordId, LibraryTaskKind task, String runId) {
     _taskRunIds[(recordId, task)] = runId;
+    _pendingTaskCalls.removeWhere((_, pending) {
+      if (!pending.dispatched &&
+          pending.recordId == recordId &&
+          pending.task == task) {
+        pending.cancelled = true;
+        return true;
+      }
+      return false;
+    });
   }
 
   /// Whether a state from [runId] still describes the run the task follows.
@@ -478,12 +550,9 @@ class LibraryManagerProvider with ChangeNotifier {
           phase,
           status,
           getScanTaskProgress(recordId)?.initialize ?? false,
+          error: outcome is ScanOutcomeFailed ? 'Scan failed' : null,
+          scanFailure: outcome is ScanOutcomeFailed ? outcome.value : null,
         );
-        if (outcome is ScanOutcomeFailed) {
-          getScanTaskProgress(recordId)
-            ?..scanFailure = outcome.value
-            ..error = 'Scan failed';
-        }
         if (status == TaskStatus.finished &&
             getScanTaskProgress(recordId)?.initialize == true) {
           final nestedNavigator = _scanInitializeUsesLibraryNavigator.remove(
@@ -531,16 +600,22 @@ class LibraryManagerProvider with ChangeNotifier {
           AnalysisOutcomeCancelled() => TaskStatus.cancelled,
           _ => TaskStatus.failed,
         };
+        final savedInitializeIntent = _analysisInitializeIntent.remove(
+          recordId,
+        );
         _updateAnalyzeProgress(
           recordId,
           progress,
           total,
           status,
           getAnalyzeTaskProgress(recordId)?.isInitializeTask ??
-              _analysisInitializeIntent.remove(recordId) ??
+              savedInitializeIntent ??
               false,
+          analysisFailure: outcome is AnalysisOutcomeFailed
+              ? outcome.value
+              : null,
         );
-        _analyzeCompleters.remove(recordId)?.complete();
+        _completeVoidWaiter(_analyzeCompleters.remove(recordId));
       case LibraryTaskStateDeduplicationRunning(
         :final recordId,
         :final runId,
@@ -570,8 +645,16 @@ class LibraryManagerProvider with ChangeNotifier {
           DeduplicationOutcomeCancelled() => TaskStatus.cancelled,
           _ => TaskStatus.failed,
         };
-        _updateDeduplicateProgress(recordId, progress, total, status);
-        _deduplicateCompleters.remove(recordId)?.complete();
+        _updateDeduplicateProgress(
+          recordId,
+          progress,
+          total,
+          status,
+          deduplicationFailure: outcome is DeduplicationOutcomeFailed
+              ? outcome.value
+              : null,
+        );
+        _completeVoidWaiter(_deduplicateCompleters.remove(recordId));
     }
   }
 
@@ -581,29 +664,38 @@ class LibraryManagerProvider with ChangeNotifier {
     int total,
     ScanTaskPhase phase,
     TaskStatus status,
-    bool initialize,
-  ) {
-    if (_scanTasks.containsKey(recordId)) {
-      _scanTasks[recordId]!.progress = progress;
-      _scanTasks[recordId]!.total = total;
-      _scanTasks[recordId]!.phase = phase;
-      _scanTasks[recordId]!.status = status;
-      _scanTasks[recordId]!.initialize = initialize;
-      if (status == TaskStatus.working) {
-        _scanTasks[recordId]!
-          ..error = null
-          ..scanFailure = null
-          ..failure = null;
-      }
-    } else {
-      _scanTasks[recordId] = ScanTaskProgress(
+    bool initialize, {
+    String? error,
+    RequestFailure? failure,
+    ScanFailure? scanFailure,
+  }) {
+    final task = _scanTasks.putIfAbsent(
+      recordId,
+      () => ScanTaskProgress(
         recordId: recordId,
         progress: progress,
         total: total,
         phase: phase,
         status: status,
         initialize: initialize,
-      );
+      ),
+    );
+    task
+      ..progress = progress
+      ..total = total
+      ..phase = phase
+      ..status = status
+      ..initialize = initialize;
+    if (status == TaskStatus.failed) {
+      task
+        ..error = error
+        ..failure = failure
+        ..scanFailure = scanFailure;
+    } else {
+      task
+        ..error = null
+        ..scanFailure = null
+        ..failure = null;
     }
     notifyListeners();
   }
@@ -613,20 +705,36 @@ class LibraryManagerProvider with ChangeNotifier {
     int progress,
     int total,
     TaskStatus status,
-    bool initialize,
-  ) {
-    if (_analyzeTasks.containsKey(recordId)) {
-      _analyzeTasks[recordId]!.progress = progress;
-      _analyzeTasks[recordId]!.total = total;
-      _analyzeTasks[recordId]!.status = status;
-    } else {
-      _analyzeTasks[recordId] = AnalyzeTaskProgress(
+    bool initialize, {
+    String? error,
+    RequestFailure? failure,
+    AnalysisFailure? analysisFailure,
+  }) {
+    final task = _analyzeTasks.putIfAbsent(
+      recordId,
+      () => AnalyzeTaskProgress(
         recordId: recordId,
         progress: progress,
         total: total,
         status: status,
         isInitializeTask: initialize,
-      );
+      ),
+    );
+    task
+      ..progress = progress
+      ..total = total
+      ..status = status
+      ..isInitializeTask = initialize;
+    if (status == TaskStatus.failed) {
+      task
+        ..error = error
+        ..failure = failure
+        ..analysisFailure = analysisFailure;
+    } else {
+      task
+        ..error = null
+        ..failure = null
+        ..analysisFailure = null;
     }
     notifyListeners();
   }
@@ -635,36 +743,82 @@ class LibraryManagerProvider with ChangeNotifier {
     String recordId,
     int progress,
     int total,
-    TaskStatus status,
-  ) {
-    if (_deduplicateTasks.containsKey(recordId)) {
-      _deduplicateTasks[recordId]!.progress = progress;
-      _deduplicateTasks[recordId]!.total = total;
-      _deduplicateTasks[recordId]!.status = status;
-    } else {
-      _deduplicateTasks[recordId] = DeduplicateTaskProgress(
+    TaskStatus status, {
+    String? error,
+    RequestFailure? failure,
+    DeduplicationFailure? deduplicationFailure,
+  }) {
+    final task = _deduplicateTasks.putIfAbsent(
+      recordId,
+      () => DeduplicateTaskProgress(
         recordId: recordId,
         progress: progress,
         total: total,
         status: status,
-      );
+      ),
+    );
+    task
+      ..progress = progress
+      ..total = total
+      ..status = status;
+    if (status == TaskStatus.failed) {
+      task
+        ..error = error
+        ..failure = failure
+        ..deduplicationFailure = deduplicationFailure;
+    } else {
+      task
+        ..error = null
+        ..failure = null
+        ..deduplicationFailure = null;
     }
     notifyListeners();
   }
 
+  void _completeVoidWaiter(Completer<void>? completer) {
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
+  }
+
+  void _completeStatusWaiter(
+    Completer<TaskStatus>? completer,
+    TaskStatus status,
+  ) {
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(status);
+    }
+  }
+
   void clearAll(String recordId) {
     _pendingTaskCalls.removeWhere((_, pending) => pending.recordId == recordId);
-    _taskRunIds.removeWhere((key, _) => key.$1 == recordId);
-    _settleScanWaiters();
-    _scanTasks.clear();
-    _scanInitializeUsesLibraryNavigator.clear();
-    _analyzeTasks.clear();
-    _deduplicateTasks.clear();
+    for (final task in LibraryTaskKind.values) {
+      final key = (recordId, task);
+      _taskRunIds[key] = '__cleared_${_nextClearedRunSequence++}';
+      _bumpTaskGeneration(recordId, task);
+    }
+    _completeStatusWaiter(
+      _scanCompleters.remove(recordId),
+      TaskStatus.cancelled,
+    );
+    _scanTasks.remove(recordId);
+    _scanInitializeUsesLibraryNavigator.remove(recordId);
+
+    _completeVoidWaiter(_analyzeCompleters.remove(recordId));
+    _analyzeTasks.remove(recordId);
+    _analysisInitializeIntent.remove(recordId);
+
+    _completeVoidWaiter(_deduplicateCompleters.remove(recordId));
+    _deduplicateTasks.remove(recordId);
+
     if (_initialPeerSync?.recordId == recordId) {
       _initialPeerSync!.status = TaskStatus.cancelled;
       _initialPeerSync = null;
       _peerSyncInitializeUsesLibraryNavigator.remove(recordId);
-      _peerSyncCompleters.remove(recordId)?.complete(TaskStatus.cancelled);
+      _completeStatusWaiter(
+        _peerSyncCompleters.remove(recordId),
+        TaskStatus.cancelled,
+      );
     }
     notifyListeners();
   }
@@ -692,11 +846,14 @@ class LibraryManagerProvider with ChangeNotifier {
     bool force = false,
     Uint64? callId,
   }) async {
+    if (_scanTasks[recordId]?.status == TaskStatus.working) return;
+    _bumpTaskGeneration(recordId, LibraryTaskKind.scan);
     final requestCallId = callId ?? nextCallId();
     _pendingTaskCalls[requestCallId.toInt()] = _PendingLibraryTaskCall(
       recordId: recordId,
       task: LibraryTaskKind.scan,
       fromButton: callId != null,
+      dispatched: true,
     );
     if (isInitializeTask) {
       _scanInitializeUsesLibraryNavigator[recordId] = $hasLibraryNavigator;
@@ -728,58 +885,163 @@ class LibraryManagerProvider with ChangeNotifier {
     }
   }
 
+  double _workloadFactorForPerformanceLevel(String? performanceLevel) {
+    return switch (performanceLevel) {
+      'balance' => 0.5,
+      'battery' => 0.25,
+      _ => 0.75,
+    };
+  }
+
+  Future<double> _readAnalysisWorkloadFactor() async {
+    final read = _readSetting ?? $settingsManager.getValue<String>;
+    final performanceLevel = await read(kAnalysisPerformanceLevelKey);
+    return _workloadFactorForPerformanceLevel(performanceLevel);
+  }
+
   Future<void> analyzeLibrary(
     String recordId, [
     bool initialize = false,
     Uint64? callId,
   ]) async {
+    if (_analyzeTasks[recordId]?.status == TaskStatus.working) return;
+    _bumpTaskGeneration(recordId, LibraryTaskKind.analyze);
     final requestCallId = callId ?? nextCallId();
-    _pendingTaskCalls[requestCallId.toInt()] = _PendingLibraryTaskCall(
+    final callKey = requestCallId.toInt();
+    final pending = _PendingLibraryTaskCall(
       recordId: recordId,
       task: LibraryTaskKind.analyze,
       fromButton: callId != null,
     );
+    _pendingTaskCalls[callKey] = pending;
     _analysisInitializeIntent[recordId] = initialize;
     _analyzeCompleters.putIfAbsent(recordId, Completer<void>.new);
-    double workloadFactor = 0.75;
+    _updateAnalyzeProgress(recordId, 0, 0, TaskStatus.working, initialize);
 
-    String? performanceLevel = await $settingsManager.getValue<String>(
-      kAnalysisPerformanceLevelKey,
-    );
-
-    if (performanceLevel == "balance") {
-      workloadFactor = 0.5;
+    final preAwaitRunId = _taskRunIds[(recordId, LibraryTaskKind.analyze)];
+    final double workloadFactor;
+    try {
+      workloadFactor = await _readAnalysisWorkloadFactor();
+    } catch (error) {
+      final wasCurrentPending = identical(_pendingTaskCalls[callKey], pending);
+      if (wasCurrentPending) {
+        _pendingTaskCalls.remove(callKey);
+      }
+      if (!_disposed &&
+          !pending.cancelled &&
+          wasCurrentPending &&
+          _taskRunIds[(recordId, LibraryTaskKind.analyze)] == preAwaitRunId) {
+        _updateAnalyzeProgress(
+          recordId,
+          0,
+          0,
+          TaskStatus.failed,
+          _analysisInitializeIntent.remove(recordId) ?? false,
+          error: error.toString(),
+        );
+        _completeVoidWaiter(_analyzeCompleters.remove(recordId));
+      }
+      return;
+    }
+    if (_disposed ||
+        pending.cancelled ||
+        !identical(_pendingTaskCalls[callKey], pending) ||
+        _taskRunIds[(recordId, LibraryTaskKind.analyze)] != preAwaitRunId ||
+        _analyzeTasks[recordId]?.status != TaskStatus.working) {
+      if (identical(_pendingTaskCalls[callKey], pending)) {
+        _pendingTaskCalls.remove(callKey);
+      }
+      return;
     }
 
-    if (performanceLevel == "battery") {
-      workloadFactor = 0.25;
-    }
-
-    AnalyzeAudioLibraryRequest(
+    pending.dispatched = true;
+    final request = AnalyzeAudioLibraryRequest(
       workloadFactor: workloadFactor,
       callId: requestCallId,
-    ).sendSignalToRust();
+    );
+    if (_sendAnalyzeRequest case final send?) {
+      send(request);
+    } else {
+      request.sendSignalToRust();
+    }
   }
 
   Future<void> deduplicateLibrary(String recordId, {Uint64? callId}) async {
+    if (_deduplicateTasks[recordId]?.status == TaskStatus.working) return;
+    _bumpTaskGeneration(recordId, LibraryTaskKind.deduplicate);
     final requestCallId = callId ?? nextCallId();
-    _pendingTaskCalls[requestCallId.toInt()] = _PendingLibraryTaskCall(
+    final callKey = requestCallId.toInt();
+    final pending = _PendingLibraryTaskCall(
       recordId: recordId,
       task: LibraryTaskKind.deduplicate,
       fromButton: callId != null,
     );
+    _pendingTaskCalls[callKey] = pending;
     _deduplicateCompleters.putIfAbsent(recordId, Completer<void>.new);
-    double workloadFactor = 0.75;
-    String similarityLevel =
-        await $settingsManager.getValue<String>(kDeduplicateThresholdKey) ??
-        "0.85";
-    double similarityThreshold = double.tryParse(similarityLevel) ?? 0.85;
+    _updateDeduplicateProgress(recordId, 0, 0, TaskStatus.working);
 
-    DeduplicateAudioLibraryRequest(
+    final preAwaitRunId = _taskRunIds[(recordId, LibraryTaskKind.deduplicate)];
+    final double workloadFactor;
+    final String similarityLevel;
+    try {
+      workloadFactor = await _readAnalysisWorkloadFactor();
+      if (_disposed ||
+          pending.cancelled ||
+          !identical(_pendingTaskCalls[callKey], pending) ||
+          _taskRunIds[(recordId, LibraryTaskKind.deduplicate)] !=
+              preAwaitRunId ||
+          _deduplicateTasks[recordId]?.status != TaskStatus.working) {
+        if (identical(_pendingTaskCalls[callKey], pending)) {
+          _pendingTaskCalls.remove(callKey);
+        }
+        return;
+      }
+      final read = _readSetting ?? $settingsManager.getValue<String>;
+      similarityLevel = await read(kDeduplicateThresholdKey) ?? '0.85';
+    } catch (error) {
+      final wasCurrentPending = identical(_pendingTaskCalls[callKey], pending);
+      if (wasCurrentPending) {
+        _pendingTaskCalls.remove(callKey);
+      }
+      if (!_disposed &&
+          !pending.cancelled &&
+          wasCurrentPending &&
+          _taskRunIds[(recordId, LibraryTaskKind.deduplicate)] ==
+              preAwaitRunId) {
+        _updateDeduplicateProgress(
+          recordId,
+          0,
+          0,
+          TaskStatus.failed,
+          error: error.toString(),
+        );
+        _completeVoidWaiter(_deduplicateCompleters.remove(recordId));
+      }
+      return;
+    }
+    final similarityThreshold = double.tryParse(similarityLevel) ?? 0.85;
+    if (_disposed ||
+        pending.cancelled ||
+        !identical(_pendingTaskCalls[callKey], pending) ||
+        _taskRunIds[(recordId, LibraryTaskKind.deduplicate)] != preAwaitRunId ||
+        _deduplicateTasks[recordId]?.status != TaskStatus.working) {
+      if (identical(_pendingTaskCalls[callKey], pending)) {
+        _pendingTaskCalls.remove(callKey);
+      }
+      return;
+    }
+
+    pending.dispatched = true;
+    final request = DeduplicateAudioLibraryRequest(
       similarityThreshold: similarityThreshold,
       workloadFactor: workloadFactor,
       callId: requestCallId,
-    ).sendSignalToRust();
+    );
+    if (_sendDeduplicateRequest case final send?) {
+      send(request);
+    } else {
+      request.sendSignalToRust();
+    }
   }
 
   ScanTaskProgress? getScanTaskProgress(String? recordId) {
@@ -958,11 +1220,19 @@ class LibraryManagerProvider with ChangeNotifier {
     return initial != null && initial.recordId == recordId ? initial : null;
   }
 
-  /// Whether a local library scan or peer metadata sync is currently running:
-  /// the long-running wait window for background shader warmup, and what keeps
-  /// the Android sync foreground service up.
+  /// Whether a local library scan, analysis, deduplication, or peer metadata
+  /// sync is currently running: the long-running wait window for background
+  /// shader warmup, and what keeps the Android sync foreground service up.
   bool get hasActiveInitializationWork {
     if (_scanTasks.values.any((task) => task.status == TaskStatus.working)) {
+      return true;
+    }
+    if (_analyzeTasks.values.any((task) => task.status == TaskStatus.working)) {
+      return true;
+    }
+    if (_deduplicateTasks.values.any(
+      (task) => task.status == TaskStatus.working,
+    )) {
       return true;
     }
     final initial = _initialPeerSync;
@@ -1053,21 +1323,132 @@ class LibraryManagerProvider with ChangeNotifier {
     return sync;
   }
 
-  Future<void> cancelTask(String recordId, CancelTaskType type) async {
-    CancelTaskRequest(recordId: recordId, rType: type).sendSignalToRust();
+  Future<void> cancelTask(
+    String recordId,
+    CancelTaskType type, {
+    Uint64? callId,
+  }) async {
+    final taskKind = switch (type) {
+      CancelTaskType.scanAudioLibrary => LibraryTaskKind.scan,
+      CancelTaskType.analyzeAudioLibrary => LibraryTaskKind.analyze,
+      CancelTaskType.deduplicateAudioLibrary => LibraryTaskKind.deduplicate,
+    };
+
+    final pendingStartEntries = _pendingTaskCalls.entries
+        .where(
+          (entry) =>
+              !entry.value.dispatched &&
+              !entry.value.cancelled &&
+              entry.value.recordId == recordId &&
+              entry.value.task == taskKind,
+        )
+        .toList();
+    if (pendingStartEntries.isNotEmpty) {
+      for (final entry in pendingStartEntries) {
+        entry.value.cancelled = true;
+        _pendingTaskCalls.remove(entry.key);
+      }
+      switch (taskKind) {
+        case LibraryTaskKind.scan:
+          _updateScanProgress(
+            recordId,
+            0,
+            0,
+            ScanTaskPhase.indexFiles,
+            TaskStatus.cancelled,
+            _scanTasks[recordId]?.initialize ?? false,
+          );
+          _completeStatusWaiter(
+            _scanCompleters.remove(recordId),
+            TaskStatus.cancelled,
+          );
+        case LibraryTaskKind.analyze:
+          _updateAnalyzeProgress(
+            recordId,
+            0,
+            0,
+            TaskStatus.cancelled,
+            _analysisInitializeIntent.remove(recordId) ?? false,
+          );
+          _completeVoidWaiter(_analyzeCompleters.remove(recordId));
+        case LibraryTaskKind.deduplicate:
+          _updateDeduplicateProgress(recordId, 0, 0, TaskStatus.cancelled);
+          _completeVoidWaiter(_deduplicateCompleters.remove(recordId));
+      }
+      return;
+    }
+
+    final generation = _taskGenerations[(recordId, taskKind)] ?? 0;
+    try {
+      final response = await awaitResponse(
+        'CancelTaskRequest',
+        _cancelTaskResponses,
+        failures: _requestFailures,
+        responseCallId: (response) => response.callId?.toInt(),
+        send: (id) {
+          final request = CancelTaskRequest(
+            recordId: recordId,
+            rType: type,
+            callId: id,
+          );
+          if (_dispatchCancelRequest case final dispatch?) {
+            dispatch(request);
+          } else {
+            request.sendSignalToRust();
+          }
+        },
+      );
+      if (!_disposed &&
+          (_taskGenerations[(recordId, taskKind)] ?? 0) == generation) {
+        _applyLibraryTaskState(response.state);
+      }
+    } on RequestFailure catch (failure) {
+      if (!_disposed &&
+          (_taskGenerations[(recordId, taskKind)] ?? 0) == generation) {
+        _failureFeedback.add(
+          callId == null
+              ? failure
+              : RequestFailure(
+                  failure.request,
+                  failure.kind,
+                  failure.detail,
+                  failure.cause,
+                  callId.toInt(),
+                ),
+        );
+      }
+    } on TimeoutException {
+      // The hub may still process cancellation after the client deadline.
+    }
   }
 
-  void _settleScanWaiters() {
+  void _settleAllWaiters() {
     for (final completer in _scanCompleters.values) {
-      completer.complete(TaskStatus.cancelled);
+      _completeStatusWaiter(completer, TaskStatus.cancelled);
     }
     _scanCompleters.clear();
+    for (final completer in _analyzeCompleters.values) {
+      _completeVoidWaiter(completer);
+    }
+    _analyzeCompleters.clear();
+    for (final completer in _deduplicateCompleters.values) {
+      _completeVoidWaiter(completer);
+    }
+    _deduplicateCompleters.clear();
+    for (final completer in _peerSyncCompleters.values) {
+      _completeStatusWaiter(completer, TaskStatus.cancelled);
+    }
+    _peerSyncCompleters.clear();
   }
 
   @override
   void dispose() {
     _disposed = true;
-    _settleScanWaiters();
+    _settleAllWaiters();
+    _pendingTaskCalls.clear();
+    _taskRunIds.clear();
+    _taskGenerations.clear();
+    _analysisInitializeIntent.clear();
     _libraryContentSubscription?.cancel();
     _libraryTaskSubscription?.cancel();
     _requestFailureSubscription?.cancel();

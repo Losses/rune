@@ -41,11 +41,11 @@ void resetAndroidSyncForeground() {
   _interruptedNoticed = false;
 }
 
-/// Tells the Android runner whether a library scan or replica metadata sync
-/// runs, so its foreground service keeps the process alive while Rune is not
-/// in the foreground. Only a change reaches the platform. The first active
-/// run offers the battery optimization exemption once, and a service the
-/// system refused or timed out is reported in a dialog.
+/// Tells the Android runner whether a library scan, analysis, deduplication, or
+/// replica metadata sync runs, so its foreground service keeps the process alive
+/// while Rune is not in the foreground. Only a change reaches the platform. The
+/// first active run offers the battery optimization exemption once, and a
+/// service the system refused or timed out is reported in a dialog.
 Future<void> updateAndroidSyncForeground(bool active) async {
   if (!(_debugOnAndroid ?? Platform.isAndroid)) return;
   if (!_handlerAttached) {

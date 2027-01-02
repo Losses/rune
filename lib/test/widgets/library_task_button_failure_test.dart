@@ -71,7 +71,7 @@ void main() {
               progress: null,
               onPressedStart: (manager, recordId, callId) =>
                   manager.scanLibrary(recordId, callId: callId),
-              onPressedCancel: (_, _) {},
+              onPressedCancel: (_, _, _) {},
               isTaskWorking: (_, _, _) => false,
             ),
           ),

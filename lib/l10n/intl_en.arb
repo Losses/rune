@@ -4844,5 +4844,33 @@
         "example": "1.2 KB"
       }
     }
+  },
+  "analysisFailed": "Audio analysis couldn't finish. Try again.",
+  "@analysisFailed": {
+    "description": "Error message shown in a dialog when library audio analysis fails."
+  },
+  "analysisRecommendationSyncFailed": "Audio analysis finished, but recommendations couldn't be updated. Try again.",
+  "@analysisRecommendationSyncFailed": {
+    "description": "Error message shown in a dialog when audio analysis completes but updating recommendations fails."
+  },
+  "analysisWorkerFailed": "The audio analysis task stopped unexpectedly. Try again.",
+  "@analysisWorkerFailed": {
+    "description": "Error message shown in a dialog when the background audio analysis worker fails."
+  },
+  "deduplicationFingerprintingFailed": "Couldn't create audio fingerprints for deduplication. Try again.",
+  "@deduplicationFingerprintingFailed": {
+    "description": "Error message shown in a dialog when audio fingerprinting fails during library deduplication."
+  },
+  "deduplicationComparisonFailed": "Couldn't compare tracks for duplicates. Try again.",
+  "@deduplicationComparisonFailed": {
+    "description": "Error message shown in a dialog when comparing audio tracks fails during library deduplication."
+  },
+  "deduplicationMarkingDuplicatesFailed": "Couldn't mark duplicate tracks. Try again.",
+  "@deduplicationMarkingDuplicatesFailed": {
+    "description": "Error message shown in a dialog when marking duplicate tracks fails during library deduplication."
+  },
+  "deduplicationWorkerFailed": "The deduplication task stopped unexpectedly. Try again.",
+  "@deduplicationWorkerFailed": {
+    "description": "Error message shown in a dialog when the background deduplication worker fails."
   }
 }

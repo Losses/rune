@@ -399,7 +399,7 @@ void main() {
       final progressButton = tester.widget<ProgressButton>(
         find.byType(ProgressButton),
       );
-      expect(progressButton.onPressed, isNull);
+      expect(progressButton.onPressed, isNotNull);
       expect(progressButton.title, isNot(contains('...')));
       expect(progressButton.title, isNot(contains('…')));
     });
@@ -411,7 +411,7 @@ void main() {
     expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, 25);
     expect(
       tester.widget<ProgressButton>(find.byType(ProgressButton)).onPressed,
-      isNull,
+      isNotNull,
     );
   });
 
@@ -421,12 +421,72 @@ void main() {
     expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, 25);
     expect(
       tester.widget<ProgressButton>(find.byType(ProgressButton)).onPressed,
-      isNull,
+      isNotNull,
     );
     expect(
       tester.widget<ProgressButton>(find.byType(ProgressButton)).title,
       'Scanning',
     );
+  });
+
+  testWidgets('ProgressButton renders FilledButton when filled is true', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      FluentApp(
+        home: ProgressButton(
+          title: 'Working',
+          progress: 0.5,
+          filled: true,
+          onPressed: () {},
+        ),
+      ),
+    );
+
+    expect(find.byType(FilledButton), findsOneWidget);
+    expect(find.byType(Button), findsNothing);
+  });
+
+  testWidgets('running LibraryTaskButton invokes onPressedCancel when tapped', (
+    tester,
+  ) async {
+    final (openState, registry) = await _openState(_replica);
+    final manager = _LibraryManager()..analysisRunning = true;
+    addTearDown(openState.dispose);
+    addTearDown(registry.dispose);
+    addTearDown(manager.dispose);
+
+    String? cancelledRecordId;
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<LibraryOpenStateProvider>.value(
+            value: openState,
+          ),
+          ChangeNotifierProvider<LibraryManagerProvider>.value(value: manager),
+        ],
+        child: FluentApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: LibraryTaskButton(
+            title: 'Analyze',
+            progressTitle: 'Analyzing',
+            progress: 0.25,
+            onPressedStart: (_, _, _) async {},
+            onPressedCancel: (_, recordId, _) {
+              cancelledRecordId = recordId;
+            },
+            isTaskWorking: (_, analyzeWorking, _) => analyzeWorking,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.byType(ProgressButton));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(cancelledRecordId, _replica.recordId);
   });
 
   testWidgets('Scan shows an indeterminate ring before its total is known', (
@@ -555,4 +615,260 @@ void main() {
       },
     );
   }
+
+  for (final isAnalyze in [true, false]) {
+    final label = isAnalyze ? 'Analyze' : 'Deduplicate';
+    testWidgets(
+      '$label shows localized error dialog on backend TaskStatus.failed',
+      (tester) async {
+        final (openState, registry) = await _openState(_local);
+        final states = StreamController<LibraryTaskStateChanged>.broadcast(
+          sync: true,
+        );
+        final manager = LibraryManagerProvider(
+          readSetting: (_) async => null,
+          sendAnalyzeRequest: (_) {},
+          sendDeduplicateRequest: (_) {},
+          libraryTaskStates: states.stream,
+        );
+        addTearDown(openState.dispose);
+        addTearDown(registry.dispose);
+        addTearDown(states.close);
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<LibraryOpenStateProvider>.value(
+                value: openState,
+              ),
+              ChangeNotifierProvider<LibraryManagerProvider>.value(
+                value: manager,
+              ),
+            ],
+            child: FluentApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: isAnalyze
+                  ? const AnalyzeLibraryButton(title: 'Analyze')
+                  : const DeduplicateLibraryButton(title: 'Deduplicate'),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await tester.tap(find.text(label));
+        await tester.pump();
+
+        if (isAnalyze) {
+          states.add(
+            LibraryTaskStateChanged(
+              state: LibraryTaskStateAnalysisEnded(
+                recordId: _local.recordId,
+                runId: 'a-1',
+                progress: 1,
+                total: 5,
+                outcome: const AnalysisOutcomeFailed(
+                  value: AnalysisFailure.recommendationSyncFailed,
+                ),
+              ),
+            ),
+          );
+        } else {
+          states.add(
+            LibraryTaskStateChanged(
+              state: LibraryTaskStateDeduplicationEnded(
+                recordId: _local.recordId,
+                runId: 'd-1',
+                progress: 1,
+                total: 5,
+                outcome: const DeduplicationOutcomeFailed(
+                  value: DeduplicationFailure.comparisonFailed,
+                ),
+              ),
+            ),
+          );
+        }
+
+        await tester.pumpAndSettle();
+        final labels = AppLocalizations.of(
+          tester.element(find.byType(ContentDialog)),
+        )!;
+        expect(find.byType(ContentDialog), findsOneWidget);
+        expect(
+          find.text(
+            isAnalyze
+                ? labels.analysisRecommendationSyncFailed
+                : labels.deduplicationComparisonFailed,
+          ),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      '$label shows exactly one error dialog on RequestFailedResponse',
+      (tester) async {
+        final (openState, registry) = await _openState(_local);
+        final failures = StreamController<RequestFailedResponse>.broadcast(
+          sync: true,
+        );
+        final analyzeRequests = <AnalyzeAudioLibraryRequest>[];
+        final dedupRequests = <DeduplicateAudioLibraryRequest>[];
+        final manager = LibraryManagerProvider(
+          readSetting: (_) async => null,
+          sendAnalyzeRequest: analyzeRequests.add,
+          sendDeduplicateRequest: dedupRequests.add,
+          requestFailures: failures.stream,
+        );
+        addTearDown(openState.dispose);
+        addTearDown(registry.dispose);
+        addTearDown(failures.close);
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<LibraryOpenStateProvider>.value(
+                value: openState,
+              ),
+              ChangeNotifierProvider<LibraryManagerProvider>.value(
+                value: manager,
+              ),
+            ],
+            child: FluentApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: isAnalyze
+                  ? const AnalyzeLibraryButton(title: 'Analyze')
+                  : const DeduplicateLibraryButton(title: 'Deduplicate'),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await tester.tap(find.text(label));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        final sentCallId = isAnalyze
+            ? analyzeRequests.single.callId!
+            : dedupRequests.single.callId!;
+        failures.add(
+          RequestFailedResponse(
+            request: label,
+            callId: sentCallId,
+            kind: RequestErrorKind.conflict,
+            detail: 'Task already running',
+            cause: const RequestFailureCauseLibraryTaskAlreadyRunning(
+              task: LibraryTaskKind.scan,
+            ),
+          ),
+        );
+
+        await tester.pumpAndSettle();
+        expect(find.byType(ContentDialog), findsOneWidget);
+        expect(manager.hasActiveInitializationWork, isFalse);
+
+        await tester.tap(find.text('Close'));
+        await tester.pumpAndSettle();
+        expect(find.byType(ContentDialog), findsNothing);
+      },
+    );
+  }
+
+  testWidgets(
+    'AnalyzeLibraryButton cancel failure shows dialog without overwriting running task',
+    (tester) async {
+      final (openState, registry) = await _openState(_local);
+      final states = StreamController<LibraryTaskStateChanged>.broadcast(
+        sync: true,
+      );
+      final failures = StreamController<RequestFailedResponse>.broadcast(
+        sync: true,
+      );
+      final cancelResponses = StreamController<CancelTaskResponse>.broadcast(
+        sync: true,
+      );
+      final cancelRequests = <CancelTaskRequest>[];
+      final manager = LibraryManagerProvider(
+        libraryTaskStates: states.stream,
+        cancelTaskResponses: cancelResponses.stream,
+        requestFailures: failures.stream,
+        dispatchCancelRequest: cancelRequests.add,
+      );
+      addTearDown(openState.dispose);
+      addTearDown(registry.dispose);
+      addTearDown(states.close);
+      addTearDown(cancelResponses.close);
+      addTearDown(failures.close);
+      addTearDown(manager.dispose);
+
+      states.add(
+        LibraryTaskStateChanged(
+          state: LibraryTaskStateAnalysisRunning(
+            recordId: _local.recordId,
+            runId: 'run-1',
+            progress: 4,
+            total: 10,
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<LibraryOpenStateProvider>.value(
+              value: openState,
+            ),
+            ChangeNotifierProvider<LibraryManagerProvider>.value(
+              value: manager,
+            ),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: const AnalyzeLibraryButton(title: 'Analyze'),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byType(ProgressButton));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancel task'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(cancelRequests, hasLength(1));
+      final cancelCallId = cancelRequests.single.callId!;
+      RequestFailure? emitted;
+      final failureSub = manager.failureFeedback.listen((f) => emitted = f);
+      addTearDown(failureSub.cancel);
+      failures.add(
+        RequestFailedResponse(
+          request: 'CancelTaskRequest',
+          callId: cancelCallId,
+          kind: RequestErrorKind.internal,
+          detail: 'Cancel failed',
+        ),
+      );
+
+      for (var i = 0; i < 10 && emitted == null; i++) {
+        await tester.pump();
+      }
+      expect(emitted, isNotNull);
+      expect(emitted!.callId, isNotNull);
+      expect(emitted!.callId, isNot(cancelCallId.toInt()));
+      expect(emitted!.kind, RequestErrorKind.internal);
+      expect(emitted!.detail, 'Cancel failed');
+
+      await tester.pumpAndSettle();
+      expect(find.byType(ContentDialog), findsOneWidget);
+      final running = manager.getAnalyzeTaskProgress(_local.recordId);
+      expect(running?.status, TaskStatus.working);
+      expect(running?.progress, 4);
+      expect(running?.total, 10);
+    },
+  );
 }

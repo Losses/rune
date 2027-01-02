@@ -41,7 +41,7 @@ class ProgressButton extends StatelessWidget {
     );
 
     if (filled == true) {
-      FilledButton(
+      return FilledButton(
         onPressed: onPressed,
         child: child,
       );

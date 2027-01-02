@@ -84,8 +84,8 @@ Future<T> awaitResponse<T>(
         ? result.future
         : result.future.timeout(timeout));
   } finally {
-    await responseSubscription.cancel();
-    await failureSubscription.cancel();
+    unawaited(responseSubscription.cancel().catchError((Object _) {}));
+    unawaited(failureSubscription.cancel().catchError((Object _) {}));
   }
 }
 
