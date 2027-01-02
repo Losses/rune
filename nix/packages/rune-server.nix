@@ -89,7 +89,7 @@ rustPlatform.buildRustPackage {
   pname = "rune-server";
 
   # Matches libhub in nix/packages/rune.nix (Cargo.lock contains git dependencies).
-  cargoHash = "sha256-jtMAfSfAUuQ0K9GHPmqJ8YYkRsejvGkW4nmFNGcQCxQ=";
+  cargoHash = "sha256-nYH1/TQ/p+3RCcl61Il9lkwWDX3J6UeC2r+O+yhsVyQ=";
 
   cargoBuildFlags = [
     "-p"
