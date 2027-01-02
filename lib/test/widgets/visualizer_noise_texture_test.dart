@@ -45,8 +45,13 @@ void main() {
     }
   });
 
-  test('the noise texture is embedded in visualizer-gl', () {
+  test('visualizer-gl delegates noise to the built-in texture table', () {
     final renderer = File('visualizer-gl/src/renderer.rs').readAsStringSync();
-    expect(renderer, contains('include_bytes!("../../$_noiseTextureAsset")'));
+    final assets = File('visualizer/src/assets.rs').readAsStringSync();
+    expect(renderer, contains('visualizer::builtin_texture('));
+    // The textures! table expands through asset! to include_bytes! in
+    // standalone builds and to the shared bundle in macOS releases.
+    expect(assets, contains(RegExp(r'textures!\s*\([^)]*"noise\.png"')));
+    expect(assets, contains(r'include_bytes!($source)'));
   });
 }

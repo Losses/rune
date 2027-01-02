@@ -75,7 +75,7 @@ fn segmenter() -> Option<&'static Segmenter> {
         .get_or_init(|| match load_dictionary() {
             Ok(dictionary) => Some(Segmenter::new(Mode::Normal, dictionary, None)),
             Err(error) => {
-                log::error!("Could not load the Japanese dictionary: {error}");
+                log::error!("Could not load the Japanese dictionary: {error:#}");
                 None
             }
         })

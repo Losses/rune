@@ -2,6 +2,7 @@
 # Only the two distribution recipes opt in. A plain Flutter build, macos-build
 # and standalone Cargo binaries must still work without a separate data folder.
 set -eu
+build_script=${1:?Usage: ./scripts/macos_stage_release.sh <build-script>}
 cd "$(dirname "$0")/.."
 
 export RUNE_MACOS_RESOURCES_DIR="$PWD/temp_macos/Rune.app/Contents/Resources"
@@ -9,7 +10,7 @@ export LINDERA_BUILD_DICTIONARY_CACHE_DIR="${LINDERA_BUILD_DICTIONARY_CACHE_DIR:
 # Flutter forwards FLUTTER_XCODE_* as build settings to the CargoKit script phase.
 export FLUTTER_XCODE_RUNE_MACOS_RESOURCES_DIR="$RUNE_MACOS_RESOURCES_DIR"
 export FLUTTER_XCODE_LINDERA_BUILD_DICTIONARY_CACHE_DIR="$LINDERA_BUILD_DICTIONARY_CACHE_DIR"
-"$1"
+"$build_script"
 ./scripts/macos_3_prepare_before_sign.sh
 ./scripts/macos_ipadic.sh
 

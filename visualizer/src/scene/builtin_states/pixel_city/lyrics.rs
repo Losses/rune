@@ -89,7 +89,7 @@ struct Glyph {
 }
 
 fn font_u32(font: &[u8], at: usize) -> Option<usize> {
-    let bytes = font.get(at..at + 4)?.try_into().ok()?;
+    let bytes = font.get(at..at.checked_add(4)?)?.try_into().ok()?;
     Some(u32::from_le_bytes(bytes) as usize)
 }
 
@@ -99,30 +99,25 @@ fn glyph(c: char) -> Option<Glyph> {
 
 fn glyph_in(font: &'static [u8], c: char) -> Option<Glyph> {
     let count = font_u32(font, 0)?;
-    let (mut lo, mut hi) = (0, count);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if font_u32(font, 4 + mid * ENTRY)? < c as usize {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let at = 4 + lo * ENTRY;
-    if lo == count || font_u32(font, at)? != c as usize {
-        return None;
-    }
-    let bits = 4 + count * ENTRY + font_u32(font, at + 4)?;
-    let metrics: [u8; 4] = font.get(at + 8..at + 12)?.try_into().ok()?;
-    let [advance, width, height, place] = metrics.map(i32::from);
-    let bytes = (width as usize).div_ceil(8) * height as usize;
+    // Split once so all entry offsets are bounded by the validated table size.
+    let (table, bitmaps) = font.get(4..)?.split_at_checked(count.checked_mul(ENTRY)?)?;
+    let (entries, _) = table.as_chunks::<ENTRY>();
+    let index = entries
+        .binary_search_by_key(&(c as u32), |e| {
+            u32::from_le_bytes([e[0], e[1], e[2], e[3]])
+        })
+        .ok()?;
+    let entry = &entries[index];
+    let bits = font_u32(entry, 4)?;
+    let [advance, width, height, place] = [entry[8], entry[9], entry[10], entry[11]].map(i32::from);
+    let bytes = (width as usize).div_ceil(8).checked_mul(height as usize)?;
     Some(Glyph {
         advance,
         width,
         height,
         left: place >> 4,
         low: place & 15,
-        bits: font.get(bits..bits + bytes)?,
+        bits: bitmaps.get(bits..bits.checked_add(bytes)?)?,
     })
 }
 
@@ -1943,6 +1938,17 @@ mod tests {
         for end in [0, 3, 4, entries] {
             assert!(glyph_in(&font[..end], 'A').is_none());
         }
+    }
+
+    #[test]
+    fn malformed_font_offsets_are_rejected() {
+        assert!(font_u32(&[], usize::MAX).is_none());
+        assert!(glyph_in(&[255; 4], 'A').is_none());
+        // One entry for 'A' with a bitmap offset of u32::MAX and one byte of pixels.
+        let font = &[
+            1, 0, 0, 0, b'A', 0, 0, 0, 255, 255, 255, 255, 1, 1, 1, 0, 128,
+        ];
+        assert!(glyph_in(font, 'A').is_none());
     }
 
     #[test]

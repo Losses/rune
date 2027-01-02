@@ -4426,6 +4426,12 @@ mod tests {
         ] {
             let bytes =
                 embedded_asset_bytes(rel).unwrap_or_else(|| panic!("missing embedded asset {rel}"));
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../assets/visualizer")
+                .join(rel);
+            let expected =
+                fs::read(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+            assert!(bytes == expected, "bundled texture differs from {rel}");
             let img = image::load_from_memory(bytes)
                 .unwrap_or_else(|e| panic!("failed to decode embedded asset {rel}: {e}"))
                 .to_rgba8();

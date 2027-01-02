@@ -12,6 +12,14 @@ uuids() {
   xcrun dwarfdump --uuid "$1" | awk '/^UUID:/ {print $2, $3}' | LC_ALL=C sort
 }
 
+# Never merge a previous run's files into the new archive, or follow a
+# redirected staging directory when clearing the old dSYM.
+if [[ "$(cd "$symbols" && pwd -P)" != "$(pwd -P)/$symbols" ]]; then
+  echo "Unexpected symbols directory: $symbols" >&2
+  exit 1
+fi
+rm -rf "$dsym"
+
 # CocoaPods may put the framework dSYM in its own product directory.
 for source in "$release"/rinf.framework.dSYM "$release"/*/rinf.framework.dSYM; do
   if [[ -d "$source" ]]; then
