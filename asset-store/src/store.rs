@@ -590,6 +590,49 @@ impl AssetStore {
         }
     }
 
+    /// Return the indexed asset record for `id` as long as its directory still exists on disk,
+    /// even if a partial deletion left some required files missing.
+    pub fn indexed_asset(&self, id: &str) -> Option<InstalledAsset> {
+        if validate_asset_id(id).is_err() {
+            return None;
+        }
+        let candidate = {
+            let index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+            index
+                .assets
+                .get(id)
+                .cloned()?
+                .with_root(&self.config.root_dir)
+        };
+        if candidate.dir_path().exists() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    /// List all indexed assets whose directories still exist on disk, including partially deleted
+    /// copies retained for retryable cleanup and disk accounting.
+    pub fn list_indexed(&self) -> Vec<InstalledAsset> {
+        let mut out = Vec::new();
+        let snapshot: Vec<InstalledAsset> = {
+            let index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+            index
+                .assets
+                .values()
+                .cloned()
+                .map(|a| a.with_root(&self.config.root_dir))
+                .collect()
+        };
+        for asset in snapshot {
+            if asset.dir_path().exists() {
+                out.push(asset);
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
     /// List all currently installed assets whose files remain valid on disk.
     pub fn list_installed(&self) -> Vec<InstalledAsset> {
         let mut out = Vec::new();
@@ -2691,52 +2734,47 @@ fn remove_asset_locked(
     id: &str,
     deactivator: Option<&AssetDeactivator>,
 ) -> Result<bool, AssetStoreError> {
-    // Mutate and persist only this asset's entry while holding `index` so concurrent installs
-    // of other asset IDs cannot be overwritten by a stale whole-index snapshot.
-    let removed = {
-        let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
-        if !guard.assets.contains_key(id) {
-            None
-        } else {
-            let mut candidate = guard.clone();
-            let removed_asset = candidate.assets.remove(id);
-            save_index(root_dir, &candidate)?;
-            *guard = candidate;
-            removed_asset
+    let existing = {
+        let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.assets.get(id).cloned();
+        if entry.is_some() {
+            // Confirm `index.json` is atomically replaceable before mutating runtime state or
+            // deleting files, without removing `id` from disk yet so a failed or partial
+            // directory deletion never needs a rollback write to keep ownership across restarts.
+            save_index(root_dir, &guard)?;
         }
+        entry
     };
 
     let mut deactivated = false;
-    if let Some(asset) = &removed
-        && asset.external_path.is_none()
-        && !asset.dir_rel_path.is_empty()
-    {
-        let target_dir = root_dir.join(&asset.dir_rel_path);
-        if target_dir.exists() {
-            // Deactivate before removing files so OS/mmap handles are released first.
-            if let Some(deactivate) = deactivator {
-                deactivate();
-                deactivated = true;
-            }
-            // Delete ONLY this asset's immutable directory, never the whole blobs/<id> tree.
-            if let Err(err) = fs::remove_dir_all(&target_dir) {
-                // Roll back ONLY this asset's record into the current index so concurrent
-                // commits for other asset IDs are preserved while ownership metadata remains
-                // available for retry once the filesystem error clears.
-                let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
-                let mut rollback = guard.clone();
-                rollback.assets.insert(id.to_owned(), asset.clone());
-                if save_index(root_dir, &rollback).is_ok() {
-                    *guard = rollback;
-                } else {
-                    guard.assets.insert(id.to_owned(), asset.clone());
+    let removed = if let Some(asset) = existing {
+        if asset.external_path.is_none() && !asset.dir_rel_path.is_empty() {
+            let target_dir = root_dir.join(&asset.dir_rel_path);
+            if target_dir.exists() {
+                // Deactivate before removing files so OS/mmap handles are released first.
+                if let Some(deactivate) = deactivator {
+                    deactivate();
+                    deactivated = true;
                 }
-                return Err(AssetStoreError::Io(err));
+                // Delete ONLY this asset's immutable directory, never the whole blobs/<id> tree.
+                // On error, both persisted and in-memory index still retain ownership metadata.
+                fs::remove_dir_all(&target_dir)?;
             }
+            let asset_blob_dir = root_dir.join(BLOBS_DIRNAME).join(id);
+            let _ = fs::remove_dir(&asset_blob_dir);
         }
-        let asset_blob_dir = root_dir.join(BLOBS_DIRNAME).join(id);
-        let _ = fs::remove_dir(&asset_blob_dir);
-    }
+
+        // Remove and persist ONLY this asset's entry while holding the shared index lock so
+        // concurrent installs of other asset IDs are never overwritten by a stale snapshot.
+        let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut candidate = guard.clone();
+        let removed_entry = candidate.assets.remove(id);
+        save_index(root_dir, &candidate)?;
+        *guard = candidate;
+        removed_entry
+    } else {
+        None
+    };
 
     if !deactivated && let Some(deactivate) = deactivator {
         deactivate();
@@ -2825,6 +2863,11 @@ fn load_index(root_dir: &Path) -> Result<StoreIndex, AssetStoreError> {
                     ),
                 }
             })?;
+            eprintln!(
+                "asset-store: corrupt store index at {} ({parse_err}); backed up to {}",
+                path.display(),
+                backup_path.display()
+            );
             Ok(StoreIndex::default())
         }
     }

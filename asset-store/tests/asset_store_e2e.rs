@@ -3131,3 +3131,58 @@ async fn damaged_copy_eviction_failure_propagates_instead_of_looping() {
     assert!(matches!(res, Err(AssetStoreError::Io(_))));
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_directory_deletion_preserves_index_and_allows_retry_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let archive = build_tar_gz(&[
+        ("required.bin", b"req-data" as &[u8]),
+        ("sub/locked.bin", b"lock"),
+    ]);
+    let a_c = archive.clone();
+    let router = Router::new().route("/partial.tar.gz", get(move || async move { a_c }));
+    let (base, server) = start_server(router).await;
+    let dir = TempDir::new().expect("dir");
+    let store = AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("store");
+    let entry = AssetManifestEntry {
+        id: "partial-rm".to_owned(),
+        version: "1".to_owned(),
+        format_version: 1,
+        format: AssetFormat::TarGz,
+        url: base.join("partial.tar.gz").expect("u").to_string(),
+        sha256: sha256_hex(&archive),
+        size_bytes: archive.len() as u64,
+        entry_filename: None,
+        required_files: vec!["required.bin".to_owned(), "sub/locked.bin".to_owned()],
+        policy: DownloadPolicy::OnDemand,
+    };
+    let installed = store.ensure_entry(&entry, None).await.expect("install");
+    let target_dir = installed.dir_path();
+    let sub_dir = target_dir.join("sub");
+    // Lock only `sub/` so `remove_dir_all` deletes `required.bin` first and fails on `sub/locked.bin`.
+    std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o555)).expect("chmod sub");
+
+    let err = store.remove_asset_async(&entry.id).await;
+    assert!(err.is_err());
+
+    // Even if `required.bin` was already unlinked, `indexed_asset` and `list_indexed` preserve
+    // ownership across store reopen, and retrying after unlocking cleans up cleanly.
+    assert!(store.indexed_asset(&entry.id).is_some());
+    assert_eq!(store.list_indexed().len(), 1);
+    let reopened =
+        AssetStore::new(AssetStoreConfig::new(dir.path().to_path_buf())).expect("reopen");
+    assert!(reopened.indexed_asset(&entry.id).is_some());
+
+    std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o755)).expect("unlock sub");
+    assert!(
+        reopened
+            .remove_asset_async(&entry.id)
+            .await
+            .expect("retry cleanup")
+    );
+    assert!(reopened.indexed_asset(&entry.id).is_none());
+    assert!(!target_dir.exists());
+    server.abort();
+}

@@ -444,10 +444,11 @@ fn check_format_version(asset_id: &str, format_version: u32) -> Result<(), Strin
     Ok(())
 }
 
-/// Sum the real on-disk byte size of all externally installed assets.
+/// Sum the real on-disk byte size of all externally indexed assets (including partially deleted
+/// copies retained for retryable cleanup).
 pub fn total_external_bytes(store: &AssetStore) -> u64 {
     store
-        .list_installed()
+        .list_indexed()
         .into_iter()
         .map(|asset| asset.effective_disk_size_bytes())
         .fold(0u64, u64::saturating_add)
@@ -477,7 +478,7 @@ pub fn build_asset_status_snapshot_for_mode(
             }
         }
     }
-    for installed in store.list_installed() {
+    for installed in store.list_indexed() {
         if seen.insert(installed.id.clone()) {
             ordered_ids.push(installed.id);
         }
@@ -518,6 +519,7 @@ pub fn build_asset_status_entry_for_mode(
     source_mode: AssetManifestSourceMode,
 ) -> AssetStatusEntry {
     let installed = store.installed_asset(asset_id);
+    let indexed = installed.clone().or_else(|| store.indexed_asset(asset_id));
     let manifest_entry = cached_manifest.and_then(|m| m.find(asset_id));
     let active_source = resolve_active_source(asset_id, installed.as_ref());
     let transfer = tracker.get(asset_id);
@@ -554,11 +556,11 @@ pub fn build_asset_status_entry_for_mode(
     AssetStatusEntry {
         id: asset_id.to_owned(),
         active_source,
-        installed_externally: installed.is_some(),
-        installed_version: installed.as_ref().map(|a| a.version.clone()),
-        installed_sha256: installed.as_ref().map(|a| a.sha256.clone()),
-        installed_size_bytes: installed.as_ref().map(|a| a.size_bytes),
-        installed_disk_size_bytes: installed
+        installed_externally: indexed.is_some(),
+        installed_version: indexed.as_ref().map(|a| a.version.clone()),
+        installed_sha256: indexed.as_ref().map(|a| a.sha256.clone()),
+        installed_size_bytes: indexed.as_ref().map(|a| a.size_bytes),
+        installed_disk_size_bytes: indexed
             .as_ref()
             .map(InstalledAsset::effective_disk_size_bytes),
         available_in_manifest,
@@ -1426,6 +1428,23 @@ pub(crate) mod tests {
             AssetManifestSourceMode::Disabled,
         );
         assert!(!disabled_inactive.can_download);
+
+        // Partial deletion (required file deleted while directory remains) still stays indexed
+        // for disk accounting and Remove UI retry, while active_source is never External.
+        fs::remove_file(fake_blob_dir.join("metadata.json")).expect("remove required file");
+        assert!(inactive_store.installed_asset(ASSET_ID_IPADIC).is_none());
+        assert!(inactive_store.indexed_asset(ASSET_ID_IPADIC).is_some());
+        assert_eq!(total_external_bytes(&inactive_store), 100);
+        let partial_entry = build_asset_status_entry_for_mode(
+            ASSET_ID_IPADIC,
+            &inactive_store,
+            None,
+            &fresh_tracker,
+            AssetManifestSourceMode::DefaultSource,
+        );
+        assert!(partial_entry.installed_externally);
+        assert_ne!(partial_entry.active_source, AssetActiveSource::External);
+        assert_eq!(partial_entry.installed_disk_size_bytes, Some(100));
     }
 
     #[tokio::test]
