@@ -27,6 +27,7 @@ use crate::{
 #[derive(Clone)]
 pub struct OneFailingRead {
     fail_at: u64,
+    require_seek: bool,
     failed: Arc<AtomicBool>,
 }
 
@@ -34,6 +35,16 @@ impl OneFailingRead {
     pub fn new(fail_at: u64) -> Self {
         Self {
             fail_at,
+            require_seek: true,
+            failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Fail on the first read reaching `fail_at`, even if the stream was never sought.
+    pub fn on_any_read(fail_at: u64) -> Self {
+        Self {
+            fail_at,
+            require_seek: false,
             failed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -70,7 +81,7 @@ struct FailingStream {
 impl Read for FailingStream {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         let fail_at = self.fault.fail_at;
-        let armed = self.sought && !self.fault.failed();
+        let armed = (!self.fault.require_seek || self.sought) && !self.fault.failed();
         let len = if armed && self.position == fail_at {
             self.fault.failed.store(true, Ordering::SeqCst);
             return Err(Error::new(ErrorKind::ConnectionReset, "connection reset"));
