@@ -13,12 +13,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use futures::future::BoxFuture;
-use lyric::lrc::parse_lrc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::messages::{LyricContentLine, LyricContentLineSection};
+use crate::messages::LyricContentLine;
 use crate::service::online_lyrics::{
     self, ConsentCacheEpoch, LEGACY_LYRICS_FILE, ONLINE_LYRICS_FOLDER, cache_root,
     kept_lyrics_folder,
@@ -28,6 +27,7 @@ use crate::service::store::{
     create_private_dir, remove_dir_all_best_effort, write_private_atomically,
     write_private_atomically_with_sync,
 };
+use crate::utils::lyric_lines::text_lines;
 
 /// Where LRCLIB answers.
 const BASE_URL: &str = "https://lrclib.net";
@@ -3043,44 +3043,13 @@ impl OnlineLyrics {
     }
 }
 
-fn line(start: i32, end: i32, content: String) -> LyricContentLine {
-    LyricContentLine {
-        start_time: start,
-        end_time: end,
-        sections: vec![LyricContentLineSection {
-            start_time: start,
-            end_time: end,
-            content,
-        }],
-    }
-}
-
 /// The lines the UI shows for lyrics: timed ones from LRC text; unsynced lyrics, which may
 /// still carry times, as the Subsonic library shows them.
 pub(crate) fn lines(lyrics: &Lyrics) -> Vec<LyricContentLine> {
     let (Lyrics::Synced(text) | Lyrics::Plain(text)) = lyrics else {
         return Vec::new();
     };
-    if let Some(parsed) = parse_lrc(text)
-        .ok()
-        .map(|parsed| parsed.lyrics)
-        .filter(|lines| !lines.is_empty())
-    {
-        return parsed
-            .into_iter()
-            .map(|parsed| {
-                line(
-                    parsed.start_time.into(),
-                    parsed.end_time.into(),
-                    parsed.text,
-                )
-            })
-            .collect();
-    }
-    text.lines()
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| line(0, 0, text.to_owned()))
-        .collect()
+    text_lines(text)
 }
 
 #[cfg(test)]
@@ -3220,6 +3189,20 @@ mod tests {
         assert_eq!(lines[0].sections[0].content, "one");
         assert_eq!(lines[0].start_time, 1000);
         assert_eq!(lines[1].start_time, 3500);
+    }
+
+    #[test]
+    fn synced_lyrics_keep_the_times_of_their_words() {
+        let lines = lines(&Lyrics::Synced(
+            "[00:01.00]<00:01.00>one <00:01.50>two\n[00:03.50]three".into(),
+        ));
+        let words = lines[0].sections.iter();
+        assert_eq!(
+            words
+                .map(|word| (word.start_time, word.content.as_str()))
+                .collect::<Vec<_>>(),
+            [(1000, "one "), (1500, "two")]
+        );
     }
 
     #[tokio::test]

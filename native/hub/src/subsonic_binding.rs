@@ -54,8 +54,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::backends::remote::{deliver_visualizer_feed_frame, encode_message};
 use crate::subsonic_translate::{
-    RESOLVE_PAGE_SIZE, jukebox_error_for_refresh, read_albums_by_name, read_newest_albums,
-    read_song_list, read_song_page, subsonic_lyrics_to_lines,
+    RESOLVE_PAGE_SIZE, jukebox_error_for_refresh, read_albums_by_name, read_lyrics,
+    read_newest_albums, read_song_list, read_song_page, subsonic_lyrics_to_lines,
 };
 use anyhow::Error;
 use reqwest::{StatusCode, header};
@@ -831,15 +831,7 @@ impl OfflineDownloadSource for SubsonicOfflineSource {
             .unwrap_or(&meta.summary.title)
             .to_owned();
         Box::pin(async move {
-            let needs_extension = probe
-                .extensions
-                .iter()
-                .any(|(name, _)| name == "songLyrics");
-            let lyrics = if needs_extension {
-                client.lyrics_by_song_id(&track).await
-            } else {
-                client.lyrics(&artist, &title).await
-            };
+            let lyrics = read_lyrics(&client, &probe, &track, &artist, &title).await;
             match lyrics {
                 Ok(lyrics) => {
                     let lines = subsonic_lyrics_to_lines(lyrics);

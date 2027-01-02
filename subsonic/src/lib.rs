@@ -144,6 +144,17 @@ pub struct SubsonicProbe {
 }
 
 impl SubsonicProbe {
+    /// Whether the server declares the OpenSubsonic extension `name` in any version.
+    pub fn has_extension(&self, name: &str) -> bool {
+        self.extensions.iter().any(|(known, _)| known == name)
+    }
+
+    /// Whether lyrics can come with the times of their words: version 2 of songLyrics.
+    pub fn has_enhanced_lyrics(&self) -> bool {
+        let mut extensions = self.extensions.iter();
+        extensions.any(|(name, versions)| name == "songLyrics" && versions.contains(&2))
+    }
+
     /// Whether this OpenSubsonic server declares Rune's visualizer feed version 1.
     pub fn supports_rune_visualizer_feed(&self) -> bool {
         self.open_subsonic
@@ -481,10 +492,18 @@ impl SubsonicClient {
             .unwrap_or_default())
     }
 
-    /// Read lyrics using the OpenSubsonic songLyrics extension.
-    pub async fn lyrics_by_song_id(&self, id: &str) -> Result<SubsonicLyrics, SubsonicError> {
-        let response: LyricsBySongIdResponse =
-            self.call("getLyricsBySongId", &[("id", id)]).await?;
+    /// Read lyrics using the OpenSubsonic songLyrics extension. Only its version 2 knows `enhanced`
+    /// ones, which can tell when each word is sung.
+    pub async fn lyrics_by_song_id(
+        &self,
+        id: &str,
+        enhanced: bool,
+    ) -> Result<SubsonicLyrics, SubsonicError> {
+        let mut params = vec![("id", id)];
+        if enhanced {
+            params.push(("enhanced", "true"));
+        }
+        let response: LyricsBySongIdResponse = self.call("getLyricsBySongId", &params).await?;
         Ok(response.lyrics_list.map(Into::into).unwrap_or_default())
     }
 
@@ -1201,7 +1220,18 @@ pub struct SubsonicLyrics {
 pub struct SubsonicSyncedLyrics {
     pub lang: Option<String>,
     pub synced: bool,
+    /// `main`, `translation` or `pronunciation`; servers without version 2 do not tell.
+    pub kind: Option<String>,
     pub lines: Vec<SubsonicSyncedLine>,
+    /// When the words of the lines are sung, where the server knows it.
+    pub cue_lines: Vec<SubsonicCueLine>,
+}
+
+impl SubsonicSyncedLyrics {
+    /// Whether these are the words of the song, not a translation or how they are read.
+    pub fn is_main(&self) -> bool {
+        self.kind.as_deref().is_none_or(|kind| kind == "main")
+    }
 }
 
 impl<'de> Deserialize<'de> for SubsonicSyncedLyrics {
@@ -1215,22 +1245,108 @@ impl<'de> Deserialize<'de> for SubsonicSyncedLyrics {
             lang: Option<String>,
             #[serde(default)]
             synced: bool,
+            kind: Option<String>,
             #[serde(default, rename = "line")]
             lines: Option<OneOrMany<SubsonicSyncedLine>>,
+            #[serde(default, rename = "cueLine")]
+            cue_lines: Option<serde_json::Value>,
         }
         let raw = Raw::deserialize(deserializer)?;
         Ok(Self {
             lang: raw.lang,
             synced: raw.synced,
+            kind: raw.kind,
             lines: raw.lines.map(OneOrMany::into_vec).unwrap_or_default(),
+            cue_lines: readable_cue_lines(raw.cue_lines),
         })
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct SubsonicSyncedLine {
+    /// Milliseconds from the beginning of the track; 0 in lyrics that are not synced.
+    #[serde(default)]
     pub start: u32,
+    /// When it is over, if the server knows that exactly.
+    #[serde(default, deserialize_with = "optional_time")]
+    pub end: Option<u32>,
     pub value: String,
+}
+
+/// A time in milliseconds that nothing depends on, so that one that cannot be read is left out.
+fn optional_time<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let time = Value::deserialize(deserializer)?.as_f64();
+    let time = time.filter(|time| (0.0..=f64::from(u32::MAX)).contains(time));
+    Ok(time.map(|time| time as u32))
+}
+
+/// The cue lines that can be read: a line is worth showing without the times of its words.
+fn readable_cue_lines(raw: Option<serde_json::Value>) -> Vec<SubsonicCueLine> {
+    let lines = match raw {
+        Some(serde_json::Value::Array(lines)) => lines,
+        Some(line) => vec![line],
+        None => Vec::new(),
+    };
+    let lines = lines.into_iter();
+    lines
+        .filter_map(|line| serde_json::from_value(line).ok())
+        .collect()
+}
+
+/// When the words of one line are sung, by everyone or by one of several singers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubsonicCueLine {
+    /// Which of the lines it belongs to.
+    pub index: usize,
+    /// The text that the cues point into.
+    pub value: String,
+    /// When its last word is over, in milliseconds, if the server knows that exactly.
+    pub end: Option<u32>,
+    pub cues: Vec<SubsonicCue>,
+}
+
+impl<'de> Deserialize<'de> for SubsonicCueLine {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            index: usize,
+            #[serde(default)]
+            value: String,
+            #[serde(default, deserialize_with = "optional_time")]
+            end: Option<u32>,
+            #[serde(default, rename = "cue")]
+            cues: Option<OneOrMany<SubsonicCue>>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(Self {
+            index: raw.index,
+            value: raw.value,
+            end: raw.end,
+            cues: raw.cues.map(OneOrMany::into_vec).unwrap_or_default(),
+        })
+    }
+}
+
+/// A word or syllable of a [`SubsonicCueLine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubsonicCue {
+    /// When it is sung, in milliseconds.
+    pub start: u32,
+    /// When it is over, in milliseconds. Without it, it lasts until the next one or the end of its
+    /// line.
+    #[serde(default, deserialize_with = "optional_time")]
+    pub end: Option<u32>,
+    pub value: String,
+    /// The first and the last byte of it in the line's text.
+    pub byte_start: usize,
+    pub byte_end: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

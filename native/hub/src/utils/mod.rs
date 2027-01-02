@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub mod broadcastable;
 pub mod diagnostics;
 pub mod file_dialog;
+pub(crate) mod lyric_lines;
 pub mod nid;
 pub mod player;
 pub(crate) mod readings;
