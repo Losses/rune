@@ -11,14 +11,12 @@ lint:
   dart analyze .
 
 macos-ci-all: macos-ci-clean macos-ci-install
-  ./scripts/macos_2_build.sh
-  ./scripts/macos_3_prepare_before_sign.sh
+  ./scripts/macos_stage_release.sh ./scripts/macos_2_build.sh
   ./scripts/macos_5_codesign_and_notarize.sh
   ./scripts/macos_6_create_dmg.sh
 
 macos-ci-all-appstore: macos-ci-clean macos-ci-install
-  ./scripts/macos_2_appstore_build.sh
-  ./scripts/macos_3_prepare_before_sign.sh
+  ./scripts/macos_stage_release.sh ./scripts/macos_2_appstore_build.sh
   ./scripts/macos_5_codesign_and_submit_to_appstore.sh
 
 macos-ci-clean:

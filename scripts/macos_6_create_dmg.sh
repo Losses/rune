@@ -12,6 +12,7 @@ if [ -n "$REF_NAME" ]; then
 fi
 
 create-dmg \
+  --format ULMO \
   --volname "Rune$REF_NAME-macOS" \
   --window-pos 200 120 \
   --window-size 800 450 \

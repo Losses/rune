@@ -4681,9 +4681,11 @@ dependencies = [
 name = "name-reading"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "deunicode",
  "encoding_rs",
  "lindera",
+ "lindera-ipadic",
  "log",
  "unicode-normalization",
 ]

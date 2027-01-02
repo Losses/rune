@@ -3869,37 +3869,10 @@ pub(crate) fn load_emoji_atlas_pair(
     Ok((embedded_emoji_atlas_pair()?, EmojiAtlasSource::Embedded))
 }
 
+/// Bundled textures, independent of any user-supplied scene folder.
 pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
     let normalized = rel_path.replace('\\', "/");
-    match normalized.trim_start_matches('/') {
-        "growth/surface.png" => Some(include_bytes!("../../assets/visualizer/growth/surface.png")),
-        "growth/surface_tone.png" => Some(include_bytes!(
-            "../../assets/visualizer/growth/surface_tone.png"
-        )),
-        "crt_wall/plastic.png" => Some(include_bytes!(
-            "../../assets/visualizer/crt_wall/plastic.png"
-        )),
-        "crt_wall/plastic_tone.png" => Some(include_bytes!(
-            "../../assets/visualizer/crt_wall/plastic_tone.png"
-        )),
-        "emoji_tunnel/emoji.webp" => Some(include_bytes!(
-            "../../assets/visualizer/emoji_tunnel/emoji.webp"
-        )),
-        "emoji_tunnel/emoji_sdf.webp" => Some(include_bytes!(
-            "../../assets/visualizer/emoji_tunnel/emoji_sdf.webp"
-        )),
-        "emoji_tunnel/crests.png" => Some(include_bytes!(
-            "../../assets/visualizer/emoji_tunnel/crests.png"
-        )),
-        "neon_street/glyphs.png" => Some(include_bytes!(
-            "../../assets/visualizer/neon_street/glyphs.png"
-        )),
-        "neon_street/glyphs_a.png" => Some(include_bytes!(
-            "../../assets/visualizer/neon_street/glyphs_a.png"
-        )),
-        "noise.png" => Some(include_bytes!("../../assets/visualizer/noise.png")),
-        _ => None,
-    }
+    visualizer::builtin_texture(normalized.trim_start_matches('/'))
 }
 
 /// How long a failed emoji atlas load or upload blocks the next attempt.
@@ -4453,6 +4426,12 @@ mod tests {
         ] {
             let bytes =
                 embedded_asset_bytes(rel).unwrap_or_else(|| panic!("missing embedded asset {rel}"));
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../assets/visualizer")
+                .join(rel);
+            let expected =
+                fs::read(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+            assert!(bytes == expected, "bundled texture differs from {rel}");
             let img = image::load_from_memory(bytes)
                 .unwrap_or_else(|e| panic!("failed to decode embedded asset {rel}: {e}"))
                 .to_rgba8();

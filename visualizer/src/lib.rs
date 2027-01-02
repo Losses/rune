@@ -2,6 +2,7 @@
 //! [`FrameSnapshot`] frames and [`CoverPayload`] updates for Flutter's `FragmentProgram` shader
 //! graph renderer.
 
+mod assets;
 pub mod bind;
 mod builtin;
 pub mod character;
@@ -48,6 +49,7 @@ use fsio::FsIo;
 use log::{debug, error, info, warn};
 use rtrb::Consumer;
 
+pub use assets::builtin_texture;
 pub use bind::{Level, RuntimeBindings, Used};
 pub use character::{
     CharacterError, CharacterRuntime, CharacterState, Event, Frame, Outcome, Request, RequestId,

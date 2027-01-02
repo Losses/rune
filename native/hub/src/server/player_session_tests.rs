@@ -180,6 +180,8 @@ pub(super) struct SubsonicMockGate {
     /// Releases every held stream request. Further requests for held songs answer freely.
     pub(super) stream_release: Arc<Notify>,
     released: Arc<AtomicBool>,
+    /// Stops the listener and drains any pooled HTTP connections.
+    shutdown: Arc<Notify>,
 }
 
 impl SubsonicMockGate {
@@ -275,7 +277,13 @@ async fn subsonic_hub_mock_with_hook(
         .with_state(state);
     let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let shutdown = gate.shutdown.clone().notified_owned();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .unwrap()
+    });
     (
         format!("http://{address}"),
         calls,
@@ -2414,7 +2422,7 @@ async fn a_subsonic_library_opened_before_opens_from_what_it_kept_while_its_serv
     let dir = tempfile::tempdir()?;
     let fixture = super::fixture(dir.path()).await?;
     let node = fixture.global_params.node.clone();
-    let (endpoint, _, _, _, _, server) = subsonic_hub_mock(false).await;
+    let (endpoint, _, gate, server) = subsonic_hub_mock_with_gate().await;
     let library_id = open_subsonic_library_here(&node, endpoint).await?;
     let summary = FetchCollectionGroupSummaryRequest {
         call_id: None,
@@ -2428,8 +2436,11 @@ async fn a_subsonic_library_opened_before_opens_from_what_it_kept_while_its_serv
     );
     kept_on_disk(&node, library_id, &["artists", "probe"]).await?;
     node.close_ui(&ui.main_token).await;
-    server.abort();
-    let _ = server.await;
+    // Aborting the listener leaves the shared client's keep-alive connections usable.
+    gate.shutdown.notify_one();
+    timeout(TEST_DEADLINE, server)
+        .await
+        .context("the Subsonic mock did not shut down")??;
 
     timeout(TEST_DEADLINE, open_registered_here(&node, library_id))
         .await?

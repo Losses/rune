@@ -1307,6 +1307,16 @@ jobs:
         run: |
           mv temp_macos/*.zip "temp_macos/${{ steps.artifact.outputs.prefix }}-macOS.zip"
 
+      - name: Report macOS package sizes
+        working-directory: temp_macos
+        run: |
+          {
+            echo '### macOS package sizes'
+            echo '```'
+            du -sh Rune.app Rune.app/Contents/Frameworks/rinf.framework *.dmg *.zip
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Upload artifact macOS DMG
         uses: actions/upload-artifact@v7
         with:
@@ -1323,9 +1333,12 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.artifact.outputs.prefix }}-macOS-symbols
-          path: build/macos/Build/Products/Release/**/*.dSYM
+          path: |
+            temp_macos/symbols/*.dSYM
+            build/macos/Build/Products/Release/**/*.dSYM
+            !build/macos/Build/Products/Release/**/rinf.framework.dSYM
           retention-days: 90
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Release DMG
         uses: ncipollo/release-action@v1
@@ -1467,6 +1480,27 @@ jobs:
           RUNE_APPSTORE_BUILD_NUMBER: ${{ github.run_number }}
           # A tag build or an explicit workflow_dispatch upload pushes to App Store Connect; other runs validate only.
           RUNE_APPSTORE_UPLOAD: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.upload) }}
+
+      - name: Report Mac App Store package sizes
+        working-directory: temp_macos
+        run: |
+          {
+            echo '### Mac App Store package sizes'
+            echo '```'
+            du -sh Rune.app Rune.app/Contents/Frameworks/rinf.framework Rune.pkg
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Mac App Store debug symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: Rune-${{ steps.short-sha.outputs.sha }}-macOS-AppStore-symbols
+          path: |
+            temp_macos/symbols/*.dSYM
+            build/macos/Build/Products/Release/**/*.dSYM
+            !build/macos/Build/Products/Release/**/rinf.framework.dSYM
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Clean up
         if: ${{ always() }}
